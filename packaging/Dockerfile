@@ -1,8 +1,8 @@
 # ferriline 单镜像（服务端 + 客户端）
 #
-# 构建：docker build -f packaging/Dockerfile -t ferriline:dev .
-# 运行：docker run -d --name ferriline -p 8024:8024 -p 10000-10100:10000-10100 \
-#         -v frl-data:/var/lib/frl ferriline:dev
+# 构建：docker build -f packaging/Dockerfile -t frl:dev .
+# 运行：docker run -d --name frl -p 8024:8024 -p 10000-10100:10000-10100 \
+#         -v frl-data:/var/lib/frl frl:dev
 #
 # 说明：
 # - 承载监听默认在容器内的 127.0.0.1，必须改 listen 为 0.0.0.0 才能被外部访问
