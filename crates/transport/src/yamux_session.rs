@@ -3,11 +3,17 @@
 //! yamux 0.14 的 `Connection` 需要单点驱动（同时只能有一个 `&mut`），
 //! 因此由一个 driver 任务独占：外部通过命令通道开流、通过入站通道收流。
 //!
-//! 关键不变量：**driver 任何时刻都不能长时间阻塞在「建流」上**。一旦 ack backlog 打满，
-//! `poll_new_outbound` 会返回 `Pending`，而解除 `Pending` 依赖读入站 ACK；若此时不再
-//! poll 入站就会死锁。所以建流请求以「挂起状态」保存，每轮先推进入站、再尝试建流。
+//! 关键不变量：**driver 任何时刻都不能阻塞**。`Connection::poll*` 是全连接唯一的推进点，
+//! 一旦 driver 停下，这条连接上所有已建立的流的数据、窗口更新与 FIN 全部停摆。
+//! 因此入站流交接必须是非阻塞的（`UnboundedSender::send`），不能对「消费端快不快」
+//! 施加任何反向压力；真正的背压交给 yamux 的流控窗口去表达（流不收，接收窗口自然不涨）。
+//!
+//! 同一个道理决定了建流路径：`poll_new_outbound` 在 ack backlog 打满时返回 `Pending`，
+//! 解除它依赖读入站 ACK，所以建流以「挂起状态」保存，每轮先推进入站、再尝试建流。
 
 use std::future::poll_fn;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use futures_io::{AsyncRead as FuturesRead, AsyncWrite as FuturesWrite};
@@ -20,6 +26,12 @@ use crate::Error;
 
 /// 一条多路复用流（已适配为 tokio 的读写接口）
 pub type Stream = Compat<yamux::Stream>;
+
+/// 入站流队列深度的告警阈值
+///
+/// 交接本身不阻塞，深度只用于观测：持续超过这个值说明消费端（`accept_stream` 的调用方）
+/// 跟不上建流速度，此时背压由 yamux 的接收窗口承担，而不是把 driver 停掉。
+const INBOUND_DEPTH_WARN: usize = 1024;
 
 enum Command {
     Open(oneshot::Sender<Result<Stream, Error>>),
@@ -36,9 +48,15 @@ enum Event {
 struct Driver<T> {
     conn: Connection<T>,
     commands: mpsc::Receiver<Command>,
-    inbound: mpsc::Sender<yamux::Stream>,
+    /// 无界队列：`send` 绝不让 driver 停摆（见模块注释的不变量）
+    inbound: mpsc::UnboundedSender<yamux::Stream>,
     /// 已收到但尚未完成的建流请求
     pending_open: Option<oneshot::Sender<Result<Stream, Error>>>,
+    /// 入站流队列当前深度，仅用于观测
+    depth: Arc<AtomicUsize>,
+    depth_warned: bool,
+    /// driver 被轮询的次数，用于区分「驱动被卡住」与「流状态机没处理」
+    polls: Arc<AtomicU64>,
 }
 
 impl<T: FuturesRead + FuturesWrite + Unpin> Driver<T> {
@@ -48,6 +66,7 @@ impl<T: FuturesRead + FuturesWrite + Unpin> Driver<T> {
     /// （`poll_ready` → `flush` → 下一轮才 `start_send`），只轮询一次会让新流的 SYN
     /// 一直留在缓冲区里，直到别的事件把任务唤醒。
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
         let mut progressed = false;
         loop {
             // 1. 推进连接本体：入站帧与所有流的数据都靠它流动
@@ -108,8 +127,18 @@ async fn drive<T: FuturesRead + FuturesWrite + Unpin>(mut driver: Driver<T>) {
         let event = poll_fn(|cx| driver.poll_event(cx)).await;
         match event {
             Some(Event::Inbound(stream)) => {
-                if driver.inbound.send(stream).await.is_err() {
+                // 同步入队，绝不让 driver 停在交接上：driver 一停，整条连接的
+                // 数据、窗口更新与 FIN 全部停摆（这正是 F6 的成因）
+                if driver.inbound.send(stream).is_err() {
                     break;
+                }
+                let depth = driver.depth.fetch_add(1, Ordering::Relaxed) + 1;
+                if depth >= INBOUND_DEPTH_WARN && !driver.depth_warned {
+                    driver.depth_warned = true;
+                    tracing::warn!(
+                        depth,
+                        "入站流队列积压：消费端（accept_stream）跟不上建流速度"
+                    );
                 }
             }
             Some(Event::Close) | None => {
@@ -123,7 +152,9 @@ async fn drive<T: FuturesRead + FuturesWrite + Unpin>(mut driver: Driver<T>) {
 /// 会话句柄：命令通道可共享，入站流由 `accept_stream` 串行取用
 pub struct YamuxSession {
     commands: mpsc::Sender<Command>,
-    inbound: Mutex<mpsc::Receiver<yamux::Stream>>,
+    inbound: Mutex<mpsc::UnboundedReceiver<yamux::Stream>>,
+    depth: Arc<AtomicUsize>,
+    polls: Arc<AtomicU64>,
     driver: JoinHandle<()>,
 }
 
@@ -135,19 +166,28 @@ impl YamuxSession {
     {
         let conn = Connection::new(io.compat(), config, mode);
         let (command_tx, command_rx) = mpsc::channel(64);
-        let (inbound_tx, inbound_rx) = mpsc::channel(64);
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let depth = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicU64::new(0));
+        let driver_depth = Arc::clone(&depth);
+        let driver_polls = Arc::clone(&polls);
         let driver = tokio::spawn(async move {
             drive(Driver {
                 conn,
                 commands: command_rx,
                 inbound: inbound_tx,
                 pending_open: None,
+                depth: driver_depth,
+                depth_warned: false,
+                polls: driver_polls,
             })
             .await;
         });
         Self {
             commands: command_tx,
             inbound: Mutex::new(inbound_rx),
+            depth,
+            polls,
             driver,
         }
     }
@@ -172,8 +212,21 @@ impl YamuxSession {
         inbound
             .recv()
             .await
-            .map(|stream| stream.compat())
+            .map(|stream| {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
+                stream.compat()
+            })
             .ok_or(Error::Closed)
+    }
+
+    /// 入站队列当前深度（观测用：持续偏高说明消费端跟不上）
+    pub fn inbound_depth(&self) -> usize {
+        self.depth.load(Ordering::Relaxed)
+    }
+
+    /// driver 累计被轮询次数（观测用：停滞时两次采样相同即「驱动睡死」）
+    pub fn poll_count(&self) -> u64 {
+        self.polls.load(Ordering::Relaxed)
     }
 
     /// 主动关闭会话（发送 FIN，等待 driver 收尾）
@@ -232,6 +285,141 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    /// 极简 `log` 桥：`FRL_STRESS_TRACE=1` 时把 yamux 内部轨迹打到 stderr
+    ///
+    /// 只在定位停滞时打开（每帧一行，千并发量级约 1~2 万行/轮）。
+    struct TraceLogger;
+
+    impl log::Log for TraceLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Trace && metadata.target().starts_with("yamux")
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                eprintln!("[{}] {}", record.level(), record.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn init_trace() {
+        if std::env::var("FRL_STRESS_TRACE").is_ok() {
+            let _ = log::set_logger(&TraceLogger);
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+    }
+
+    /// 字节级嗅探：记录经过 TCP 的原始字节，停滞时离线按 yamux 帧解析
+    ///
+    /// 只关心一件事：某个流的 FIN 到底有没有被写进内核缓冲区。
+    struct Tap {
+        inner: tokio::net::TcpStream,
+        /// 对端 → 本端（客户端上行）
+        read_log: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        /// 本端 → 对端（下行）
+        write_log: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl tokio::io::AsyncRead for Tap {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(poll, std::task::Poll::Ready(Ok(()))) {
+                let filled = buf.filled();
+                if filled.len() > before {
+                    self.read_log
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&filled[before..]);
+                }
+            }
+            poll
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Tap {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(written)) = poll {
+                self.write_log
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buf[..written]);
+            }
+            poll
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// 从原始字节里挑出某个流的全部帧（yamux 帧头 12 字节：ver/tag/flags/id/len）
+    fn frames_of(bytes: &[u8], stream_id: u32) -> String {
+        let mut out = String::new();
+        let mut offset = 0usize;
+        while offset + 12 <= bytes.len() {
+            let tag = bytes[offset + 1];
+            let flags = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
+            let id = u32::from_be_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]);
+            let len = u32::from_be_bytes([
+                bytes[offset + 8],
+                bytes[offset + 9],
+                bytes[offset + 10],
+                bytes[offset + 11],
+            ]) as usize;
+            if offset + 12 + len > bytes.len() {
+                out.push_str(&format!(
+                    "    （尾部不完整：offset={offset} len={len} 剩余={}）\n",
+                    bytes.len() - offset
+                ));
+                break;
+            }
+            if id == stream_id {
+                let mut names = String::new();
+                for (bit, name) in [(1u16, "SYN"), (2, "ACK"), (4, "FIN"), (8, "RST")] {
+                    if flags & bit != 0 {
+                        names.push_str(name);
+                        names.push(' ');
+                    }
+                }
+                out.push_str(&format!(
+                    "    tag={tag} flags={flags:#06x} [{names}] len={len}\n"
+                ));
+            }
+            offset += 12 + len;
+        }
+        if out.is_empty() {
+            out.push_str("    （该流的帧一条都没有）\n");
+        }
+        out
+    }
 
     /// 窗口与流上限的组合必须通过 yamux 内部断言
     #[test]
@@ -328,6 +516,252 @@ mod tests {
             "copy_bidirectional 6000 条流完成，耗时 {:.2}s",
             started.elapsed().as_secs_f64()
         );
+    }
+
+    /// 长稳复现：真实 socket（不是内存管道）+ 短连接 + 多轮，逼近生产路径
+    ///
+    /// 与 `stress_iso_copy_bidirectional_6000` 的差别正是 F6 的定性所在：
+    /// 那条用例的目标端是 `tokio::io::duplex`，没有内核缓冲区、没有 TCP 半关闭的真实时序，
+    /// 所以永远复现不了「停在双向转发里」。这里目标端是真实 TCP echo、公网侧也是真实 TCP，
+    /// 转发用生产同款的 `copy_bidirectional`（不拆分流）。
+    ///
+    /// 回归意义：把 driver 的入站流交接改回「有界通道 + 阻塞 send」，本用例 2 次尝试即命中
+    /// 一条永久停滞；当前形态 8 次尝试（≈11.5 万条连接）未命中，但**仍会低频命中**
+    /// （剩余缺陷在 yamux 上游，见 `docs/full-review.md` §9.1）。因此本用例目前的定位是
+    /// **复现与定位工具**，不当作全绿门禁；跑绿一次不代表 F6 已关闭。
+    ///
+    /// 参数可覆盖：`FRL_STRESS_CONNS`（默认 1200）、`FRL_STRESS_ROUNDS`（默认 8）、
+    /// `FRL_STRESS_PAYLOAD`（默认 1024）。打开 `FRL_STRESS_TRACE=1` 可同时输出 yamux 轨迹。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "长稳压测用例，按需手动运行"]
+    async fn stress_soak_short_lived_real_sockets() {
+        init_trace();
+        let conns = env_usize("FRL_STRESS_CONNS", 1200);
+        let rounds = env_usize("FRL_STRESS_ROUNDS", 8);
+        let payload = env_usize("FRL_STRESS_PAYLOAD", 1024);
+
+        let echo_addr = spawn_echo_server().await;
+
+        // 字节级嗅探：服务端侧 socket 的读就是客户端上行、写就是下行，两个方向全覆盖
+        let up_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let down_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (client_io, server_io) = tcp_pair().await;
+        let client =
+            std::sync::Arc::new(YamuxSession::new(client_io, Mode::Client, default_config()));
+        let server = std::sync::Arc::new(YamuxSession::new(
+            Tap {
+                inner: server_io,
+                read_log: std::sync::Arc::clone(&up_log),
+                write_log: std::sync::Arc::clone(&down_log),
+            },
+            Mode::Server,
+            default_config(),
+        ));
+
+        for round in 0..rounds {
+            up_log.lock().unwrap().clear();
+            down_log.lock().unwrap().clear();
+            let started = std::time::Instant::now();
+            // accept 顺序与 open 顺序并不一致，两侧各一套探针，按流 id 关联
+            let acceptor_probes: std::sync::Arc<Vec<std::sync::Arc<Probe>>> = std::sync::Arc::new(
+                (0..conns)
+                    .map(|_| std::sync::Arc::new(Probe::default()))
+                    .collect(),
+            );
+            let public_probes: std::sync::Arc<Vec<std::sync::Arc<Probe>>> = std::sync::Arc::new(
+                (0..conns)
+                    .map(|_| std::sync::Arc::new(Probe::default()))
+                    .collect(),
+            );
+
+            // 「客户端」（生产形态里的 frl-client）：接流 → 读流头 → 连真实目标 → 双向转发
+            let acceptor = {
+                let session = std::sync::Arc::clone(&server);
+                let probes = std::sync::Arc::clone(&acceptor_probes);
+                tokio::spawn(async move {
+                    let mut tasks = Vec::with_capacity(conns);
+                    for probe in probes.iter() {
+                        let mut stream = session.accept_stream().await.expect("accept 失败");
+                        let probe = std::sync::Arc::clone(probe);
+                        tasks.push(tokio::spawn(async move {
+                            probe.stage.store(STAGE_READING, Ordering::Relaxed);
+                            probe
+                                .id
+                                .store(stream.get_ref().id().val(), Ordering::Relaxed);
+                            let mut head = [0u8; 5];
+                            stream.read_exact(&mut head).await.expect("读流头失败");
+                            probe.stage.store(STAGE_FORWARDING, Ordering::Relaxed);
+                            let mut upstream = tokio::net::TcpStream::connect(echo_addr)
+                                .await
+                                .expect("连接目标失败");
+                            upstream.set_nodelay(true).ok();
+                            tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+                                .await
+                                .expect("转发失败");
+                            let _ = stream.shutdown().await;
+                            let _ = upstream.shutdown().await;
+                            probe.stage.store(STAGE_DONE, Ordering::Relaxed);
+                        }));
+                    }
+                    for task in tasks {
+                        task.await.expect("转发任务异常");
+                    }
+                })
+            };
+
+            // 「公网侧」：短连接写 payload → 半关闭 → 读回同样多字节 → EOF
+            let mut public = Vec::with_capacity(conns);
+            for probe in public_probes.iter() {
+                let session = std::sync::Arc::clone(&client);
+                let probe = std::sync::Arc::clone(probe);
+                public.push(tokio::spawn(async move {
+                    let mut stream = session.open_stream().await.expect("建流失败");
+                    probe
+                        .id
+                        .store(stream.get_ref().id().val(), Ordering::Relaxed);
+                    let mut body = vec![7u8; payload];
+                    body[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+                    probe.stage.store(STAGE_WRITING, Ordering::Relaxed);
+                    stream.write_all(&body).await.expect("写请求失败");
+                    stream.flush().await.expect("flush 失败");
+                    stream.shutdown().await.expect("半关闭失败");
+                    probe.stage.store(STAGE_READING, Ordering::Relaxed);
+                    let mut got = Vec::with_capacity(payload);
+                    stream.read_to_end(&mut got).await.expect("读回失败");
+                    // 前 5 字节是流头，由接受侧消费，不会回到公网侧
+                    assert_eq!(got.len(), payload - 5, "回显长度不符");
+                    probe.stage.store(STAGE_DONE, Ordering::Relaxed);
+                }));
+            }
+
+            let joined = tokio::time::timeout(Duration::from_secs(120), async {
+                for task in public {
+                    task.await.expect("公网侧任务异常");
+                }
+                acceptor.await.expect("接受侧异常");
+            })
+            .await;
+
+            if joined.is_err() {
+                let driver_polls = sample_driver_polls(&client, &server).await;
+                panic!(
+                    "第 {round} 轮（{conns} 连接 × {payload} B）停滞：\n{}\n入站队列深度 {}；\
+                     400ms 内驱动轮询增量：客户端 +{}、服务端 +{}",
+                    dump_stuck(&acceptor_probes, &public_probes, &up_log, &down_log),
+                    server.inbound_depth(),
+                    driver_polls.0,
+                    driver_polls.1,
+                );
+            }
+            assert_eq!(
+                server.inbound_depth(),
+                0,
+                "第 {round} 轮结束后入站队列仍有积压"
+            );
+            println!(
+                "第 {round} 轮：{conns} 连接 × {payload} B，耗时 {:.2}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    fn env_usize(key: &str, fallback: usize) -> usize {
+        std::env::var(key)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(fallback)
+    }
+
+    /// 停滞后 400ms 内两侧驱动的轮询增量：均为 0 说明连接已彻底静止
+    async fn sample_driver_polls(client: &YamuxSession, server: &YamuxSession) -> (u64, u64) {
+        let (c0, s0) = (client.poll_count(), server.poll_count());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        (client.poll_count() - c0, server.poll_count() - s0)
+    }
+
+    /// 单连接进度探针（零成本：一个 Relaxed 原子写）
+    #[derive(Default)]
+    struct Probe {
+        /// 两端共用的 yamux 流 id，用来把停滞连接和线上帧对上
+        id: std::sync::atomic::AtomicU32,
+        stage: std::sync::atomic::AtomicU8,
+    }
+
+    const STAGE_IDLE: u8 = 0;
+    const STAGE_READING: u8 = 1;
+    const STAGE_WRITING: u8 = 2;
+    const STAGE_FORWARDING: u8 = 3;
+    const STAGE_DONE: u8 = 4;
+
+    fn stage_name(stage: u8) -> &'static str {
+        match stage {
+            STAGE_IDLE => "未开始",
+            STAGE_READING => "读",
+            STAGE_WRITING => "写",
+            STAGE_FORWARDING => "转发中",
+            STAGE_DONE => "完成",
+            _ => "未知",
+        }
+    }
+
+    fn stuck_count(probes: &[std::sync::Arc<Probe>]) -> usize {
+        probes
+            .iter()
+            .filter(|probe| probe.stage.load(Ordering::Relaxed) != STAGE_DONE)
+            .count()
+    }
+
+    /// 挑出两侧未完成的连接，连同该流的线上帧一起打印（停滞定位的全部依据）
+    fn dump_stuck(
+        acceptor_probes: &[std::sync::Arc<Probe>],
+        public_probes: &[std::sync::Arc<Probe>],
+        up_log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        down_log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> String {
+        let up = up_log.lock().unwrap();
+        let down = down_log.lock().unwrap();
+        let mut out = format!(
+            "未完成：接受侧 {} 条、公网侧 {} 条\n",
+            stuck_count(acceptor_probes),
+            stuck_count(public_probes)
+        );
+        for (side, probes) in [("接受侧", acceptor_probes), ("公网侧", public_probes)] {
+            for probe in probes.iter() {
+                if probe.stage.load(Ordering::Relaxed) == STAGE_DONE {
+                    continue;
+                }
+                let id = probe.id.load(Ordering::Relaxed);
+                out.push_str(&format!(
+                    "  {side} 未完成：流 {id} 阶段={}\n",
+                    stage_name(probe.stage.load(Ordering::Relaxed)),
+                ));
+                out.push_str("    上行帧（客户端 → 服务端）:\n");
+                out.push_str(&frames_of(&up, id));
+                out.push_str("    下行帧（服务端 → 客户端）:\n");
+                out.push_str(&frames_of(&down, id));
+            }
+        }
+        out
+    }
+
+    /// 极简 TCP echo：读到的原样写回，读到 EOF 后半关闭
+    async fn spawn_echo_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                socket.set_nodelay(true).ok();
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = socket.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                    let _ = writer.shutdown().await;
+                });
+            }
+        });
+        addr
     }
 
     /// 一对真实 TCP 连接（比 duplex 更贴近生产路径）

@@ -27,3 +27,9 @@ yamux = "0.14.1"
 
 [dev-dependencies]
 rcgen = "0.14.5"
+# yamux 用 `log` 打内部轨迹；压测定位停滞时打开（FRL_STRESS_TRACE=1）
+log = "0.4.35"
+# `#[tokio::test(flavor = "multi_thread")]` 需要这个特性；只加在 dev 侧，
+# 不影响库本身的特性面。之前缺失导致单独 `cargo test -p frl-transport` 直接编译失败，
+# 全量 `cargo test --all` 靠 server/client 的特性合并「碰巧」能过。
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

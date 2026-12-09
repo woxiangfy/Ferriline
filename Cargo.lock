@@ -656,6 +656,7 @@ dependencies = [
  "frl-proto",
  "futures-io",
  "futures-util",
+ "log",
  "quinn",
  "rcgen",
  "rustls",

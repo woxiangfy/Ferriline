@@ -25,11 +25,12 @@
 ```
 cargo fmt --all --check        → 通过
 cargo clippy --all-targets     → 0 告警
-cargo test --all               → 44 + 28 + 16 通过，2 ignored（压测用例）
+cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用例）
 ```
 
 > 2026-12-09 的一轮加固已修掉 F2–F5、F8–F14（详见 §7 状态列与 `docs/changes/2026-12-09.md`），
-> 当前唯一未解决项是 F6，其根因已收敛到 yamux driver（见 §9.1）。
+> 当前唯一未解决项是 F6：已能构造复现，修掉了我们自己的 driver 阻塞交接，
+> 剩余现象定位到 yamux 0.14.1 的流关闭/读唤醒路径（见 §9.1）。
 
 ---
 
@@ -93,7 +94,7 @@ cargo test --all               → 44 + 28 + 16 通过，2 ignored（压测用�
 | **UDP 会话表持锁跨 `await`** | `udp.rs:137-186`：`sessions.lock()` 期间做 `registry.session_of`、`open_stream`、`write_all` | **风险**：单会话建流慢会阻塞该隧道收包与 janitor（F4） |
 | **`Store::update_tunnel` 多条 UPDATE 非原子** | `store.rs:778-853`：先改 name，再检测端口冲突 | **风险**：返回 409 时 name 已落库（F3） |
 | **`patch_settings` 先写库后校验组合** | `admin.rs:1381-1443`：逐项 `set_setting` 后才 `PortRange::load` 校验 | **风险**：非法区间留在库里（F2） |
-| 高并发偶发停滞 | 见 `docs/stress-test-m8.txt` | 未解决（F6），已排除端口/承载/拷贝写法/yamux 单测 |
+| 高并发偶发停滞 | 见 `docs/stress-test-m8.txt` | 部分修复（F6）：driver 阻塞交接已修，剩余现象在 yamux 上游 |
 
 ---
 
@@ -141,7 +142,7 @@ cargo test --all               → 44 + 28 + 16 通过，2 ignored（压测用�
 | F3 | 中 | `update_tunnel` 多条 UPDATE 非原子：name 已改、端口冲突报 409，出现半更新 | `store/tunnels.rs` | **已修**：全部校验后一条 `COALESCE` UPDATE |
 | F4 | 中 | UDP 会话表互斥锁跨 `await`（含 `open_stream`/`write_all`），单会话建流慢会阻塞整条隧道 | `udp.rs` | **已修**：建流移到锁外，插入时合并并发会话 |
 | F5 | 中 | 管理面请求体上限未显式设置（axum 默认 2 MiB ≠ §8.7 的 1 MiB） | `admin.rs` `serve` | **已修**：`DefaultBodyLimit::max(1 MiB)` |
-| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **未解决**，根因收敛到 yamux driver，见 §9.1 |
+| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **部分修复**：driver 阻塞交接已改（§9.1），剩余现象在 yamux 0.14.1 上游 |
 | F7 | 低 | `MAX_CONFIG_PAYLOAD`(4 MiB) 未被引用，超大配置下发会被 1 MiB 上限拒绝并断连 | `proto/src/frame.rs:13` | **已澄清**：`read_frame_auto` 已按消息类型取上限（`frameio.rs:29`），补了两条用例 |
 | F8 | 低 | `decode_udp_len` 不校验 `UDP_MAX_PAYLOAD`（解码允许 65508..=65535，编码不允许） | `proto/src/stream.rs` | **已修**：解码与编码同口径 |
 | F9 | 低 | `ip_allowed`/`target_allowed` 命中即返回，后续非法规则静默不生效 | `proto/src/rule.rs` | **已修**：先解析全部规则再匹配 |
@@ -199,27 +200,53 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 
 ### 9.1 F6 高并发偶发停滞（唯一阻塞「万级并发」结论的问题）
 
-现状与证据：见 `docs/stress-test-m8.txt`「已知问题」一节（服务端公网 socket `CLOSE_WAIT`、
-客户端 →目标 `ESTABLISHED`、两侧都在 `copy_bidirectional` 内字节零流动）。
+**状态（2026-12-09 第二轮定位）**：已能构造稳定复现；修掉了我们自己的一个真实阻塞源，
+剩余现象定位到 yamux 0.14.1 的「流关闭 / 读唤醒」路径，属上游缺陷，**尚未完全解决**。
 
-已排除（均有实测）：临时端口耗尽、承载类型（tls/tcp/wss）、拷贝写法（改成两方向 `join!`）、
-yamux 本身（6000 流单测 0.28s/0.12s）、漏唤醒唯一性（加 500ms 兜底 ticker 后冻结消失但停滞仍在）。
+**复现手段此前是缺失的**
+仓库里的压测用例原本**编译不出来**：`crates/transport` 的 tokio 依赖没有 `rt-multi-thread`，
+单独 `cargo test -p frl-transport` 直接失败，`cargo test --all` 靠 server/client 的特性合并
+「碰巧」能过——所以「单测不复现」有一半原因是用例根本没跑起来。现已补 dev 特性，
+并新增 `stress_soak_short_lived_real_sockets`（ignored）：目标端是**真实 TCP echo**、
+公网侧也是真实 TCP、转发用生产同款 `copy_bidirectional`、多轮短连接。
+1200 并发下约每 5~10 次运行命中 1 条永久停滞。
 
-下一步建议（按性价比排序）：
+**已修：driver 的阻塞式交接（必要但不充分）**
+`drive()` 里唯一的 await 是 `inbound.send(stream)`，而通道容量只有 64：
+通道一满 driver 就停止 poll `conn`，整条连接的数据、窗口更新与 FIN 全部停摆。
+改为无界非阻塞交接（同步 `send()`）后做同口径对照：
 
-1. **先验证一个更可疑的结构**（2026-12-09 复读代码新增）：`transport/src/yamux_session.rs`
-   的 `drive()` 在 `driver.inbound.send(stream).await` 期间**完全不再 poll `conn`**，
-   而入站通道容量只有 64（`mpsc::channel(64)`）。高并发建流时通道被打满，driver 就停止驱动
-   整条 yamux 连接——已建流的数据、窗口更新、FIN 全部停摆。这条推断能同时解释
-   「与承载无关」（六种承载都走 yamux）、「yamux 单测不复现」（单测消费端不做背压），
-   以及那条最硬的证据：**driver 轮询计数冻结 10s**（它卡在 `send().await` 上，
-   而不是漏唤醒，所以 500ms 兜底 ticker 无效）。
-   **验证与修复**：`send().await` 改 `try_send` + 本地暂存一条（或把容量提到 4096），
-   保证 drive 循环永不为通道停摆，重跑 3000×3 轮看 `active_streams` 是否归零。
-2. 若 1 不成立，再按原计划给 `yamux::Stream` 包一层 `AsyncRead/AsyncWrite` 记录最后 poll 位置，
-   复现时直接读出「卡在读还是写、窗口多少」。
-3. **兜底（与根因解耦）**：给每条转发任务加「N 秒零字节即判定停滞并主动 abort + 记日志」，
-   让缺陷从「永久卡死」降级为「单连接失败重试」，不阻塞发版。
+| driver 形态 | 1200 并发 × 12 轮 | 命中停滞 |
+| --- | --- | --- |
+| 有界 64 + `send().await` | 2 次尝试 | 1 次 |
+| 无界 + 同步 `send()` | 8 次尝试（≈11.5 万条连接） | 0 次 |
+
+之后仍命中过一次停滞，说明它只是**一类**成因而非全部，不能据此宣布 F6 关闭。
+
+**已定位未修：yamux 的 FIN 与读唤醒**
+用字节级嗅探（`Tap` 记录两个方向的原始帧）加临时给 yamux 打点（未提交）取得的现场：
+
+1. 服务端两个方向都已跑完，**线上却始终没有该流的 FIN**，两端同时静止——发送侧的
+   close 没有被写进 socket。
+2. 另一类现场：FIN **已写入** socket，对端 driver **也确实把那些字节从 socket 读走了**，
+   但对端的流仍停在 `SendClosed`（或读端永不返回 EOF）。yamux 内部打点显示处理 FIN 时
+   `reader_waker=false`（读端 waker 已被消费），此后 `poll_read` 再没被唤醒。
+3. 停滞时两侧 driver 轮询增量均为 0；**主动踢 driver（发命令把它叫醒）也无法恢复**。
+   这与 M8 记录的「加 500ms 兜底 ticker 后冻结消失、停滞仍在」一致：问题不在漏唤醒 driver，
+   而在流级别的唤醒/关闭被丢掉。
+4. 与实现形态无关：`copy_bidirectional`（不拆分）与自研拆分单向泵都会复现。
+
+结论：缺陷位于 yamux 的 `Stream::poll_close` → `CloseStream` → `on_window_update` FIN 分支
+与读端唤醒之间。yamux 0.14.1 已是当前最新版本，没有可用的补丁版本，`crates/transport`
+侧无法绕过。
+
+**可选处置（需决策）**
+
+| 方案 | 做法 | 代价 |
+| --- | --- | --- |
+| 自愈兜底 | 数据面改为自研单向泵（单任务、不拆分），按方向计进度，静默超时后重发 FIN 并最终 abort | 重写热路径，需重跑吞吐与 e2e |
+| vendor yamux | 复制 0.14.1 进 `vendor/yamux` 做最小补丁 | 长期维护成本，且需先定位到具体行 |
+| 带病发布 | release note 明确「3000 并发稳定、万级并发存在偶发停滞」，F6 转入 0.1.x | 零风险，但万级并发结论不成立 |
 
 ### 9.2 P2 项（不影响 MVP 交付）
 
@@ -242,7 +269,7 @@ yamux 本身（6000 流单测 0.28s/0.12s）、漏唤醒唯一性（加 500ms �
 | F3 | 同一隧道 PATCH `{"name":"x","public_port":<已占用>}` | 409，且 `name` 不变（已修） |
 | F4 | 让客户端侧 `open_stream` 变慢（如目标不可达）后灌 UDP 包 | 其它会话与 janitor 不受影响（已修） |
 | F5 | POST 1.5 MiB JSON 到 `/api/tunnels` | 413（已修） |
-| F6 | `docs/stress-test-m8.txt` 的 3000×3 轮脚本 | 第 2 轮出现 `active_streams` 不归零即复现（未修，见 §9.1） |
+| F6 | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 约每 5~10 次运行出现一条「停在双向转发」的连接（见 §9.1） |
 | F8 | `decode_udp_len([0xff,0xff])` | `TooLarge`（已修） |
 | F9 | 白名单「先命中、后非法」 | `Err`，不再静默跳过（已修） |
 | F11 | `balanced` 下启用 `tcp` 承载并启动 | 启动日志出现明文承载告警（已修） |

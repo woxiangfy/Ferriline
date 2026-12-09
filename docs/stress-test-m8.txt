@@ -81,6 +81,39 @@ sessions_online=1，active_streams=0，dropped=0。
   现有证据不足以定位到具体唤醒点，需要下一步在 yamux 流对象上做更细的
   运行时观测（如给 Stream 增加 enter/exit 追踪），或在真实 socket 上复刻单测。
 
+第二轮定位（2026-12-09）：可构造复现，缺陷收敛到 yamux 上游
+-----------------------------------------------------------
+复现手段
+  仓库里原有的 yamux 压测用例其实**编译不出来**：crates/transport 的 tokio 依赖没有
+  rt-multi-thread，单独 `cargo test -p frl-transport` 直接失败；`cargo test --all` 靠
+  server/client 的特性合并「碰巧」能过。补上 dev 特性后新增：
+    stress_soak_short_lived_real_sockets（#[ignore]）
+  形态：目标端是真实 TCP echo（不是内存管道）、公网侧也是真实 TCP、
+       转发用生产同款 copy_bidirectional、多轮短连接。
+  命令：FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport \
+          --release stress_soak_short_lived_real_sockets -- --ignored --nocapture
+  命中率：1200 并发下约每 5~10 次运行出现 1 条永久停滞。
+
+已修：driver 的阻塞式交接（必要但不充分）
+  drive() 里唯一的 await 是 inbound.send(stream)，通道容量只有 64：通道一满 driver
+  就停止 poll conn，整条连接的数据/窗口更新/FIN 全部停摆。改为无界非阻塞交接后对照：
+    有界 64 + send().await：1200×12 轮，2 次尝试命中 1 次
+    无界 + 同步 send()   ：1200×12 轮，8 次尝试（≈11.5 万条连接）0 次
+  之后仍命中过 1 次停滞，说明它只是其中一类成因，不能据此关闭 F6。
+
+已定位未修：yamux 0.14.1 的 FIN 与读唤醒
+  手段：在测试里用 Tap 记录两个方向的原始字节并按 yamux 帧解析；另临时复制一份
+  yamux 加打点（未提交，仓库里没有 vendor 副本）。现场：
+   1. 服务端两个方向都已跑完，线上却始终没有该流的 FIN，两端同时静止。
+   2. 另一类现场：FIN 已写入 socket、对端 driver 确实把字节读走，但对端的流仍停在
+      SendClosed（或读端永不返回 EOF）；打点显示处理 FIN 时 reader_waker=false。
+   3. 停滞时两侧 driver 轮询增量均为 0；主动踢 driver（发命令叫醒）也无法恢复。
+      与第 5 条观测一致：不是漏唤醒 driver，而是流级唤醒/关闭丢了。
+   4. 与形态无关：copy_bidirectional（不拆分）与拆分单向泵都会复现。
+  结论：缺陷在 Stream::poll_close → CloseStream → on_window_update 的 FIN 分支与
+  读端唤醒之间；yamux 0.14.1 已是最新版本，无补丁版本可用，crates/transport 侧绕不过。
+  可选处置见 docs/full-review.md §9.1（自研单向泵自愈 / vendor yamux / 带病发布）。
+
 验收结论
 --------
 吞吐、UDP、长稳三项达标；并发项在 3000 并发单轮可稳定通过，但重复高负载后
