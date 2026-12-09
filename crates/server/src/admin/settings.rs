@@ -138,8 +138,11 @@ pub(super) async fn patch_settings(
         }
     }
 
-    // 校验全部通过后再落库，且整批在一个事务里
-    state.store.set_settings(&items).await?;
+    // 校验全部通过后再落库，设置项与快照整批在一个事务里
+    let revision = state
+        .store
+        .set_settings_recorded(&items, &session.user, "settings")
+        .await?;
     audit_op(
         &state,
         &session,
@@ -155,5 +158,5 @@ pub(super) async fn patch_settings(
         ),
     )
     .await;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "revision": revision })))
 }

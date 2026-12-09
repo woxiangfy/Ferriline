@@ -225,6 +225,54 @@ pub struct TunnelExport {
     pub target_host: String,
     pub target_port: i64,
     pub enabled: i64,
+    // v2 新增：v1 的导出里没有这几项，用回滚会把 sni 分流与 ACL 抹掉。
+    // 带 `serde(default)` 是为了让 v1 的导出文件仍然能被导入。
+    #[serde(default)]
+    pub sni_host: String,
+    #[serde(default)]
+    pub allow_cidrs: String,
+    #[serde(default)]
+    pub deny_cidrs: String,
+    #[serde(default)]
+    pub rate_kbps: i64,
+}
+
+/// 配置快照的列表项（不含 bundle 正文，列表接口不该把整库配置一次性吐出来）
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct SnapshotMeta {
+    pub revision: i64,
+    pub actor: String,
+    pub reason: String,
+    pub created_at: i64,
+    /// bundle 字节数，用于在 UI 上判断「这条快照是不是特别大」
+    pub bytes: i64,
+}
+
+/// 单条快照（含 bundle 正文，用于查看与 diff）
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct SnapshotRow {
+    pub revision: i64,
+    pub actor: String,
+    pub reason: String,
+    pub created_at: i64,
+    pub bundle_json: String,
+}
+
+/// 回滚结果
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RestoreReport {
+    /// 回滚后产生的新版本号（回滚本身也是一次变更）
+    pub revision: i64,
+    /// 目标快照的版本号
+    pub from: i64,
+    pub settings: usize,
+    pub carriers: usize,
+    pub clients: usize,
+    pub tunnels: usize,
+    /// 因「快照里没有」而被删除的隧道（形如 `client/name`）
+    pub deleted_tunnels: Vec<String>,
+    /// 因冲突/外键不存在而跳过的条目
+    pub skipped: Vec<String>,
 }
 
 /// 导入结果
@@ -308,8 +356,10 @@ mod carriers;
 mod clients;
 mod logs;
 mod settings;
+mod snapshots;
 mod tunnels;
 
+pub use snapshots::{SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use tunnels::TunnelSpec;
 
 #[cfg(test)]

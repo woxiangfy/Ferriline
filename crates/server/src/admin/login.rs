@@ -37,7 +37,12 @@ pub(super) async fn login(
                 Some("登录成功".to_string()),
             )
             .await;
-            let cookie = auth::session_cookie(&session_id, state.auth.ttl_secs());
+            let cookie = auth::session_cookie(
+                &session_id,
+                state.auth.ttl_secs(),
+                state.secure_cookie,
+                &state.cookie_path,
+            );
             Ok((
                 [(header::SET_COOKIE, cookie)],
                 Json(json!({ "user": session.user, "csrf": session.csrf })),
@@ -87,7 +92,10 @@ pub(super) async fn logout(State(state): State<AdminState>, headers: HeaderMap) 
         state.auth.logout(session_id);
     }
     (
-        [(header::SET_COOKIE, auth::clear_cookie())],
+        [(
+            header::SET_COOKIE,
+            auth::clear_cookie(state.secure_cookie, &state.cookie_path),
+        )],
         Json(json!({ "ok": true })),
     )
         .into_response()

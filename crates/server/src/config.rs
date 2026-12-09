@@ -25,8 +25,22 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AdminConfig {
-    /// 管理面监听地址（默认只监听 loopback，不启用 TLS）
+    /// 管理面监听地址（默认只监听 loopback）
     pub bind: String,
+    /// 只提供 HTTPS（默认 false：保持现网明文行为）
+    ///
+    /// 打开后**不再监听明文**——不做 80→443 跳转，避免两套面、两套 Cookie 语义。
+    pub tls: bool,
+    /// 外部证书（PEM）；与 `tls_key` 必须成对出现
+    pub tls_cert: Option<PathBuf>,
+    /// 外部私钥（PEM）
+    pub tls_key: Option<PathBuf>,
+    /// 管理面入口路径：`"/"`（默认，全部路径都在根下）| `"auto"`（首启随机生成后固定）| 显式路径
+    ///
+    /// 与 `bind` 同属 bootstrap 层：它决定「怎么到达管理面」，不可能由管理面自己下发。
+    /// `auto` 生成的值落在 `data_dir/admin.path`（0600），那是**状态**而不是第二个配置源，
+    /// 显式路径永远优先。
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +76,10 @@ impl Default for AdminConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:8080".to_string(),
+            tls: false,
+            tls_cert: None,
+            tls_key: None,
+            path: "/".to_string(),
         }
     }
 }
@@ -120,6 +138,27 @@ impl Config {
             self.admin.bind.parse().with_context(|| {
                 format!("[admin] bind 不是合法的 host:port: {}", self.admin.bind)
             })?;
+        // 证书必须成对：只给一半的配置在启动时就要报错，而不是等到第一次握手失败
+        match (&self.admin.tls_cert, &self.admin.tls_key) {
+            (Some(_), None) => bail!("[admin] 配了 tls_cert 却没有 tls_key"),
+            (None, Some(_)) => bail!("[admin] 配了 tls_key 却没有 tls_cert"),
+            (Some(cert), Some(key)) => {
+                if !self.admin.tls {
+                    bail!("[admin] 配了 tls_cert/tls_key 但 tls=false：请显式打开 tls");
+                }
+                if !cert.exists() {
+                    bail!("[admin] tls_cert 不存在: {}", cert.display());
+                }
+                if !key.exists() {
+                    bail!("[admin] tls_key 不存在: {}", key.display());
+                }
+            }
+            (None, None) => {}
+        }
+        if self.admin.path.trim() != "/" && self.admin.path.trim() != "auto" {
+            crate::admin::validate_prefix(&self.admin.path)
+                .map_err(|err| anyhow::anyhow!("[admin] path 非法: {err}"))?;
+        }
         match self.log.level.as_str() {
             "trace" | "debug" | "info" | "warn" | "error" => {}
             other => bail!("[log] level 取值非法: {other}（可选 trace/debug/info/warn/error）"),
@@ -138,6 +177,11 @@ impl Config {
             .parse::<SocketAddr>()
             .map(|addr| !addr.ip().is_loopback())
             .unwrap_or(false)
+    }
+
+    /// 管理面自签证书目录（与数据面的 `tls/` 分开：换管理面证书不该影响接入码）
+    pub fn admin_tls_dir(&self) -> PathBuf {
+        self.data_dir.join("admin_tls")
     }
 
     /// SQLite 文件路径

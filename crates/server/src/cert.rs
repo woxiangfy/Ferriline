@@ -57,6 +57,21 @@ pub fn ensure_cert(tls_dir: &Path) -> Result<ServerCert> {
     })
 }
 
+/// 证书 DER 的 SHA-256 指纹（大写、冒号分隔）
+///
+/// 与 `openssl x509 -fingerprint -sha256 -in cert.pem` 的输出同格式——自签证书唯一的
+/// 信任锚就是「用户自己核对这串指纹」，格式不一致等于让用户手动换算，等于不做。
+pub fn der_fingerprint(cert_pem: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let chain = frl_transport::tls::certs_from_pem(cert_pem)?;
+    let digest = Sha256::digest(chain[0].as_ref());
+    Ok(digest
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":"))
+}
+
 /// 生成自签证书（默认算法由 rcgen 决定，当前为 ECDSA P-256）
 fn generate_self_signed() -> Result<(String, String)> {
     let mut params = rcgen::CertificateParams::new(vec![

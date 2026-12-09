@@ -7,7 +7,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static PROTO_REJECT: AtomicU64 = AtomicU64::new(0);
+static ADMIN_MISS: AtomicU64 = AtomicU64::new(0);
 static PROTO_LEGACY: AtomicU64 = AtomicU64::new(0);
+
+/// 管理面入口前缀之外的请求数（这是「有人在扫」的唯一信号）
+pub fn admin_miss_inc() {
+    ADMIN_MISS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn admin_miss_total() -> u64 {
+    ADMIN_MISS.load(Ordering::Relaxed)
+}
 
 /// 协议版本不兼容而被拒绝的接入次数
 pub fn proto_reject_inc() {

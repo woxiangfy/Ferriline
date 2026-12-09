@@ -222,7 +222,7 @@ pub(super) async fn delete_client(
     }
     state.registry.kick(id).await;
     // 隧道随外键级联删除，通知 supervisor 尽快收敛
-    state.tunnels.notify();
+    state.tunnels.notify_as(&session.user);
     audit_op(
         &state,
         &session,

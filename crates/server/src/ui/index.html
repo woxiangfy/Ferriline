@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ferriline 管理面</title>
   <meta name="theme-color" content="#171A1F" />
@@ -91,11 +92,14 @@
   <div id="toast"></div>
 
 <script>
+// 管理面可能挂在随机前缀下（[admin] path）。BASE 由服务端在返回页面前注入，
+// 其它代码不需要知道前缀——这是「只有 api() 一处需要知道前缀」的前提。
+const BASE = "__FRL_BASE__";
 const state = { csrf: "", user: "", page: "overview" };
 const PAGES = [
   ["overview", "总览"], ["clients", "客户端"], ["tunnels", "隧道"],
   ["carriers", "承载"], ["security", "安全策略"], ["settings", "设置"],
-  ["logs", "连接日志"], ["audit", "审计"]
+  ["snapshots", "配置快照"], ["logs", "连接日志"], ["audit", "审计"]
 ];
 
 function toast(msg, isError) {
@@ -110,7 +114,7 @@ function toast(msg, isError) {
 async function api(method, path, body) {
   const headers = { "Content-Type": "application/json" };
   if (state.csrf && method !== "GET") headers["X-CSRF-Token"] = state.csrf;
-  const resp = await fetch(path, {
+  const resp = await fetch(BASE + path, {
     method, headers, credentials: "same-origin",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -175,7 +179,7 @@ function renderTabs() {
 async function route() {
   const render = { overview: renderOverview, clients: renderClients, tunnels: renderTunnels,
     carriers: renderCarriers, security: renderSecurity, settings: renderSettings,
-    logs: renderLogs, audit: renderAudit }[state.page];
+    snapshots: renderSnapshots, logs: renderLogs, audit: renderAudit }[state.page];
   try { await render(); } catch (err) { if (err.message !== "unauthorized") toast(err.message, true); }
 }
 
@@ -444,6 +448,38 @@ async function renderSettings() {
       toast("口令已修改"); event.target.reset();
     } catch (err) { toast(err.message, true); }
   };
+}
+
+async function renderSnapshots() {
+  const data = await api("GET", "/api/config/snapshots?limit=50");
+  const items = data.items || [];
+  document.getElementById("page").innerHTML = `
+    <h3>配置快照</h3>
+    <p class="hint">每次配置变更（隧道、客户端、策略、设置）都会自动留一份快照，
+      保留最近 ${esc(data.keep)} 份 / ${esc(data.retention_days)} 天。当前版本：${esc(data.current)}。</p>
+    <p class="hint">回滚是<strong>精确恢复</strong>：快照里没有的隧道会被删除；客户端只更新不删除
+      （删客户端会连带作废接入码）。回滚本身也会产生一条新快照，所以「回滚的回滚」可用。</p>
+    <table><thead><tr><th>版本</th><th>时间</th><th>操作者</th><th>原因</th><th>大小</th><th>操作</th></tr></thead>
+    <tbody>${items.map((s) => `<tr>
+      <td>${esc(s.revision)}</td>
+      <td>${esc(fmtTime(s.created_at))}</td>
+      <td>${esc(s.actor)}</td>
+      <td>${esc(s.reason || "-")}</td>
+      <td>${esc(fmtBytes(s.bytes))}</td>
+      <td class="row-actions">
+        <button class="btn ghost" data-rollback="${esc(s.revision)}">回滚到此版本</button>
+      </td></tr>`).join("") || `<tr><td colspan="6">暂无快照</td></tr>`}</tbody></table>`;
+
+  document.querySelectorAll("button[data-rollback]").forEach((btn) => btn.onclick = async () => {
+    const revision = btn.dataset.rollback;
+    if (!confirm(`确定回滚到版本 ${revision}？\n\n快照里没有的隧道会被删除，在线客户端会收到新配置。`)) return;
+    try {
+      const report = await api("POST", "/api/config/rollback", { revision: Number(revision) });
+      const deleted = (report.deleted_tunnels || []).length;
+      toast(`已回滚到 ${revision}（新版本 ${report.revision}，删除隧道 ${deleted} 条）`);
+      await renderSnapshots();
+    } catch (err) { toast(err.message, true); }
+  });
 }
 
 async function renderSecurity() {

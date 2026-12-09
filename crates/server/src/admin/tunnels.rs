@@ -141,7 +141,7 @@ pub(super) async fn create_tunnel(
             },
         )
         .await?;
-    state.tunnels.notify();
+    state.tunnels.notify_as(&session.user);
     let tunnel = state
         .store
         .tunnel_by_id(id)
@@ -231,7 +231,7 @@ pub(super) async fn update_tunnel(
             .set_tunnel_net_policy(id, allow_cidrs, deny_cidrs, rate_kbps)
             .await?;
     }
-    state.tunnels.notify();
+    state.tunnels.notify_as(&session.user);
 
     let tunnel = state
         .store
@@ -277,7 +277,7 @@ pub(super) async fn delete_tunnel(
     if !state.store.delete_tunnel(id).await? {
         return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
     }
-    state.tunnels.notify();
+    state.tunnels.notify_as(&session.user);
     audit_op(
         &state,
         &session,

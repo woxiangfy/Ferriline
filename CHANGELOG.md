@@ -7,11 +7,25 @@
 
 ### 新增
 
+- **配置快照与回滚**：每次配置变更（隧道、客户端、策略、设置）都在同一事务里落一份完整快照，
+  保留 50 份 / 90 天；`GET /api/config/snapshots`、`GET /api/config/snapshots/{revision}`、
+  `POST /api/config/rollback`，管理面新增「配置快照」页。回滚是精确恢复（快照后新增的隧道与
+  设置项会被删除），但管理员口令与版本号永不回滚——回滚不该把管理员锁在门外。
+  内容没变的重复对齐不会产生快照，避免重启几次就把保留额度刷满。
+- **管理面可选自签 TLS**：`[admin] tls = true` 后只监听 HTTPS（不再监听明文），自签证书落在
+  `data_dir/admin_tls/`（与数据面证书分开），启动日志打印 SHA-256 指纹；外部证书用
+  `tls_cert` / `tls_key`。会话 Cookie 在 TLS 下加 `Secure`；HSTS 不开启（自签会锁死警告页）。
+- **管理面随机入口路径**：`[admin] path = "auto"` 首启生成 22 字符随机前缀并落
+  `data_dir/admin.path`（0600），**全部**路由都在前缀下（含 `/healthz`、`/readyz`、`/metrics`），
+  前缀之外一律 404 且响应体一致；`frl admin path [--reset] [--hint docker|k8s|prometheus]`
+  取回/重置前缀并打印探针配置片段。`/metrics` 新增 `frl_admin_miss_total`（扫描信号）。
 - `frl_transport::relay`：双向转发原语，语义同 `copy_bidirectional`，另保证「一侧半关闭后
   另一侧静默超过 60s 就强制收尾」，并把方向字节数交回调用方。
 
 ### 修复
 
+- **`frl config export` 漏导隧道配置**：导出条目没有 `sni_host` / `allow_cidrs` / `deny_cidrs` /
+  `rate_kbps`，用它做备份恢复会把 SNI 分流与 ACL 静默抹掉。导出格式升到 v2 并兼容 v1 文件。
 - 高并发重复压测后，个别连接会停在「一侧已半关闭、另一侧等不到 EOF」的状态，
   `active_streams` 不归零、用户要等到心跳超时才断开。转发已改用 `relay`：
   60s 静默即收尾并打 `warn`，合法长响应（仍有字节流动）不受影响。

@@ -34,8 +34,10 @@ impl ConfigHub {
     ///
     /// 与隧道变更不同，策略只影响一个客户端，广播给所有人既浪费又会制造无关的
     /// revision 抖动；但 revision 必须递增，否则 客户端日志无法对齐「策略已应用」。
-    pub async fn push_client(&self, client_id: i64) -> Result<()> {
-        let revision = self.store.bump_config_revision().await?;
+    ///
+    /// `actor` 进配置快照：出问题时「这条快照是谁改的」是最先被问到的信息。
+    pub async fn push_client(&self, client_id: i64, actor: &str) -> Result<()> {
+        let revision = self.store.record_config(actor, "client policy").await?;
         let sync = self.snapshot(client_id, revision).await?;
         if !self.registry.push_config(client_id, sync).await {
             tracing::debug!(client_id, "策略推送失败（会话已结束），下次接入生效");
@@ -45,8 +47,8 @@ impl ConfigHub {
     }
 
     /// 递增配置版本号并把全量快照推给每个在线客户端
-    pub async fn broadcast(&self) -> Result<()> {
-        let revision = self.store.bump_config_revision().await?;
+    pub async fn broadcast(&self, actor: &str) -> Result<()> {
+        let revision = self.store.record_config(actor, "tunnels").await?;
         for client_id in self.registry.client_ids().await {
             let sync = self.snapshot(client_id, revision).await?;
             if !self.registry.push_config(client_id, sync).await {

@@ -146,7 +146,7 @@ pub(super) async fn put_client_policy(
             policy.effective_max_streams(loaded.settings.max_streams_per_client),
         )
         .await;
-    state.config.push_client(id).await?;
+    state.config.push_client(id, &session.user).await?;
     let ip_changed = previous.ip_allowlist != policy.ip_allowlist;
     if ip_changed {
         state.registry.kick(id).await;

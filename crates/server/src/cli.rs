@@ -155,6 +155,15 @@ pub(super) enum AdminAction {
     },
     /// 清除管理员口令（清除后管理面无法登录）
     ClearPassword,
+    /// 打印管理面入口路径（直接读本地文件，不启动服务、不走 HTTP）
+    Path {
+        /// 重新生成随机前缀（旧链接立即失效；仅 [admin] path = "auto" 时可用）
+        #[arg(long)]
+        reset: bool,
+        /// 打印现成的探针/抓取配置片段：docker | k8s | prometheus
+        #[arg(long, value_name = "TARGET")]
+        hint: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

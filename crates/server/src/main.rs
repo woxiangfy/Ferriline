@@ -62,10 +62,10 @@ async fn main() -> Result<()> {
 
     init_tracing(&config);
 
-    if config.admin_bind_is_public() {
+    if config.admin_bind_is_public() && !config.admin.tls {
         tracing::warn!(
             bind = %config.admin.bind,
-            "管理面绑定了非 loopback 地址且不启用 TLS，请用 SSH 隧道或前置反代保护"
+            "管理面绑定了非 loopback 地址且不启用 TLS，请用 SSH 隧道、前置反代，或设置 [admin] tls = true"
         );
     }
 
@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
         Command::Carrier { action } => carrier_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
         Command::Tunnel { action } => tunnel_command(&store, action).await,
-        Command::Admin { action } => admin_command(&store, action).await,
+        Command::Admin { action } => admin_command(&config, &store, action).await,
         Command::Config { action } => config_command(&store, action).await,
         Command::Db { .. } => unreachable!("数据库子命令已在打开数据库前处理"),
     }
@@ -220,6 +220,42 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
         cancel.clone(),
     ));
 
+    // 管理面 TLS 材料：外部证书优先，否则用 data_dir/admin_tls 下的自签证书
+    // （与数据面证书分开：换管理面证书不该让所有接入码失效）
+    let admin_tls = if config.admin.tls {
+        let (cert_pem, key_pem, generated) = match (&config.admin.tls_cert, &config.admin.tls_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_pem = std::fs::read_to_string(cert_path)
+                    .with_context(|| format!("读取管理面证书失败: {}", cert_path.display()))?;
+                let key_pem = std::fs::read_to_string(key_path)
+                    .with_context(|| format!("读取管理面私钥失败: {}", key_path.display()))?;
+                (cert_pem, key_pem, false)
+            }
+            _ => {
+                let cert = cert::ensure_cert(&config.admin_tls_dir())?;
+                (cert.cert_pem, cert.key_pem, cert.generated)
+            }
+        };
+        let fingerprint = cert::der_fingerprint(&cert_pem)?;
+        if generated {
+            tracing::info!(
+                dir = %config.admin_tls_dir().display(),
+                "已生成管理面自签证书（首次使用请核对下方的 SHA-256 指纹）"
+            );
+        }
+        Some(admin::AdminTls {
+            cert_pem,
+            key_pem,
+            fingerprint,
+        })
+    } else {
+        None
+    };
+    let admin_fingerprint = admin_tls.as_ref().map(|tls| tls.fingerprint.clone());
+
+    // 管理面入口前缀：`[admin] path` 决定，`auto` 时读/生成 data_dir/admin.path
+    let admin_prefix = admin::resolve_prefix(&config)?;
+
     let admin_addr = admin::serve(
         &config.admin.bind,
         admin::AdminState {
@@ -239,11 +275,29 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
             auth,
             admin_user,
             security: Arc::clone(&security),
+            secure_cookie: config.admin.tls,
+            shell: admin::render_shell(&admin_prefix),
+            cookie_path: admin::cookie_path(&admin_prefix),
         },
+        admin_tls,
+        &admin_prefix,
         cancel.clone(),
     )
     .await?;
-    tracing::info!(addr = %admin_addr, "管理面已启动（GET / 管理页、/healthz、/metrics、/api/*）");
+    // 入口必须打进日志：前缀是随机的，这是唯一的「去哪找」渠道
+    let scheme = if config.admin.tls { "https" } else { "http" };
+    let entry = format!("{scheme}://{admin_addr}{admin_prefix}/");
+    match admin_fingerprint {
+        Some(fingerprint) => tracing::info!(
+            entry = %entry,
+            %fingerprint,
+            "管理面已启动（HTTPS；入口含随机前缀，指纹应与 `openssl x509 -fingerprint -sha256` 一致）"
+        ),
+        None => tracing::info!(
+            entry = %entry,
+            "管理面已启动（入口含随机前缀；前缀之外一律 404，`frl admin path` 可随时取回）"
+        ),
+    }
 
     let bound = bridge::start(
         store.clone(),

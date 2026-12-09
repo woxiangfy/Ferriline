@@ -37,6 +37,18 @@ jobs:
       - name: 运行 e2e（SNI 分流 + ACL + 健康检查）
         run: bash tests/e2e/sni-e2e.sh
 
+      # 配置快照与回滚（C）：快照判重、精确恢复、回滚的回滚、审计
+      - name: 运行 e2e（配置快照与回滚）
+        run: bash tests/e2e/config-e2e.sh
+
+      # 管理面自签 TLS（D）：只监听 HTTPS、Cookie Secure、指纹可核对
+      - name: 运行 e2e（管理面自签 TLS）
+        run: bash tests/e2e/admin-tls-e2e.sh
+
+      # 管理面随机入口（E）：无任何例外、前缀内语义不变、前缀可重置
+      - name: 运行 e2e（管理面随机入口）
+        run: bash tests/e2e/admin-path-e2e.sh
+
       - name: 失败时上传日志
         if: failure()
         uses: actions/upload-artifact@v4

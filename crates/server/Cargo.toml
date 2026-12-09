@@ -16,6 +16,12 @@ base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 frl-proto.workspace = true
 frl-transport.workspace = true
+# 管理面可选 TLS：只做「HTTP/1.1 over TLS」，不需要 h2；与数据面共用 ring 后端
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["server", "http1", "tokio", "service"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "ring", "logging"] }
+tower = { version = "0.5.3", features = ["util"] }
 rand = "0.10.4"
 rcgen = "0.14.12"
 serde = { version = "1.0.229", features = ["derive"] }

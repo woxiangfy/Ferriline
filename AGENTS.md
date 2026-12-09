@@ -38,7 +38,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：119 passed / 6 ignored，四个 crate 分别为 62 / 0 / 36 / 21）
+- **运行测试**：`cargo test --all`（基线：122 passed / 6 ignored，四个 crate 分别为 65 / 0 / 36 / 21）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -63,7 +63,7 @@
   2. **控制面**（Bridge 会话）只传心跳、配置同步、统计与错误码，**严禁**夹带业务字节；
   3. **数据面**每条公网连接在会话上开独立流，流上**零编码透传**，与控制通道彻底解耦。
 - **承载与协议解耦**：新增承载只实现「拨号 / 监听 + 双向字节通道」（`Carrier` / `Session`），帧、鉴权、配置同步、流语义不得感知承载。适配层保持薄（目标 ≤ 300 行），优先用现成 crate，不手写协议栈。
-- **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log] level` 四项。承载、端口区间、保留端口、策略、限额、日志保留期一律进 DB（UI / CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
+- **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security] allow_insecure`、`[log] level`。判断标准：**「决定如何到达系统」的键属于 bootstrap 层（`bind`、`tls`、`path`），只能在 TOML；其余一律进 DB**。`data_dir/admin.path` 是 `path = "auto"` 生成的状态文件（像证书、DB 文件），不是第二个配置源。承载、端口区间、保留端口、策略、限额、日志保留期一律进 DB（UI / CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
 - **客户端零配置**：任何需要改客户端配置文件才能生效的设计都视为回归；客户端只接受一条接入码（+ `--log-level`）。
 - **协议兼容**：wire 变更（消息字段、错误码、`frl1://` scheme、ALPN `frl/1`、`/__frl/*` 路径、指标前缀）必须**两端同次修改**，并在变更记录里显式标注。协议未发布也无法豁免此约束——两端版本不一致时排障成本极高。
 - **安全默认值只收紧不放宽**：弱化安全的开关只能经 TOML（`allow_insecure`）；`strict` 预设下单客户端策略只能收紧不能放宽（这是 F1 修复过的回归点，勿再破坏）。
@@ -84,7 +84,7 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，承载 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、承载 8024/8026/8027），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 119 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 122 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换承载，`KEEP=1` 留现场），步骤参考 `docs/milestone-acceptance.md`。
 

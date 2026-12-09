@@ -1,190 +1,282 @@
-//! 配置导出/导入（DB 备份与迁移）。
+//! 配置导出/导入（DB 备份与迁移、配置快照与回滚）
+//!
+//! 所有读写都收敛到「连接」级别（`export_config_on` / `import_config_on`），
+//! 这样快照可以落在**与配置变更同一个事务**里：要么配置和快照一起生效，
+//! 要么一起回滚，不会出现「配置改了但快照没记」的错位。
+
+use sqlx::SqliteConnection;
 
 use super::*;
 
 impl Store {
     pub async fn export_config(&self) -> Result<ConfigBundle> {
-        let settings = sqlx::query_as::<_, (String, String)>("SELECT key, value FROM settings")
-            .fetch_all(&self.pool)
+        let mut conn = self.pool.acquire().await?;
+        export_config_on(&mut conn).await
+    }
+
+    /// 导入配置快照（按名字/主机+端口 upsert；冲突项跳过并计入 `skipped`）
+    ///
+    /// 导入后递增配置版本号并落快照（actor 记为 `cli`）。
+    pub async fn import_config(&self, bundle: &ConfigBundle) -> Result<ImportReport> {
+        self.import_config_as(bundle, "cli", "config import").await
+    }
+
+    /// 带 actor/reason 的导入：管理面回滚走这里
+    pub async fn import_config_as(
+        &self,
+        bundle: &ConfigBundle,
+        actor: &str,
+        reason: &str,
+    ) -> Result<ImportReport> {
+        let mut tx = self.pool.begin().await?;
+        let report = import_config_on(&mut tx, bundle).await?;
+        self.record_config_on(&mut tx, actor, reason).await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+}
+
+/// 把库里的可配置项读成一份 bundle（连接版，可在事务里调用）
+pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<ConfigBundle> {
+    // ORDER BY key：快照按内容判重，顺序不稳会让「没变」被误判成「变了」
+    let settings =
+        sqlx::query_as::<_, (String, String)>("SELECT key, value FROM settings ORDER BY key")
+            .fetch_all(&mut *conn)
             .await?
             .into_iter()
             .map(|(key, value)| SettingEntry { key, value })
             .collect();
-        let carriers = sqlx::query_as::<_, CarrierRow>(
-            "SELECT name, enabled, listen, secure, path FROM carriers ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(|row| CarrierExport {
-            name: row.name,
-            enabled: row.enabled,
-            listen: row.listen,
-            secure: row.secure,
-            path: row.path,
-        })
-        .collect();
-        let clients = sqlx::query_as::<_, ClientRow>(
-            "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
-                    enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                    client_hostname, last_carrier, online, last_seen_at, created_at
-             FROM clients ORDER BY id",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(|row| ClientExport {
-            name: row.name,
-            token_hash: row.token_hash,
-            token_prev_hash: row.token_prev_hash,
-            token_prev_at: row.token_prev_at,
-            enroll_expires_at: row.enroll_expires_at,
-            enrolled_at: row.enrolled_at,
-            token_expires_at: row.token_expires_at,
-            policy_json: row.policy_json,
-            enabled: row.enabled,
-            remark: row.remark,
-            created_at: row.created_at,
-        })
-        .collect();
-        let tunnels = sqlx::query_as::<_, (String, String, String, i64, String, i64, i64)>(
-            "SELECT c.name, t.name, t.kind, t.public_port, t.target_host, t.target_port, t.enabled
-             FROM tunnels t JOIN clients c ON c.id = t.client_id ORDER BY t.id",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(
-            |(client, name, kind, public_port, target_host, target_port, enabled)| TunnelExport {
-                client,
-                name,
-                kind,
-                public_port,
-                target_host,
-                target_port,
-                enabled,
-            },
-        )
-        .collect();
+    let carriers = sqlx::query_as::<_, CarrierRow>(
+        "SELECT name, enabled, listen, secure, path FROM carriers ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|row| CarrierExport {
+        name: row.name,
+        enabled: row.enabled,
+        listen: row.listen,
+        secure: row.secure,
+        path: row.path,
+    })
+    .collect();
+    let clients = sqlx::query_as::<_, ClientRow>(
+        "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+                enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
+                client_hostname, last_carrier, online, last_seen_at, created_at
+         FROM clients ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|row| ClientExport {
+        name: row.name,
+        token_hash: row.token_hash,
+        token_prev_hash: row.token_prev_hash,
+        token_prev_at: row.token_prev_at,
+        enroll_expires_at: row.enroll_expires_at,
+        enrolled_at: row.enrolled_at,
+        token_expires_at: row.token_expires_at,
+        policy_json: row.policy_json,
+        enabled: row.enabled,
+        remark: row.remark,
+        created_at: row.created_at,
+    })
+    .collect();
+    let tunnels = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+        ),
+    >(
+        "SELECT c.name, t.name, t.kind, t.public_port, t.sni_host, t.target_host, t.target_port,
+                t.enabled, t.allow_cidrs, t.deny_cidrs, t.rate_kbps
+         FROM tunnels t JOIN clients c ON c.id = t.client_id ORDER BY t.id",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(
+        |(
+            client,
+            name,
+            kind,
+            public_port,
+            sni_host,
+            target_host,
+            target_port,
+            enabled,
+            allow_cidrs,
+            deny_cidrs,
+            rate_kbps,
+        )| TunnelExport {
+            client,
+            name,
+            kind,
+            public_port,
+            sni_host,
+            target_host,
+            target_port,
+            enabled,
+            allow_cidrs,
+            deny_cidrs,
+            rate_kbps,
+        },
+    )
+    .collect();
 
-        Ok(ConfigBundle {
-            version: 1,
-            exported_at: now_ms(),
-            settings,
-            carriers,
-            clients,
-            tunnels,
-        })
+    Ok(ConfigBundle {
+        // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
+        // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
+        // 用它回滚会把 sni 隧道的分流与 ACL 抹掉——这就是升版的原因。
+        version: 2,
+        exported_at: now_ms(),
+        settings,
+        carriers,
+        clients,
+        tunnels,
+    })
+}
+
+/// 导入实现（连接版，可在事务里调用）；**不**递增版本号，由调用方决定
+pub(super) async fn import_config_on(
+    conn: &mut SqliteConnection,
+    bundle: &ConfigBundle,
+) -> Result<ImportReport> {
+    let mut report = ImportReport::default();
+
+    for entry in &bundle.settings {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&entry.key)
+        .bind(&entry.value)
+        .execute(&mut *conn)
+        .await?;
+        report.settings += 1;
     }
 
-    /// 导入配置快照（按名字/主机+端口 upsert；冲突项跳过并计入 `skipped`）
-    pub async fn import_config(&self, bundle: &ConfigBundle) -> Result<ImportReport> {
-        let mut report = ImportReport::default();
-
-        for entry in &bundle.settings {
-            self.set_setting(&entry.key, &entry.value).await?;
-            report.settings += 1;
+    for carrier in &bundle.carriers {
+        let affected = sqlx::query(
+            "INSERT INTO carriers (name, enabled, listen, secure, path)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+                 enabled = excluded.enabled, listen = excluded.listen, secure = excluded.secure,
+                 path = excluded.path",
+        )
+        .bind(&carrier.name)
+        .bind(carrier.enabled)
+        .bind(&carrier.listen)
+        .bind(carrier.secure)
+        .bind(&carrier.path)
+        .execute(&mut *conn)
+        .await
+        .map(|done| done.rows_affected())
+        .unwrap_or(0);
+        if affected > 0 {
+            report.carriers += 1;
+        } else {
+            report.skipped.push(format!("carrier:{}", carrier.name));
         }
+    }
 
-        for carrier in &bundle.carriers {
-            let affected = sqlx::query(
-                "INSERT INTO carriers (name, enabled, listen, secure, path)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(name) DO UPDATE SET
-                     enabled = excluded.enabled, listen = excluded.listen, secure = excluded.secure,
-                     path = excluded.path",
-            )
-            .bind(&carrier.name)
-            .bind(carrier.enabled)
-            .bind(&carrier.listen)
-            .bind(carrier.secure)
-            .bind(&carrier.path)
-            .execute(&self.pool)
-            .await
-            .map(|done| done.rows_affected())
-            .unwrap_or(0);
-            if affected > 0 {
-                report.carriers += 1;
-            } else {
-                report.skipped.push(format!("carrier:{}", carrier.name));
-            }
-        }
-
-        for client in &bundle.clients {
-            let result = sqlx::query(
-                "INSERT INTO clients
-                    (name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
-                     enrolled_at, token_expires_at, policy_json, enabled, remark, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(name) DO UPDATE SET
-                     token_hash = excluded.token_hash, token_prev_hash = excluded.token_prev_hash,
-                     token_prev_at = excluded.token_prev_at,
-                     enroll_expires_at = excluded.enroll_expires_at,
-                     enrolled_at = excluded.enrolled_at,
-                     token_expires_at = excluded.token_expires_at,
-                     policy_json = excluded.policy_json, enabled = excluded.enabled,
-                     remark = excluded.remark",
-            )
-            .bind(&client.name)
-            .bind(&client.token_hash)
-            .bind(&client.token_prev_hash)
-            .bind(client.token_prev_at)
-            .bind(client.enroll_expires_at)
-            .bind(client.enrolled_at)
-            .bind(client.token_expires_at)
-            .bind(&client.policy_json)
-            .bind(client.enabled)
-            .bind(&client.remark)
-            .bind(client.created_at)
-            .execute(&self.pool)
-            .await;
-            match result {
-                Ok(_) => report.clients += 1,
-                Err(err) => {
-                    report
-                        .skipped
-                        .push(format!("client:{} ({err})", client.name));
-                }
-            }
-        }
-
-        for tunnel in &bundle.tunnels {
-            let Some(client) = self.client_by_name(&tunnel.client).await? else {
-                report.skipped.push(format!(
-                    "tunnel:{}@{} (客户端不存在)",
-                    tunnel.name, tunnel.client
-                ));
-                continue;
-            };
-            let result = sqlx::query(
-                "INSERT INTO tunnels
-                    (client_id, name, kind, public_port, target_host, target_port, enabled, state, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-                 ON CONFLICT(client_id, name) DO UPDATE SET
-                     kind = excluded.kind, public_port = excluded.public_port,
-                     target_host = excluded.target_host, target_port = excluded.target_port,
-                     enabled = excluded.enabled",
-            )
-            .bind(client.id)
-            .bind(&tunnel.name)
-            .bind(&tunnel.kind)
-            .bind(tunnel.public_port)
-            .bind(&tunnel.target_host)
-            .bind(tunnel.target_port)
-            .bind(tunnel.enabled)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await;
-            match result {
-                Ok(_) => report.tunnels += 1,
-                Err(err) => report
+    for client in &bundle.clients {
+        let result = sqlx::query(
+            "INSERT INTO clients
+                (name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+                 enrolled_at, token_expires_at, policy_json, enabled, remark, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+                 token_hash = excluded.token_hash, token_prev_hash = excluded.token_prev_hash,
+                 token_prev_at = excluded.token_prev_at,
+                 enroll_expires_at = excluded.enroll_expires_at,
+                 enrolled_at = excluded.enrolled_at,
+                 token_expires_at = excluded.token_expires_at,
+                 policy_json = excluded.policy_json, enabled = excluded.enabled,
+                 remark = excluded.remark",
+        )
+        .bind(&client.name)
+        .bind(&client.token_hash)
+        .bind(&client.token_prev_hash)
+        .bind(client.token_prev_at)
+        .bind(client.enroll_expires_at)
+        .bind(client.enrolled_at)
+        .bind(client.token_expires_at)
+        .bind(&client.policy_json)
+        .bind(client.enabled)
+        .bind(&client.remark)
+        .bind(client.created_at)
+        .execute(&mut *conn)
+        .await;
+        match result {
+            Ok(_) => report.clients += 1,
+            Err(err) => {
+                report
                     .skipped
-                    .push(format!("tunnel:{}@{} ({err})", tunnel.name, tunnel.client)),
+                    .push(format!("client:{} ({err})", client.name));
             }
         }
-
-        // 配置整体变化：递增版本号，在线客户端下次对齐时拿到新快照
-        self.bump_config_revision().await?;
-        Ok(report)
     }
+
+    for tunnel in &bundle.tunnels {
+        let client: Option<i64> = sqlx::query_scalar("SELECT id FROM clients WHERE name = ?")
+            .bind(&tunnel.client)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(client_id) = client else {
+            report.skipped.push(format!(
+                "tunnel:{}@{} (客户端不存在)",
+                tunnel.name, tunnel.client
+            ));
+            continue;
+        };
+        let result = sqlx::query(
+            "INSERT INTO tunnels
+                (client_id, name, kind, public_port, sni_host, target_host, target_port,
+                 enabled, state, created_at, allow_cidrs, deny_cidrs, rate_kbps)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+             ON CONFLICT(client_id, name) DO UPDATE SET
+                 kind = excluded.kind, public_port = excluded.public_port,
+                 sni_host = excluded.sni_host,
+                 target_host = excluded.target_host, target_port = excluded.target_port,
+                 enabled = excluded.enabled,
+                 allow_cidrs = excluded.allow_cidrs, deny_cidrs = excluded.deny_cidrs,
+                 rate_kbps = excluded.rate_kbps",
+        )
+        .bind(client_id)
+        .bind(&tunnel.name)
+        .bind(&tunnel.kind)
+        .bind(tunnel.public_port)
+        // 与 `add_tunnel_full` 同一口径：写入前归一化大小写，否则两条只差大小写的
+        // sni 隧道会互相覆盖路由（复审 R9）
+        .bind(tunnel.sni_host.trim().to_ascii_lowercase())
+        .bind(&tunnel.target_host)
+        .bind(tunnel.target_port)
+        .bind(tunnel.enabled)
+        .bind(now_ms())
+        .bind(tunnel.allow_cidrs.trim())
+        .bind(tunnel.deny_cidrs.trim())
+        .bind(tunnel.rate_kbps.max(0))
+        .execute(&mut *conn)
+        .await;
+        match result {
+            Ok(_) => report.tunnels += 1,
+            Err(err) => report
+                .skipped
+                .push(format!("tunnel:{}@{} ({err})", tunnel.name, tunnel.client)),
+        }
+    }
+
+    Ok(report)
 }

@@ -143,4 +143,21 @@ async fn prune(store: &Store) {
         Ok(removed) => tracing::info!(removed, days = AUDIT_RETENTION_DAYS, "已清理过期审计"),
         Err(err) => tracing::warn!(error = %err, "清理审计失败"),
     }
+
+    // 配置快照：按「天数」和「份数」双限清理。份数必须留够，
+    // 否则「改错三次就想退回去」会发现第一条已经被清掉了。
+    let snapshots_before = now_ms() - crate::store::SNAPSHOT_RETENTION_DAYS * 86_400 * 1000;
+    match store
+        .prune_config_snapshots(crate::store::SNAPSHOT_KEEP, snapshots_before)
+        .await
+    {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(
+            removed,
+            keep = crate::store::SNAPSHOT_KEEP,
+            days = crate::store::SNAPSHOT_RETENTION_DAYS,
+            "已清理过期配置快照"
+        ),
+        Err(err) => tracing::warn!(error = %err, "清理配置快照失败"),
+    }
 }

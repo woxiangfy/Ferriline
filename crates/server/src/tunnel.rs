@@ -30,6 +30,9 @@ use crate::registry::Registry;
 use crate::security::Security;
 use crate::store::{ConnLogEntry, Store, TunnelRow, now_ms};
 
+/// 没有操作者信息时写进快照的 actor（轮询收敛、外部直接改库都走这条）
+const SYSTEM_ACTOR: &str = "system";
+
 /// supervisor 兜底轮询间隔（事件通知是主路径）
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
 /// UDP 会话空闲回收默认值（秒）
@@ -230,6 +233,12 @@ pub struct Supervisor {
     cancel: CancellationToken,
     /// 管理面写完库后用它唤醒对齐（避免等到下一个轮询周期）
     notify: Notify,
+    /// 下一次对齐要写进配置快照的 actor
+    ///
+    /// 隧道变更真正落库在管理面/CLI，但快照是在对齐时统一记的；中间隔一个轮询，
+    /// 所以把「谁改的」暂存在这里。并发写会互相覆盖（记成最后一个），这对
+    /// 「谁改的」够用——精确到人的记录在审计里，那份是逐条的。
+    next_actor: StdMutex<String>,
 }
 
 impl Supervisor {
@@ -251,12 +260,24 @@ impl Supervisor {
             sni_ports: Mutex::new(HashMap::new()),
             cancel,
             notify: Notify::new(),
+            next_actor: StdMutex::new(SYSTEM_ACTOR.to_string()),
         }
     }
 
-    /// 请求尽快对齐一次（配置变更后调用）
-    pub fn notify(&self) {
+    /// 带操作者的对齐请求：写进配置快照的 actor
+    pub fn notify_as(&self, actor: &str) {
+        if let Ok(mut slot) = self.next_actor.lock() {
+            *slot = actor.to_string();
+        }
         self.notify.notify_one();
+    }
+
+    /// 取走本次对齐的 actor（取完复位成 system，避免上一次的人名粘在下一次上）
+    fn take_actor(&self) -> String {
+        match self.next_actor.lock() {
+            Ok(mut slot) => std::mem::replace(&mut *slot, SYSTEM_ACTOR.to_string()),
+            Err(err) => std::mem::replace(&mut *err.into_inner(), SYSTEM_ACTOR.to_string()),
+        }
     }
 
     /// 首轮对齐 + 起后台任务
@@ -551,7 +572,8 @@ impl Supervisor {
         self.reconcile_sni(&rows, &names).await?;
 
         if changed {
-            self.config.broadcast().await?;
+            let actor = self.take_actor();
+            self.config.broadcast(&actor).await?;
         }
         Ok(())
     }

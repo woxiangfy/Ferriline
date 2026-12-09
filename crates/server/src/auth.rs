@@ -179,14 +179,22 @@ pub fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// 会话 Cookie（HttpOnly + SameSite=Strict；管理面不启用 TLS，所以不带 Secure）
-pub fn session_cookie(session_id: &str, ttl_secs: u64) -> String {
-    format!("{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ttl_secs}")
+/// 会话 Cookie（HttpOnly + SameSite=Strict；TLS 下加 Secure）
+///
+/// `secure` 由管理面是否启用 TLS 决定：明文面加 Secure 会让浏览器直接不保存 Cookie
+/// （表现为「登录成功但立刻掉线」），所以不能无条件加。
+pub fn session_cookie(session_id: &str, ttl_secs: u64, secure: bool, path: &str) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE}={session_id}; Path={path}; HttpOnly; SameSite=Strict; Max-Age={ttl_secs}{secure}"
+    )
 }
 
 /// 清空 Cookie
-pub fn clear_cookie() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+/// 登出用的过期 Cookie：`Path` 必须与签发时一致，否则浏览器里删不掉（表现为「退出了还能进」）
+pub fn clear_cookie(secure: bool, path: &str) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 }
 
 #[cfg(test)]
@@ -235,6 +243,19 @@ mod tests {
             .login(ip(), "admin", "s3cret-pass", "admin", Some(&hash))
             .unwrap_err();
         assert!(matches!(err, LoginError::TooManyAttempts { .. }));
+    }
+
+    #[test]
+    fn session_cookie_only_marks_secure_when_tls() {
+        // 明文面加 Secure，浏览器会直接不保存 Cookie（登录成功但立刻掉线）
+        let plain = session_cookie("abc", 3600, false, "/");
+        assert!(!plain.contains("Secure"));
+        assert!(plain.contains("Path=/;"));
+        let tls = session_cookie("abc", 3600, true, "/xyz/");
+        assert!(tls.contains("; Secure"));
+        assert!(tls.contains("Path=/xyz/;"));
+        assert!(clear_cookie(true, "/xyz/").contains("; Secure"));
+        assert!(!clear_cookie(false, "/").contains("Secure"));
     }
 
     #[test]
