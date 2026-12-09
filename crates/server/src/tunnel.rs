@@ -355,7 +355,7 @@ impl Supervisor {
     }
 
     /// 与 DB 对齐：起停监听器、回写状态、必要时广播配置
-    async fn reconcile(&self) -> Result<()> {
+    pub(crate) async fn reconcile(&self) -> Result<()> {
         let rows = self.store.tunnels().await?;
         let clients = self.store.clients().await?;
         let names: HashMap<i64, String> = clients
@@ -569,9 +569,9 @@ impl Supervisor {
             }
         }
 
-        self.reconcile_sni(&rows, &names).await?;
+        let sni_changed = self.reconcile_sni(&rows, &names).await?;
 
-        if changed {
+        if changed || sni_changed {
             let actor = self.take_actor();
             self.config.broadcast(&actor).await?;
         }
@@ -583,7 +583,11 @@ impl Supervisor {
         &self,
         rows: &[TunnelRow],
         names: &std::collections::HashMap<i64, String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // SNI 隧道不走单条 listener，所以 `reconcile` 里那个 `changed` 标记覆盖不到它们。
+        // 不单独返回一个标记，新建/删除 SNI 隧道就不会递增 revision、不会记快照、
+        // 也不会推配置给在线客户端——客户端要等到重连才知道有新隧道。
+        let mut structural = false;
         let sni_rows: Vec<&TunnelRow> = rows
             .iter()
             .filter(|row| row.enabled != 0 && row.kind == "sni")
@@ -602,6 +606,7 @@ impl Supervisor {
             for id in dropped {
                 if let Some(runtime) = current.remove(&id) {
                     runtime.cancel.cancel();
+                    structural = true;
                 }
             }
 
@@ -614,6 +619,9 @@ impl Supervisor {
                 }
                 let runtime = match current.get_mut(&row.id) {
                     Some(runtime) => {
+                        if runtime.port != port || runtime.host != host {
+                            structural = true;
+                        }
                         runtime.port = port;
                         runtime.host = host.clone();
                         runtime
@@ -650,6 +658,7 @@ impl Supervisor {
                             health,
                             kind: "sni".to_string(),
                         });
+                        structural = true;
                         fresh.push((row.id, Arc::clone(&ctx), cancel.clone()));
                         current.entry(row.id).or_insert(SniRuntime {
                             port,
@@ -686,6 +695,7 @@ impl Supervisor {
         for port in stale {
             if let Some(entry) = ports.remove(&port) {
                 entry.cancel.cancel();
+                structural = true;
                 tracing::info!(port, "SNI 端口已停止监听（该端口已无隧道）");
             }
         }
@@ -745,7 +755,7 @@ impl Supervisor {
                 }
             }
         }
-        Ok(())
+        Ok(structural)
     }
 }
 
