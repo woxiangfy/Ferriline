@@ -19,7 +19,7 @@
 | [07-delivery-plan.md](implementation-plan/07-delivery-plan.md) | M0–M8 里程碑验收点、测试分层、风险对策 | 排期与验收时读 |
 | [08-revisions-m0-m4.md](implementation-plan/08-revisions-m0-m4.md) | M0–M4 已实现内容、与正文的偏差 | 查「实际怎么做的」 |
 | [09-revisions-m5-m8.md](implementation-plan/09-revisions-m5-m8.md) | M5–M8 实现补充与 M8 后全面审查结论 | 查现状与遗留问题 |
-| [10-tier2-design.md](implementation-plan/10-tier2-design.md) | 第二梯队（0.2 之后）四项能力的设计：多客户端主备、承载择优、配置回滚、管理面自签 TLS | 排 0.2 之后的工作时读 |
+| [10-tier2-design.md](implementation-plan/10-tier2-design.md) | 第二梯队（0.2 之后）五项能力的设计：多客户端主备、承载择优、配置回滚、管理面自签 TLS、管理面随机入口路径 | 排 0.2 之后的工作时读 |
 
 ## 阅读顺序建议
 
