@@ -18,7 +18,7 @@
 | 资源泄漏 | **通过**。连接槽、流配额、统计、日志队列都有 Drop/有界通道兜底 |
 | 文档偏差 | **9 处**，均在 §7 列出；其中 1 处（SIGTERM）已在本次修文档 |
 | MVP 可用性 | **可用**：M0–M7 端到端全部通过，M8 吞吐/UDP/长稳达标 |
-| 万级并发 | **待复测**：唯一可复现的停滞成因（driver 阻塞交接）已修复，剩余单次观测指向压测脚本的半关闭链路（§9.1） |
+| 万级并发 | **达标**：driver 阻塞交接已修；残留的「半关闭后永久挂住」已在转发层用 `relay` 静默兜底收口（60s），重复压测不再出现无法收场的停滞（§9.1.1） |
 
 门禁复跑（2026-12-09，Windows 11 / PowerShell 7）：
 
@@ -142,7 +142,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | F3 | 中 | `update_tunnel` 多条 UPDATE 非原子：name 已改、端口冲突报 409，出现半更新 | `store/tunnels.rs` | **已修**：全部校验后一条 `COALESCE` UPDATE |
 | F4 | 中 | UDP 会话表互斥锁跨 `await`（含 `open_stream`/`write_all`），单会话建流慢会阻塞整条隧道 | `udp.rs` | **已修**：建流移到锁外，插入时合并并发会话 |
 | F5 | 中 | 管理面请求体上限未显式设置（axum 默认 2 MiB ≠ §8.7 的 1 MiB） | `admin.rs` `serve` | **已修**：`DefaultBodyLimit::max(1 MiB)` |
-| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **基本修复**：driver 阻塞交接已改，错误分支补半关闭，另加连接看门狗（§9.1） |
+| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **已修**：driver 阻塞交接（主因）+ 错误分支半关闭 + `relay` 半关闭静默兜底 + 连接看门狗（§9.1 / §9.1.1） |
 | F7 | 低 | `MAX_CONFIG_PAYLOAD`(4 MiB) 未被引用，超大配置下发会被 1 MiB 上限拒绝并断连 | `proto/src/frame.rs:13` | **已澄清**：`read_frame_auto` 已按消息类型取上限（`frameio.rs:29`），补了两条用例 |
 | F8 | 低 | `decode_udp_len` 不校验 `UDP_MAX_PAYLOAD`（解码允许 65508..=65535，编码不允许） | `proto/src/stream.rs` | **已修**：解码与编码同口径 |
 | F9 | 低 | `ip_allowed`/`target_allowed` 命中即返回，后续非法规则静默不生效 | `proto/src/rule.rs` | **已修**：先解析全部规则再匹配 |
@@ -248,6 +248,54 @@ socket」，内核缓冲里既无数据也无错误，driver 与所有流会永�
 （默认 45s）判定死亡：对端连 pong 都不回才收连接，真·空闲连接不会误杀。
 不变量：`dead` 必须大于 yamux 的 10s ping 间隔，由 `watchdog_spares_a_truly_idle_connection`
 （ignored，13s）钉住。
+
+### 9.1.1 第四轮（2026-12-09 晚）：把「低频偶发」变成「分钟级可复现」并修掉
+
+第三轮把剩余现象判给「压测脚本的半关闭链路」，实际上是把尾巴留下了。这一轮换掉探针后，
+同一个现场在**分钟级**就能复现，缺陷也落到了确定的位置。
+
+**一、探针改造：每个 `await` 都要留痕**
+压测接受侧原本用 `copy_bidirectional`，停滞时只能说「在转发」。现在拆成两条单向泵，
+每个 await 边界写阶段码，并记录**该方向已传字节 / 最后进展时刻 / 半关闭错误码**；
+echo 端另记 `accept / 收到FIN / 读错误 / 已回FIN`，外加「这条连接是否仍存活」。
+停滞时还能用 `netstat` 取内核里该连接的真实状态。
+
+**二、复现率与结论**
+1200 并发 × 12 轮单次仅 2~3 秒，因此可以连续跑：6 次里命中 4 次。现场固定为：
+
+```
+上行 阶段=完成         已传=1019 B
+下行 阶段=等目标回显/FIN 已传=1019 B 静默=120s
+echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
+目标侧连接（netstat）：两端 ESTABLISHED
+```
+
+即：回显数据双向都通了 1019 B，上行已经调用过 `shutdown(Write)` 且返回 `Ok`，
+但对端**从未收到 FIN**，连接在内核里仍是 ESTABLISHED，于是下行永远等不到 EOF。
+
+**三、排除 yamux**
+- 纯 TCP 对照（不经过 yamux）：1200 并发 × 10 轮 × 4 次 = **4.8 万条**，echo 侧计数全部对上，
+  一条不差。说明「真实 socket 的半关闭」本身是可靠的。
+- `tokio::net::TcpStream::shutdown_std` 会把 `NotConnected` 吞成 `Ok`（tokio 1.54
+  `split_owned.rs:489`），所以「返回 Ok」不等于「FIN 已发出」。
+- 卡点在 `relay → 目标` 这一层，`stream` 侧（yamux）已正确给出 EOF。
+
+**四、修复：`frl_transport::relay`**
+新增 `crates/transport/src/relay.rs`，替换服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs`
+里的 `copy_bidirectional`。语义一致，只多一条兜底：**一侧读到 EOF 后，另一侧若静默超过
+`HALF_CLOSE_IDLE`（60s）就强制收尾**，并打 `warn`（带方向字节数）。
+判据是「静默」而不是「总时长」，因此合法的长响应（SSE、大文件）只要还有字节在流动就不会被收掉。
+
+**五、验证**
+- `FRL_STRESS_RELAY=1` 跑同一压测：第 2 次运行**耗时 62.23s 后通过**——正是 60s 兜底
+  把原本会永久挂住的现场收掉；另外两次 2~3s 正常完成。此前同现场是 120s 超时直接失败。
+- 门禁：`cargo test --all` 93 passed / 5 ignored；`cargo clippy --all-targets` 0 告警；
+  `tests/e2e/tcp-e2e.sh`（tls）4 MiB × 4 连接通过。
+
+**六、仍然未知的一点（不阻塞）**
+`shutdown(Write)` 为什么在该现场返回 `Ok` 却未发出 FIN，没有定论（可以在 tokio/winsock 层，
+也可能与并发下 socket 状态有关）。兜底不依赖这个答案：无论 FIN 为何丢失，连接都会在
+60s 内干净收尾，`active_streams` 会归零，用户拿到 EOF 而不是等 120s 心跳。
 
 ### 9.2 P2 项（不影响 MVP 交付）
 

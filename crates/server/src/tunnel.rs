@@ -2,7 +2,8 @@
 //!
 //! 按 DB 中的隧道定义绑定公网端口；每条公网连接在客户端会话上开一条独立流，
 //! 先写 5 字节流头 `[tunnel_id][kind]`（yamux 惰性建流，不写就永远不发出 SYN），
-//! 再 `copy_bidirectional` 双向转发并结算字节数。
+//! 再 [`frl_transport::relay`] 双向转发并结算字节数（比 `copy_bidirectional` 多一层
+//! 「半关闭后静默超时」兜底，见 `relay` 模块文档）。
 //!
 //! supervisor 以「事件通知 + 500ms 兜底轮询」对齐 DB：管理面写完库后调用
 //! [`Supervisor::notify`]，变更在毫秒级生效；轮询保证数据库被外部改动时也能收敛。

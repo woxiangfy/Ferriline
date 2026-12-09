@@ -1,0 +1,197 @@
+//! 双向转发：`copy_bidirectional` 的超时兜底版。
+//!
+//! 与 [`tokio::io::copy_bidirectional`] 的差别只有两点，但都是必需的：
+//!
+//! 1. **半关闭后静默超时**。一侧读到 EOF 之后，另一侧必须在 [`HALF_CLOSE_IDLE`]
+//!    内继续有字节流动、或者也读到 EOF；否则强制收尾。没有这一条，一旦对端
+//!    迟迟不回 FIN，整条连接会**永久挂住**：用户既拿不到 EOF，服务端的
+//!    `active_streams` 也永远不归零（F6 的真实症状，见 `docs/full-review.md` §9.1）。
+//! 2. **只按静默判死**。判据是「多久没有新字节」，不是「总共跑了多久」：合法的长
+//!    响应（SSE、大文件下载）可以在对端半关闭后持续传很久，只要还有数据在流动
+//!    就不该被收掉；反过来，真死锁表现为两个方向都零字节。
+//!
+//! 两条泵用 [`tokio::try_join!`] 并发推进，任一侧出错立刻中止另一侧，不会因为
+//! 一方失败而让另一方多挂一个超时周期。
+
+use std::io;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
+
+/// 一侧半关闭后，另一侧允许的静默时长
+///
+/// 取值要明显小于控制面心跳超时（默认 120s）：先由这里干净收尾，别让用户等到
+/// 心跳超时、连接被整条断掉。
+pub const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
+
+/// 转发结果
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RelayReport {
+    /// `a` → `b` 的字节数
+    pub a_to_b: u64,
+    /// `b` → `a` 的字节数
+    pub b_to_a: u64,
+    /// 是否因半关闭后静默超时被强制收尾（`true` 表示这次转发是「救回来的」）
+    pub stalled: bool,
+}
+
+/// 双向转发 `a` ↔ `b`，语义与 `copy_bidirectional` 一致，另加半关闭静默超时
+///
+/// `idle` 传 [`HALF_CLOSE_IDLE`] 即可；单独参数化是为了用例能把它压到毫秒级。
+pub async fn relay<A, B>(a: A, b: B, idle: Duration) -> io::Result<RelayReport>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+
+    // 任一侧读到 EOF 后通知另一侧：你从现在起只有 idle 的静默预算
+    let (a_done_tx, a_done_rx) = watch::channel(false);
+    let (b_done_tx, b_done_rx) = watch::channel(false);
+
+    let up = pump(ar, bw, a_done_rx, b_done_tx, idle);
+    let down = pump(br, aw, b_done_rx, a_done_tx, idle);
+
+    let ((a_to_b, stalled_up), (b_to_a, stalled_down)) = tokio::try_join!(up, down)?;
+    Ok(RelayReport {
+        a_to_b,
+        b_to_a,
+        stalled: stalled_up || stalled_down,
+    })
+}
+
+/// 自己这一侧无论正常结束还是出错，都要让对方知道，否则对方会一直等下去
+struct DoneGuard(watch::Sender<bool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// 单向泵：读 `reader` 写 `writer`，读到 EOF 后把 FIN 转给对方（半关闭）
+async fn pump<R, W>(
+    mut reader: R,
+    mut writer: W,
+    mut peer_done: watch::Receiver<bool>,
+    mine_done: watch::Sender<bool>,
+    idle: Duration,
+) -> io::Result<(u64, bool)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let _notify = DoneGuard(mine_done);
+
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut total = 0u64;
+    // 对端已 EOF 之后才启用；每读到新字节就顺延
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        if deadline.is_none() && *peer_done.borrow() {
+            deadline = Some(Instant::now() + idle);
+        }
+        let read = match deadline {
+            Some(at) => match timeout_at(at, reader.read(&mut buf)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        idle_secs = idle.as_secs(),
+                        bytes = total,
+                        "半关闭后对端静默超时，强制收尾"
+                    );
+                    return Ok((total, true));
+                }
+            },
+            None => {
+                tokio::select! {
+                    result = reader.read(&mut buf) => result,
+                    changed = peer_done.changed() => {
+                        // 发送端没来得及置位就消失了：按「对端已结束」处理，
+                        // 否则这里会立刻再次就绪、空转成忙循环
+                        if changed.is_err() && !*peer_done.borrow() {
+                            deadline = Some(Instant::now() + idle);
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        let n = read?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        total += n as u64;
+        if deadline.is_some() {
+            deadline = Some(Instant::now() + idle);
+        }
+    }
+
+    // 读到 EOF：把 FIN 转给对方。失败也不影响本方向已经搬完的字节数
+    let _ = writer.shutdown().await;
+    Ok((total, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 正常半关闭：一侧写完就半关闭，另一侧必须读到全部数据 + EOF
+    #[tokio::test]
+    async fn relays_data_and_propagates_half_close() {
+        let (a_client, a_server) = tokio::io::duplex(64 * 1024);
+        let (b_client, b_server) = tokio::io::duplex(64 * 1024);
+
+        let relay_task = tokio::spawn(relay(a_server, b_server, HALF_CLOSE_IDLE));
+
+        // a 侧写 4 KiB 后半关闭
+        let mut writer = a_client;
+        writer.write_all(&[7u8; 4096]).await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        // b 侧应读到 4096 字节并拿到 EOF（说明 FIN 被转过去了）
+        let mut reader = b_client;
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 4096);
+        // b 侧也要关掉，另一条泵才会读到 EOF——这与 copy_bidirectional 语义一致
+        drop(reader);
+
+        let report = relay_task.await.unwrap().unwrap();
+        assert_eq!(report.a_to_b, 4096);
+        assert!(!report.stalled);
+    }
+
+    /// 对端半关闭后一直静默：必须在 idle 之后收尾，而不是永久挂住
+    #[tokio::test]
+    async fn closes_a_stream_that_goes_silent_after_half_close() {
+        let (a_client, a_server) = tokio::io::duplex(64 * 1024);
+        let (b_client, b_server) = tokio::io::duplex(64 * 1024);
+
+        let idle = Duration::from_millis(80);
+        let relay_task = tokio::spawn(relay(a_server, b_server, idle));
+
+        // a 侧写完就半关闭
+        let mut writer = a_client;
+        writer.write_all(b"ping").await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        // b 侧只收不关：模拟「对端不回 FIN」
+        let mut reader = b_client;
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+
+        let report = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("半关闭后静默，转发本应收尾")
+            .unwrap()
+            .unwrap();
+        assert!(report.stalled, "应标记为静默超时收尾");
+    }
+}

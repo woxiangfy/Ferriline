@@ -38,12 +38,12 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：89 passed / 4 ignored，四个 crate 分别为 44 / 0 / 28 / 17）
+- **运行测试**：`cargo test --all`（基线：93 passed / 5 ignored，四个 crate 分别为 44 / 0 / 28 / 21）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
 - **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换承载，`KEEP=1` 保留现场）
-- **长稳压测**：`FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture`（真实 socket + 短连接多轮；`FRL_STRESS_TRACE=1` 打开 yamux 轨迹）
+- **长稳压测**：`FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture`（真实 socket + 短连接多轮；`FRL_STRESS_TRACE=1` 打开 yamux 轨迹；`FRL_STRESS_RELAY=1` 用生产同款 `relay` 压，用来验证半关闭兜底；`FRL_STRESS_TIMEOUT_SECS` 调停滞判定时长）
 - **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
 - **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
 - **启动客户端**：`cargo run -p frl-client -- --token "frl1://…"`
@@ -84,7 +84,7 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，承载 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、承载 8024/8026/8027），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 89 passed / 4 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 93 passed / 5 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换承载，`KEEP=1` 留现场），步骤参考 `docs/milestone-acceptance.md`。
 

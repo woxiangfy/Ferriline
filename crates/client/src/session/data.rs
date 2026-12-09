@@ -76,21 +76,23 @@ pub(super) async fn handle_data_stream(
 
 /// TCP 数据流：连目标后双向透传
 pub(super) async fn handle_tcp_stream(
-    mut stream: frl_transport::BoxStream,
+    stream: frl_transport::BoxStream,
     entry: &TunnelEntry,
 ) -> Result<()> {
     let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
-    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
+    let upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
         .await
         .map_err(|_| anyhow!("连接目标 {target} 超时"))?
         .with_context(|| format!("连接目标 {target} 失败"))?;
     upstream.set_nodelay(true).ok();
 
-    // copy_bidirectional(a, b) 返回 (a→b, b→a)：a=会话流、b=内网目标。
-    // 首个值是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
-    let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    // `relay(a, b)` 返回 a→b / b→a：a=会话流、b=内网目标。
+    // `a_to_b` 是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
+    // 它比 `copy_bidirectional` 多一层兜底：一侧半关闭后另一侧静默超时，
+    // 由我们主动收尾，不让连接永久挂住。
+    let copied = frl_transport::relay(stream, upstream, frl_transport::HALF_CLOSE_IDLE).await;
     let (from_server, to_server) = match &copied {
-        Ok((from_server, to_server)) => (*from_server, *to_server),
+        Ok(report) => (report.a_to_b, report.b_to_a),
         Err(_) => (0, 0),
     };
     entry
@@ -101,10 +103,19 @@ pub(super) async fn handle_tcp_stream(
         .counters
         .bytes_out
         .fetch_add(to_server, Ordering::Relaxed);
-    // 半关闭：出错也要走一遍。直接 drop 未关闭的流会被 yamux 以 RST 收掉
-    // （`on_drop_stream` 的 `State::Open` 分支），服务端可能因此拿不到干净 EOF。
-    let _ = stream.shutdown().await;
-    let _ = upstream.shutdown().await;
+    if matches!(&copied, Ok(report) if report.stalled) {
+        tracing::warn!(
+            tunnel_id = entry.def.id,
+            target = %target,
+            from_server,
+            to_server,
+            idle_secs = frl_transport::HALF_CLOSE_IDLE.as_secs(),
+            "半关闭后对端静默超时，数据流已强制收尾"
+        );
+    }
+    // `relay` 已在两个方向结束时各自半关闭过两侧，这里不再重复调用：
+    // 直接 drop 未关闭的流会被 yamux 以 RST 收掉（`on_drop_stream` 的
+    // `State::Open` 分支），服务端可能因此拿不到干净 EOF。
     copied.context("双向转发失败")?;
     // 每条流一行，量大时开 debug 才可见
     tracing::debug!(

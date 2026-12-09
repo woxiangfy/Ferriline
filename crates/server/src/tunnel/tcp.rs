@@ -114,7 +114,6 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
     let mut bytes_out = 0u64;
 
     let result = async {
-        let mut public = public;
         // 并发流配额：超出单客户端上限时拒绝，不占用会话资源
         let global_max = ctx.security.current().settings.max_streams_per_client;
         let Some(_slot) = ctx
@@ -137,18 +136,24 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
             .context("写流头失败")?;
         tunnel.flush().await.context("刷新流头失败")?;
 
-        // 两个方向由 copy_bidirectional 在同一 future 里并发推进
-        let copied = tokio::io::copy_bidirectional(&mut tunnel, &mut public).await;
-        if let Ok((to_public, from_public)) = &copied {
-            bytes_in = *from_public;
-            bytes_out = *to_public;
+        // 双向转发交给 `relay`：语义与 `copy_bidirectional` 一致，另加「一侧
+        // 半关闭后另一侧静默超时」的兜底。对端迟迟不回 FIN 时由我们主动收尾，
+        // 否则连接会永久占着 active_streams（F6 现场）。
+        let copied = frl_transport::relay(tunnel, public, frl_transport::HALF_CLOSE_IDLE).await;
+        if let Ok(report) = &copied {
+            bytes_in = report.b_to_a;
+            bytes_out = report.a_to_b;
+            if report.stalled {
+                tracing::warn!(
+                    tunnel_id = ctx.tunnel_id,
+                    %peer,
+                    bytes_in,
+                    bytes_out,
+                    idle_secs = frl_transport::HALF_CLOSE_IDLE.as_secs(),
+                    "半关闭后对端静默超时，连接已强制收尾"
+                );
+            }
         }
-        // 无论正常结束还是出错，都必须显式半关闭两侧。
-        // 出错时若直接 `?` 返回，流会被 drop：处于 `State::Open` 的流会被 yamux
-        // 以 RST 收掉（见其 `on_drop_stream`），对端既可能丢尾部数据，也拿不到干净的
-        // EOF —— 表现就是「一边已结束、另一边永远等不到 FIN」。
-        let _ = tunnel.shutdown().await;
-        let _ = public.shutdown().await;
         copied.context("双向转发失败")?;
         Ok(())
     }
