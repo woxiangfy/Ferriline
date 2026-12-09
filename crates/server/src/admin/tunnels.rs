@@ -8,6 +8,10 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str) -> Value {
         "name": tunnel.name,
         "kind": tunnel.kind,
         "public_port": tunnel.public_port,
+        "sni_host": tunnel.sni_host,
+        "allow_cidrs": tunnel.allow_cidrs,
+        "deny_cidrs": tunnel.deny_cidrs,
+        "rate_kbps": tunnel.rate_kbps,
         "target_host": tunnel.target_host,
         "target_port": tunnel.target_port,
         "target": format!("{}:{}", tunnel.target_host, tunnel.target_port),
@@ -53,8 +57,17 @@ pub(super) struct CreateTunnel {
     /// 留空则自动分配
     #[serde(default)]
     public_port: Option<u16>,
+    /// 只有 `kind=sni` 使用：按该主机名分流
+    #[serde(default)]
+    sni_host: Option<String>,
     target_host: String,
     target_port: u16,
+    #[serde(default)]
+    allow_cidrs: Option<String>,
+    #[serde(default)]
+    deny_cidrs: Option<String>,
+    #[serde(default)]
+    rate_kbps: Option<i64>,
 }
 
 pub(super) async fn create_tunnel(
@@ -112,8 +125,12 @@ pub(super) async fn create_tunnel(
                 name,
                 kind,
                 public_port: body.public_port,
+                sni_host: body.sni_host.as_deref().unwrap_or("").trim(),
                 target_host,
                 target_port: body.target_port,
+                allow_cidrs: body.allow_cidrs.as_deref().unwrap_or("").trim(),
+                deny_cidrs: body.deny_cidrs.as_deref().unwrap_or("").trim(),
+                rate_kbps: body.rate_kbps.unwrap_or(0).max(0),
             },
         )
         .await?;
@@ -197,6 +214,16 @@ pub(super) async fn update_tunnel(
     {
         return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
     }
+    // 来源规则与限速单独一条 UPDATE：它们与端口/名称的冲突校验无关
+    let allow_cidrs = object.get("allow_cidrs").and_then(Value::as_str);
+    let deny_cidrs = object.get("deny_cidrs").and_then(Value::as_str);
+    let rate_kbps = object.get("rate_kbps").and_then(Value::as_i64);
+    if allow_cidrs.is_some() || deny_cidrs.is_some() || rate_kbps.is_some() {
+        state
+            .store
+            .set_tunnel_net_policy(id, allow_cidrs, deny_cidrs, rate_kbps)
+            .await?;
+    }
     state.tunnels.notify();
 
     let tunnel = state
@@ -217,8 +244,16 @@ pub(super) async fn update_tunnel(
         "tunnel.update",
         Some(format!("tunnel:{id}")),
         Some(format!(
-            "name={:?} enabled={:?} target={:?}:{:?} public_port={:?}",
-            name, enabled, target_host, target_port, public_port
+            "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
+             allow={:?} deny={:?} rate_kbps={:?}",
+            name,
+            enabled,
+            target_host,
+            target_port,
+            public_port,
+            allow_cidrs,
+            deny_cidrs,
+            rate_kbps
         )),
     )
     .await;

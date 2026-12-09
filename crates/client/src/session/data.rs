@@ -47,10 +47,15 @@ pub(super) async fn handle_data_stream(
     let Some(entry) = table.get(head.tunnel_id).await else {
         bail!("未知隧道 {}（配置可能尚未同步）", head.tunnel_id);
     };
+    // 健康探测：服务端发起，不承载用户数据，因此不受 allowed_kinds 约束
+    if head.kind == StreamKind::Probe {
+        return probe_target(stream, &entry).await;
+    }
     // 服务端下发的类型白名单：tcp/udp 之外或未允许的类型直接拒绝
     let kind = match head.kind {
         StreamKind::Tcp => "tcp",
         StreamKind::Udp => "udp",
+        StreamKind::Probe => unreachable!("probe 已在上面提前返回"),
     };
     if !table.kind_allowed(kind).await {
         bail!("隧道 {} 的类型 {kind} 未被策略允许", head.tunnel_id);
@@ -71,7 +76,27 @@ pub(super) async fn handle_data_stream(
     match head.kind {
         StreamKind::Tcp => handle_tcp_stream(stream, &entry).await,
         StreamKind::Udp => handle_udp_stream(stream, &entry).await,
+        StreamKind::Probe => unreachable!("probe 已在上面提前返回"),
     }
+}
+
+/// 健康探测：连一次目标，成功写 1 字节回执
+///
+/// 失败时直接返回错误让流异常收尾——服务端据此判定目标不可用，不需要额外的
+/// 错误消息类型，也就不会因为「探测」这一步再改一次协议。
+async fn probe_target(mut stream: frl_transport::BoxStream, entry: &TunnelEntry) -> Result<()> {
+    let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
+    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
+        .await
+        .map_err(|_| anyhow!("探测目标 {target} 超时"))?
+        .with_context(|| format!("探测目标 {target} 失败"))?;
+    // 回执必须写回**会话流**（服务端在读它），不是写给目标：
+    // 写给目标的话服务端永远等不到 ack，健康隧道会被全部误判成 down。
+    stream.write_all(&[1u8]).await.context("写探测回执失败")?;
+    stream.flush().await.ok();
+    let _ = upstream.shutdown().await;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 /// TCP 数据流：连目标后双向透传

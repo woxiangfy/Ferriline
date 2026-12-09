@@ -216,12 +216,16 @@ pub(super) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
             kind,
             port,
             target,
+            sni_host,
+            allow_cidrs,
+            deny_cidrs,
+            rate_kbps,
         } => {
             let Some(owner) = store.client_by_name(&client).await? else {
                 bail!("客户端不存在: {client}");
             };
-            if !frl_proto::stream::StreamKind::is_known(kind.as_str()) {
-                bail!("隧道类型非法: {kind}（可选 tcp/udp）");
+            if !frl_proto::stream::is_tunnel_kind(kind.as_str()) {
+                bail!("隧道类型非法: {kind}（可选 tcp/udp/sni）");
             }
             let (host, target_port) = parse_target(&target)?;
             let (id, port) = allocator::TunnelWriter::default()
@@ -232,8 +236,12 @@ pub(super) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
                         name: &name,
                         kind: &kind,
                         public_port: port,
+                        sni_host: sni_host.as_deref().unwrap_or("").trim(),
                         target_host: &host,
                         target_port,
+                        allow_cidrs: allow_cidrs.as_deref().unwrap_or("").trim(),
+                        deny_cidrs: deny_cidrs.as_deref().unwrap_or("").trim(),
+                        rate_kbps,
                     },
                 )
                 .await?;

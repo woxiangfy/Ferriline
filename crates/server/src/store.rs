@@ -70,12 +70,20 @@ pub struct TunnelRow {
     pub name: String,
     pub kind: String,
     pub public_port: i64,
+    /// `sni` 隧道的分流主机名；其它类型为空串
+    pub sni_host: String,
     pub target_host: String,
     pub target_port: i64,
     pub enabled: i64,
     pub state: String,
     pub last_error: Option<String>,
     pub created_at: i64,
+    /// 逗号分隔的来源白名单（空 = 不限）
+    pub allow_cidrs: String,
+    /// 逗号分隔的来源黑名单（优先于白名单）
+    pub deny_cidrs: String,
+    /// 每方向限速 KB/s（0 = 不限）
+    pub rate_kbps: i64,
 }
 
 /// 隧道端口/同名冲突（REST 需据此返回 409）
@@ -301,6 +309,8 @@ mod clients;
 mod logs;
 mod settings;
 mod tunnels;
+
+pub use tunnels::TunnelSpec;
 
 #[cfg(test)]
 mod tests;

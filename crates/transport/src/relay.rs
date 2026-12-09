@@ -58,6 +58,32 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_limited(a, b, idle, None).await
+}
+
+/// 隧道限速：kbps → 每秒字节数（0 或负数表示不限）
+pub fn kbps_to_bps(kbps: i64) -> Option<u64> {
+    if kbps <= 0 {
+        return None;
+    }
+    Some((kbps as u64).saturating_mul(1024))
+}
+
+/// 带限速的双向转发：`rate_bps` 是**每个方向**的上限
+///
+/// 之所以放进 `relay` 而不是包一层 `AsyncRead/AsyncWrite`：限速必须作用在真正
+/// 被搬运的字节上，包在流外面会让「读到的」和「写出去的」各限一次，实际吞吐
+/// 变成一半，且难以解释。
+pub async fn relay_limited<A, B>(
+    a: A,
+    b: B,
+    idle: Duration,
+    rate_bps: Option<u64>,
+) -> io::Result<RelayReport>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
 
@@ -65,8 +91,22 @@ where
     let (a_done_tx, a_done_rx) = watch::channel(false);
     let (b_done_tx, b_done_rx) = watch::channel(false);
 
-    let up = pump(ar, bw, a_done_rx, b_done_tx, idle);
-    let down = pump(br, aw, b_done_rx, a_done_tx, idle);
+    let up = pump(
+        ar,
+        bw,
+        a_done_rx,
+        b_done_tx,
+        idle,
+        rate_bps.map(Bucket::new),
+    );
+    let down = pump(
+        br,
+        aw,
+        b_done_rx,
+        a_done_tx,
+        idle,
+        rate_bps.map(Bucket::new),
+    );
 
     let ((a_to_b, stalled_up), (b_to_a, stalled_down)) = tokio::try_join!(up, down)?;
     Ok(RelayReport {
@@ -74,6 +114,51 @@ where
         b_to_a,
         stalled: stalled_up || stalled_down,
     })
+}
+
+/// 令牌桶：容量为 1 秒的量，允许突发，长期平均不超过 `rate`
+///
+/// 单次要发的字节可能大于容量（16 KiB 读块 vs 8 KB/s），所以容量会被顶到单次
+/// 需求，否则令牌永远攒不够、任务会卡死在这里。
+struct Bucket {
+    rate: f64,
+    tokens: f64,
+    cap: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(bytes_per_sec: u64) -> Self {
+        let rate = bytes_per_sec.max(1) as f64;
+        Self {
+            rate,
+            tokens: rate,
+            cap: rate,
+            last: Instant::now(),
+        }
+    }
+
+    async fn take(&mut self, n: u64) {
+        let need = n as f64;
+        if need > self.cap {
+            self.cap = need;
+            self.tokens = need;
+        }
+        loop {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.last).as_secs_f64();
+            self.last = now;
+            self.tokens = (self.tokens + elapsed * self.rate).min(self.cap);
+            if self.tokens >= need {
+                self.tokens -= need;
+                return;
+            }
+            let deficit = need - self.tokens;
+            // 分片睡眠：等待期间 tokens 也在增长，睡太久会白白多等
+            let wait = (deficit / self.rate).clamp(0.001, 0.25);
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+    }
 }
 
 /// 自己这一侧无论正常结束还是出错，都要让对方知道，否则对方会一直等下去
@@ -92,6 +177,7 @@ async fn pump<R, W>(
     mut peer_done: watch::Receiver<bool>,
     mine_done: watch::Sender<bool>,
     idle: Duration,
+    mut bucket: Option<Bucket>,
 ) -> io::Result<(u64, bool)>
 where
     R: AsyncRead + Unpin,
@@ -138,6 +224,9 @@ where
         let n = read?;
         if n == 0 {
             break;
+        }
+        if let Some(bucket) = bucket.as_mut() {
+            bucket.take(n as u64).await;
         }
         writer.write_all(&buf[..n]).await?;
         total += n as u64;
@@ -207,5 +296,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(report.stalled, "应标记为静默超时收尾");
+    }
+
+    /// 限速生效但数据不丢、半关闭照常传递
+    #[tokio::test]
+    async fn rate_limit_throttles_without_losing_bytes() {
+        const RATE: u64 = 32 * 1024;
+        const PAYLOAD: usize = 64 * 1024;
+
+        let (a_client, a_server) = tokio::io::duplex(256 * 1024);
+        let (b_client, b_server) = tokio::io::duplex(256 * 1024);
+        let relay_task = tokio::spawn(relay_limited(
+            a_server,
+            b_server,
+            HALF_CLOSE_IDLE,
+            Some(RATE),
+        ));
+
+        let started = Instant::now();
+        let writer = tokio::spawn(async move {
+            let mut writer = a_client;
+            writer.write_all(&vec![9u8; PAYLOAD]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut reader = b_client;
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        let elapsed = started.elapsed();
+
+        // 读侧必须也关掉，否则另一条泵会一直等到半关闭兜底（60s）
+        drop(reader);
+        assert_eq!(got.len(), PAYLOAD, "限速不能丢字节");
+        // 64 KiB @ 32 KiB/s，含 1s 突发余量，理论下限约 1s；放宽到 500ms 只验证「确实被限住了」
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "限速未生效，{PAYLOAD} 字节只用 {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(10), "限速过严: {elapsed:?}");
+
+        writer.await.unwrap();
+        let report = relay_task.await.unwrap().unwrap();
+        assert_eq!(report.a_to_b, PAYLOAD as u64);
     }
 }

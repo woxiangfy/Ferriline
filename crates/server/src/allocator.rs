@@ -125,8 +125,12 @@ pub struct NewTunnel<'a> {
     pub name: &'a str,
     pub kind: &'a str,
     pub public_port: Option<u16>,
+    pub sni_host: &'a str,
     pub target_host: &'a str,
     pub target_port: u16,
+    pub allow_cidrs: &'a str,
+    pub deny_cidrs: &'a str,
+    pub rate_kbps: i64,
 }
 
 /// 隧道创建入口：把「分配端口」与「写库」收进同一临界区
@@ -143,6 +147,10 @@ impl TunnelWriter {
     pub async fn create(&self, store: &Store, new: NewTunnel<'_>) -> Result<(i64, u16)> {
         let range = PortRange::load(store).await?;
         let _guard = self.lock.lock().await;
+        if new.kind == "sni" && new.public_port.is_none() {
+            // SNI 的价值就在于「多条隧道共用 443」，端口必须由人来定
+            anyhow::bail!("sni 隧道必须显式指定公网端口（通常是 443）");
+        }
         let port = match new.public_port {
             Some(port) => {
                 range.check_explicit(port)?;
@@ -153,14 +161,18 @@ impl TunnelWriter {
                 .map_err(|err| anyhow::Error::new(PortUnavailable(err.to_string())))?,
         };
         let id = store
-            .add_tunnel(
-                new.client_id,
-                new.name,
-                new.kind,
-                port,
-                new.target_host,
-                new.target_port,
-            )
+            .add_tunnel_full(crate::store::TunnelSpec {
+                client_id: new.client_id,
+                name: new.name,
+                kind: new.kind,
+                public_port: port,
+                sni_host: new.sni_host,
+                target_host: new.target_host,
+                target_port: new.target_port,
+                allow_cidrs: new.allow_cidrs,
+                deny_cidrs: new.deny_cidrs,
+                rate_kbps: new.rate_kbps,
+            })
             .await?;
         Ok((id, port))
     }

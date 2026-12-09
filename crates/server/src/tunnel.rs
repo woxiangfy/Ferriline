@@ -10,9 +10,10 @@
 //! M4 会换成纯事件模型。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use crate::confighub::ConfigHub;
 use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::security::Security;
-use crate::store::{ConnLogEntry, Store, now_ms};
+use crate::store::{ConnLogEntry, Store, TunnelRow, now_ms};
 
 /// supervisor 兜底轮询间隔（事件通知是主路径）
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
@@ -97,18 +98,105 @@ pub struct TunnelStat {
     pub bytes_out: u64,
     /// UDP 丢包数（表满/队列满/超长）；TCP 恒为 0
     pub dropped: u64,
+    /// 目标健康状态：up / down / unknown（探测未出结果或客户端离线）
+    pub health: &'static str,
+}
+
+/// 隧道级运行期策略：来源过滤与限速
+///
+/// 刻意做成「可原地更新」而不是随监听重建：改一条 CIDR 就断掉在途连接没有任何
+/// 道理，而重建监听还要冒一次 bind 失败的风险。
+pub(crate) struct TunnelPolicy {
+    acl: StdMutex<Option<crate::acl::Acl>>,
+    raw: StdMutex<(String, String)>,
+    /// 每方向限速（字节/秒），0 = 不限
+    rate_bps: AtomicU64,
+}
+
+impl TunnelPolicy {
+    fn new(allow: &str, deny: &str, rate_kbps: i64) -> Self {
+        let parsed = crate::acl::Acl::parse(allow, deny).ok();
+        Self {
+            acl: StdMutex::new(parsed),
+            raw: StdMutex::new((allow.to_string(), deny.to_string())),
+            rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
+        }
+    }
+
+    /// `None` 表示这条隧道不做来源过滤
+    fn acl(&self) -> Option<crate::acl::Acl> {
+        self.acl
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 规则为空时返回 `true`，调用方不必先查 is_open
+    fn permits(&self, ip: IpAddr) -> bool {
+        match self.acl() {
+            Some(acl) => acl.permits(ip),
+            None => true,
+        }
+    }
+
+    fn rate_bps(&self) -> Option<u64> {
+        match self.rate_bps.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(value),
+        }
+    }
+
+    /// 热更新；返回规则是否真的变了
+    fn apply(&self, allow: &str, deny: &str, rate_kbps: i64) -> bool {
+        let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
+        if raw.0 == allow && raw.1 == deny {
+            // 解析失败时 acl 为 None，这里不影响放行语义的更新
+            self.rate_bps
+                .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
+            return false;
+        }
+        if let Ok(acl) = crate::acl::Acl::parse(allow, deny) {
+            *self.acl.lock().unwrap_or_else(|err| err.into_inner()) = Some(acl);
+            *raw = (allow.to_string(), deny.to_string());
+            self.rate_bps
+                .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
+fn rate_bps_of(rate_kbps: i64) -> Option<u64> {
+    frl_transport::kbps_to_bps(rate_kbps)
 }
 
 /// 一条正在监听中的隧道
 struct Running {
     cancel: CancellationToken,
     counters: Arc<TunnelCounters>,
+    policy: Arc<TunnelPolicy>,
+    health: Arc<std::sync::atomic::AtomicU8>,
     client_id: i64,
     client_name: String,
     kind: String,
     public_port: u16,
     target_host: String,
     target_port: u16,
+}
+
+/// 一条 SNI 隧道的运行态（没有独立 listener，只有一个路由条目）
+struct SniRuntime {
+    port: u16,
+    host: String,
+    ctx: Arc<TunnelCtx>,
+    cancel: CancellationToken,
+}
+
+/// 一个 SNI 端口的路由表与监听
+struct SniPort {
+    cancel: CancellationToken,
+    routes: sni::Routes,
+    unmatched: Arc<AtomicU64>,
 }
 
 /// 隧道监听 supervisor
@@ -120,6 +208,10 @@ pub struct Supervisor {
     /// 隧道变更后的配置下发（与监听器生命周期解耦）
     config: ConfigHub,
     running: Mutex<HashMap<i64, Running>>,
+    /// SNI 隧道按 tunnel_id 的运行态（与 `running` 并列，供统计与热更新）
+    sni: Mutex<HashMap<i64, SniRuntime>>,
+    /// SNI 端口级监听与路由表（按 public_port）
+    sni_ports: Mutex<HashMap<u16, SniPort>>,
     cancel: CancellationToken,
     /// 管理面写完库后用它唤醒对齐（避免等到下一个轮询周期）
     notify: Notify,
@@ -140,6 +232,8 @@ impl Supervisor {
             connlog,
             security,
             running: Mutex::new(HashMap::new()),
+            sni: Mutex::new(HashMap::new()),
+            sni_ports: Mutex::new(HashMap::new()),
             cancel,
             notify: Notify::new(),
         }
@@ -192,10 +286,28 @@ impl Supervisor {
                 bytes_in: entry.counters.bytes_in.load(Ordering::Relaxed),
                 bytes_out: entry.counters.bytes_out.load(Ordering::Relaxed),
                 dropped: entry.counters.dropped.load(Ordering::Relaxed),
+                health: health::health_str(entry.health.load(Ordering::Relaxed)),
             })
             .collect();
+        drop(running);
+        // SNI 隧道没有独立 listener，但同样要有统计
+        for (tunnel_id, runtime) in self.sni.lock().await.iter() {
+            stats.push(stat_of_ctx(*tunnel_id, &runtime.ctx));
+        }
         stats.sort_by_key(|stat| stat.tunnel_id);
         stats
+    }
+
+    /// SNI 端口累计「没有匹配路由」的连接数
+    ///
+    /// 这个数涨得厉害通常意味着有人在扫端口或者域名写错了，都是运维想知道的。
+    pub async fn sni_unmatched_total(&self) -> u64 {
+        self.sni_ports
+            .lock()
+            .await
+            .values()
+            .map(|port| port.unmatched.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// 单条隧道的实时统计
@@ -254,8 +366,12 @@ impl Supervisor {
                 }
                 continue;
             }
-            if !frl_proto::stream::StreamKind::is_known(&row.kind) {
+            if !frl_proto::stream::is_tunnel_kind(&row.kind) {
                 // 未实现的类型不能假装在服务
+                continue;
+            }
+            if row.kind == "sni" {
+                // SNI 共享端口，监听不归单条隧道所有，统一在 reconcile_sni 里处理
                 continue;
             }
 
@@ -276,6 +392,10 @@ impl Supervisor {
                             entry.target_port = row.target_port as u16;
                             entry.client_name = client_name;
                         }
+                        // 来源规则/限速就地生效，不重建监听
+                        entry
+                            .policy
+                            .apply(&row.allow_cidrs, &row.deny_cidrs, row.rate_kbps);
                         Some(target_changed)
                     }
                     None => None,
@@ -294,7 +414,14 @@ impl Supervisor {
 
             let counters = Arc::new(TunnelCounters::default());
             let rate = Arc::new(AcceptRate::new());
+            let policy = Arc::new(TunnelPolicy::new(
+                &row.allow_cidrs,
+                &row.deny_cidrs,
+                row.rate_kbps,
+            ));
+            let health = Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
             let cancel = self.cancel.child_token();
+            let probe_cancel = cancel.clone();
             let client_name = names
                 .get(&row.client_id)
                 .cloned()
@@ -345,6 +472,9 @@ impl Supervisor {
                             counters: Arc::clone(&counters),
                             security: Arc::clone(&self.security),
                             rate: Arc::clone(&rate),
+                            policy: Arc::clone(&policy),
+                            health: Arc::clone(&health),
+                            kind: row.kind.clone(),
                         });
                         tokio::spawn(accept_loop(ctx, listener, cancel.clone()));
                         Ok(())
@@ -360,6 +490,8 @@ impl Supervisor {
                         Running {
                             cancel,
                             counters,
+                            policy,
+                            health: Arc::clone(&health),
                             client_id: row.client_id,
                             client_name,
                             kind: row.kind.clone(),
@@ -369,6 +501,14 @@ impl Supervisor {
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
+                    // 探测跟着监听走：监听被取消时探测也退出
+                    tokio::spawn(health::probe_loop(
+                        self.registry.clone(),
+                        row.client_id,
+                        row.id,
+                        health,
+                        probe_cancel,
+                    ));
                     changed = true;
                 }
                 Err(message) => {
@@ -387,13 +527,204 @@ impl Supervisor {
             }
         }
 
+        self.reconcile_sni(&rows, &names).await?;
+
         if changed {
             self.config.broadcast().await?;
         }
         Ok(())
     }
+
+    /// SNI 分流：维护「一条隧道一个路由条目」与「一个端口一个 listener」
+    async fn reconcile_sni(
+        &self,
+        rows: &[TunnelRow],
+        names: &std::collections::HashMap<i64, String>,
+    ) -> Result<()> {
+        let sni_rows: Vec<&TunnelRow> = rows
+            .iter()
+            .filter(|row| row.enabled != 0 && row.kind == "sni")
+            .collect();
+
+        let mut wanted: HashMap<u16, HashMap<String, Arc<TunnelCtx>>> = HashMap::new();
+        let mut fresh: Vec<(i64, Arc<TunnelCtx>, CancellationToken)> = Vec::new();
+        {
+            let mut current = self.sni.lock().await;
+            let alive: std::collections::HashSet<i64> = sni_rows.iter().map(|row| row.id).collect();
+            let dropped: Vec<i64> = current
+                .keys()
+                .copied()
+                .filter(|id| !alive.contains(id))
+                .collect();
+            for id in dropped {
+                if let Some(runtime) = current.remove(&id) {
+                    runtime.cancel.cancel();
+                }
+            }
+
+            for row in &sni_rows {
+                let port = row.public_port as u16;
+                let host = row.sni_host.trim().to_ascii_lowercase();
+                if host.is_empty() {
+                    // 建隧道时已拦住，这里只防手工改库
+                    continue;
+                }
+                let runtime = match current.get_mut(&row.id) {
+                    Some(runtime) => {
+                        runtime.port = port;
+                        runtime.host = host.clone();
+                        runtime
+                            .ctx
+                            .policy
+                            .apply(&row.allow_cidrs, &row.deny_cidrs, row.rate_kbps);
+                        runtime
+                    }
+                    None => {
+                        let counters = Arc::new(TunnelCounters::default());
+                        let policy = Arc::new(TunnelPolicy::new(
+                            &row.allow_cidrs,
+                            &row.deny_cidrs,
+                            row.rate_kbps,
+                        ));
+                        let health =
+                            Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
+                        let cancel = self.cancel.child_token();
+                        let client_name = names
+                            .get(&row.client_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("#{}", row.client_id));
+                        let ctx = Arc::new(TunnelCtx {
+                            tunnel_id: row.id,
+                            client_id: row.client_id,
+                            client_name,
+                            public_port: port,
+                            registry: self.registry.clone(),
+                            connlog: self.connlog.clone(),
+                            counters: Arc::clone(&counters),
+                            security: Arc::clone(&self.security),
+                            rate: Arc::new(AcceptRate::new()),
+                            policy,
+                            health,
+                            kind: "sni".to_string(),
+                        });
+                        fresh.push((row.id, Arc::clone(&ctx), cancel.clone()));
+                        current.entry(row.id).or_insert(SniRuntime {
+                            port,
+                            host: host.clone(),
+                            ctx,
+                            cancel,
+                        })
+                    }
+                };
+                wanted
+                    .entry(port)
+                    .or_default()
+                    .insert(host.clone(), Arc::clone(&runtime.ctx));
+            }
+        }
+
+        for (tunnel_id, ctx, cancel) in fresh {
+            tokio::spawn(health::probe_loop(
+                self.registry.clone(),
+                ctx.client_id,
+                tunnel_id,
+                Arc::clone(&ctx.health),
+                cancel,
+            ));
+        }
+
+        let mut ports = self.sni_ports.lock().await;
+        let keep: std::collections::HashSet<u16> = wanted.keys().copied().collect();
+        let stale: Vec<u16> = ports
+            .keys()
+            .copied()
+            .filter(|port| !keep.contains(port))
+            .collect();
+        for port in stale {
+            if let Some(entry) = ports.remove(&port) {
+                entry.cancel.cancel();
+                tracing::info!(port, "SNI 端口已停止监听（该端口已无隧道）");
+            }
+        }
+        for (port, table) in wanted {
+            match ports.get_mut(&port) {
+                Some(entry) => {
+                    *entry.routes.write().unwrap_or_else(|err| err.into_inner()) = table;
+                }
+                None => {
+                    let bind = format!("0.0.0.0:{port}");
+                    match bind_listener(&bind) {
+                        Ok(listener) => {
+                            let routes: sni::Routes = Arc::new(StdRwLock::new(table));
+                            let unmatched = Arc::new(AtomicU64::new(0));
+                            let cancel = self.cancel.child_token();
+                            tokio::spawn(sni::accept_loop(
+                                port,
+                                Arc::clone(&routes),
+                                Arc::clone(&unmatched),
+                                listener,
+                                cancel.clone(),
+                            ));
+                            ports.insert(
+                                port,
+                                SniPort {
+                                    cancel,
+                                    routes,
+                                    unmatched,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let message = format!("绑定 {bind} 失败: {err}");
+                            for row in sni_rows.iter().filter(|row| row.public_port as u16 == port)
+                            {
+                                if row.state != "error"
+                                    || row.last_error.as_deref() != Some(message.as_str())
+                                {
+                                    self.store
+                                        .set_tunnel_state(row.id, "error", Some(&message))
+                                        .await?;
+                                    tracing::warn!(
+                                        tunnel_id = row.id,
+                                        tunnel = %row.name,
+                                        "SNI 端口不可用: {message}"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            for row in sni_rows.iter().filter(|row| row.public_port as u16 == port) {
+                if row.state != "running" {
+                    self.store.set_tunnel_state(row.id, "running", None).await?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
+/// 由运行期上下文生成统计行（SNI 与普通隧道共用）
+fn stat_of_ctx(tunnel_id: i64, ctx: &TunnelCtx) -> TunnelStat {
+    TunnelStat {
+        tunnel_id,
+        client_id: ctx.client_id,
+        client_name: ctx.client_name.clone(),
+        kind: ctx.kind.clone(),
+        public_port: ctx.public_port,
+        active_streams: ctx.counters.active.load(Ordering::Relaxed),
+        total_streams: ctx.counters.total.load(Ordering::Relaxed),
+        bytes_in: ctx.counters.bytes_in.load(Ordering::Relaxed),
+        bytes_out: ctx.counters.bytes_out.load(Ordering::Relaxed),
+        dropped: ctx.counters.dropped.load(Ordering::Relaxed),
+        health: health::health_str(ctx.health.load(Ordering::Relaxed)),
+    }
+}
+
+mod health;
+mod sni;
 mod tcp;
 
 use tcp::{TunnelCtx, accept_loop, bind_listener};

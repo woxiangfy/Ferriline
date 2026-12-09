@@ -9,6 +9,7 @@ pub mod frame;
 pub mod invite;
 pub mod msg;
 pub mod rule;
+pub mod sni;
 pub mod stream;
 
 /// 协议主版本（ADR-008）

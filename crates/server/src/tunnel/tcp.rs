@@ -13,6 +13,9 @@ pub(super) struct TunnelCtx {
     pub(super) counters: Arc<TunnelCounters>,
     pub(super) security: Arc<Security>,
     pub(super) rate: Arc<AcceptRate>,
+    pub(super) policy: Arc<TunnelPolicy>,
+    pub(super) health: Arc<std::sync::atomic::AtomicU8>,
+    pub(super) kind: String,
 }
 
 /// 在途连接计数：随转发任务结束自动减一
@@ -81,6 +84,30 @@ pub(super) async fn accept_loop(
                     );
                     continue;
                 }
+                // 来源白/黑名单：不匹配就直接断开。放在 accept 限速之后，是因为
+                // 限速挡的是「量」，这里挡的是「谁」，两者的计数都进 dropped。
+                if !ctx.policy.permits(peer.ip()) {
+                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        tunnel_id = ctx.tunnel_id,
+                        %peer,
+                        "来源地址不在隧道允许范围，已拒绝"
+                    );
+                    // 直接丢弃即可：不写流头，客户端侧不会为此建流
+                    drop(socket);
+                    continue;
+                }
+                // 目标已被判死：握手照收再立刻断开，用户侧表现为「秒失败」而不是等到超时
+                if ctx.health.load(Ordering::Relaxed) == super::health::HEALTH_DOWN {
+                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        tunnel_id = ctx.tunnel_id,
+                        %peer,
+                        "目标不可用，已快速拒绝连接"
+                    );
+                    drop(socket);
+                    continue;
+                }
                 if let Err(err) = socket.set_nodelay(true) {
                     tracing::debug!(error = %err, "设置 TCP_NODELAY 失败");
                 }
@@ -139,7 +166,15 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         // 双向转发交给 `relay`：语义与 `copy_bidirectional` 一致，另加「一侧
         // 半关闭后另一侧静默超时」的兜底。对端迟迟不回 FIN 时由我们主动收尾，
         // 否则连接会永久占着 active_streams（F6 现场）。
-        let copied = frl_transport::relay(tunnel, public, frl_transport::HALF_CLOSE_IDLE).await;
+        // 限速在 relay 内部按方向生效：把「读到的」和「写出去的」各限一次会让
+        // 实际吞吐只剩一半，所以只作用于搬运字节的那一侧。
+        let copied = frl_transport::relay_limited(
+            tunnel,
+            public,
+            frl_transport::HALF_CLOSE_IDLE,
+            ctx.policy.rate_bps(),
+        )
+        .await;
         if let Ok(report) = &copied {
             bytes_in = report.b_to_a;
             bytes_out = report.a_to_b;

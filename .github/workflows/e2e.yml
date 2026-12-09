@@ -27,11 +27,15 @@ jobs:
       - name: 构建（e2e 用调试构建，脚本按 target/debug 取二进制）
         run: cargo build --all
 
-      - name: 运行 e2e
+      - name: 运行 e2e（基础转发）
         env:
           CARRIER: ${{ inputs.carrier }}
           CONNS: ${{ inputs.conns }}
         run: bash tests/e2e/tcp-e2e.sh
+
+      # SNI 分流 / 隧道 ACL / 健康探测的验收，与承载无关，固定跑 tls
+      - name: 运行 e2e（SNI 分流 + ACL + 健康检查）
+        run: bash tests/e2e/sni-e2e.sh
 
       - name: 失败时上传日志
         if: failure()

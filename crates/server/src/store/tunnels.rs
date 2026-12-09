@@ -2,11 +2,25 @@
 
 use super::*;
 
+/// 新建隧道的完整定义（`add_tunnel` 是它的简化外壳）
+pub struct TunnelSpec<'a> {
+    pub client_id: i64,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub public_port: u16,
+    pub sni_host: &'a str,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub allow_cidrs: &'a str,
+    pub deny_cidrs: &'a str,
+    pub rate_kbps: i64,
+}
+
 impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, target_host, target_port, enabled,
-                    state, last_error, created_at
+            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
              FROM tunnels ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -17,8 +31,8 @@ impl Store {
     /// 某客户端的隧道
     pub async fn tunnels_for_client(&self, client_id: i64) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, target_host, target_port, enabled,
-                    state, last_error, created_at
+            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
         .bind(client_id)
@@ -43,9 +57,111 @@ impl Store {
             .collect())
     }
 
-    /// 新增隧道
+    /// 新增隧道的完整定义（`add_tunnel` 是它的简化外壳）
+    pub async fn add_tunnel_full(&self, spec: TunnelSpec<'_>) -> Result<i64> {
+        if !frl_proto::stream::is_tunnel_kind(spec.kind) {
+            anyhow::bail!("隧道类型非法: {}（可选 tcp/udp/sni）", spec.kind);
+        }
+        if spec.kind == "sni" {
+            if spec.sni_host.trim().is_empty() {
+                anyhow::bail!("sni 隧道必须指定 sni_host（按它分流）");
+            }
+            if spec.sni_host.len() > 253 || spec.sni_host.contains('/') {
+                anyhow::bail!("sni_host 不合法: {}", spec.sni_host);
+            }
+        } else if !spec.sni_host.is_empty() {
+            anyhow::bail!("只有 sni 隧道能设置 sni_host");
+        }
+        // 规则写错要在建隧道时就报错，而不是等到第一条连接被莫名拒绝
+        crate::acl::Acl::parse(spec.allow_cidrs, spec.deny_cidrs)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+
+        // 冲突判定（按四层协议区分，这是最容易写错的一处）：
+        // - tcp 与 udp 可以共用同一个端口号：不同协议，互不影响；
+        // - tcp 与 sni 不能共用：两者都要 bind 同一个 TCP 端口；
+        // - 两条 sni 只有在同一主机名上才冲突，不同域名本来就该共用 443。
+        let conflict: Option<(String, String, String)> = match spec.kind {
+            "udp" => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ? AND t.kind = 'udp' LIMIT 1",
+                )
+                .bind(spec.public_port as i64)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            "sni" => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ?
+                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND t.sni_host = ?))
+                      LIMIT 1",
+                )
+                .bind(spec.public_port as i64)
+                .bind(spec.sni_host.trim())
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            _ => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ? AND t.kind IN ('tcp','sni') LIMIT 1",
+                )
+                .bind(spec.public_port as i64)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        if let Some((kind, tunnel, client)) = conflict {
+            return Err(anyhow::Error::new(TunnelConflict(format!(
+                "对外端口 {}:{} 已被隧道 {}（类型 {}，客户端 {}）占用",
+                spec.kind, spec.public_port, tunnel, kind, client
+            ))));
+        }
+        let duplicated: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tunnels WHERE client_id = ? AND name = ?")
+                .bind(spec.client_id)
+                .bind(spec.name)
+                .fetch_one(&self.pool)
+                .await?;
+        if duplicated > 0 {
+            return Err(anyhow::Error::new(TunnelConflict(format!(
+                "该客户端已有同名隧道: {}",
+                spec.name
+            ))));
+        }
+
+        let id = sqlx::query(
+            "INSERT INTO tunnels
+                (client_id, name, kind, public_port, sni_host, target_host, target_port,
+                 enabled, state, created_at, allow_cidrs, deny_cidrs, rate_kbps)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?)",
+        )
+        .bind(spec.client_id)
+        .bind(spec.name)
+        .bind(spec.kind)
+        .bind(spec.public_port as i64)
+        .bind(spec.sni_host.trim())
+        .bind(spec.target_host)
+        .bind(spec.target_port as i64)
+        .bind(now_ms())
+        .bind(spec.allow_cidrs.trim())
+        .bind(spec.deny_cidrs.trim())
+        .bind(spec.rate_kbps.max(0))
+        .execute(&self.pool)
+        .await
+        .context("新增隧道失败")?
+        .last_insert_rowid();
+        Ok(id)
+    }
+
+    /// 新增隧道（tcp/udp 的简化入口，主要供测试与内部调用）
+    #[allow(dead_code)]
     ///
-    /// 冲突（同协议同端口、同客户端同名）必须先显式检查并给出可辨识的错误：
+    /// 冲突（同端口、同客户端同名）必须先显式检查并给出可辨识的错误：
     /// 交给 SQLite 唯一约束报错的话，调用方只能看到一句 SQL 错误，无法提示占用者。
     pub async fn add_tunnel(
         &self,
@@ -56,52 +172,49 @@ impl Store {
         target_host: &str,
         target_port: u16,
     ) -> Result<i64> {
-        if !frl_proto::stream::StreamKind::is_known(kind) {
-            anyhow::bail!("隧道类型非法: {kind}（可选 tcp/udp）");
-        }
-        if let Some(owner) = sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT t.id, c.name, t.name FROM tunnels t JOIN clients c ON c.id = t.client_id
-             WHERE t.kind = ? AND t.public_port = ? LIMIT 1",
-        )
-        .bind(kind)
-        .bind(public_port as i64)
-        .fetch_optional(&self.pool)
-        .await?
-        {
-            return Err(anyhow::Error::new(TunnelConflict(format!(
-                "对外端口 {}:{} 已被隧道 {}（客户端 {}）占用",
-                kind, public_port, owner.2, owner.1
-            ))));
-        }
-        let duplicated: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM tunnels WHERE client_id = ? AND name = ?")
-                .bind(client_id)
-                .bind(name)
-                .fetch_one(&self.pool)
-                .await?;
-        if duplicated > 0 {
-            return Err(anyhow::Error::new(TunnelConflict(format!(
-                "该客户端已有同名隧道: {name}"
-            ))));
-        }
-
-        let id = sqlx::query(
-            "INSERT INTO tunnels
-                (client_id, name, kind, public_port, target_host, target_port, enabled, state, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, 'stopped', ?)",
-        )
-        .bind(client_id)
-        .bind(name)
-        .bind(kind)
-        .bind(public_port as i64)
-        .bind(target_host)
-        .bind(target_port as i64)
-        .bind(now_ms())
-        .execute(&self.pool)
+        self.add_tunnel_full(TunnelSpec {
+            client_id,
+            name,
+            kind,
+            public_port,
+            sni_host: "",
+            target_host,
+            target_port,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            rate_kbps: 0,
+        })
         .await
-        .context("新增隧道失败")?
-        .last_insert_rowid();
-        Ok(id)
+    }
+
+    /// 更新来源规则与限速（与端口/名称校验无关，单独一条 UPDATE）
+    pub async fn set_tunnel_net_policy(
+        &self,
+        id: i64,
+        allow_cidrs: Option<&str>,
+        deny_cidrs: Option<&str>,
+        rate_kbps: Option<i64>,
+    ) -> Result<bool> {
+        let Some(current) = self.tunnel_by_id(id).await? else {
+            return Ok(false);
+        };
+        let allow = allow_cidrs
+            .unwrap_or(&current.allow_cidrs)
+            .trim()
+            .to_string();
+        let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
+        crate::acl::Acl::parse(&allow, &deny).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
+        sqlx::query(
+            "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, rate_kbps = ? WHERE id = ?",
+        )
+        .bind(allow)
+        .bind(deny)
+        .bind(rate)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
     }
 
     /// 启用/禁用隧道；返回是否命中
@@ -141,8 +254,8 @@ impl Store {
     /// 按 id 查隧道
     pub async fn tunnel_by_id(&self, id: i64) -> Result<Option<TunnelRow>> {
         let row = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, target_host, target_port, enabled,
-                    state, last_error, created_at
+            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
              FROM tunnels WHERE id = ? LIMIT 1",
         )
         .bind(id)
@@ -233,10 +346,16 @@ impl Store {
     }
 
     /// 某协议已占用的公网端口（端口分配器跳过它们）
+    ///
+    /// `tcp` 要连带跳过 `sni`：两者抢同一个 TCP 端口，分配器看不见 sni 就会
+    /// 分到一个已被 443 分流占用的端口，然后在 bind 时失败。
     pub async fn used_ports(&self, kind: &str) -> Result<Vec<u16>> {
         let rows = sqlx::query_scalar::<_, i64>(
-            "SELECT public_port FROM tunnels WHERE kind = ? ORDER BY public_port",
+            "SELECT public_port FROM tunnels
+              WHERE kind = ? OR (kind = 'sni' AND ? = 'tcp')
+              ORDER BY public_port",
         )
+        .bind(kind)
         .bind(kind)
         .fetch_all(&self.pool)
         .await?;

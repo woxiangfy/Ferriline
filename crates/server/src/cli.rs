@@ -210,9 +210,21 @@ pub(super) enum TunnelAction {
         /// 隧道名称（同一客户端内唯一）
         #[arg(long)]
         name: String,
-        /// 隧道类型：tcp | udp
+        /// 隧道类型：tcp | udp | sni
         #[arg(long, default_value = "tcp")]
         kind: String,
+        /// sni 隧道按该主机名分流（kind=sni 时必填）
+        #[arg(long)]
+        sni_host: Option<String>,
+        /// 来源白名单（逗号分隔 CIDR，空 = 不限）
+        #[arg(long)]
+        allow_cidrs: Option<String>,
+        /// 来源黑名单（逗号分隔 CIDR，优先于白名单）
+        #[arg(long)]
+        deny_cidrs: Option<String>,
+        /// 每方向限速 KB/s（0 = 不限）
+        #[arg(long, default_value_t = 0)]
+        rate_kbps: i64,
         /// 对外端口；留空则在设置项的端口区间内自动分配
         #[arg(long)]
         port: Option<u16>,

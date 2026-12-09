@@ -5,12 +5,17 @@
 /// 流头长度
 pub const STREAM_HEAD_LEN: usize = 5;
 
-/// 数据流类型
+/// 数据流类型（**线格式**，与 `tunnels.kind` 不是同一个集合）
+///
+/// `sni` 隧道在线上仍然是 `Tcp`：SNI 分流只发生在服务端的公网监听侧，隧道里
+/// 跑的还是原始字节。`Probe` 是服务端发起的健康探测流，不承载用户数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StreamKind {
     Tcp = 1,
     Udp = 2,
+    /// 健康检查：客户端连一下目标，成功写 1 字节即可
+    Probe = 3,
 }
 
 impl StreamKind {
@@ -22,6 +27,7 @@ impl StreamKind {
         Some(match value {
             1 => Self::Tcp,
             2 => Self::Udp,
+            3 => Self::Probe,
             _ => return None,
         })
     }
@@ -31,6 +37,7 @@ impl StreamKind {
         match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
+            Self::Probe => "probe",
         }
     }
 
@@ -47,6 +54,25 @@ impl StreamKind {
     pub fn is_known(value: &str) -> bool {
         Self::parse(value).is_some()
     }
+}
+
+/// 隧道类型（数据库 `tunnels.kind`）：比线格式多一个 `sni`
+pub const TUNNEL_KINDS: [&str; 3] = ["tcp", "udp", "sni"];
+
+/// 是否为合法的隧道类型字符串
+pub fn is_tunnel_kind(value: &str) -> bool {
+    TUNNEL_KINDS.contains(&value)
+}
+
+/// 隧道类型对应的线格式流类型
+///
+/// `sni` 与 `tcp` 相同：分流在服务端监听侧完成，隧道里传原始字节。
+pub fn stream_kind_of(tunnel_kind: &str) -> Option<StreamKind> {
+    Some(match tunnel_kind {
+        "tcp" | "sni" => StreamKind::Tcp,
+        "udp" => StreamKind::Udp,
+        _ => return None,
+    })
 }
 
 /// 数据流流头
@@ -141,12 +167,21 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for kind in [StreamKind::Tcp, StreamKind::Udp] {
+        for kind in [StreamKind::Tcp, StreamKind::Udp, StreamKind::Probe] {
             let head = StreamHead::new(7, kind);
             let bytes = head.encode();
             assert_eq!(bytes.len(), STREAM_HEAD_LEN);
             assert_eq!(StreamHead::decode(&bytes).unwrap(), head);
         }
+    }
+
+    /// `sni` 是隧道类型，不能当成线格式类型被接受
+    #[test]
+    fn sni_is_a_tunnel_kind_not_a_stream_kind() {
+        assert!(is_tunnel_kind("sni"));
+        assert!(!is_tunnel_kind("probe"));
+        assert_eq!(stream_kind_of("sni"), Some(StreamKind::Tcp));
+        assert_eq!(StreamKind::parse("sni"), None);
     }
 
     #[test]

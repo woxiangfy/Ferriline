@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# 端到端：SNI 分流（不做 TLS 终结）+ 隧道级 ACL / 限速的回归。
+#
+# 断言的三件事：
+#   1. 同一条端口上，两个域名分别被路由到各自的隧道（计数器各记各的）；
+#   2. 未匹配的 server_name / 不发 ClientHello 的连接被丢弃，不落到任何隧道；
+#   3. 加了 allow_cidrs 的隧道，本机（127.0.0.1）不在白名单时被拒。
+#
+# 用法：tests/e2e/sni-e2e.sh [KEEP=1]
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+CARRIER=${CARRIER:-tls}
+PORT_CARRIER=${PORT_CARRIER:-18034}
+PORT_ADMIN=${PORT_ADMIN:-18081}
+PORT_SNI=${PORT_SNI:-18443}
+PORT_ECHO=${PORT_ECHO:-19012}
+PORT_TCP=${PORT_TCP:-10012}
+PORT_TCP2=${PORT_TCP2:-10013}
+PORT_DEAD=${PORT_DEAD:-10014}
+PORT_NOBODY=${PORT_NOBODY:-19999}
+WAIT_SECS=${WAIT_SECS:-30}
+
+BIN="$ROOT/target/debug"
+if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frl-client.exe"
+elif [ -x "$BIN/frl" ]; then FRL="$BIN/frl"; FRLC="$BIN/frl-client"
+else echo "未找到调试构建，请先 cargo build --all" >&2; exit 2
+fi
+
+RUN="$ROOT/tests/e2e/out/sni-$$"
+LOGS="$RUN/logs"
+mkdir -p "$LOGS"
+
+PIDS=()
+cleanup() {
+  local code=$?
+  for pid in "${PIDS[@]:-}"; do [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true; done
+  sleep 0.5
+  for pid in "${PIDS[@]:-}"; do [ -n "${pid:-}" ] && kill -9 "$pid" 2>/dev/null || true; done
+  if [ "$code" -ne 0 ]; then
+    echo "---- 失败现场：$RUN（日志见 logs/）----" >&2
+    for f in "$LOGS"/*.log; do [ -f "$f" ] || continue; echo "== $(basename "$f")" >&2; tail -n 15 "$f" >&2; done
+  fi
+  if [ "${KEEP:-0}" = "1" ] || [ "$code" -ne 0 ]; then echo "保留：$RUN" >&2; else rm -rf "$RUN"; fi
+  exit "$code"
+}
+trap cleanup EXIT
+
+step() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+ok()   { echo "  ok  - $*"; }
+die()  { echo "  FAIL- $*" >&2; exit 1; }
+hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" || echo 000; }
+body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
+
+cd "$RUN"
+cat > frl.toml <<EOF
+data_dir = "data"
+
+[admin]
+bind = "127.0.0.1:$PORT_ADMIN"
+
+[log]
+level = "debug"
+EOF
+
+step "启用承载 $CARRIER"
+for c in tls tcp ws wss httpupgrade quic; do "$FRL" --config frl.toml carrier disable "$c" >/dev/null 2>&1 || true; done
+"$FRL" --config frl.toml carrier enable "$CARRIER" --listen "127.0.0.1:$PORT_CARRIER" >"$LOGS/carrier.log" 2>&1 \
+  || die "启用承载失败：$(cat "$LOGS/carrier.log")"
+
+step "签发接入码与隧道"
+"$FRL" --config frl.toml client add --name sni-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
+INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
+[ -n "$INVITE" ] || die "未解析到接入码"
+
+"$FRL" --config frl.toml tunnel add --client sni-a --name alpha --kind sni \
+  --sni-host alpha.example.com --port "$PORT_SNI" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t1.log" 2>&1 \
+  || die "新增 sni 隧道失败：$(cat "$LOGS/t1.log")"
+"$FRL" --config frl.toml tunnel add --client sni-a --name beta --kind sni \
+  --sni-host beta.example.com --port "$PORT_SNI" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t2.log" 2>&1 \
+  || die "新增第二条 sni 隧道失败（同端口应允许）：$(cat "$LOGS/t2.log")"
+ok "两条 sni 隧道共用 :$PORT_SNI"
+
+# 对照组：普通 tcp 隧道 + 只放行 10.0.0.0/8 的 ACL 隧道
+"$FRL" --config frl.toml tunnel add --client sni-a --name plain --kind tcp \
+  --port "$PORT_TCP" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t3.log" 2>&1 || die "新增 tcp 隧道失败"
+"$FRL" --config frl.toml tunnel add --client sni-a --name guarded --kind tcp --port "$PORT_TCP2" \
+  --target "127.0.0.1:$PORT_ECHO" --allow-cidrs "10.0.0.0/8" >"$LOGS/t4.log" 2>&1 \
+  || die "新增 ACL 隧道失败：$(cat "$LOGS/t4.log")"
+# 目标不存在：健康探测必须把它判成 down（并快速拒绝），而健康隧道不能被误杀
+"$FRL" --config frl.toml tunnel add --client sni-a --name dead --kind tcp --port "$PORT_DEAD" \
+  --target "127.0.0.1:$PORT_NOBODY" >"$LOGS/t5.log" 2>&1 || die "新增 dead 隧道失败"
+
+step "启动 echo / 服务端 / 客户端"
+"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
+PIDS+=($!)
+"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
+PIDS+=($!)
+
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
+  sleep 0.3
+done
+
+"$FRLC" --token "$INVITE" >"$LOGS/client.log" 2>&1 &
+PIDS+=($!)
+
+deadline=$((SECONDS + WAIT_SECS))
+while :; do
+  case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+    *'frl_tunnels_running 5'*) break ;;
+  esac
+  [ "$SECONDS" -lt "$deadline" ] || die "5 条隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/server.log")"
+  sleep 0.3
+done
+ok "客户端上线，5 条隧道 running（含 2 条 sni）"
+
+metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | head -1; }
+total_of() { metric "frl_tunnel_total{tunnel=\"$1\"" | awk '{print $2}'; }
+
+step "SNI 分流：alpha / beta 各自的计数"
+# 只发 ClientHello 就走：对端是 echo 而非 TLS，握手必然失败，但分流已经发生
+openssl s_client -connect "127.0.0.1:$PORT_SNI" -servername alpha.example.com -quiet </dev/null >/dev/null 2>&1 || true
+sleep 0.4
+[ "$(total_of 1)" = "1" ] || die "alpha 隧道计数应为 1，实际 $(total_of 1)"
+[ "$(total_of 2)" = "0" ] || die "beta 隧道不应被计数，实际 $(total_of 2)"
+ok "alpha.example.com → 隧道 1"
+
+openssl s_client -connect "127.0.0.1:$PORT_SNI" -servername beta.example.com -quiet </dev/null >/dev/null 2>&1 || true
+sleep 0.4
+[ "$(total_of 2)" = "1" ] || die "beta 隧道计数应为 1，实际 $(total_of 2)"
+[ "$(total_of 1)" = "1" ] || die "alpha 计数不应变化，实际 $(total_of 1)"
+ok "beta.example.com → 隧道 2"
+
+step "未匹配的 server_name 不得落到任何隧道"
+openssl s_client -connect "127.0.0.1:$PORT_SNI" -servername nobody.example.com -quiet </dev/null >/dev/null 2>&1 || true
+# 不带 SNI 的裸 TCP 也不该命中
+"$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_SNI" --bytes 4096 --conns 1 >/dev/null 2>&1 || true
+sleep 0.4
+[ "$(total_of 1)" = "1" ] && [ "$(total_of 2)" = "1" ] || die "无匹配流量污染了隧道计数"
+ok "无匹配连接被丢弃（两条 sni 计数均未增长）"
+
+step "隧道级 ACL：白名单不含本机时必须拒绝"
+code=$("$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP2" --bytes 4096 --conns 1 >/dev/null 2>&1; echo $?)
+[ "$code" -ne 0 ] || die "ACL 隧道本应拒绝 127.0.0.1"
+ok "127.0.0.1 被 allow_cidrs=10.0.0.0/8 拒绝"
+
+step "回归：普通 tcp 隧道仍可用（ACL 未误伤）"
+"$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP" --bytes 262144 --conns 2 >"$LOGS/bench.log" 2>&1 \
+  || die "普通隧道转发失败：$(tail -n 10 "$LOGS/bench.log")"
+grep -q '校验一致' "$LOGS/bench.log" || die "字节校验不一致"
+ok "$(grep '完成：' "$LOGS/bench.log" | tail -1)"
+
+step "健康检查：健康隧道不得被误杀，死目标必须被判 down（约 12s）"
+sleep 12
+alpha_health=$(metric 'frl_tunnel_healthy{tunnel="1"' | awk '{print $2}')
+[ "$alpha_health" = "1" ] || die "健康隧道被判 down（探测误杀），实际 health=${alpha_health:-none}"
+dead_health=$(metric 'frl_tunnel_healthy{tunnel="5"' | awk '{print $2}')
+[ "$dead_health" = "0" ] || die "死目标未被判 down，实际 health=${dead_health:-none}"
+ok "健康隧道 health=1、死目标 health=0"
+
+"$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP" --bytes 65536 --conns 1 >"$LOGS/bench2.log" 2>&1 \
+  || die "探测运行后正常隧道反而不可用：$(tail -n 5 "$LOGS/bench2.log")"
+grep -q '校验一致' "$LOGS/bench2.log" || die "探测运行后字节校验失败"
+ok "探测运行后正常隧道仍可转发"
+
+echo
+echo "SNI / ACL / 健康检查端到端通过"

@@ -116,6 +116,12 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     );
     counter(
         &mut out,
+        "frl_sni_unmatched_total",
+        "SNI 端口上没有匹配路由被断开的连接数",
+        state.tunnels.sni_unmatched_total().await.to_string(),
+    );
+    counter(
+        &mut out,
         "frl_relay_stalled_total",
         "半关闭后对端静默、由兜底强制收尾的转发次数（F6 体温计）",
         frl_transport::stalled_total().to_string(),
@@ -159,6 +165,19 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
             "frl_tunnel_total{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
             stat.tunnel_id, stat.kind, stat.total_streams
         ));
+    }
+    out.push_str(
+        "# HELP frl_tunnel_healthy 该隧道目标是否可用（1=up，0=down；unknown 不计入）\n# TYPE frl_tunnel_healthy gauge\n",
+    );
+    for stat in &stats {
+        if stat.health == "up" || stat.health == "down" {
+            out.push_str(&format!(
+                "frl_tunnel_healthy{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
+                stat.tunnel_id,
+                stat.kind,
+                u8::from(stat.health == "up")
+            ));
+        }
     }
     out.push_str("# HELP frl_tunnel_dropped_total 该隧道因限速/表满丢弃的连接或包数\n# TYPE frl_tunnel_dropped_total counter\n");
     for stat in &stats {
