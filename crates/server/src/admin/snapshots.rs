@@ -49,8 +49,46 @@ pub(super) async fn get_snapshot(
         "actor": row.actor,
         "reason": row.reason,
         "created_at": row.created_at,
-        "bundle": bundle,
+        "bundle": redact_bundle(bundle),
     })))
+}
+
+/// 快照 bundle 里对 UI 不该出现的键
+///
+/// `config_revision` 与 `admin_password_hash` 回滚时本来就不恢复（PROTECTED_SETTINGS），
+/// 展示出来只是噪音；口令哈希与 token 哈希则完全没必要送到浏览器。
+const REDACT_SETTINGS: [&str; 2] = ["config_revision", "admin_password_hash"];
+
+/// 把 bundle 裁剪成「只够做差异预览」的形态
+fn redact_bundle(mut bundle: Value) -> Value {
+    if let Some(settings) = bundle.get_mut("settings").and_then(Value::as_array_mut) {
+        settings.retain(|entry| {
+            !REDACT_SETTINGS.contains(&entry.get("key").and_then(Value::as_str).unwrap_or(""))
+        });
+    }
+    if let Some(clients) = bundle.get_mut("clients").and_then(Value::as_array_mut) {
+        for client in clients {
+            if let Some(object) = client.as_object_mut() {
+                object.remove("token_hash");
+                object.remove("token_prev_hash");
+                object.remove("token_prev_at");
+            }
+        }
+    }
+    bundle
+}
+
+/// 当前配置的导出形态
+///
+/// 与快照里的 `bundle` 同构，前端才能做「回滚会发生什么」的精确差异预览——
+/// 只靠列表页的元数据看不到会删哪条隧道，回滚就变成了盲操作。
+pub(super) async fn current_config(
+    State(state): State<AdminState>,
+) -> Result<Json<Value>, ApiError> {
+    let bundle = state.store.export_config().await?;
+    let value = serde_json::to_value(&bundle)
+        .map_err(|err| ApiError::Internal(format!("当前配置无法序列化: {err}")))?;
+    Ok(Json(redact_bundle(value)))
 }
 
 /// 回滚到指定快照

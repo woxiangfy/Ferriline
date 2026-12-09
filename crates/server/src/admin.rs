@@ -245,6 +245,7 @@ pub async fn serve(
         )
         .route("/api/config/snapshots", get(list_snapshots))
         .route("/api/config/snapshots/{revision}", get(get_snapshot))
+        .route("/api/config/current", get(current_config))
         .route("/api/config/rollback", post(rollback))
         .route("/api/audit", get(list_audit))
         .route("/api/metrics", get(metrics_json))
