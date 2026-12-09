@@ -1,0 +1,96 @@
+# 里程碑验收手册 · 通用门禁与端到端环境
+
+> 本文件是 [里程碑验收手册](../milestone-acceptance.md) 的分册，正文按章节原样拆出，内容未改写。
+
+# Ferriline 里程碑验收手册
+
+> 用途：每个里程碑完成后按本手册复跑一遍，便于后期复查与回归。
+> 所有命令在 Windows PowerShell 7 下执行；Linux 补充项单独标注。
+> 记录「怎么验、期望看到什么」，设计取舍与偏差以 `docs/implementation-plan.md` 为准。
+
+---
+
+## 0. 通用门禁
+
+每次改动后必须全绿，缺一不可：
+
+```powershell
+cargo fmt --all --check
+cargo clippy --all-targets          # 必须零告警
+cargo test --all                    # 单元 + 集成
+cargo build --all                   # 产物：target/debug/frl.exe、frl-client.exe
+```
+
+当前测试基线：proto 26、transport 12（2 个 `#[ignore]` 压测用例）、server 43（合计 81 通过），
+另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
+
+### 0.1 端到端环境模板
+
+所有 e2e 都用同一套临时目录，避免污染工作区：
+
+```powershell
+$Root = Join-Path $env:TEMP 'frl-e2e'
+New-Item -ItemType Directory -Path "$Root\data" -Force | Out-Null
+@"
+data_dir = "$(($Root -replace '\\','/'))/data"
+[admin]
+bind = "127.0.0.1:18080"
+[security]
+allow_plaintext_token = false
+[log]
+level = "info"
+"@ | Set-Content "$Root\frl.toml" -Encoding utf8
+```
+
+约定（e2e 固定端口，避免与真实服务冲突）：
+
+| 用途 | 端口 |
+| --- | --- |
+| 管理面 | 127.0.0.1:18080 |
+| tls 承载 | 127.0.0.1:18024 |
+| 内置 echo | 19001 / 19002 / 19003 |
+| 隧道公网端口 | 10001 起 |
+
+> `frl carrier enable tls --listen 127.0.0.1:18024` 必须在**启动服务端之前**执行；
+> 承载变更目前需要重启服务端才生效。
+
+### 0.2 常用命令速查
+
+```powershell
+$frl = (Resolve-Path '.\target\debug\frl.exe').Path
+$client = (Resolve-Path '.\target\debug\frl-client.exe').Path
+
+& $frl --config $Root\frl.toml carrier enable tls --listen 127.0.0.1:18024
+& $frl --config $Root\frl.toml client add --name 客户端 -a      # 打印接入码（只显示一次）
+& $frl --config $Root\frl.toml tunnel add --client client-a --name t1 --kind tcp --target 127.0.0.1:19001
+# --port 省略即自动分配（10000–20000，见设置项 port_range_*）
+
+Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'echo', '--listen', '127.0.0.1:19001')
+Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'server')
+Start-Process $client -ArgumentList @('--token', $invite)
+
+& $frl --config $Root\frl.toml bench --addr 127.0.0.1:10001 --bytes 1048576 --conns 4
+```
+
+管理面（仅 loopback 可访问，M5 起才有登录）：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:18080/api/overview
+Invoke-RestMethod http://127.0.0.1:18080/api/clients
+Invoke-RestMethod http://127.0.0.1:18080/api/tunnels
+Invoke-RestMethod http://127.0.0.1:18080/api/tunnels/1/stats
+Invoke-RestMethod 'http://127.0.0.1:18080/api/logs/connections?limit=20'
+Invoke-RestMethod http://127.0.0.1:18080/metrics
+```
+
+验收后必须清理：`Get-Process frl, frl-client | Stop-Process -Force` 并删除 `$Root`。
+
+### 0.3 日志与排障要点
+
+- 日志默认输出到 stdout；重定向到文件时**不写 ANSI 颜色码**（便于 grep）。
+- `--log-level debug` 才能看到「公网连接结束」「数据流结束」这类逐连接日志。
+- 服务端日志里的 `revision=N` 与 客户端日志里的「配置快照已应用 revision=N」可对齐，
+  用来判断配置是否真的下发到 客户端 （这是「热更新是否生效」最直接的证据）。
+- 端口被占的表现：`tunnels.state=error`、`last_error` 带 `绑定 0.0.0.0:port 失败`。
+
+---

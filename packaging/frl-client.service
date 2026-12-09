@@ -1,0 +1,30 @@
+[Unit]
+Description=ferriline 客户端（零配置接入码）
+# 文档：仓库 docs/implementation-plan.md 与 docs/milestone-acceptance.md；公开后再补 Documentation= 指向正式站点
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 接入码含 token，等同凭据：放进 0600 文件，不要写在命令行（/proc 可见）
+#   install -m 600 /dev/null /etc/frl-client/client.token && echo 'frl1://...' > /etc/frl-client/client.token
+User=frl-client
+Group=frl-client
+EnvironmentFile=-/etc/frl-client/client.env
+ExecStart=/usr/local/bin/frl-client --token-file /etc/frl-client/client.token
+Restart=always
+RestartSec=5
+# 客户端只做出站连接，不需要任何能力
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

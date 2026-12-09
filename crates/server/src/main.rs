@@ -1,0 +1,318 @@
+//! `ferriline` 服务端入口：引导顺序 读 TOML → 打开 DB → 生成/加载自签证书 → 监听承载 → 管理面。
+
+#![forbid(unsafe_code)]
+
+mod admin;
+mod allocator;
+mod auth;
+mod bridge;
+mod cert;
+mod config;
+mod connlog;
+mod enroll;
+mod policy;
+mod registry;
+mod security;
+mod stats;
+mod store;
+mod tunnel;
+mod udp;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Config;
+use crate::connlog::ConnLogger;
+use crate::registry::Registry;
+use crate::stats::StatsHub;
+use crate::store::{CarrierRow, ClientRow, Store, TunnelRow, now_ms};
+
+/// 优雅退出时等待会话收尾的上限
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+mod cli;
+mod commands;
+mod confighub;
+mod timefmt;
+mod tools;
+
+use cli::*;
+use commands::*;
+use timefmt::*;
+use tools::*;
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
+
+    if cli.check_config {
+        println!("{}", config.describe());
+        println!("配置检查通过");
+        return Ok(());
+    }
+
+    init_tracing(&config);
+
+    if config.admin_bind_is_public() {
+        tracing::warn!(
+            bind = %config.admin.bind,
+            "管理面绑定了非 loopback 地址且不启用 TLS，请用 SSH 隧道或前置反代保护"
+        );
+    }
+
+    // 内置自测工具不依赖配置与数据库：数据目录不可写时也应可用
+    match &cli.command {
+        Some(Command::Echo { listen, udp }) => {
+            return if *udp {
+                udp_echo_server(listen).await
+            } else {
+                echo_server(listen).await
+            };
+        }
+        Some(Command::UdpBench {
+            addr,
+            count,
+            size,
+            sessions,
+        }) => return udp_bench(addr, *count, *size, *sessions).await,
+        Some(Command::Bench {
+            addr,
+            bytes,
+            conns,
+            chunk,
+        }) => return bench(addr, *bytes, *conns, *chunk).await,
+        _ => {}
+    }
+
+    let store = Store::open(&config.data_dir).await?;
+    // 进程重启后内存里没有任何会话：清掉 DB 里可能残留的在线标记（崩溃时来不及置 0）
+    store.reset_online_all().await?;
+
+    match cli.command.unwrap_or(Command::Server) {
+        Command::Echo { .. } | Command::UdpBench { .. } | Command::Bench { .. } => {
+            unreachable!("内置工具已在打开数据库前处理")
+        }
+        Command::Server => run_server(config, store).await,
+        Command::Client { action } => client_command(&config, &store, action).await,
+        Command::Carrier { action } => carrier_command(&store, action).await,
+        Command::Setting { action } => setting_command(&store, action).await,
+        Command::Tunnel { action } => tunnel_command(&store, action).await,
+        Command::Admin { action } => admin_command(&store, action).await,
+        Command::Config { action } => config_command(&store, action).await,
+    }
+}
+
+async fn run_server(config: Config, store: Store) -> Result<()> {
+    // DB 是唯一真相：损坏就立刻停，继续运行只会把坏页写散、把备份也弄脏
+    let conclusion = store.integrity_check().await?;
+    if !conclusion.eq_ignore_ascii_case("ok") {
+        anyhow::bail!(
+            "数据库完整性检查未通过: {conclusion}（可从 {}/backups 恢复，或执行 frl config import）",
+            config.data_dir.display()
+        );
+    }
+    tracing::info!("数据库完整性检查通过");
+
+    // 显式安装加密后端：不依赖 rustls「只启用一个 provider 时自动安装」的隐式行为
+    frl_transport::tls::install_crypto_provider();
+    let server_cert = cert::ensure_cert(&config.tls_dir())?;
+    if server_cert.generated {
+        tracing::warn!(
+            pin = %server_cert.pin,
+            "首次启动已生成自签证书；换证书或换机器需重新发放接入码"
+        );
+    }
+    tracing::info!(pin = %server_cert.pin, "服务端证书指纹");
+
+    let cancel = CancellationToken::new();
+    // 每日备份：DB 唯一真相，没有备份就是单点数据丢失
+    tokio::spawn(store::backup::run(
+        store.clone(),
+        config.data_dir.join("backups"),
+        cancel.clone(),
+    ));
+    let ready = Arc::new(AtomicBool::new(false));
+    let registry = Registry::new();
+    let stats = StatsHub::new();
+    let connlog = ConnLogger::start(store.clone(), cancel.clone());
+
+    // 安全策略：预设 + DB 覆盖，TOML 两个硬开关只读
+    let security = Arc::new(
+        security::Security::load(
+            &store,
+            config.security.allow_insecure,
+            config.security.allow_plaintext_token,
+        )
+        .await?,
+    );
+    {
+        let loaded = security.current();
+        tracing::info!(
+            preset = loaded.preset.as_str(),
+            max_streams_per_client = loaded.settings.max_streams_per_client,
+            ip_allowlist_enabled = loaded.settings.ip_allowlist_enabled,
+            decoy = loaded.settings.decoy_response.as_str(),
+            "安全策略已加载"
+        );
+        // 只要启用了明文承载就告警：strict 下是「不会生效」，其它预设下是「流量不加密」。
+        // 后者过去只在 strict 分支里检查，导致 balanced 启用 tcp/ws 时静默运行（F11）。
+        for row in store.carriers().await? {
+            if row.enabled != 0 && row.secure == 0 {
+                if loaded.preset.requires_secure_carrier() {
+                    tracing::warn!(
+                        carrier = %row.name,
+                        "strict 预设下明文承载不会接受接入（DB 已启用也不生效）"
+                    );
+                } else {
+                    tracing::warn!(
+                        carrier = %row.name,
+                        "明文承载已启用：该承载上的流量不加密（建议内网使用或前置反代）"
+                    );
+                }
+            }
+        }
+        if loaded.allow_insecure {
+            tracing::warn!("allow_insecure = true：已放宽安全约束（只能在 TOML 修改）");
+        }
+    }
+
+    // 管理面认证：会话 TTL 与登录名都以 DB 设置项为准
+    let ttl_hours = store
+        .setting_i64("admin_session_ttl_hours", 12)
+        .await?
+        .clamp(1, 720);
+    let admin_user = store
+        .setting("admin_username")
+        .await?
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "admin".to_string());
+    let auth = Arc::new(auth::Auth::new(std::time::Duration::from_secs(
+        ttl_hours as u64 * 3600,
+    )));
+    let password_set = store
+        .setting("admin_password_hash")
+        .await?
+        .is_some_and(|hash| !hash.trim().is_empty());
+    if !password_set {
+        tracing::warn!("管理面尚未设置管理员口令：执行 frl admin set-password 后即可登录 UI");
+    }
+
+    // 先构造，等承载监听起来后再对齐（隧道转发依赖已接入的会话）
+    let tunnels = Arc::new(tunnel::Supervisor::new(
+        store.clone(),
+        registry.clone(),
+        connlog,
+        Arc::clone(&security),
+        cancel.clone(),
+    ));
+
+    let admin_addr = admin::serve(
+        &config.admin.bind,
+        admin::AdminState {
+            store: store.clone(),
+            registry: registry.clone(),
+            started_at: std::time::Instant::now(),
+            ready: Arc::clone(&ready),
+            tunnels: Arc::clone(&tunnels),
+            stats: stats.clone(),
+            pin: server_cert.pin.clone(),
+            writer: Default::default(),
+            config: confighub::ConfigHub::new(
+                store.clone(),
+                registry.clone(),
+                Arc::clone(&security),
+            ),
+            auth,
+            admin_user,
+            security: Arc::clone(&security),
+        },
+        cancel.clone(),
+    )
+    .await?;
+    tracing::info!(addr = %admin_addr, "管理面已启动（GET / 管理页、/healthz、/metrics、/api/*）");
+
+    let bound = bridge::start(
+        store.clone(),
+        registry.clone(),
+        stats,
+        Arc::clone(&security),
+        config.security.allow_plaintext_token,
+        &server_cert.cert_pem,
+        &server_cert.key_pem,
+        cancel.clone(),
+    )
+    .await?;
+    for (carrier, listen) in &bound {
+        tracing::info!(carrier = %carrier, listen = %listen, "承载已就绪");
+    }
+
+    tunnels.start().await?;
+    ready.store(true, Ordering::SeqCst);
+
+    wait_for_shutdown().await?;
+    tracing::info!("收到退出信号，开始优雅退出");
+    // 先置 not-ready，让负载均衡/健康检查停止派流量
+    ready.store(false, Ordering::SeqCst);
+    cancel.cancel();
+
+    // 等在途会话收尾：bridge 会给每个会话写 GoAway 后断开
+    let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+    while registry.len().await > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if registry.len().await > 0 {
+        tracing::warn!(
+            remaining = registry.len().await,
+            "优雅退出超时，仍有会话未收尾，强制退出"
+        );
+    }
+    // 连接日志是批量落盘：退出前给它一个刷盘窗口
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tracing::info!("已退出");
+    Ok(())
+}
+
+/// 退出信号：Ctrl-C；Unix 下同时处理 SIGTERM（systemd/docker stop 发的是它）
+async fn wait_for_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).context("监听 SIGTERM 失败")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("监听 Ctrl-C 失败")?,
+            _ = term.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.context("监听 Ctrl-C 失败")?;
+        Ok(())
+    }
+}
+
+fn init_tracing(config: &Config) {
+    use std::io::IsTerminal;
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(config.log.level.clone()));
+    // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stdout().is_terminal());
+    if config.log.format == "json" {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
+}
+
+#[cfg(test)]
+mod tests;

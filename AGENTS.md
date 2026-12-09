@@ -1,0 +1,134 @@
+# Ferriline（frl）仓库总览与开发约定
+
+> 本文档为仓库全局通用规范（L1 根文档）。执行任务前**必须**优先读取并严格遵循以下约定。
+> 与实现不符时，以「代码 + `docs/implementation-plan/08*`、`09*`（实现修订）」为准，并顺手修正本文档。
+
+## 一、项目概述
+
+- **项目名称**：Ferriline（中文「渡线」，内部缩写 `frl`）。仓库目录仍为 `D:/npt`（历史路径，改名会破坏脚本与 cwd，暂不调整）。
+- **核心定位**：Rust 实现的反向代理 / 端口映射系统，架构对标 nps。客户端主动出网连服务端，一条长连接多流复用；服务端集中定义「公网端口 → 客户端 → 内网目标」映射，对外统一提供服务。MVP 只做 **TCP / UDP 端口映射**，不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
+- **技术栈**：Rust 2024 edition（`rust-version = 1.85`）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
+- **交付形态**：两个二进制 —— `frl`（服务端）与 `frl-client`（客户端）；`packaging/` 提供 Dockerfile、systemd unit（`frl.service`、`frl-client.service`）、`windows-service.ps1`。
+- **平台**：日常开发与首轮验收在 Windows 10/11；发布目标是 Linux（systemd / Docker）。Linux 专属行为（splice、ulimit、fd 上限）用 WSL2 与容器补验。
+- **当前状态**：M0–M9 已完成并验收，`0.1.0` **未发布**。已知阻塞项仅一个：M8 的 F6（高并发偶发停滞，见 `docs/full-review.md` 9.1）。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
+
+## 二、仓库结构
+
+| 路径 | 类型 | 说明 |
+| --- | --- | --- |
+| `crates/proto/` | 库 crate | 帧编解码、消息与错误码、流头、接入码（`frl1://`）编解码。**不依赖 tokio/IO**，纯数据层 |
+| `crates/transport/` | 库 crate | 承载适配（`tcp`/`tls`/`ws`/`httpupgrade`/`quic`）+ `yamux` / QUIC 原生多流会话；`Carrier` / `Session` trait 的唯一实现处 |
+| `crates/server/` | 二进制 `frl` | 服务端：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、`policy`/`security`/`auth`（安全）、`admin/`（REST + UI）、`store/`（sqlx 仓储） |
+| `crates/client/` | 二进制 `frl-client` | 客户端：接入码解析、端点回退、重连退避、`session/`（控制流 / 数据流 / 本地表） |
+| `migrations/` | sqlx 迁移 | **编译期内嵌**（`sqlx::migrate!`）；只增不改，见 4.2 |
+| `packaging/` | 交付封装 | Dockerfile、systemd unit、Windows 服务脚本 |
+| `assets/brand/` | 品牌资产 | 图标 / 字标（SVG、PNG、ICO），UI 与打包共用 |
+| `docs/` | 全局文档 | 分层文档与变更记录，见第五、六节 |
+| `tests/` | 测试目录 | 集成 / e2e / 压测脚本与产物的落点，见 4.3 |
+| `.github/` | CI / 发布流程 | `ci.yml`（fmt / clippy / test + 三平台构建）、`release.yml`（`v*` 标签出包）、`e2e.yml`（手动触发） |
+| `data/` | 运行时数据 | `frl.db`（含 WAL）、`data/tls` 自签证书与 `data/backups` 每日快照；已 gitignore，**禁止提交** |
+| `target/` | 构建产物 | 已 gitignore |
+
+> **维护规则**：新增、删除或重命名顶层目录时，**必须**同步更新上表。
+
+## 三、常用命令
+
+> 提交前的最小门禁是「全量门禁」一条命令；改动触及协议或转发路径时再加 e2e。
+
+- **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
+- **构建（debug）**：`cargo build --all`
+- **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
+- **运行测试**：`cargo test --all`（基线：88 passed / 2 ignored，四个 crate 分别为 44 / 0 / 28 / 16）
+- **格式检查**：`cargo fmt --all -- --check`
+- **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
+- **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
+- **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换承载，`KEEP=1` 保留现场）
+- **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
+- **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
+- **启动客户端**：`cargo run -p frl-client -- --token "frl1://…"`
+- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`、`frl carrier list|enable|disable`、`frl setting list|set`、`frl admin set-password|clear-password`、`frl config export|import`
+- **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
+- **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（本机无 Docker，镜像未实测）
+- **CI / 发布**：`.github/workflows/ci.yml` 在 push / PR 上跑全量门禁与三平台构建；打 `v*` 标签触发 `release.yml` 出 Linux / Windows / macOS 压缩包；e2e 由 `e2e.yml` 手动触发（可选承载与并发数）
+
+> 注意：迁移通过 `sqlx::migrate!` 在**编译期**内嵌，新增 `migrations/*.sql` 后必须重新编译才会生效。
+
+## 四、开发与交付约定
+
+### 4.1 架构优先与变更原则
+
+- **三段式边界不可破**（ADR 见 `docs/implementation-plan/01-architecture.md`）：
+  1. **管理面**（REST / UI）只读写数据模型，**严禁**进入转发路径，严禁持有会话数据；
+  2. **控制面**（Bridge 会话）只传心跳、配置同步、统计与错误码，**严禁**夹带业务字节；
+  3. **数据面**每条公网连接在会话上开独立流，流上**零编码透传**，与控制通道彻底解耦。
+- **承载与协议解耦**：新增承载只实现「拨号 / 监听 + 双向字节通道」（`Carrier` / `Session`），帧、鉴权、配置同步、流语义不得感知承载。适配层保持薄（目标 ≤ 300 行），优先用现成 crate，不手写协议栈。
+- **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log] level` 四项。承载、端口区间、保留端口、策略、限额、日志保留期一律进 DB（UI / CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
+- **客户端零配置**：任何需要改客户端配置文件才能生效的设计都视为回归；客户端只接受一条接入码（+ `--log-level`）。
+- **协议兼容**：wire 变更（消息字段、错误码、`frl1://` scheme、ALPN `frl/1`、`/__frl/*` 路径、指标前缀）必须**两端同次修改**，并在变更记录里显式标注。协议未发布也无法豁免此约束——两端版本不一致时排障成本极高。
+- **安全默认值只收紧不放宽**：弱化安全的开关只能经 TOML（`allow_insecure`）；`strict` 预设下单客户端策略只能收紧不能放宽（这是 F1 修复过的回归点，勿再破坏）。
+- **硬性红线**：四个 crate 均 `#![forbid(unsafe_code)]`；不自研加密 / 混淆协议（ADR-009，加密只用 TLS / QUIC 的 AEAD）；SQLite 只用 `sqlite-bundled`，禁止引入 CGO 或系统库依赖。
+- **重构与修复并重**：发现技术债导致 Bug 频发，优先内聚性修复；超出范围则登记到 `docs/full-review.md` 的遗留问题清单，不要隐式绕过。
+
+### 4.2 工作流与决策机制
+
+- **同步更新（强约束）**：任何代码或核心逻辑变更，**必须**在同一次任务中同步更新对应的**测试**、**文档**与**变更记录**。改 CLI 参数 / REST 字段 / 设置项时，UI 文案与文档示例同步改。
+- **迁移只增不改**：已应用的 `migrations/*.sql` 一个字节都不能动（sqlx 校验 checksum，改了就启动失败）。改列名 / 改约束一律新增迁移（历史做法见 `0004_rename_client_columns.sql`）。连迁移文件里的注释也不要改。
+- **延迟汇总决策**：
+  - **常规/低风险问题**（命名、局部实现、常规边界处理）：按项目既有风格或行业最佳实践**直接处理**，在最终汇报里简述。
+  - **高风险/阻塞性决策**（协议 wire 变更、迁移策略、模块边界调整、破坏对外命令 / REST 契约、需求歧义）：**暂缓该分支**，先完成无阻塞部分，结束时集中列出「待决策问题」。
+- **待决策问题**：给方案、优劣对比与建议，不要只抛问题。
+
+### 4.3 测试规范
+
+- **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
+- **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
+- **端口约定**：管理面测试用 `18xxx`，承载 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、承载 8024/8026/8027），避免与已运行实例冲突。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 88 passed / 2 ignored，**不得降低**。
+- **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
+- **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换承载，`KEEP=1` 留现场），步骤参考 `docs/milestone-acceptance.md`。
+
+### 4.4 其他约定
+
+- **短名规范**：服务端二进制 `frl`、客户端 `frl-client`（后者 10 字符，规避 Linux `comm` 15 字符截断）；库 `frl.db`、配置 `frl.toml`、systemd 账户 `frl` / `frl-client`。新增命名一律用 `frl`，不要回退到 `ferriline-*`。品牌名 `Ferriline` / `ferriline` 只出现在用户可见文案与图标里。
+- **已冻结的协议标识**（改动即断兼容，需双端同步 + 变更记录）：接入码 scheme `frl1://`、ALPN `frl/1`、HTTP 桥路径 `/__frl/bridge` 与 `/__frl/probe`、会话 cookie `frl_sid`、Prometheus 指标前缀 `frl_`。
+- **敏感信息**：token 库里只存 SHA-256；接入码等同凭据，日志、文档、截图一律脱敏（示例统一用 `frl1://…` 省略形式，域名用 `ferriline.example.com`）。`frl config export` 产物含 token 哈希，按密钥保管，不入库。
+- **依赖引入**：新增 workspace 依赖先确认无 CGO、无 OpenSSL 系统库、`default-features` 收敛；Windows 与 Linux 双平台编译通过才算引入成功。
+- **文档与注释**：正文中文，命令与标识符英文小写；命令示例不要写在反引号里再加大写（历史踩坑）。
+
+## 五、三级文档体系与管理规范
+
+### 5.1 层级定义
+
+| 层级 | 路径 | 职责范围 |
+| --- | --- | --- |
+| **L1 根文档** | `AGENTS.md` | 仓库全局规则、工作流约束与通用规范。 |
+| **L2 专项文档** | `docs/<topic>.md` | 跨模块设计、架构说明、全局规范与变更记录；超限时降级为索引 + `docs/<topic>/` 子文档。 |
+| **L3 子项目文档** | `crates/<crate>/AGENTS.md` | 特定 crate 的局部约定（如存在，优先遵循局部覆盖规则）。当前未创建，模块级约定暂写在源码 `//!` 头注释里。 |
+
+### 5.2 编写与拆分硬性限制
+
+- **命名规范**：文档文件与目录统一**小写字母 + 中划线**、**用英文名**（如 `docs/milestone-acceptance.md`）。中文标题写在正文 H1 里，文件名不带中文。
+- **精简原则**：内容高密度、易读；发现过期或冗余信息主动清理，不保留「历史版本说明」式的僵尸段落。
+- **体积红线（触发即拆分）**：单份 Markdown **不得超过 30KB** 且**总行数不得超过 500 行**（`docs/changes/` 例外）。
+- **拆分方式**：触及红线时建同名目录存子文档，原文件降级为导航索引（含分册表格与阅读顺序）。
+  - *现状*：`docs/implementation-plan.md` + `docs/implementation-plan/`（10 册）、`docs/milestone-acceptance.md` + `docs/milestone-acceptance/`（6 册）均按此方式拆分；新增内容优先追加到对应分册，不要再把大段内容塞回索引文件。
+
+## 六、文档索引
+
+| 文档名称 | 相对路径 | 说明 |
+| --- | --- | --- |
+| 项目说明（对外） | `README.md` | 定位、快速开始、配置边界、部署与构建入口 |
+| 变更日志（对外） | `CHANGELOG.md` | 面向使用者的版本级变更，发版时按 Keep a Changelog 追加 |
+| 方案与实施计划（索引） | `docs/implementation-plan.md` | 总体设计、ADR、协议、服务端/客户端设计、安全策略、实施与测试策略 |
+| 里程碑验收手册（索引） | `docs/milestone-acceptance.md` | M0–M9 每步的可执行验收命令与期望结果 |
+| 全面审查报告 | `docs/full-review.md` | 架构一致性、错误路径、竞态、泄漏审查与遗留问题清单（F1–F14） |
+| M8 压测结果 | `docs/stress-test-m8.txt` | 压测口径、环境与实测数字 |
+| 变更记录目录 | `docs/changes/` | 每日详细变更记录存放目录 |
+
+> **维护规则**：新增全局专项文档时，**必须**同步登记至上表。
+
+## 七、变更记录规范
+
+- 完成实质性代码修改、重构或配置 / 文档结构变更后，**必须**将详细变更写入 `docs/changes/YYYY-MM-DD.md`（若当天文件已存在，则按时间倒序或分条追加，勿覆盖历史内容）。
+- 每条记录至少包含：**改了什么 / 为什么 / 影响面（协议、迁移、兼容性）/ 验证方式与结果**（门禁命令 + e2e 端口与数字）。只写「已优化」没有信息量。
+- 变更记录不受体积红线约束。

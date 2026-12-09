@@ -1,0 +1,36 @@
+[Unit]
+Description=ferriline 反向代理服务端
+# 文档：仓库 docs/implementation-plan.md 与 docs/milestone-acceptance.md；公开后再补 Documentation= 指向正式站点
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 专用系统用户：useradd --system --home /var/lib/frl --shell /usr/sbin/nologin frl
+User=frl
+Group=frl
+ExecStart=/usr/local/bin/frl --config /etc/frl/frl.toml server
+# SIGTERM 会触发优雅退出：置 not-ready → 给每个会话写 GoAway → 等待会话收尾（≤5s）→ 刷盘后退出
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=always
+RestartSec=2
+# 承载需要绑定 10000–20000 的端口；使用 privileged 端口（<1024）时改由 nginx/socat 前置
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# 只有数据目录可写（SQLite、TLS 自签证书）
+StateDirectory=frl
+ReadWritePaths=/var/lib/frl
+# 日志走 journald（stdout），由 journald 负责轮转
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

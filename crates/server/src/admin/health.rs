@@ -1,0 +1,176 @@
+use super::*;
+
+pub(super) async fn healthz(State(state): State<AdminState>) -> impl IntoResponse {
+    let db_ok = state.store.healthy().await;
+    let body = json!({
+        "status": if db_ok { "ok" } else { "degraded" },
+        "version": frl_proto::VERSION,
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "db": if db_ok { "ok" } else { "error" },
+        "sessions_online": state.registry.len().await,
+    });
+    let code = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body))
+}
+
+pub(super) async fn readyz(State(state): State<AdminState>) -> impl IntoResponse {
+    let ready = state.ready.load(Ordering::SeqCst);
+    let body = json!({ "ready": ready });
+    let code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body))
+}
+
+/// Prometheus 文本格式指标（设计文档 9.2）
+///
+/// 只暴露「能直接用来报警或画图」的量：在线会话、隧道、活动流、累计字节、
+/// 安全拦截计数与配置版本。逐隧道指标带 `tunnel`/`kind` 标签。
+pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoResponse {
+    let stats = state.tunnels.stats().await;
+    let sessions = state.registry.len().await;
+    let active: usize = stats.iter().map(|stat| stat.active_streams).sum();
+    let bytes_in: u64 = stats.iter().map(|stat| stat.bytes_in).sum();
+    let bytes_out: u64 = stats.iter().map(|stat| stat.bytes_out).sum();
+    let security = state.security.current();
+    let revision = state.store.config_revision().await.unwrap_or(0);
+
+    let mut out = String::with_capacity(2048);
+    let gauge = |out: &mut String, name: &str, help: &str, value: String| {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    };
+    let counter = |out: &mut String, name: &str, help: &str, value: String| {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+        ));
+    };
+
+    gauge(&mut out, "frl_up", "服务端是否在运行", "1".to_string());
+    gauge(
+        &mut out,
+        "frl_uptime_seconds",
+        "服务端运行时长（秒）",
+        state.started_at.elapsed().as_secs().to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_sessions_online",
+        "在线 客户端会话数",
+        sessions.to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_active_streams",
+        "活动数据流数（TCP 连接 + UDP 会话）",
+        active.to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_tunnels_running",
+        "正在监听的隧道数",
+        stats.len().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_bytes_in_total",
+        "用户/公网 → 目标 的累计字节",
+        bytes_in.to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_bytes_out_total",
+        "目标 → 用户/公网 的累计字节",
+        bytes_out.to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_config_revision",
+        "当前配置版本号",
+        revision.to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_security_blocked_ips",
+        "当前处于封禁期的 IP 数",
+        state.security.blocked_ips().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_security_blocked_conns_total",
+        "因封禁被拒绝的连接数",
+        state.security.blocked_conns().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_security_probe_limited_total",
+        "因探测限流被拒绝的连接数",
+        state.security.probe_limited().to_string(),
+    );
+    out.push_str(
+        "# HELP frl_security_preset 生效的安全预设（1 表示当前值）\n# TYPE frl_security_preset gauge\n",
+    );
+    for preset in ["strict", "balanced", "compat"] {
+        out.push_str(&format!(
+            "frl_security_preset{{preset=\"{preset}\"}} {}\n",
+            u8::from(security.preset.as_str() == preset)
+        ));
+    }
+
+    out.push_str(
+        "# HELP frl_tunnel_active 该隧道当前活动连接/会话数\n# TYPE frl_tunnel_active gauge\n",
+    );
+    for stat in &stats {
+        out.push_str(&format!(
+            "frl_tunnel_active{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
+            stat.tunnel_id, stat.kind, stat.active_streams
+        ));
+    }
+    out.push_str(
+        "# HELP frl_tunnel_total 该隧道累计连接/会话数\n# TYPE frl_tunnel_total counter\n",
+    );
+    for stat in &stats {
+        out.push_str(&format!(
+            "frl_tunnel_total{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
+            stat.tunnel_id, stat.kind, stat.total_streams
+        ));
+    }
+    out.push_str("# HELP frl_tunnel_dropped_total 该隧道因限速/表满丢弃的连接或包数\n# TYPE frl_tunnel_dropped_total counter\n");
+    for stat in &stats {
+        out.push_str(&format!(
+            "frl_tunnel_dropped_total{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
+            stat.tunnel_id, stat.kind, stat.dropped
+        ));
+    }
+
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        out,
+    )
+}
+
+/// 指标的 JSON 版本（管理面 UI 与脚本用，需要会话）
+pub(super) async fn metrics_json(State(state): State<AdminState>) -> impl IntoResponse {
+    let tunnels = state.tunnels.stats().await;
+    let active_streams: usize = tunnels.iter().map(|tunnel| tunnel.active_streams).sum();
+    let body = json!({
+        "sessions_online": state.registry.len().await,
+        "active_streams": active_streams,
+        "tunnels": tunnels,
+        "security": {
+            "preset": state.security.current().preset.as_str(),
+            "blocked_ips": state.security.blocked_ips(),
+            "blocked_conns": state.security.blocked_conns(),
+            "probe_limited": state.security.probe_limited(),
+        },
+    });
+    (StatusCode::OK, Json(body))
+}

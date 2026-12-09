@@ -1,0 +1,429 @@
+//! 存储层单测：CRUD、冲突、令牌轮换与导出导入。
+
+use super::*;
+
+async fn temp_store() -> (Store, std::path::PathBuf) {
+    // 同一进程内并行跑用例，目录名必须唯一
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "frl-store-test-{}-{}-{}",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let store = Store::open(&dir).await.expect("打开测试库");
+    (store, dir)
+}
+
+#[tokio::test]
+async fn seed_and_read_carriers() {
+    let (store, dir) = temp_store().await;
+    let carriers = store.carriers().await.unwrap();
+    assert_eq!(carriers.len(), 6);
+    let tls = carriers.iter().find(|c| c.name == "tls").unwrap();
+    assert_eq!(tls.enabled, 1);
+    assert_eq!(tls.secure, 1);
+    let tcp = carriers.iter().find(|c| c.name == "tcp").unwrap();
+    assert_eq!(tcp.enabled, 0);
+    assert_eq!(tcp.secure, 0);
+    // 有路径的承载必须带上路径，否则 ws 系列握手会找不到端点
+    let wss = carriers.iter().find(|c| c.name == "wss").unwrap();
+    assert_eq!(wss.path.as_deref(), Some("/__frl/bridge"));
+
+    assert!(
+        store
+            .set_carrier("tcp", true, Some("0.0.0.0:9025"))
+            .await
+            .unwrap()
+    );
+    let carriers = store.carriers().await.unwrap();
+    let tcp = carriers.iter().find(|c| c.name == "tcp").unwrap();
+    assert_eq!(tcp.enabled, 1);
+    assert_eq!(tcp.listen, "0.0.0.0:9025");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn client_token_lookup() {
+    let (store, dir) = temp_store().await;
+    let (id, token) = store
+        .add_client("laptop", Some(now_ms() + 60_000), None, None)
+        .await
+        .unwrap();
+    let hash = frl_proto::invite::token_hash_hex(&token);
+    let found = store.find_client_by_token_hash(&hash, 0).await.unwrap();
+    assert_eq!(found.map(|c| c.id), Some(id));
+
+    // 错误 token 不应命中
+    let other = frl_proto::invite::token_hash_hex("not-a-token");
+    assert!(
+        store
+            .find_client_by_token_hash(&other, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 同名客户端必须失败
+    assert!(store.add_client("laptop", None, None, None).await.is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn settings_roundtrip() {
+    let (store, dir) = temp_store().await;
+    assert!(store.setting("public_host").await.unwrap().is_none());
+    store
+        .set_setting("public_host", "ferriline.example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.setting("public_host").await.unwrap().as_deref(),
+        Some("ferriline.example.com")
+    );
+    assert_eq!(store.public_host().await.unwrap(), "ferriline.example.com");
+
+    // 批量写在同一个事务里：一次 PATCH 的多项要么全生效，要么全不生效
+    store
+        .set_settings(&[
+            ("port_range_start".to_string(), "21000".to_string()),
+            ("port_range_end".to_string(), "22000".to_string()),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.setting("port_range_start").await.unwrap().as_deref(),
+        Some("21000")
+    );
+    assert_eq!(
+        store.setting("port_range_end").await.unwrap().as_deref(),
+        Some("22000")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn token_rotation_grace_period() {
+    let (store, dir) = temp_store().await;
+    let (id, token) = store.add_client("laptop", None, None, None).await.unwrap();
+    let old_hash = frl_proto::invite::token_hash_hex(&token);
+
+    // 宽限期 1 小时：旧码仍可命中
+    let new_token = store
+        .reset_client_token(id, 3_600_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .find_client_by_token_hash(&old_hash, 3_600_000)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // 宽限期为 0 时同一旧码不再命中（模拟宽限期已过）
+    assert!(
+        store
+            .find_client_by_token_hash(&old_hash, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let new_hash = frl_proto::invite::token_hash_hex(&new_token);
+    assert!(
+        store
+            .find_client_by_token_hash(&new_hash, 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn audit_and_counters() {
+    let (store, dir) = temp_store().await;
+    assert_eq!(store.count_clients().await.unwrap(), 0);
+
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    assert_eq!(store.count_clients().await.unwrap(), 1);
+    assert_eq!(store.count_tunnels_of_client(id).await.unwrap(), 0);
+    store
+        .add_tunnel(id, "ssh", "tcp", 30_001, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    assert_eq!(store.count_tunnels_of_client(id).await.unwrap(), 1);
+
+    store
+        .insert_audit(&AuditEntry {
+            at: now_ms(),
+            actor: "admin".to_string(),
+            action: "client.create".to_string(),
+            target: Some(format!("client:{id}")),
+            detail: Some("name=laptop".to_string()),
+            ip: Some("127.0.0.1".to_string()),
+        })
+        .await
+        .unwrap();
+    let rows = store.recent_audit(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "client.create");
+    assert_eq!(rows[0].actor, "admin");
+
+    // 保留期清理：早于截止时间的记录被删掉
+    let removed = store.prune_audit(now_ms() + 1_000).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(store.recent_audit(10).await.unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tunnel_crud_and_conflicts() {
+    let (store, dir) = temp_store().await;
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let other = store.add_client("nas", None, None, None).await.unwrap().0;
+
+    let tunnel = store
+        .add_tunnel(id, "ssh", "tcp", 10_000, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    assert!(tunnel > 0);
+
+    let rows = store.tunnels_for_client(id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "stopped");
+    assert_eq!(rows[0].enabled, 1);
+    assert_eq!(rows[0].public_port, 10_000);
+
+    // 同协议同端口：即使换客户端也必须冲突，且错误信息带占用者
+    let err = store
+        .add_tunnel(other, "ssh", "tcp", 10_000, "127.0.0.1", 22)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("已被隧道 ssh"), "实际错误: {err}");
+
+    // 同客户端同名
+    assert!(
+        store
+            .add_tunnel(id, "ssh", "tcp", 10_001, "127.0.0.1", 22)
+            .await
+            .is_err()
+    );
+    // 不同协议同端口可以共存
+    assert!(
+        store
+            .add_tunnel(other, "dns", "udp", 10_000, "127.0.0.1", 53)
+            .await
+            .is_ok()
+    );
+
+    let defs = store.tunnel_defs(id).await.unwrap();
+    assert_eq!(defs.len(), 1);
+    assert!(defs[0].enabled);
+    assert_eq!(defs[0].target_port, 22);
+
+    assert!(store.set_tunnel_enabled(id, "ssh", false).await.unwrap());
+    assert!(!store.tunnel_defs(id).await.unwrap()[0].enabled);
+    assert!(!store.set_tunnel_enabled(id, "nope", false).await.unwrap());
+
+    store
+        .set_tunnel_state(tunnel, "error", Some("端口被占用"))
+        .await
+        .unwrap();
+    let rows = store.tunnels().await.unwrap();
+    let row = rows.iter().find(|row| row.id == tunnel).unwrap();
+    assert_eq!(row.state, "error");
+    assert_eq!(row.last_error.as_deref(), Some("端口被占用"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn config_revision_increases() {
+    let (store, dir) = temp_store().await;
+    assert_eq!(store.config_revision().await.unwrap(), 0);
+    assert_eq!(store.bump_config_revision().await.unwrap(), 1);
+    assert_eq!(store.bump_config_revision().await.unwrap(), 2);
+    assert_eq!(store.config_revision().await.unwrap(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn client_update_delete_and_token_reset() {
+    let (store, dir) = temp_store().await;
+    let (id, token) = store.add_client("laptop", None, None, None).await.unwrap();
+    let (other, _) = store.add_client("nas", None, None, None).await.unwrap();
+
+    // 改名冲突必须被类型化，REST 才能返回 409
+    let err = store
+        .update_client(id, Some("nas"), None, None)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<ColumnConflict>().is_some());
+    assert!(
+        store
+            .update_client(id, Some("laptop2"), None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .update_client(id, None, Some(false), None)
+            .await
+            .unwrap()
+    );
+    let client = store.client_by_id(id).await.unwrap().unwrap();
+    assert_eq!(client.name, "laptop2");
+    assert_eq!(client.enabled, 0);
+
+    // 重置 token：不给宽限期时旧 token 立即失效、新 token 可用
+    let new_token = store.reset_client_token(id, 0).await.unwrap().unwrap();
+    assert_ne!(new_token, token);
+    let old_hash = frl_proto::invite::token_hash_hex(&token);
+    assert!(
+        store
+            .find_client_by_token_hash(&old_hash, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let new_hash = frl_proto::invite::token_hash_hex(&new_token);
+    assert_eq!(
+        store
+            .find_client_by_token_hash(&new_hash, 0)
+            .await
+            .unwrap()
+            .map(|c| c.id),
+        Some(id)
+    );
+
+    // 删除客户端会级联删除其隧道
+    store
+        .add_tunnel(id, "ssh", "tcp", 20_001, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    assert!(store.delete_client(id).await.unwrap());
+    assert!(store.tunnels_for_client(id).await.unwrap().is_empty());
+    assert!(!store.delete_client(id).await.unwrap());
+    assert!(store.client_by_id(other).await.unwrap().is_some());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tunnel_update_and_delete() {
+    let (store, dir) = temp_store().await;
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let (other, _) = store.add_client("nas", None, None, None).await.unwrap();
+    let tunnel = store
+        .add_tunnel(id, "ssh", "tcp", 20_010, "127.0.0.1", 22)
+        .await
+        .unwrap();
+
+    // 只改目标：端口与名称保持不变
+    assert!(
+        store
+            .update_tunnel(tunnel, None, None, Some("10.0.0.5"), Some(2222), None)
+            .await
+            .unwrap()
+    );
+    let row = store.tunnel_by_id(tunnel).await.unwrap().unwrap();
+    assert_eq!(row.target_host, "10.0.0.5");
+    assert_eq!(row.target_port, 2222);
+    assert_eq!(row.public_port, 20_010);
+
+    // 端口冲突：错误可被 REST 识别为 409
+    store
+        .add_tunnel(other, "web", "tcp", 20_011, "127.0.0.1", 80)
+        .await
+        .unwrap();
+    let err = store
+        .update_tunnel(tunnel, None, Some(20_011), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelConflict>().is_some());
+    assert!(err.to_string().contains("已被隧道 web"), "实际错误: {err}");
+
+    // F3 回归：name 与冲突端口一起提交时，报冲突之后 name 不能已经落库
+    let err = store
+        .update_tunnel(tunnel, Some("renamed"), Some(20_011), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelConflict>().is_some());
+    let row = store.tunnel_by_id(tunnel).await.unwrap().unwrap();
+    assert_eq!(row.name, "ssh", "冲突返回后 name 不应被改动");
+    assert_eq!(row.public_port, 20_010, "冲突返回后端口不应被改动");
+
+    // 启用/禁用与删除
+    assert!(
+        store
+            .update_tunnel(tunnel, None, None, None, None, Some(false))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.tunnel_by_id(tunnel).await.unwrap().unwrap().enabled,
+        0
+    );
+    assert!(store.delete_tunnel(tunnel).await.unwrap());
+    assert!(store.tunnel_by_id(tunnel).await.unwrap().is_none());
+    assert!(!store.delete_tunnel(tunnel).await.unwrap());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn used_ports_and_connection_logs() {
+    let (store, dir) = temp_store().await;
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    store
+        .add_tunnel(id, "ssh", "tcp", 20_020, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    store
+        .add_tunnel(id, "dns", "udp", 20_020, "127.0.0.1", 53)
+        .await
+        .unwrap();
+    assert_eq!(store.used_ports("tcp").await.unwrap(), vec![20_020]);
+    assert_eq!(store.used_ports("udp").await.unwrap(), vec![20_020]);
+
+    let entry = ConnLogEntry {
+        tunnel_id: 1,
+        client_id: id,
+        remote: "127.0.0.1:5555".to_string(),
+        started_at: now_ms(),
+        ended_at: now_ms(),
+        bytes_in: 10,
+        bytes_out: 20,
+        error: None,
+    };
+    store
+        .insert_connection_logs(&[entry.clone(), entry])
+        .await
+        .unwrap();
+    let logs = store.recent_connection_logs(10).await.unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].bytes_out, 20);
+
+    // 清理：把「未来」作为边界，所有记录都应被删掉
+    assert_eq!(
+        store
+            .prune_connection_logs(now_ms() + 60_000)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(store.recent_connection_logs(10).await.unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,349 @@
+use super::*;
+
+/// `online` 以内存注册表为准（DB 的 `clients.online` 只用于重启后兜底展示）
+pub(super) fn client_json(client: &ClientRow, tunnel_count: usize, online: bool) -> Value {
+    json!({
+        "id": client.id,
+        "name": client.name,
+        "enabled": client.enabled != 0,
+        "online": online,
+        "remark": client.remark,
+        "client_version": client.client_version,
+        "client_hostname": client.client_hostname,
+        "last_carrier": client.last_carrier,
+        "last_seen_at": client.last_seen_at,
+        "enrolled_at": client.enrolled_at,
+        "enroll_expires_at": client.enroll_expires_at,
+        "token_expires_at": client.token_expires_at,
+        "created_at": client.created_at,
+        "tunnels": tunnel_count,
+    })
+}
+
+pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    let clients = state.store.clients().await?;
+    let tunnels = state.store.tunnels().await?;
+    let online: std::collections::HashSet<i64> =
+        state.registry.client_ids().await.into_iter().collect();
+    let items: Vec<Value> = clients
+        .iter()
+        .map(|client| {
+            let count = tunnels
+                .iter()
+                .filter(|tunnel| tunnel.client_id == client.id)
+                .count();
+            client_json(client, count, online.contains(&client.id))
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// 当前在线会话（只读，运维修排查用）
+pub(super) async fn list_sessions(State(state): State<AdminState>) -> Json<Value> {
+    let items: Vec<Value> = state
+        .registry
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|session| {
+            json!({
+                "session_id": session.session_id,
+                "client_id": session.client_id,
+                "client_name": session.client_name,
+                "carrier": session.carrier,
+                "peer": session.peer,
+                "since_ms": session.since_ms,
+            })
+        })
+        .collect();
+    Json(json!({ "items": items }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateClient {
+    name: String,
+    /// 省略则用安全策略里的默认值（0 = 不限）
+    #[serde(default)]
+    enroll_ttl_hours: Option<u64>,
+    #[serde(default)]
+    token_ttl_days: Option<u64>,
+    #[serde(default)]
+    remark: Option<String>,
+}
+
+pub(super) async fn create_client(
+    State(state): State<AdminState>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<CreateClient>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::Unprocessable("客户端名称不能为空".to_string()));
+    }
+    if name.chars().count() > 64 {
+        return Err(ApiError::Unprocessable(
+            "客户端名称过长（最多 64 字符）".to_string(),
+        ));
+    }
+    let loaded = state.security.current();
+    let total = state.store.count_clients().await?;
+    if total >= loaded.settings.max_clients as i64 {
+        return Err(ApiError::Unprocessable(format!(
+            "客户端数量已达上限 {}（可在安全策略里调整）",
+            loaded.settings.max_clients
+        )));
+    }
+    if state.store.client_by_name(name).await?.is_some() {
+        return Err(ApiError::Conflict(format!("客户端名称已存在: {name}")));
+    }
+
+    let now = now_ms();
+    // 未显式指定有效期时采用安全策略里的默认值（0 = 不限）
+    let enroll_hours = body
+        .enroll_ttl_hours
+        .unwrap_or(loaded.settings.enroll_ttl_hours as u64);
+    let token_days = body
+        .token_ttl_days
+        .unwrap_or(loaded.settings.token_ttl_days as u64);
+    let enroll_expires_at = (enroll_hours > 0).then(|| now + (enroll_hours as i64) * 3_600_000);
+    let token_expires_at = (token_days > 0).then(|| now + (token_days as i64) * 86_400_000);
+
+    let (id, token) = state
+        .store
+        .add_client(
+            name,
+            enroll_expires_at,
+            token_expires_at,
+            body.remark.as_deref(),
+        )
+        .await?;
+    let invite = build_invite(&state, &token, name).await?;
+    let client = state
+        .store
+        .client_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::Internal("新建客户端后读回失败".to_string()))?;
+
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "client.create",
+        Some(format!("client:{id}")),
+        Some(format!(
+            "name={name} enroll_expires_at={enroll_expires_at:?} token_expires_at={token_expires_at:?}"
+        )),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "client": client_json(&client, 0, false),
+            "invite": invite,
+        })),
+    ))
+}
+
+pub(super) async fn update_client(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let name = object.get("name").and_then(Value::as_str);
+    let remark = object.get("remark").and_then(Value::as_str);
+    let enabled = object.get("enabled").and_then(Value::as_bool);
+    // 有效期调整：数字 = 毫秒时间戳；null 或 0 = 清除（不限）
+    let enroll_expires_at = object.get("enroll_expires_at").map(|value| match value {
+        Value::Null => 0,
+        Value::Number(number) => number.as_i64().unwrap_or(0),
+        _ => 0,
+    });
+    let token_expires_at = object.get("token_expires_at").map(|value| match value {
+        Value::Null => 0,
+        Value::Number(number) => number.as_i64().unwrap_or(0),
+        _ => 0,
+    });
+
+    if !state.store.update_client(id, name, enabled, remark).await? {
+        return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
+    }
+    if enroll_expires_at.is_some() || token_expires_at.is_some() {
+        state
+            .store
+            .set_client_expiry(id, enroll_expires_at, token_expires_at)
+            .await?;
+    }
+    // 停用必须立即断会话：否则旧会话会一直转发到它自己断开为止
+    if enabled == Some(false) {
+        state.registry.kick(id).await;
+    }
+    let client = state
+        .store
+        .client_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
+    let tunnels = state.store.tunnels_for_client(id).await?;
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "client.update",
+        Some(format!("client:{id}")),
+        Some(format!(
+            "name={:?} enabled={:?} remark={:?}",
+            name, enabled, remark
+        )),
+    )
+    .await;
+    let online = state.registry.session_of(client.id).await.is_some();
+    Ok(Json(client_json(&client, tunnels.len(), online)))
+}
+
+pub(super) async fn delete_client(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, ApiError> {
+    let name = state
+        .store
+        .client_by_id(id)
+        .await?
+        .map(|client| client.name);
+    if !state.store.delete_client(id).await? {
+        return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
+    }
+    state.registry.kick(id).await;
+    // 隧道随外键级联删除，通知 supervisor 尽快收敛
+    state.tunnels.notify();
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "client.delete",
+        Some(format!("client:{id}")),
+        name.map(|name| format!("name={name}")),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// 重新签发接入码：库里只有 token 哈希，所以「查看」必然等于「轮换」
+pub(super) async fn reenroll_client(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, ApiError> {
+    rotate_invite(&state, id, false, &session, &peer, "client.enroll").await
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct RotateTokenBody {
+    /// 轮换后是否立即踢掉旧会话（默认 true）
+    #[serde(default)]
+    kick: Option<bool>,
+}
+
+pub(super) async fn rotate_token(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Option<Json<RotateTokenBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let kick = body.and_then(|Json(body)| body.kick).unwrap_or(true);
+    rotate_invite(&state, id, kick, &session, &peer, "client.token_rotate").await
+}
+
+pub(super) async fn rotate_invite(
+    state: &AdminState,
+    id: i64,
+    kick: bool,
+    session: &SessionInfo,
+    peer: &SocketAddr,
+    action: &str,
+) -> Result<Json<Value>, ApiError> {
+    let Some(client) = state.store.client_by_id(id).await? else {
+        return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
+    };
+    let grace_hours = state.security.current().settings.token_grace_hours;
+    let token = state
+        .store
+        .reset_client_token(id, grace_hours as i64 * 3_600_000)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
+    let invite = build_invite(state, &token, &client.name).await?;
+    if kick {
+        state.registry.kick(id).await;
+    }
+    audit_op(
+        state,
+        session,
+        peer,
+        action,
+        Some(format!("client:{id}")),
+        Some(format!(
+            "name={} grace_hours={grace_hours} kicked={kick}（审计不记录 token 明文）",
+            client.name
+        )),
+    )
+    .await;
+    Ok(Json(json!({
+        "invite": invite,
+        "rotated": true,
+        "kicked": kick,
+        "grace_hours": grace_hours,
+        "note": if grace_hours > 0 {
+            "旧接入码在宽限期内仍可用；宽限期后失效（服务端只保存 token 哈希，无法回读旧值）"
+        } else {
+            "旧接入码已立即失效（服务端只保存 token 哈希，无法回读旧值）"
+        },
+    })))
+}
+
+pub(super) async fn kick_client(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, ApiError> {
+    if state.store.client_by_id(id).await?.is_none() {
+        return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
+    }
+    let kicked = state.registry.kick(id).await;
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "client.kick",
+        Some(format!("client:{id}")),
+        Some(format!("kicked={kicked}")),
+    )
+    .await;
+    Ok(Json(json!({ "kicked": kicked })))
+}
+
+/// 生成接入码：公网主机名 + 已启用承载 + 证书 pin
+pub(super) async fn build_invite(
+    state: &AdminState,
+    token: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    let carriers = state.store.carriers().await?;
+    let public_host = state.store.public_host().await?;
+    Ok(crate::enroll::build_invite(
+        &public_host,
+        &carriers,
+        &state.pin,
+        token,
+        name,
+    ))
+}

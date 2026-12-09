@@ -1,0 +1,188 @@
+//! 数据面：接流、按流头匹配本地隧道并双向转发（TCP/UDP）。
+
+use super::*;
+
+/// 数据面：接受服务端开的流，按流头找到目标并双向转发
+pub(super) async fn data_plane(
+    session: Arc<dyn frl_transport::Session>,
+    table: TunnelTable,
+    stop: CancellationToken,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = stop.cancelled() => break,
+            result = session.accept_stream() => result,
+        };
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::debug!(error = %err, "会话已关闭，数据面退出");
+                break;
+            }
+        };
+        let table = table.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_data_stream(stream, &table).await {
+                // `{err:#}` 会把 anyhow 的上下文链一并打出来：只看最外层
+                // 「连接目标 … 失败」会把「临时端口用尽」这类系统原因藏掉
+                tracing::warn!(error = %format!("{err:#}"), "数据流结束");
+            }
+        });
+    }
+    tracing::debug!("数据面已停止");
+}
+
+/// 处理一条服务端开来的数据流
+pub(super) async fn handle_data_stream(
+    mut stream: frl_transport::BoxStream,
+    table: &TunnelTable,
+) -> Result<()> {
+    let mut head = [0u8; STREAM_HEAD_LEN];
+    timeout(HEAD_TIMEOUT, stream.read_exact(&mut head))
+        .await
+        .map_err(|_| anyhow!("读取流头超时"))?
+        .context("读取流头失败")?;
+    let head = StreamHead::decode(&head)?;
+
+    let Some(entry) = table.get(head.tunnel_id).await else {
+        bail!("未知隧道 {}（配置可能尚未同步）", head.tunnel_id);
+    };
+    // 服务端下发的类型白名单：tcp/udp 之外或未允许的类型直接拒绝
+    let kind = match head.kind {
+        StreamKind::Tcp => "tcp",
+        StreamKind::Udp => "udp",
+    };
+    if !table.kind_allowed(kind).await {
+        bail!("隧道 {} 的类型 {kind} 未被策略允许", head.tunnel_id);
+    }
+    // 目标白名单：客户端侧是最后一道闸门（服务端被改坏也越不过）
+    if !table
+        .target_allowed(&entry.def.target_host, entry.def.target_port)
+        .await
+    {
+        bail!(
+            "目标 {}:{} 不在 target_allowlist 内，已拒绝",
+            entry.def.target_host,
+            entry.def.target_port
+        );
+    }
+    let _stream_slot = StreamGuard::new(Arc::clone(&entry.counters));
+
+    match head.kind {
+        StreamKind::Tcp => handle_tcp_stream(stream, &entry).await,
+        StreamKind::Udp => handle_udp_stream(stream, &entry).await,
+    }
+}
+
+/// TCP 数据流：连目标后双向透传
+pub(super) async fn handle_tcp_stream(
+    mut stream: frl_transport::BoxStream,
+    entry: &TunnelEntry,
+) -> Result<()> {
+    let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
+    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
+        .await
+        .map_err(|_| anyhow!("连接目标 {target} 超时"))?
+        .with_context(|| format!("连接目标 {target} 失败"))?;
+    upstream.set_nodelay(true).ok();
+
+    // copy_bidirectional(a, b) 返回 (a→b, b→a)：a=会话流、b=内网目标。
+    // 首个值是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
+    let (from_server, to_server) = tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+        .await
+        .context("双向转发失败")?;
+    entry
+        .counters
+        .bytes_in
+        .fetch_add(from_server, Ordering::Relaxed);
+    entry
+        .counters
+        .bytes_out
+        .fetch_add(to_server, Ordering::Relaxed);
+    // 半关闭：copy_bidirectional 已 shutdown 对端写端，这里兜底避免 drop 变 RST
+    let _ = stream.shutdown().await;
+    let _ = upstream.shutdown().await;
+    // 每条流一行，量大时开 debug 才可见
+    tracing::debug!(
+        tunnel_id = entry.def.id,
+        target = %target,
+        from_server,
+        to_server,
+        "数据流结束"
+    );
+    Ok(())
+}
+
+/// UDP 数据流：`[u16 len][payload]` 分帧，目标是 connected socket（地址固定，不做放大器）
+pub(super) async fn handle_udp_stream(
+    stream: frl_transport::BoxStream,
+    entry: &TunnelEntry,
+) -> Result<()> {
+    let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("绑定本地 UDP 端口失败")?;
+    socket
+        .connect(&target)
+        .await
+        .with_context(|| format!("连接目标 {target} 失败"))?;
+    let socket = Arc::new(socket);
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tunnel_id, counters) = (entry.def.id, Arc::clone(&entry.counters));
+
+    // 上行：会话流 → 目标
+    let up = {
+        let socket = Arc::clone(&socket);
+        let counters = Arc::clone(&counters);
+        async move {
+            loop {
+                let mut len_buf = [0u8; UDP_FRAME_LEN];
+                if reader.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let Ok(len) = decode_udp_len(len_buf) else {
+                    tracing::warn!(tunnel_id, "UDP 分帧长度非法，关闭流");
+                    return;
+                };
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                counters.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+                if socket.send(&payload).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
+
+    // 下行：目标 → 会话流
+    let down = {
+        let counters = Arc::clone(&counters);
+        async move {
+            let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
+            loop {
+                let len = match socket.recv(&mut reply).await {
+                    Ok(len) => len,
+                    Err(_) => return,
+                };
+                let Ok(frame) = encode_udp_frame(&reply[..len]) else {
+                    continue;
+                };
+                counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                if writer.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
+
+    // 任一方向结束就收尾（UDP 没有半关闭语义）
+    tokio::select! {
+        _ = up => {}
+        _ = down => {}
+    }
+    tracing::debug!(tunnel_id, target = %target, "UDP 数据流结束");
+    Ok(())
+}

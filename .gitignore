@@ -1,0 +1,16 @@
+/target
+/data
+*.db
+*.db-wal
+*.db-shm
+
+# 测试与 e2e 临时产物（tests/ 下只提交脚本，不提交产物）
+/tests/**/out/
+/tests/**/.tmp/
+.e2e-tmp/
+.screenshots/
+
+# 工具与系统文件
+.workbuddy/
+.DS_Store
+Thumbs.db

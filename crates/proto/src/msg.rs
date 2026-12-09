@@ -1,0 +1,300 @@
+//! 控制消息定义。
+//!
+//! 所有控制消息均为 JSON，字段名保持与设计文档一致；数据面不走序列化。
+
+use serde::{Deserialize, Serialize};
+
+/// 控制消息类型（帧头第 1 字节）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MsgType {
+    Hello = 1,
+    HelloAck = 2,
+    Ping = 3,
+    Pong = 4,
+    ConfigSync = 5,
+    ConfigAck = 6,
+    StatsSync = 7,
+    GoAway = 8,
+    Error = 9,
+}
+
+impl MsgType {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            1 => Self::Hello,
+            2 => Self::HelloAck,
+            3 => Self::Ping,
+            4 => Self::Pong,
+            5 => Self::ConfigSync,
+            6 => Self::ConfigAck,
+            7 => Self::StatsSync,
+            8 => Self::GoAway,
+            9 => Self::Error,
+            _ => return None,
+        })
+    }
+}
+
+/// 错误码（`Error` 帧的 `code` 字段）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum ErrorCode {
+    Internal = 1,
+    Unauthorized = 2,
+    ProtocolMismatch = 3,
+    TunnelNotFound = 4,
+    TargetUnreachable = 5,
+    LimitExceeded = 6,
+    ServerDraining = 7,
+    PolicyDenied = 8,
+}
+
+impl From<ErrorCode> for u16 {
+    fn from(code: ErrorCode) -> Self {
+        code as u16
+    }
+}
+
+impl TryFrom<u16> for ErrorCode {
+    type Error = String;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Ok(match value {
+            1 => Self::Internal,
+            2 => Self::Unauthorized,
+            3 => Self::ProtocolMismatch,
+            4 => Self::TunnelNotFound,
+            5 => Self::TargetUnreachable,
+            6 => Self::LimitExceeded,
+            7 => Self::ServerDraining,
+            8 => Self::PolicyDenied,
+            other => return Err(format!("未知错误码 {other}")),
+        })
+    }
+}
+
+/// 鉴权失败的具体原因，客户端据此打印可操作提示
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// 超过首次接入截止时间
+    EnrollExpired,
+    /// 凭据已到期
+    TokenExpired,
+    /// 客户端被停用
+    Disabled,
+    /// IP 不在白名单
+    IpDenied,
+    /// 承载不被该客户端允许
+    CarrierDenied,
+    /// 明文承载携带 token 被拒
+    PlaintextDenied,
+    /// 超出配额
+    QuotaExceeded,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnrollExpired => "enroll_expired",
+            Self::TokenExpired => "token_expired",
+            Self::Disabled => "disabled",
+            Self::IpDenied => "ip_denied",
+            Self::CarrierDenied => "carrier_denied",
+            Self::PlaintextDenied => "plaintext_denied",
+            Self::QuotaExceeded => "quota_exceeded",
+        }
+    }
+}
+
+/// `Hello`：客户端建立控制流后的首帧
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto_ver: u16,
+    pub client_ver: String,
+    pub carrier: String,
+    pub token: String,
+    /// 客户端显示名（来自接入码，仅用于展示）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 客户端主机名（与显示名区分，写入 clients.client_hostname）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+}
+
+/// `HelloAck`：鉴权通过后下发会话参数
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub server_ver: String,
+    pub heartbeat_secs: u64,
+    pub config_revision: i64,
+    pub max_streams: u32,
+    pub carriers: Vec<String>,
+}
+
+/// 心跳（双向）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Ping {
+    pub ts: i64,
+}
+
+/// 心跳应答（双向）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Pong {
+    pub ts: i64,
+}
+
+/// 隧道定义（服务端下发）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelDef {
+    pub id: i64,
+    pub kind: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub enabled: bool,
+}
+
+/// 下发给 客户端的策略视图
+///
+/// `target_allowlist` 与 `allowed_kinds` 为空数组表示不限制；客户端侧强制执行
+/// （服务端被改坏或改错时，最终决定权仍留在客户端一侧，见设计文档 8.10）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PolicyView {
+    #[serde(default)]
+    pub target_allowlist: Vec<String>,
+    #[serde(default)]
+    pub max_streams: u32,
+    /// 允许的隧道类型（空 = 不限）
+    #[serde(default)]
+    pub allowed_kinds: Vec<String>,
+}
+
+/// `ConfigSync`：全量配置快照
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSync {
+    pub revision: i64,
+    pub tunnels: Vec<TunnelDef>,
+    #[serde(default)]
+    pub policy: PolicyView,
+}
+
+/// 单条隧道应用失败信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedTunnel {
+    pub id: i64,
+    pub code: String,
+}
+
+/// `ConfigAck`：客户端回报配置应用结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigAck {
+    pub revision: i64,
+    pub applied: usize,
+    #[serde(default)]
+    pub failed: Vec<FailedTunnel>,
+}
+
+/// `StatsSync`：客户端周期上报（M2 起使用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelStats {
+    pub tunnel_id: i64,
+    pub open_streams: u32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsSync {
+    pub ts: i64,
+    #[serde(default)]
+    pub per_tunnel: Vec<TunnelStats>,
+}
+
+/// `GoAway`：服务端要求 客户端断开（维护/踢下线）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoAway {
+    pub reason: String,
+    pub retry_after_ms: u64,
+}
+
+/// `Error`：双向错误通知
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: ErrorCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_id: Option<u32>,
+}
+
+// `ErrorCode` 在 JSON 中保持数字（设计文档 5.8）
+impl Serialize for ErrorCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u16(u16::from(*self))
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u16::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msg_type_roundtrip() {
+        for value in 1..=9u8 {
+            let ty = MsgType::from_u8(value).unwrap();
+            assert_eq!(ty.as_u8(), value);
+        }
+        assert_eq!(MsgType::from_u8(0), None);
+        assert_eq!(MsgType::from_u8(200), None);
+    }
+
+    #[test]
+    fn error_code_is_numeric_in_json() {
+        let msg = ErrorMsg {
+            code: ErrorCode::Unauthorized,
+            reason: Some(Reason::TokenExpired),
+            message: "凭据已到期".into(),
+            tunnel_id: None,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"code\":2"), "实际输出: {json}");
+        assert!(
+            json.contains("\"reason\":\"token_expired\""),
+            "实际输出: {json}"
+        );
+
+        let back: ErrorMsg = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.code, ErrorCode::Unauthorized);
+        assert_eq!(back.reason, Some(Reason::TokenExpired));
+    }
+
+    #[test]
+    fn hello_roundtrip() {
+        let hello = Hello {
+            proto_ver: 1,
+            client_ver: "0.1.0".into(),
+            carrier: "tls".into(),
+            token: "abc".into(),
+            name: None,
+            hostname: Some("devbox".into()),
+        };
+        let json = serde_json::to_string(&hello).unwrap();
+        assert!(!json.contains("\"name\""), "None 字段不应序列化: {json}");
+        let back: Hello = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.token, "abc");
+        assert_eq!(back.hostname.as_deref(), Some("devbox"));
+    }
+}

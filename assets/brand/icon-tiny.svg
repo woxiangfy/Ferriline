@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img">
+  <title>Ferriline 应用图标（16 像素）</title>
+  <desc>16 像素专用简化版：取消环上缺口，线两端探出环外，以轮廓区分穿透而非禁止。</desc>
+  <rect width="512" height="512" rx="118" fill="#171A1F"/>
+  <g transform="translate(256 256) scale(4.6) translate(-50 -50)">
+    <circle cx="50" cy="50" r="33" fill="none" stroke="#F4F1EA" stroke-width="12"/>
+    <line x1="4" y1="50" x2="96" y2="50" stroke="#C0492B" stroke-width="10" stroke-linecap="butt"/>
+  </g>
+</svg>

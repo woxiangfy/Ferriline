@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要发布的标签（如 v0.1.0）
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 发布构建
+        run: cargo build --release --all --target ${{ matrix.target }}
+
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          STAGE="frl-${VERSION}-${{ matrix.target }}"
+          BIN="target/${{ matrix.target }}/release"
+          mkdir -p "$STAGE"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "$BIN/frl.exe" "$BIN/frl-client.exe" "$STAGE/"
+          else
+            cp "$BIN/frl" "$BIN/frl-client" "$STAGE/"
+          fi
+          cp README.md CHANGELOG.md LICENSE "$STAGE/"
+          mkdir -p "$STAGE/packaging"
+          cp -r packaging/* "$STAGE/packaging/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frl-${{ matrix.target }}
+          path: frl-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: 发布到 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: frl-*
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: dist/*.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -1,0 +1,42 @@
+name: E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      carrier:
+        description: 承载
+        required: true
+        default: tls
+        type: choice
+        options: [tls, tcp, ws, wss, httpupgrade, quic]
+      conns:
+        description: 并发连接数
+        required: false
+        default: "4"
+
+jobs:
+  e2e:
+    name: 端到端（${{ inputs.carrier }}）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 构建（e2e 用调试构建，脚本按 target/debug 取二进制）
+        run: cargo build --all
+
+      - name: 运行 e2e
+        env:
+          CARRIER: ${{ inputs.carrier }}
+          CONNS: ${{ inputs.conns }}
+        run: bash tests/e2e/tcp-e2e.sh
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: tests/e2e/out/
+          if-no-files-found: ignore

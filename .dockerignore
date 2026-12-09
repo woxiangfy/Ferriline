@@ -1,0 +1,10 @@
+# 构建上下文瘦身：镜像只需要 crates / migrations / assets
+target
+data
+.workbuddy
+.e2e-tmp
+.screenshots
+.git
+*.db
+*.db-wal
+*.db-shm

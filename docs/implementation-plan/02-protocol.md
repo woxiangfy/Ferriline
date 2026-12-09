@@ -1,0 +1,127 @@
+# 方案与实施计划 · 协议与承载
+
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+
+## 5. 协议与承载
+
+### 5.1 分层
+
+```
+Carrier     tls | wss | httpupgrade | quic | ws | tcp
+              ↓ 产出一个双向字节通道（或原生多流）
+Mux          yamux（tcp/tls/ws/wss/httpupgrade） | QUIC 原生多流
+              ↓ 产出逻辑流
+Framing      控制流：长度前缀帧（JSON）
+             数据流：5 字节流头 + 原始字节（TCP）/ [u16 len] 分帧（UDP）
+```
+
+- **控制流**：客户端在通道建立后立即 `open_stream` 并发 `Hello`；服务端把首条入站流固定为控制流。
+- **数据流**：服务端在公网连接到达时 `open_stream`，先写流头再转发；客户端永不开数据流。
+- **yamux 惰性建流（实现约束）**：`open_stream()` 只在本地登记，SYN 帧随第一条数据发出。因此拿到流后**必须立刻写**（本项目的 `StreamHead`），否则对端 `accept_stream` 永远看不到它。
+- 换承载只换最底层，帧格式、消息、错误码、流语义完全一致。
+
+### 5.2 承载矩阵
+
+| 名称 | 底层 | mux | 能穿过 | 适用场景 | 加密 | 默认 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tls` | TCP + TLS 1.3 | yamux | 任意出网端口 | 公网默认 | 是 | 开 |
+| `wss` | TLS + WebSocket | yamux | Nginx/CDN 反代、只放 443 | 最易穿透 | 是 | 开 |
+| `httpupgrade` | TLS + HTTP/1.1 Upgrade（无 WS 帧） | yamux | Nginx / 支持 Upgrade 的网关 | 比 wss 更省 | 是（固定） | 开 |
+| `quic` | QUIC | 原生多流 | UDP 可达 | 弱网、移动网络 | 是 | 开 |
+| `ws` | 明文 WebSocket | yamux | 内网代理 | 隔离网调试 | 否 | 关 |
+| `tcp` | 裸 TCP | yamux | 任意端口 | 内网/已有加密链路 | 否 | 关 |
+
+预期开销（M8 实测校准）：
+
+| 承载 | 建连额外 RTT | 每字节开销 | 相对裸 TCP 吞吐 |
+| --- | --- | --- | --- |
+| `tcp` | 0 | yamux 帧头 | 100% |
+| `tls` | +1（1.3 可 0-RTT） | AEAD + TLS 记录头 | 92–97% |
+| `httpupgrade` | +1（Upgrade） | HTTP/1.1 头（仅建连） | 93–97% |
+| `wss` | +1（Upgrade） | WS 帧头 + 客户端掩码 | 88–95% |
+| `quic` | +1（可 0-RTT） | QUIC 包头 | 90–96%；5% 丢包下反超 TCP |
+
+注：`httpupgrade` 比 `wss` 省在「无 WS 掩码与 ping/close 帧」，因此大流量场景优先 `httpupgrade`，兼容性要求高时优先 `wss`。
+
+### 5.3 接入码、端点回退与能力探测
+
+- 接入码结构见 ADR-010；客户端解析后得到有序端点列表，顺序由 `enroll.rs` 生成，实现值为 `wss → tls → httpupgrade → quic → ws → tcp`（把 UDP 受限网络最易失败的 `quic` 排在后面）。
+- 启动按序尝试，成功即停；同一会话**不切承载**（避免抖动）；连续 3 次失败才降级下一端点；全部失败则回到第一个端点重来，退避 1s→30s。
+- 会话稳定 10 分钟后重置失败计数，避免偶发抖动导致长期降级。
+- **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
+- 服务端每个承载独立监听、独立 TLS 配置；关掉一个不影响其它。
+- `Hello` 携带 `carrier`，写入审计与指标；`HelloAck` 回传服务端支持的承载列表。
+
+### 5.4 控制帧格式
+
+```
++--------+--------+------------------+---------------------+
+| type   | flags  | payload_len (u32)| payload (JSON)      |
+| u8     | u8     | 大端              | payload_len 字节     |
++--------+--------+------------------+---------------------+
+```
+
+- `payload_len` 上限 1 MiB（`ConfigSync` 上限 4 MiB，超出拒绝并断开）。
+- 数据流流头固定 5 字节：`tunnel_id: u32 BE | kind: u8`（`1=tcp`、`2=udp`）。
+
+### 5.5 控制消息
+
+| type | 方向 | 载荷 | 说明 |
+| --- | --- | --- | --- |
+| `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突） |
+| `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...]}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2） |
+| `Ping` / `Pong` | client → server / server → client | `{ts}` | **客户端单向发 `Ping`，服务端只回 `Pong`**；两侧均以「90s 未收到任何消息」判死 |
+| `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled}], policy}` | 全量快照 + 生效策略 |
+| `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
+| `StatsSync` | 客户端 → server | `{ts, per_tunnel:{open_streams, bytes_in, bytes_out}}` | 30s 一次，供 UI 展示 |
+| `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
+| `Error` | 双向 | `{code, reason?, message, tunnel_id?}` | `reason` 供 客户端输出可操作提示，见 5.8 |
+
+### 5.6 TCP 数据流
+
+1. 服务端为公网连接分配 `stream = session.open_stream()`。
+2. 写流头 `tunnel_id + kind`。
+3. `copy_bidirectional`（32 KiB 缓冲）：Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
+4. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输。
+5. 任一侧错误或超过 `max_stream_lifetime`（默认 0=不限）即关闭流并结算统计。
+
+### 5.7 UDP 封装
+
+- 会话表 `key = (tunnel_id, 源 IP:端口)` → `{ stream, last_active, bytes }`。
+- 新源地址首次发包即开新流，流头 `kind=udp`，随后每包 `[u16 len][payload]`。
+- 会话空闲 60s 关闭；表容量默认 8192/隧道，超限丢包并计数。
+- 客户端侧每条流对应一个 **connected** `UdpSocket`（`connect(target)`），地址固定，避免被当作放大器。
+- 单包上限 65507 字节；超限丢弃并告警。`quic` 承载也走流内分帧（不用 QUIC datagram，保持语义一致）。
+
+### 5.8 超时、重连与错误码
+
+| 项 | 取值 |
+| --- | --- |
+| 承载建连超时 | 10s（每种）；`quic` 单独 3s，用于 UDP 受限场景快速失败 |
+| Hello 超时 | 5s |
+| 心跳 | 15s / 90s 判死 |
+| 网络类重连 | 1s→30s 指数退避，±20% 抖动 |
+| `unauthorized` | 60s 起步、上限 30min，日志明确「token 无效/过期/已停用」 |
+| `GoAway` | 按 `retry_after_ms` |
+
+错误码：`1=internal`、`2=unauthorized`、`3=protocol_mismatch`、`4=tunnel_not_found`、`5=target_unreachable`、`6=limit_exceeded`、`7=server_draining`、`8=policy_denied`。
+
+`reason` 取值：`enroll_expired`（超过首次接入截止）、`token_expired`（凭据到期）、`disabled`、`ip_denied`、`carrier_denied`、`plaintext_denied`、`quota_exceeded`。客户端对 `unauthorized` 一律长退避，并按 `reason` 打印具体指引（如「接入码已过期，请重新签发」）。
+
+### 5.9 流控与背压
+
+- yamux 每流窗口默认 64 KiB（可配 16–1024 KiB），用内存换并发密度；窗口耗尽即 `poll_write` pending，背压传到公网 socket。
+  - 实现备注（M0 实测）：yamux 0.14 的初始窗口固定 256 KiB 并自动调节，不暴露单流窗口配置；会话级接收窗口上限改为显式 4 GiB，`max_num_streams` 提到 16384（M8 压测时 8192 会拒流）。
+- `quic` 复用 quinn 流控参数，量级对齐。
+- 会话级并发流上限默认 16384，超出直接关闭新连接并计数；单客户端在途流另受策略 `max_streams` 限制（服务端 `Registry::try_acquire_stream` 执行）。
+
+### 5.10 承载一致性契约（每个适配层必须满足）
+
+1. `open_stream`/`accept_stream` 可用，**半关闭（单向 FIN）语义一致**。
+2. 单次 32 KiB 写入不因分片出错；WS 用 binary 帧，单帧 ≤ 64 KiB。
+3. 空闲保活依赖应用层 15s 心跳（规避中间设备 60–100s 空闲超时）。
+4. 单流异常隔离：一条流报错不影响会话与其它流。
+5. 取消语义：drop 流等价于 RST，对端可感知。
+6. 不泄漏承载特有逻辑到协议层；适配层 ≤ 300 行，仅做通道转换与连接参数处理。
+
+---

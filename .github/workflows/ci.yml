@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: 门禁（fmt / clippy / test）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --all
+      - name: 迁移与仓库清洁
+        run: |
+          # 业务源码目录不允许出现 db / 日志 / 临时产物（AGENTS.md 4.3 零污染）
+          if find crates -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' | grep -q .; then
+            echo "源码目录出现数据库文件"; exit 1
+          fi
+
+  build:
+    name: 构建（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 发布构建
+        run: cargo build --release --all
+      - name: 冒烟（二进制能启动并打印版本）
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/frl.exe; else BIN=target/release/frl; fi
+          "$BIN" --version
+          if [ "$RUNNER_OS" = "Windows" ]; then C=target/release/frl-client.exe; else C=target/release/frl-client; fi
+          "$C" --version

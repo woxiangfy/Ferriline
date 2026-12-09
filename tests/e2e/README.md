@@ -1,0 +1,32 @@
+# tests/e2e
+
+可重复执行的端到端冒烟。脚本只依赖已编译的 `target/debug/{frl,frl-client}` 与 `curl`，跑完自清理。
+
+## 脚本
+
+| 脚本 | 覆盖 |
+| --- | --- |
+| `tcp-e2e.sh` | 单承载接入（默认 `tls`）→ 单条 TCP 隧道 → `bench` 4 MiB × 4 连接字节校验 → `/healthz`、`/metrics`、`/readyz`、`GET /` 状态码 → 未登录 `/api/overview` 必须 401 |
+
+```bash
+cargo build --all                     # 脚本用 debug 构建
+tests/e2e/tcp-e2e.sh                  # 默认 tls，端口 18024/18080/10011/19011
+CARRIER=wss tests/e2e/tcp-e2e.sh      # 换承载：tls | tcp | ws | wss | httpupgrade | quic
+CARRIER=httpupgrade KEEP=1 tests/e2e/tcp-e2e.sh   # 保留现场（临时库与日志）
+BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
+```
+
+端口默认值：`tls 18024`、`tcp 18025`、`wss 18026`、`quic 18027`、`httpupgrade 18028`、`ws 18029`；管理面 `18080`；隧道 `10011`；echo `19011`。都可用 `PORT_*` 环境变量覆盖，避开本机已占端口。
+
+## 约定
+
+1. **端口**：一律 18xxx / 100xx / 19xxx，不碰生产默认的 8080 与 8024–8029。
+2. **自清理**：退出时杀进程、删临时目录；失败时保留目录并打印各日志末 20 行，退出码非 0。
+3. **可判定**：每步都是断言（HTTP 状态码 / `校验一致` 字样），不靠人工看日志。
+4. **产物**：`tests/e2e/out/run-<pid>/`（含 `frl.toml`、`data/`、`logs/`），已 gitignore，不入库。
+
+## 已知边界
+
+- 脚本覆盖 `tcp` 隧道；UDP 需用 `frl udp-bench`（见 `docs/milestone-acceptance/02-m3-m5.md`），尚未脚本化。
+- 管理面只验「未登录 401」，登录 / CSRF / 策略链路仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
+- Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。

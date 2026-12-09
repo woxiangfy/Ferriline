@@ -1,0 +1,178 @@
+//! 隧道公网监听：绑定、accept 限速与单连接转发。
+
+use super::*;
+
+/// 一条隧道监听的上下文
+pub(super) struct TunnelCtx {
+    pub(super) tunnel_id: i64,
+    pub(super) client_id: i64,
+    pub(super) client_name: String,
+    pub(super) public_port: u16,
+    pub(super) registry: Registry,
+    pub(super) connlog: ConnLogger,
+    pub(super) counters: Arc<TunnelCounters>,
+    pub(super) security: Arc<Security>,
+    pub(super) rate: Arc<AcceptRate>,
+}
+
+/// 在途连接计数：随转发任务结束自动减一
+pub(crate) struct ActiveGuard(Arc<TunnelCounters>);
+
+impl ActiveGuard {
+    pub(crate) fn new(counters: Arc<TunnelCounters>) -> Self {
+        counters.active.fetch_add(1, Ordering::Relaxed);
+        counters.total.fetch_add(1, Ordering::Relaxed);
+        Self(counters)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 公网监听的 accept 队列长度
+///
+/// `TcpListener::bind` 固定用 1024 的 backlog：突发上万条连接时，超出部分会被对端
+/// 直接 reset（Windows 尤其明显）。设计目标是单机万级并发，因此取值要 ≥ 1 万。
+pub(super) const TUNNEL_BACKLOG: u32 = 16_384;
+
+/// 按指定 backlog 绑定 TCP 监听
+pub(super) fn bind_listener(bind: &str) -> std::io::Result<TcpListener> {
+    let addr: SocketAddr = bind.parse().map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{bind}: {err}"))
+    })?;
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.bind(addr)?;
+    socket.listen(TUNNEL_BACKLOG)
+}
+
+pub(super) async fn accept_loop(
+    ctx: Arc<TunnelCtx>,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) {
+    tracing::info!(
+        tunnel_id = ctx.tunnel_id,
+        client = %ctx.client_name,
+        port = ctx.public_port,
+        "隧道已监听公网端口"
+    );
+    loop {
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = listener.accept() => result,
+        };
+        match accepted {
+            Ok((socket, peer)) => {
+                // 每隧道 accept 限速：超限直接断开并计数（挡扫描与放大）
+                let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
+                if !ctx.rate.allow(per_sec) {
+                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        tunnel_id = ctx.tunnel_id,
+                        %peer,
+                        per_sec,
+                        "公网 accept 速率超限，已丢弃连接"
+                    );
+                    continue;
+                }
+                if let Err(err) = socket.set_nodelay(true) {
+                    tracing::debug!(error = %err, "设置 TCP_NODELAY 失败");
+                }
+                let ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(err) = forward(&ctx, socket, peer).await {
+                        tracing::debug!(
+                            tunnel_id = ctx.tunnel_id,
+                            %peer,
+                            error = %err,
+                            "公网连接结束"
+                        );
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!(tunnel_id = ctx.tunnel_id, error = %err, "公网端口 accept 失败");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    tracing::info!(tunnel_id = ctx.tunnel_id, "隧道监听已停止");
+}
+
+/// 一条公网连接：开流 → 写流头 → 双向转发 → 结算统计与连接日志
+pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr) -> Result<()> {
+    let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
+    let started = Instant::now();
+    let started_at = now_ms();
+    let mut bytes_in = 0u64;
+    let mut bytes_out = 0u64;
+
+    let result = async {
+        let mut public = public;
+        // 并发流配额：超出单客户端上限时拒绝，不占用会话资源
+        let global_max = ctx.security.current().settings.max_streams_per_client;
+        let Some(_slot) = ctx
+            .registry
+            .try_acquire_stream(ctx.client_id, global_max)
+            .await
+        else {
+            bail!("客户端 {} 并发流已达上限", ctx.client_name);
+        };
+        let Some(session) = ctx.registry.session_of(ctx.client_id).await else {
+            bail!("客户端 {} 不在线", ctx.client_name);
+        };
+        let mut tunnel = session.open_stream().await.context("会话上开流失败")?;
+
+        let tunnel_id = u32::try_from(ctx.tunnel_id).context("隧道 id 超出 u32 范围")?;
+        // 必须在写流头这一步就把首帧发出去：yamux 惰性建流，不写对端永远 accept 不到
+        tunnel
+            .write_all(&StreamHead::new(tunnel_id, StreamKind::Tcp).encode())
+            .await
+            .context("写流头失败")?;
+        tunnel.flush().await.context("刷新流头失败")?;
+
+        // 两个方向由 copy_bidirectional 在同一 future 里并发推进
+        let (to_public, from_public) = tokio::io::copy_bidirectional(&mut tunnel, &mut public)
+            .await
+            .context("双向转发失败")?;
+        bytes_in = from_public;
+        bytes_out = to_public;
+        // copy_bidirectional 已在单向 EOF 后 shutdown 对端写端；这里兜一次，
+        // 避免直接 drop 变成 yamux RST 把尚未写完的数据丢掉
+        let _ = tunnel.shutdown().await;
+        let _ = public.shutdown().await;
+        Ok(())
+    }
+    .await;
+
+    ctx.counters.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+    ctx.counters
+        .bytes_out
+        .fetch_add(bytes_out, Ordering::Relaxed);
+    ctx.connlog.record(ConnLogEntry {
+        tunnel_id: ctx.tunnel_id,
+        client_id: ctx.client_id,
+        remote: peer.to_string(),
+        started_at,
+        ended_at: now_ms(),
+        bytes_in: bytes_in as i64,
+        bytes_out: bytes_out as i64,
+        error: result.as_ref().err().map(|err| err.to_string()),
+    });
+    // 每条连接一行，量大时开 debug 才可见
+    tracing::debug!(
+        tunnel_id = ctx.tunnel_id,
+        %peer,
+        secs = started.elapsed().as_secs(),
+        bytes_in,
+        bytes_out,
+        "公网连接结束"
+    );
+    result
+}

@@ -1,0 +1,268 @@
+use super::*;
+
+pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str) -> Value {
+    json!({
+        "id": tunnel.id,
+        "client_id": tunnel.client_id,
+        "client_name": client_name,
+        "name": tunnel.name,
+        "kind": tunnel.kind,
+        "public_port": tunnel.public_port,
+        "target_host": tunnel.target_host,
+        "target_port": tunnel.target_port,
+        "target": format!("{}:{}", tunnel.target_host, tunnel.target_port),
+        "enabled": tunnel.enabled != 0,
+        "state": tunnel.state,
+        "last_error": tunnel.last_error,
+        "created_at": tunnel.created_at,
+    })
+}
+
+pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    let clients = state.store.clients().await?;
+    let tunnels = state.store.tunnels().await?;
+    let server_stats = state.tunnels.stats().await;
+    let names: std::collections::HashMap<i64, &str> = clients
+        .iter()
+        .map(|client| (client.id, client.name.as_str()))
+        .collect();
+
+    let mut items = Vec::with_capacity(tunnels.len());
+    for tunnel in &tunnels {
+        let mut value = tunnel_json(tunnel, names.get(&tunnel.client_id).copied().unwrap_or("-"));
+        if let Some(stat) = server_stats.iter().find(|stat| stat.tunnel_id == tunnel.id) {
+            value["stats"] = json!(stat);
+        }
+        if let Some(stat) = state.stats.for_tunnel(tunnel.client_id, tunnel.id).await {
+            value["client_stats"] = json!(stat);
+        }
+        items.push(value);
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateTunnel {
+    #[serde(default)]
+    client_id: Option<i64>,
+    #[serde(default)]
+    client_name: Option<String>,
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    /// 留空则自动分配
+    #[serde(default)]
+    public_port: Option<u16>,
+    target_host: String,
+    target_port: u16,
+}
+
+pub(super) async fn create_tunnel(
+    State(state): State<AdminState>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<CreateTunnel>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let client = match (body.client_id, body.client_name.as_deref()) {
+        (Some(id), _) => state.store.client_by_id(id).await?,
+        (None, Some(name)) => state.store.client_by_name(name).await?,
+        (None, None) => None,
+    }
+    .ok_or_else(|| ApiError::NotFound("客户端不存在（给 client_id 或 client_name）".to_string()))?;
+
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::Unprocessable("隧道名称不能为空".to_string()));
+    }
+    let kind = body.kind.as_deref().unwrap_or("tcp");
+    if !frl_proto::stream::StreamKind::is_known(kind) {
+        return Err(ApiError::Unprocessable(format!(
+            "隧道类型非法: {kind}（可选 tcp/udp）"
+        )));
+    }
+    // 单客户端策略里的 allowed_kinds 在建隧道时就拦住，避免下发后被 客户端拒绝
+    let client_policy = ClientPolicy::parse(&client.policy_json).unwrap_or_default();
+    if !client_policy.kind_allowed(kind) {
+        return Err(ApiError::Unprocessable(format!(
+            "客户端 {} 的策略不允许类型 {kind}（allowed_kinds={:?}）",
+            client.name, client_policy.allowed_kinds
+        )));
+    }
+    let loaded = state.security.current();
+    let existing = state.store.count_tunnels_of_client(client.id).await?;
+    if existing >= loaded.settings.max_tunnels_per_client as i64 {
+        return Err(ApiError::Unprocessable(format!(
+            "客户端 {} 的隧道数已达上限 {}（可在安全策略里调整）",
+            client.name, loaded.settings.max_tunnels_per_client
+        )));
+    }
+    let target_host = body.target_host.trim();
+    if target_host.is_empty() || body.target_port == 0 {
+        return Err(ApiError::Unprocessable(
+            "目标地址必须为 host:port 且端口不为 0".to_string(),
+        ));
+    }
+
+    let (id, public_port) = state
+        .writer
+        .create(
+            &state.store,
+            crate::allocator::NewTunnel {
+                client_id: client.id,
+                name,
+                kind,
+                public_port: body.public_port,
+                target_host,
+                target_port: body.target_port,
+            },
+        )
+        .await?;
+    state.tunnels.notify();
+    let tunnel = state
+        .store
+        .tunnel_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::Internal("新建隧道后读回失败".to_string()))?;
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "tunnel.create",
+        Some(format!("tunnel:{id}")),
+        Some(format!(
+            "client={} name={name} kind={kind} port={public_port} target={target_host}:{}",
+            client.name, body.target_port
+        )),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(tunnel_json(&tunnel, &client.name)),
+    ))
+}
+
+pub(super) async fn update_tunnel(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+
+    let name = object.get("name").and_then(Value::as_str);
+    let enabled = object.get("enabled").and_then(Value::as_bool);
+    let target_host = object.get("target_host").and_then(Value::as_str);
+    let target_port = match object.get("target_port").and_then(Value::as_u64) {
+        Some(port) => {
+            if port == 0 || port > u16::MAX as u64 {
+                return Err(ApiError::Unprocessable("target_port 非法".to_string()));
+            }
+            Some(port as u16)
+        }
+        None => None,
+    };
+    if target_host.is_some_and(|host| host.trim().is_empty()) {
+        return Err(ApiError::Unprocessable("target_host 不能为空".to_string()));
+    }
+    let public_port = match object.get("public_port").and_then(Value::as_u64) {
+        Some(port) => {
+            if port == 0 || port > u16::MAX as u64 {
+                return Err(ApiError::Unprocessable("public_port 非法".to_string()));
+            }
+            let port = port as u16;
+            let range = PortRange::load(&state.store).await?;
+            range
+                .check_explicit(port)
+                .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
+            Some(port)
+        }
+        None => None,
+    };
+
+    if !state
+        .writer
+        .update(
+            &state.store,
+            id,
+            name,
+            public_port,
+            target_host,
+            target_port,
+            enabled,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
+    }
+    state.tunnels.notify();
+
+    let tunnel = state
+        .store
+        .tunnel_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("隧道不存在: {id}")))?;
+    let client_name = state
+        .store
+        .client_by_id(tunnel.client_id)
+        .await?
+        .map(|client| client.name)
+        .unwrap_or_else(|| "-".to_string());
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "tunnel.update",
+        Some(format!("tunnel:{id}")),
+        Some(format!(
+            "name={:?} enabled={:?} target={:?}:{:?} public_port={:?}",
+            name, enabled, target_host, target_port, public_port
+        )),
+    )
+    .await;
+    Ok(Json(tunnel_json(&tunnel, &client_name)))
+}
+
+pub(super) async fn delete_tunnel(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, ApiError> {
+    let row = state.store.tunnel_by_id(id).await?;
+    if !state.store.delete_tunnel(id).await? {
+        return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
+    }
+    state.tunnels.notify();
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "tunnel.delete",
+        Some(format!("tunnel:{id}")),
+        row.map(|row| format!("name={} port={}", row.name, row.public_port)),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// 单隧道实时统计：服务端视角 + 客户端上报（`StatsSync`）
+pub(super) async fn tunnel_stats(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let tunnel = state
+        .store
+        .tunnel_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("隧道不存在: {id}")))?;
+    let server = state.tunnels.stat_of(id).await;
+    let client = state.stats.for_tunnel(tunnel.client_id, id).await;
+    Ok(Json(json!({
+        "tunnel_id": id,
+        "server": server,
+        "client": client,
+    })))
+}

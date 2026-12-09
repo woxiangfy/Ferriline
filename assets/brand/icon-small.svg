@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img">
+  <title>Ferriline 应用图标（小尺寸）</title>
+  <desc>16 与 32 像素专用：环与线加粗、缺口放大，避免缩小后糊成一团。</desc>
+  <defs>
+    <mask id="fl-gap-sm" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#fff"/>
+      <rect x="2" y="40" width="20" height="20" fill="#000"/>
+      <rect x="78" y="40" width="20" height="20" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" rx="118" fill="#171A1F"/>
+  <g transform="translate(256 256) scale(4.6) translate(-50 -50)">
+    <circle cx="50" cy="50" r="34" fill="none" stroke="#F4F1EA" stroke-width="11" mask="url(#fl-gap-sm)"/>
+    <line x1="8" y1="50" x2="92" y2="50" stroke="#C0492B" stroke-width="8" stroke-linecap="round"/>
+  </g>
+</svg>
