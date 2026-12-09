@@ -15,10 +15,13 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_io::{AsyncRead as FuturesRead, AsyncWrite as FuturesWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
@@ -32,6 +35,101 @@ pub type Stream = Compat<yamux::Stream>;
 /// 交接本身不阻塞，深度只用于观测：持续超过这个值说明消费端（`accept_stream` 的调用方）
 /// 跟不上建流速度，此时背压由 yamux 的接收窗口承担，而不是把 driver 停掉。
 const INBOUND_DEPTH_WARN: usize = 1024;
+
+/// 连接看门狗：定期踢 driver 让 yamux 发 ping，并按「读侧静默」判定连接已死
+///
+/// 为什么需要：yamux 的 `next_ping` 不注册定时 waker（见其源码注释），完全空闲的连接上
+/// 一个帧都不会有。一旦连接进入「双方都不再读 socket」的状态，内核缓冲区里既没有新数据
+/// 也没有错误，driver 与所有流就会永久静默，且外层看不出异常。
+///
+/// 判据必须是「对端连 pong 都不回」，不能是「没有业务数据」：真·空闲连接（长连 TCP
+/// 隧道几十秒没流量很常见）在踢完之后会收到对端 pong，读侧不会静默，因此不会被误杀。
+#[derive(Debug, Clone, Copy)]
+pub struct Watchdog {
+    /// 踢 driver 的间隔（也决定 ping 的最长间隔）
+    pub ping: Duration,
+    /// 读侧静默超过这个时长即判定连接已死；`ZERO` 表示关闭看门狗
+    pub dead: Duration,
+}
+
+impl Default for Watchdog {
+    fn default() -> Self {
+        // 与 yamux 内部的 `PING_INTERVAL`（10s）对齐：踢一次刚好能让它把 ping 发出去
+        Self {
+            ping: Duration::from_secs(10),
+            dead: Duration::from_secs(45),
+        }
+    }
+}
+
+impl Watchdog {
+    /// 关闭看门狗
+    pub const fn disabled() -> Self {
+        Self {
+            ping: Duration::from_secs(10),
+            dead: Duration::ZERO,
+        }
+    }
+}
+
+/// 单调时钟毫秒数；只用于比较间隔，不参与任何对外时间语义
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// 记录「最后一次从对端读到字节」的时刻
+///
+/// 只看读侧：写侧静默可能只是没业务；读侧静默意味着对端一个字节都没过来
+/// （连 pong 都没有），这才是死亡的可靠信号。
+struct Activity<T> {
+    inner: T,
+    last_read: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = poll
+            && buf.filled().len() > before
+        {
+            self.last_read.store(mono_ms(), Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 enum Command {
     Open(oneshot::Sender<Result<Stream, Error>>),
@@ -122,9 +220,42 @@ impl<T: FuturesRead + FuturesWrite + Unpin> Driver<T> {
     }
 }
 
-async fn drive<T: FuturesRead + FuturesWrite + Unpin>(mut driver: Driver<T>) {
+async fn drive<T: FuturesRead + FuturesWrite + Unpin>(
+    mut driver: Driver<T>,
+    activity: Arc<AtomicU64>,
+    watchdog: Watchdog,
+) {
+    let ping = if watchdog.ping.is_zero() {
+        Duration::from_secs(10)
+    } else {
+        watchdog.ping
+    };
+    let mut ticker = tokio::time::interval(ping);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // 第一次 tick 立即返回，丢掉，避免刚建连就开始计静默
+    ticker.tick().await;
+
     loop {
-        let event = poll_fn(|cx| driver.poll_event(cx)).await;
+        let event = tokio::select! {
+            event = poll_fn(|cx| driver.poll_event(cx)) => event,
+            _ = ticker.tick() => {
+                // 踢一次让 yamux 有机会把 ping 发出去（它自己不会注册定时 waker）。
+                // 对端连 pong 都不回，说明这条连接已经没有任何读侧进展，直接收掉：
+                // 否则它会一直挂在内存里，页面显示「在线」但什么都转发不了。
+                if watchdog.dead.is_zero() {
+                    continue;
+                }
+                let silent = mono_ms().saturating_sub(activity.load(Ordering::Relaxed));
+                if silent < watchdog.dead.as_millis() as u64 {
+                    continue;
+                }
+                tracing::warn!(
+                    silent_ms = silent,
+                    "yamux 会话读侧静默超时，判定连接已死并主动关闭"
+                );
+                break;
+            }
+        };
         match event {
             Some(Event::Inbound(stream)) => {
                 // 同步入队，绝不让 driver 停在交接上：driver 一停，整条连接的
@@ -159,12 +290,29 @@ pub struct YamuxSession {
 }
 
 impl YamuxSession {
-    /// 在已建立的字节通道上创建会话；driver 任务由内部 spawn
+    /// 在已建立的字节通道上创建会话（默认看门狗）
     pub fn new<T>(io: T, mode: Mode, config: Config) -> Self
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        let conn = Connection::new(io.compat(), config, mode);
+        Self::new_with_watchdog(io, mode, config, Watchdog::default())
+    }
+
+    /// 同上，可指定看门狗参数（`Watchdog::disabled()` 关闭）
+    pub fn new_with_watchdog<T>(io: T, mode: Mode, config: Config, watchdog: Watchdog) -> Self
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let activity = Arc::new(AtomicU64::new(mono_ms()));
+        let conn = Connection::new(
+            Activity {
+                inner: io,
+                last_read: Arc::clone(&activity),
+            }
+            .compat(),
+            config,
+            mode,
+        );
         let (command_tx, command_rx) = mpsc::channel(64);
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let depth = Arc::new(AtomicUsize::new(0));
@@ -172,15 +320,19 @@ impl YamuxSession {
         let driver_depth = Arc::clone(&depth);
         let driver_polls = Arc::clone(&polls);
         let driver = tokio::spawn(async move {
-            drive(Driver {
-                conn,
-                commands: command_rx,
-                inbound: inbound_tx,
-                pending_open: None,
-                depth: driver_depth,
-                depth_warned: false,
-                polls: driver_polls,
-            })
+            drive(
+                Driver {
+                    conn,
+                    commands: command_rx,
+                    inbound: inbound_tx,
+                    pending_open: None,
+                    depth: driver_depth,
+                    depth_warned: false,
+                    polls: driver_polls,
+                },
+                activity,
+                watchdog,
+            )
             .await;
         });
         Self {
@@ -742,6 +894,90 @@ mod tests {
             }
         }
         out
+    }
+
+    /// 看门狗：对端一个字节都不回时，会话必须在 `dead` 之后被收掉
+    ///
+    /// 这就是「静默死连接」的兜底：与其让它一直挂在内存里（管理面显示在线、
+    /// 实际什么都转发不了），不如秒级断开，让客户端重连。
+    #[tokio::test]
+    async fn watchdog_closes_a_peer_that_never_answers() {
+        let (mine, mut theirs) = tokio::io::duplex(4096);
+        // 对端只读不回：模拟「连接已死但 TCP 还没报错」
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = theirs.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let session = YamuxSession::new_with_watchdog(
+            mine,
+            Mode::Client,
+            default_config(),
+            Watchdog {
+                ping: Duration::from_millis(20),
+                dead: Duration::from_millis(150),
+            },
+        );
+        // 先建一条流，确保连接确实有内容需要转发
+        let _ = session.open_stream().await.expect("建流应当成功");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            session.open_stream().await.is_err(),
+            "对端不回任何字节时，会话应被看门狗关闭"
+        );
+    }
+
+    /// 真·空闲连接不应被误杀：yamux 自己每 10s 发一次 ping，对端会回 pong
+    ///
+    /// 耗时约 13s，默认不跑。它钉住的是一条不变量：`Watchdog::dead` 必须大于
+    /// yamux 的 10s ping 间隔。把 dead 设为 12s 仍然存活，说明「踢 driver」确实
+    /// 换来了对端应答；哪天 yamux 不再发 ping，这条用例会失败。
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "耗时约 13s，手动运行"]
+    async fn watchdog_spares_a_truly_idle_connection() {
+        let (client_io, server_io) = tcp_pair().await;
+        let client = YamuxSession::new_with_watchdog(
+            client_io,
+            Mode::Client,
+            default_config(),
+            Watchdog {
+                ping: Duration::from_secs(1),
+                dead: Duration::from_secs(12),
+            },
+        );
+        let server = YamuxSession::new_with_watchdog(
+            server_io,
+            Mode::Server,
+            default_config(),
+            Watchdog::disabled(),
+        );
+        let acceptor = tokio::spawn(async move {
+            let mut stream = server.accept_stream().await.expect("accept 失败");
+            let mut head = [0u8; 5];
+            stream.read_exact(&mut head).await.unwrap();
+            stream.write_all(b"pong!").await.unwrap();
+            stream.shutdown().await.unwrap();
+            // 保持会话存活到用例结束
+            server
+        });
+
+        // 空转 13s：期间唯一的流量就是 yamux 的 ping/pong
+        tokio::time::sleep(Duration::from_secs(13)).await;
+
+        let mut stream = client
+            .open_stream()
+            .await
+            .expect("空闲连接不应被看门狗关闭");
+        stream.write_all(&[7u8; 5]).await.unwrap();
+        let mut back = [0u8; 5];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"pong!");
+        let _ = acceptor.await;
     }
 
     /// 极简 TCP echo：读到的原样写回，读到 EOF 后半关闭

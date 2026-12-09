@@ -138,15 +138,18 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         tunnel.flush().await.context("刷新流头失败")?;
 
         // 两个方向由 copy_bidirectional 在同一 future 里并发推进
-        let (to_public, from_public) = tokio::io::copy_bidirectional(&mut tunnel, &mut public)
-            .await
-            .context("双向转发失败")?;
-        bytes_in = from_public;
-        bytes_out = to_public;
-        // copy_bidirectional 已在单向 EOF 后 shutdown 对端写端；这里兜一次，
-        // 避免直接 drop 变成 yamux RST 把尚未写完的数据丢掉
+        let copied = tokio::io::copy_bidirectional(&mut tunnel, &mut public).await;
+        if let Ok((to_public, from_public)) = &copied {
+            bytes_in = *from_public;
+            bytes_out = *to_public;
+        }
+        // 无论正常结束还是出错，都必须显式半关闭两侧。
+        // 出错时若直接 `?` 返回，流会被 drop：处于 `State::Open` 的流会被 yamux
+        // 以 RST 收掉（见其 `on_drop_stream`），对端既可能丢尾部数据，也拿不到干净的
+        // EOF —— 表现就是「一边已结束、另一边永远等不到 FIN」。
         let _ = tunnel.shutdown().await;
         let _ = public.shutdown().await;
+        copied.context("双向转发失败")?;
         Ok(())
     }
     .await;

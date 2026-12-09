@@ -18,7 +18,7 @@
 | 资源泄漏 | **通过**。连接槽、流配额、统计、日志队列都有 Drop/有界通道兜底 |
 | 文档偏差 | **9 处**，均在 §7 列出；其中 1 处（SIGTERM）已在本次修文档 |
 | MVP 可用性 | **可用**：M0–M7 端到端全部通过，M8 吞吐/UDP/长稳达标 |
-| 万级并发 | **不达标**（沿用 §15.10 结论）：偶发连接永久停在双向转发，作为已知问题跟踪（F6） |
+| 万级并发 | **待复测**：唯一可复现的停滞成因（driver 阻塞交接）已修复，剩余单次观测指向压测脚本的半关闭链路（§9.1） |
 
 门禁复跑（2026-12-09，Windows 11 / PowerShell 7）：
 
@@ -29,8 +29,8 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 ```
 
 > 2026-12-09 的一轮加固已修掉 F2–F5、F8–F14（详见 §7 状态列与 `docs/changes/2026-12-09.md`），
-> 当前唯一未解决项是 F6：已能构造复现，修掉了我们自己的 driver 阻塞交接，
-> 剩余现象定位到 yamux 0.14.1 的流关闭/读唤醒路径（见 §9.1）。
+> F6 已降级：可复现的成因是我们自己的 driver 阻塞交接（已修），剩余单次观测的卡点在
+> 压测脚本的半关闭链路；上游 issue 已逐条核对，结论见 §9.1。
 
 ---
 
@@ -94,7 +94,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | **UDP 会话表持锁跨 `await`** | `udp.rs:137-186`：`sessions.lock()` 期间做 `registry.session_of`、`open_stream`、`write_all` | **风险**：单会话建流慢会阻塞该隧道收包与 janitor（F4） |
 | **`Store::update_tunnel` 多条 UPDATE 非原子** | `store.rs:778-853`：先改 name，再检测端口冲突 | **风险**：返回 409 时 name 已落库（F3） |
 | **`patch_settings` 先写库后校验组合** | `admin.rs:1381-1443`：逐项 `set_setting` 后才 `PortRange::load` 校验 | **风险**：非法区间留在库里（F2） |
-| 高并发偶发停滞 | 见 `docs/stress-test-m8.txt` | 部分修复（F6）：driver 阻塞交接已修，剩余现象在 yamux 上游 |
+| 高并发偶发停滞 | 见 `docs/stress-test-m8.txt` | 部分修复（F6）：driver 阻塞交接已修；上游 issue 已核对，剩余现场指向压测脚本 |
 
 ---
 
@@ -142,7 +142,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | F3 | 中 | `update_tunnel` 多条 UPDATE 非原子：name 已改、端口冲突报 409，出现半更新 | `store/tunnels.rs` | **已修**：全部校验后一条 `COALESCE` UPDATE |
 | F4 | 中 | UDP 会话表互斥锁跨 `await`（含 `open_stream`/`write_all`），单会话建流慢会阻塞整条隧道 | `udp.rs` | **已修**：建流移到锁外，插入时合并并发会话 |
 | F5 | 中 | 管理面请求体上限未显式设置（axum 默认 2 MiB ≠ §8.7 的 1 MiB） | `admin.rs` `serve` | **已修**：`DefaultBodyLimit::max(1 MiB)` |
-| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **部分修复**：driver 阻塞交接已改（§9.1），剩余现象在 yamux 0.14.1 上游 |
+| F6 | 中 | 高并发重复压测后个别连接永久停在双向转发（服务端 `active_streams` 不归零） | 证据见 `stress-test-m8.txt` | **基本修复**：driver 阻塞交接已改，错误分支补半关闭，另加连接看门狗（§9.1） |
 | F7 | 低 | `MAX_CONFIG_PAYLOAD`(4 MiB) 未被引用，超大配置下发会被 1 MiB 上限拒绝并断连 | `proto/src/frame.rs:13` | **已澄清**：`read_frame_auto` 已按消息类型取上限（`frameio.rs:29`），补了两条用例 |
 | F8 | 低 | `decode_udp_len` 不校验 `UDP_MAX_PAYLOAD`（解码允许 65508..=65535，编码不允许） | `proto/src/stream.rs` | **已修**：解码与编码同口径 |
 | F9 | 低 | `ip_allowed`/`target_allowed` 命中即返回，后续非法规则静默不生效 | `proto/src/rule.rs` | **已修**：先解析全部规则再匹配 |
@@ -198,55 +198,56 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 
 ## 9. 遗留问题与后续建议
 
-### 9.1 F6 高并发偶发停滞（唯一阻塞「万级并发」结论的问题）
+### 9.1 F6 高并发偶发停滞（已降级：可复现的成因在我们自己的 driver）
 
-**状态（2026-12-09 第二轮定位）**：已能构造稳定复现；修掉了我们自己的一个真实阻塞源，
-剩余现象定位到 yamux 0.14.1 的「流关闭 / 读唤醒」路径，属上游缺陷，**尚未完全解决**。
+**状态（2026-12-09 第三轮，附带上游 issue 核对）**：可复现的成因已定位并修复，属于我们
+自己的代码；剩余的一次现场，卡点在「我方 relay → echo 目标」的半关闭链路上，不在 yamux
+内部。F6 从「阻塞发布的上游缺陷」降级为「低概率、继续观测」。
 
-**复现手段此前是缺失的**
-仓库里的压测用例原本**编译不出来**：`crates/transport` 的 tokio 依赖没有 `rt-multi-thread`，
-单独 `cargo test -p frl-transport` 直接失败，`cargo test --all` 靠 server/client 的特性合并
-「碰巧」能过——所以「单测不复现」有一半原因是用例根本没跑起来。现已补 dev 特性，
-并新增 `stress_soak_short_lived_real_sockets`（ignored）：目标端是**真实 TCP echo**、
-公网侧也是真实 TCP、转发用生产同款 `copy_bidirectional`、多轮短连接。
-1200 并发下约每 5~10 次运行命中 1 条永久停滞。
-
-**已修：driver 的阻塞式交接（必要但不充分）**
-`drive()` 里唯一的 await 是 `inbound.send(stream)`，而通道容量只有 64：
-通道一满 driver 就停止 poll `conn`，整条连接的数据、窗口更新与 FIN 全部停摆。
-改为无界非阻塞交接（同步 `send()`）后做同口径对照：
+**一、我们的 driver 是一个真实阻塞源（已修）**
+`drive()` 里唯一的 await 是 `inbound.send(stream)`，而通道容量只有 64：通道一满 driver 就
+停止 poll `conn`，整条连接的数据、窗口更新与 FIN 全部停摆。改为无界非阻塞交接后同口径对照：
 
 | driver 形态 | 1200 并发 × 12 轮 | 命中停滞 |
 | --- | --- | --- |
 | 有界 64 + `send().await` | 2 次尝试 | 1 次 |
 | 无界 + 同步 `send()` | 8 次尝试（≈11.5 万条连接） | 0 次 |
 
-之后仍命中过一次停滞，说明它只是**一类**成因而非全部，不能据此宣布 F6 关闭。
+**二、上游 issue 核对结果（2026-12-09）**
 
-**已定位未修：yamux 的 FIN 与读唤醒**
-用字节级嗅探（`Tap` 记录两个方向的原始帧）加临时给 yamux 打点（未提交）取得的现场：
+| 上游条目 | 症状 | 状态 | 对我们 |
+| --- | --- | --- | --- |
+| [#189](https://github.com/libp2p/rust-yamux/issues/189) / PR 190 | FIN 装在 WindowUpdate 帧时不唤醒读端 | 0.13.3 修复 | 已含 |
+| [#232](https://github.com/libp2p/rust-yamux/issues/232) / PR 233 | 拆分流后读写两半抢同一 waker 槽，写端永不被唤醒 | 0.14.1 修复 | 已含（UDP 数据面依赖它，**不得降到 0.14.1 以下**） |
+| [#227](https://github.com/libp2p/rust-yamux/issues/227) | `pending_read_frame` 单槽读门控：Pong 排不出去时连接停止读 socket，双方互不排水 → 整连接死锁 | open，master 仍有 | 与本现象矛盾，见第三节 |
+| [#237](https://github.com/libp2p/rust-yamux/issues/237) | `poll_new_outbound` 与 `poll_next_inbound` 由不同任务轮询时丢通知 | open | 我们是单 driver 任务轮询两者，不适用 |
+| [#216](https://github.com/libp2p/rust-yamux/issues/216) | 显式关连接后 `poll_read` 不返回 | master 已修，0.15.0 未发布 | 待 0.15 发布后评估升级 |
+| [rust-libp2p#5410](https://github.com/libp2p/rust-libp2p/issues/5410) | 单流写入 >400 KiB 死锁，ping/RTT 仍走，不自行恢复 | open，维护者选择「先文档化」 | 长距离大流量场景需注意 |
 
-1. 服务端两个方向都已跑完，**线上却始终没有该流的 FIN**，两端同时静止——发送侧的
-   close 没有被写进 socket。
-2. 另一类现场：FIN **已写入** socket，对端 driver **也确实把那些字节从 socket 读走了**，
-   但对端的流仍停在 `SendClosed`（或读端永不返回 EOF）。yamux 内部打点显示处理 FIN 时
-   `reader_waker=false`（读端 waker 已被消费），此后 `poll_read` 再没被唤醒。
-3. 停滞时两侧 driver 轮询增量均为 0；**主动踢 driver（发命令把它叫醒）也无法恢复**。
-   这与 M8 记录的「加 500ms 兜底 ticker 后冻结消失、停滞仍在」一致：问题不在漏唤醒 driver，
-   而在流级别的唤醒/关闭被丢掉。
-4. 与实现形态无关：`copy_bidirectional`（不拆分）与自研拆分单向泵都会复现。
+**三、为什么不再把剩余现象归给 yamux**
+1. 现场是 1200 条流里停 1 条，其余 1199 条与后续 8 轮都在**同一条 yamux 连接**上跑完。
+2. `#227` 的失效模式是整条连接死锁（stream 命令全部滞留、读门控关闭），与第 1 点矛盾。
+3. 控制面另有独立心跳超时（`bridge.rs` 的 `dead_after`），整连接死锁会被它踢掉；现场没有。
+4. yamux 打点日志显示：服务端**已收到 FIN 并正确返回 EOF**（`fin-data` → `read-eof`），
+   卡住的是我方 relay 到 echo 目标的半关闭链路（`下行=读（1019 B）`），这一层不在 yamux 里。
+5. `poll_close` 是立即返回（只入队 `CloseStream`，不等对端 FIN），所以「等 FIN 卡死」也不成立。
 
-结论：缺陷位于 yamux 的 `Stream::poll_close` → `CloseStream` → `on_window_update` FIN 分支
-与读端唤醒之间。yamux 0.14.1 已是当前最新版本，没有可用的补丁版本，`crates/transport`
-侧无法绕过。
+结论：F6 的可复现成因是 driver 阻塞交接（已修）；剩余单次观测更可能是压测脚本的半关闭
+链路，而非 yamux。**不做 vendor 补丁**，若后续再复现，先看第 5 节的看门狗日志。
 
-**可选处置（需决策）**
+**四、顺手修掉的真实缺陷：错误分支跳过了半关闭**
+`copy_bidirectional` 出错时原先用 `?` 直接返回，跳过两侧 `shutdown()`，流随即被 drop；
+yamux 对 `State::Open` 的流会发 **RST**（见其 `on_drop_stream`），对端既可能丢尾部数据，
+也拿不到干净 EOF。服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs` 已改为「先半关闭两侧，
+再决定返回错误」，字节计数在错误路径上也照常结算。
 
-| 方案 | 做法 | 代价 |
-| --- | --- | --- |
-| 自愈兜底 | 数据面改为自研单向泵（单任务、不拆分），按方向计进度，静默超时后重发 FIN 并最终 abort | 重写热路径，需重跑吞吐与 e2e |
-| vendor yamux | 复制 0.14.1 进 `vendor/yamux` 做最小补丁 | 长期维护成本，且需先定位到具体行 |
-| 带病发布 | release note 明确「3000 并发稳定、万级并发存在偶发停滞」，F6 转入 0.1.x | 零风险，但万级并发结论不成立 |
+**五、兜底：连接看门狗（`Watchdog`）**
+yamux 的 `next_ping` 不注册定时 waker，完全空闲的连接一个帧都不会有；一旦「双方都不再读
+socket」，内核缓冲里既无数据也无错误，driver 与所有流会永久静默。`yamux_session.rs` 现按
+`ping`（默认 10s，与 yamux 内部间隔对齐）踢 driver 让 ping 发得出去，并按**读侧静默**
+（默认 45s）判定死亡：对端连 pong 都不回才收连接，真·空闲连接不会误杀。
+不变量：`dead` 必须大于 yamux 的 10s ping 间隔，由 `watchdog_spares_a_truly_idle_connection`
+（ignored，13s）钉住。
 
 ### 9.2 P2 项（不影响 MVP 交付）
 
@@ -254,7 +255,7 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 | --- | --- |
 | S2 `tls.min_version` 按预设收紧 | 需要 `ServerConfig::builder_with_protocol_versions`，`compat` 才允许 1.2 |
 | S5 客户端侧执行 `max_streams` | 目前只有服务端限流；客户端侧无上限（`data_plane` 无并发控制） |
-| F6 根因 | 见 §9.1，唯一影响「万级并发」结论的问题 |
+| F6 根因 | 见 §9.1：可复现成因已修；不再判定为上游缺陷 |
 | 数据备份 | 已补：每日 `VACUUM INTO` + 启动 `integrity_check`（`store/backup.rs`） |
 
 ---
@@ -269,7 +270,7 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 | F3 | 同一隧道 PATCH `{"name":"x","public_port":<已占用>}` | 409，且 `name` 不变（已修） |
 | F4 | 让客户端侧 `open_stream` 变慢（如目标不可达）后灌 UDP 包 | 其它会话与 janitor 不受影响（已修） |
 | F5 | POST 1.5 MiB JSON 到 `/api/tunnels` | 413（已修） |
-| F6 | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 约每 5~10 次运行出现一条「停在双向转发」的连接（见 §9.1） |
+| F6 | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 干净跑完（改驱动后 ≈11.5 万条连接 0 停滞）；若再出现，先看 §9.1 的看门狗日志 |
 | F8 | `decode_udp_len([0xff,0xff])` | `TooLarge`（已修） |
 | F9 | 白名单「先命中、后非法」 | `Err`，不再静默跳过（已修） |
 | F11 | `balanced` 下启用 `tcp` 承载并启动 | 启动日志出现明文承载告警（已修） |

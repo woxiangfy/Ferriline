@@ -88,9 +88,11 @@ pub(super) async fn handle_tcp_stream(
 
     // copy_bidirectional(a, b) 返回 (a→b, b→a)：a=会话流、b=内网目标。
     // 首个值是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
-    let (from_server, to_server) = tokio::io::copy_bidirectional(&mut stream, &mut upstream)
-        .await
-        .context("双向转发失败")?;
+    let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    let (from_server, to_server) = match &copied {
+        Ok((from_server, to_server)) => (*from_server, *to_server),
+        Err(_) => (0, 0),
+    };
     entry
         .counters
         .bytes_in
@@ -99,9 +101,11 @@ pub(super) async fn handle_tcp_stream(
         .counters
         .bytes_out
         .fetch_add(to_server, Ordering::Relaxed);
-    // 半关闭：copy_bidirectional 已 shutdown 对端写端，这里兜底避免 drop 变 RST
+    // 半关闭：出错也要走一遍。直接 drop 未关闭的流会被 yamux 以 RST 收掉
+    // （`on_drop_stream` 的 `State::Open` 分支），服务端可能因此拿不到干净 EOF。
     let _ = stream.shutdown().await;
     let _ = upstream.shutdown().await;
+    copied.context("双向转发失败")?;
     // 每条流一行，量大时开 debug 才可见
     tracing::debug!(
         tunnel_id = entry.def.id,
