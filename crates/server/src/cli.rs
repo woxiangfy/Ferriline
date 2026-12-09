@@ -59,6 +59,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// 数据库快照：备份 / 恢复 / 校验（恢复前必须先停止服务端）
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// 内置 echo 服务（端到端测试用，替代 nc）
     Echo {
         /// 监听地址
@@ -168,6 +173,30 @@ pub(super) enum ConfigAction {
         /// 只打印将要导入的条目数，不写库
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum DbAction {
+    /// 立即生成一份一致性快照（VACUUM INTO，不需要停服）
+    Backup {
+        /// 备份目录（默认 data_dir/backups）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 用备份覆盖当前数据库（**必须先停止服务端**）
+    Restore {
+        /// 备份文件
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// 允许覆盖已存在的数据库
+        #[arg(long)]
+        force: bool,
+    },
+    /// 校验数据库或备份：完整性检查 + schema 版本
+    Check {
+        /// 目标文件（默认当前 data_dir/frl.db）
+        path: Option<PathBuf>,
     },
 }
 

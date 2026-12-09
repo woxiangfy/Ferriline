@@ -25,6 +25,13 @@ const UNAUTHORIZED_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 /// 会话持续超过该时长即视为稳定，重连退避回到最短
 const STABLE_SESSION: Duration = Duration::from_secs(10 * 60);
 
+/// 协议版本不兼容时的重连间隔
+///
+/// 这既不是网络抖动也不是凭据问题：同一份二进制重试一万次也不会成功。用 30s
+/// 的常规退避会变成「每半分钟一条错误日志 + 一次服务端拒绝计数」，看起来像
+/// 服务端在挨打。所以固定 5 分钟重试，只在二进制被换掉之后才会恢复。
+const INCOMPATIBLE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Parser)]
 #[command(name = "frl-client", version, about = "ferriline 客户端（零配置）")]
 struct Cli {
@@ -181,6 +188,16 @@ async fn run(config: SessionConfig, targets: Vec<Target>) -> Result<()> {
             Ok(Outcome::RetryLater { after, reason }) => {
                 tracing::warn!(secs = after.as_secs(), "服务端要求稍后重试: {reason}");
                 tokio::time::sleep(after).await;
+            }
+            Ok(Outcome::Incompatible { message }) => {
+                tracing::error!(
+                    secs = INCOMPATIBLE_BACKOFF.as_secs(),
+                    "协议版本与当前服务端不兼容，本机客户端需要升级: {message}"
+                );
+                tracing::error!(
+                    "重试不会自愈（不是网络或凭据问题）；请把 frl-client 换成与服务端同一大版本后重启"
+                );
+                tokio::time::sleep(INCOMPATIBLE_BACKOFF).await;
             }
             Err(err) => {
                 failures += 1;

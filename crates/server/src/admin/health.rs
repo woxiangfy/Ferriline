@@ -114,6 +114,24 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         "因探测限流被拒绝的连接数",
         state.security.probe_limited().to_string(),
     );
+    counter(
+        &mut out,
+        "frl_relay_stalled_total",
+        "半关闭后对端静默、由兜底强制收尾的转发次数（F6 体温计）",
+        frl_transport::stalled_total().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_proto_reject_total",
+        "因协议版本不兼容被拒绝的接入次数",
+        crate::metrics::proto_reject_total().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_proto_legacy_total",
+        "以兼容窗口内旧协议版本接入的次数（应逐步趋零）",
+        crate::metrics::proto_legacy_total().to_string(),
+    );
     out.push_str(
         "# HELP frl_security_preset 生效的安全预设（1 表示当前值）\n# TYPE frl_security_preset gauge\n",
     );

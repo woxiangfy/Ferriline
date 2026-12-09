@@ -930,6 +930,10 @@ mod tests {
         const ROUNDS: usize = 40;
         const CONNS: usize = 32;
         const PAYLOAD: usize = 512;
+        // 全量测试会同时跑四个 crate 的用例（含 QUIC 与 netstat 子进程），机器饱和时
+        // 5s 曾在 `cargo test --all` 里被打穿、单独跑 8/8 却全过。判据是「会不会永久挂住」
+        // ——真挂住多久都不会完成，放宽到 15s 不损失检出力，只去掉负载噪声。
+        const EOF_TIMEOUT_SECS: u64 = 15;
 
         for round in 0..ROUNDS {
             let acceptor = {
@@ -967,14 +971,19 @@ mod tests {
                     stream.flush().await.expect("flush 失败");
                     stream.shutdown().await.expect("半关闭失败");
                     let mut got = Vec::with_capacity(PAYLOAD);
-                    let read =
-                        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got))
-                            .await;
+                    let started = std::time::Instant::now();
+                    let read = tokio::time::timeout(
+                        Duration::from_secs(EOF_TIMEOUT_SECS),
+                        stream.read_to_end(&mut got),
+                    )
+                    .await;
                     assert!(
                         read.is_ok(),
-                        "第 {round} 轮：半关闭后 5s 仍未收到 EOF（回显 {} B，应为 {} B）",
+                        "第 {round} 轮：半关闭后 {EOF_TIMEOUT_SECS}s 仍未收到 EOF\
+                         （回显 {} B，应为 {} B，已等待 {} ms）",
                         got.len(),
-                        PAYLOAD - 5
+                        PAYLOAD - 5,
+                        started.elapsed().as_millis()
                     );
                     assert_eq!(got.len(), PAYLOAD - 5, "回显长度不符");
                 }));
@@ -1050,6 +1059,7 @@ mod tests {
     /// 如果这条都显示 ESTABLISHED，说明 netstat 在这个环境下不可信，前面关于
     /// 「FIN 没发」的推断就得推翻。观测工具本身必须先被验证。
     #[test]
+    #[ignore = "排查用：shell 调 netstat 并依赖输出时序，并行跑会假失败"]
     fn diagnostic_netstat_reflects_shutdown() {
         use std::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

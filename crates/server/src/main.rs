@@ -10,6 +10,7 @@ mod cert;
 mod config;
 mod connlog;
 mod enroll;
+mod metrics;
 mod policy;
 mod registry;
 mod security;
@@ -88,6 +89,10 @@ async fn main() -> Result<()> {
             conns,
             chunk,
         }) => return bench(addr, *bytes, *conns, *chunk).await,
+        // 数据库维护既不该受配置约束，也不能先打开库：恢复要覆盖的正是它
+        Some(Command::Db { action }) => {
+            return db_command(&config, action.clone()).await;
+        }
         _ => {}
     }
 
@@ -106,6 +111,7 @@ async fn main() -> Result<()> {
         Command::Tunnel { action } => tunnel_command(&store, action).await,
         Command::Admin { action } => admin_command(&store, action).await,
         Command::Config { action } => config_command(&store, action).await,
+        Command::Db { .. } => unreachable!("数据库子命令已在打开数据库前处理"),
     }
 }
 

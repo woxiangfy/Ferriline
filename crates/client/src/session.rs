@@ -61,6 +61,8 @@ pub enum Outcome {
     },
     /// 其它可由服务端决定的重试提示（如 GoAway）
     RetryLater { after: Duration, reason: String },
+    /// 协议版本不兼容：换网络、换端点、等到天亮都不会成功，只能换二进制
+    Incompatible { message: String },
 }
 
 /// 建立一次会话并维持到断开
@@ -216,6 +218,9 @@ fn reject(err: ErrorMsg) -> Outcome {
                 message: format!("{hint}（服务端说明：{}）", err.message),
             }
         }
+        ErrorCode::ProtocolMismatch => Outcome::Incompatible {
+            message: err.message,
+        },
         other => Outcome::RetryLater {
             after: Duration::from_secs(30),
             reason: format!("服务端拒绝（{other:?}）：{}", err.message),

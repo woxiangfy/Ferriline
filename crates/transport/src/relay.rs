@@ -14,6 +14,7 @@
 //! 一方失败而让另一方多挂一个超时周期。
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,6 +26,18 @@ use tokio::time::{Instant, timeout_at};
 /// 取值要明显小于控制面心跳超时（默认 120s）：先由这里干净收尾，别让用户等到
 /// 心跳超时、连接被整条断掉。
 pub const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
+
+/// 进程累计「半关闭后静默超时」次数
+///
+/// 这个数就是 F6 的线上体温计：只要它还在涨，说明仍然存在「一侧已结束、另一侧
+/// 永远等不到 FIN」的连接，只是被兜底救回来了。只写日志的话，日志轮转之后
+/// 就再也回答不了「到底发生过几次」，所以必须进 `/metrics`。
+static STALLED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 累计命中半关闭静默兜底的次数
+pub fn stalled_total() -> u64 {
+    STALLED_TOTAL.load(Ordering::Relaxed)
+}
 
 /// 转发结果
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,6 +112,7 @@ where
             Some(at) => match timeout_at(at, reader.read(&mut buf)).await {
                 Ok(result) => result,
                 Err(_) => {
+                    STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         idle_secs = idle.as_secs(),
                         bytes = total,

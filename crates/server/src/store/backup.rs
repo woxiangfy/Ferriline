@@ -58,6 +58,129 @@ impl Store {
     }
 }
 
+/// 当前二进制内置的最大迁移版本（`migrations/` 里最高的那一个）
+pub fn builtin_schema_version() -> i64 {
+    super::MIGRATOR
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// 以只读方式校验一个数据库文件；返回 `PRAGMA integrity_check` 的结论
+pub async fn integrity_of(path: &Path) -> Result<String> {
+    let pool = open_read_only(path).await?;
+    let conclusion: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&pool)
+        .await
+        .with_context(|| format!("校验 {} 失败", path.display()))?;
+    pool.close().await;
+    Ok(conclusion)
+}
+
+/// 备份文件里的 schema 版本（`_sqlx_migrations` 的最大 version）；无该表视为 0
+pub async fn schema_version_of(path: &Path) -> Result<i64> {
+    let pool = open_read_only(path).await?;
+    let version: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .with_context(|| {
+            format!(
+                "读取 {} 的迁移版本失败（可能不是 frl 数据库）",
+                path.display()
+            )
+        })?;
+    pool.close().await;
+    Ok(version)
+}
+
+async fn open_read_only(path: &Path) -> Result<sqlx::SqlitePool> {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .read_only(true),
+        )
+        .await
+        .with_context(|| format!("打开数据库失败: {}", path.display()))
+}
+
+/// 用备份覆盖数据目录下的 `frl.db`
+///
+/// 顺序刻意是「先校验副本、再动现网库」：宁可在覆盖之前失败，也不要把仅存的
+/// 一份可用库删掉之后才发现备份是坏的。调用方必须保证服务端已停止——运行中的
+/// 进程持着连接，覆盖后会出现「进程用旧句柄、磁盘是新文件」的分裂状态。
+///
+/// `version > 内置版本` 时拒绝：迁移只增不改，旧二进制遇到新 schema 会缺列，
+/// 表现为各种离奇的 `no such column`，远不如在这里直接拦住。
+pub async fn restore_from(backup: &Path, data_dir: &Path, force: bool) -> Result<PathBuf> {
+    let meta = tokio::fs::metadata(backup)
+        .await
+        .with_context(|| format!("读取备份失败: {}", backup.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("备份路径不是文件: {}", backup.display());
+    }
+
+    let target = data_dir.join("frl.db");
+    if tokio::fs::try_exists(&target).await.unwrap_or(false) && !force {
+        anyhow::bail!(
+            "目标数据库已存在：{}。确认覆盖请加 --force（服务端必须先停止）",
+            target.display()
+        );
+    }
+
+    let version = schema_version_of(backup).await?;
+    let builtin = builtin_schema_version();
+    if version > builtin {
+        anyhow::bail!(
+            "备份的 schema 版本是 {version}，本二进制只到 {builtin}：降级恢复会缺列，\
+             请换用同版本或更新的二进制来恢复"
+        );
+    }
+
+    tokio::fs::create_dir_all(data_dir)
+        .await
+        .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+    let staging = data_dir.join("frl.db.restoring");
+    tokio::fs::copy(backup, &staging)
+        .await
+        .with_context(|| format!("复制备份到暂存文件失败: {}", staging.display()))?;
+
+    // 校验暂存副本：这一步失败就原样收场，现网库一根手指都没碰
+    let conclusion = match integrity_of(&staging).await {
+        Ok(conclusion) => conclusion,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&staging).await;
+            return Err(err);
+        }
+    };
+    if !conclusion.eq_ignore_ascii_case("ok") {
+        let _ = tokio::fs::remove_file(&staging).await;
+        anyhow::bail!("备份未通过完整性检查（{conclusion}），已放弃恢复，现网库未被改动");
+    }
+
+    // WAL/SHM 是旧库的旁文件，留着会让新库读到旧的未提交页
+    for suffix in ["-wal", "-shm"] {
+        let side = data_dir.join(format!("frl.db{suffix}"));
+        if tokio::fs::try_exists(&side).await.unwrap_or(false) {
+            tokio::fs::remove_file(&side)
+                .await
+                .with_context(|| format!("删除旁文件失败: {}", side.display()))?;
+        }
+    }
+    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        tokio::fs::remove_file(&target)
+            .await
+            .with_context(|| format!("删除旧数据库失败: {}", target.display()))?;
+    }
+    tokio::fs::rename(&staging, &target)
+        .await
+        .with_context(|| format!("替换数据库失败: {}", target.display()))?;
+    Ok(target)
+}
+
 /// 删除超出保留份数的旧备份；返回删除数量
 pub async fn prune(dir: &Path, keep: usize) -> Result<usize> {
     let mut entries = Vec::new();
@@ -192,6 +315,95 @@ mod tests {
             }
         }
         assert_eq!(count, 2, "prune 后应只剩 2 份");
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// 恢复演练：备份里写进去的客户端，恢复后必须还在
+    ///
+    /// 「有备份」和「备份能恢复」是两件事，没有第二条用例之前，前者只是心理安慰。
+    #[tokio::test]
+    async fn restore_brings_the_data_back() {
+        let (store, dir) = temp_store().await;
+        let (id, _token) = store
+            .add_client("restore-me", None, None, None)
+            .await
+            .unwrap();
+
+        let backup = store.backup_to(&dir.join("backups")).await.unwrap();
+        assert_eq!(
+            schema_version_of(&backup).await.unwrap(),
+            builtin_schema_version(),
+            "备份里的迁移版本应与内置版本一致"
+        );
+        drop(store);
+
+        let target = dir.join("restored");
+        let restored = restore_from(&backup, &target, false).await.unwrap();
+        assert!(restored.exists(), "恢复后的数据库应存在");
+
+        let reopened = Store::open(&target).await.unwrap();
+        let clients = reopened.clients().await.unwrap();
+        assert!(
+            clients.iter().any(|client| client.id == id),
+            "恢复后应找回备份时刻的客户端 #{id}"
+        );
+        assert_eq!(reopened.integrity_check().await.unwrap(), "ok");
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// 不加 --force 时绝不能覆盖已有库：这条是「恢复」变「数据全丢」的唯一开关
+    #[tokio::test]
+    async fn refuses_to_overwrite_without_force() {
+        let (store, dir) = temp_store().await;
+        let backup = store.backup_to(&dir.join("backups")).await.unwrap();
+
+        let err = restore_from(&backup, &dir, false)
+            .await
+            .expect_err("目标已存在且未加 --force，应当拒绝");
+        assert!(
+            format!("{err}").contains("--force"),
+            "拒绝信息要告诉运维怎么继续: {err}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// 备份来自更新版本时必须拦住：迁移只增不改，降级恢复会缺列
+    #[tokio::test]
+    async fn refuses_a_backup_from_a_newer_schema() {
+        let (store, dir) = temp_store().await;
+        let future = builtin_schema_version() + 1;
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("frl.db")),
+                )
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations
+                   (version, description, success, checksum, execution_time)
+                 VALUES (?, 'future-migration', 1, x'00', 0)",
+            )
+            .bind(future)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        let path = store.backup_to(&dir.join("backups")).await.unwrap();
+        drop(store);
+
+        let err = restore_from(&path, &dir.join("downgrade"), false)
+            .await
+            .expect_err("备份版本更高，应当拒绝恢复");
+        assert!(
+            format!("{err}").contains("降级"),
+            "报错要点明降级风险: {err}"
+        );
 
         let _ = tokio::fs::remove_dir_all(dir).await;
     }

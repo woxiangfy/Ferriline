@@ -14,7 +14,9 @@ use frl_proto::msg::{
     ConfigAck, ConfigSync, ErrorCode, ErrorMsg, Hello, HelloAck, MsgType, Ping, PolicyView, Pong,
     Reason, StatsSync,
 };
-use frl_proto::{DEAD_AFTER_SECS, HEARTBEAT_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
+use frl_proto::{
+    DEAD_AFTER_SECS, HEARTBEAT_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, PROTO_VER_MIN, VERSION,
+};
 use frl_transport::tls;
 use frl_transport::yamux_session::default_config;
 use frl_transport::{Mode, TlsAcceptor, frameio};
@@ -579,6 +581,36 @@ fn reject(code: ErrorCode, reason: Option<Reason>, message: &str) -> Rejected {
     }
 }
 
+/// 协议版本闸门：兼容窗口内放行（旧版本额外告警），窗口外拒绝
+///
+/// 抽成独立函数是为了能被单测直接钉住——这条判断决定「滚动升级会不会全量断连」，
+/// 属于最不该靠人工回归验证的一类逻辑。
+fn proto_gate(hello: &Hello) -> Result<(), Rejected> {
+    if !frl_proto::proto_compatible(hello.proto_ver) {
+        crate::metrics::proto_reject_inc();
+        return Err(reject(
+            ErrorCode::ProtocolMismatch,
+            None,
+            &format!(
+                "协议版本不兼容：服务端 {PROTO_VER}（可接受 {PROTO_VER_MIN}..={PROTO_VER}），\
+                 客户端 {}；请升级客户端到同一大版本",
+                hello.proto_ver
+            ),
+        ));
+    }
+    if frl_proto::proto_deprecated(hello.proto_ver) {
+        // 能连上但不是当前版本：滚动升级期间属正常，用于提示「该升了」
+        crate::metrics::proto_legacy_inc();
+        tracing::warn!(
+            client_ver = hello.proto_ver,
+            server_ver = PROTO_VER,
+            name = hello.name.as_deref().unwrap_or("-"),
+            "客户端使用旧协议版本接入，功能可能受限，请安排升级"
+        );
+    }
+    Ok(())
+}
+
 /// `Hello` 阶段的全部校验（执行点见设计文档 8.5）
 async fn authorize(
     ctx: &BridgeCtx,
@@ -587,16 +619,7 @@ async fn authorize(
     secure: bool,
     peer_ip: IpAddr,
 ) -> Result<(ClientRow, ClientPolicy), Rejected> {
-    if hello.proto_ver != PROTO_VER {
-        return Err(reject(
-            ErrorCode::ProtocolMismatch,
-            None,
-            &format!(
-                "协议版本不匹配：服务端 {PROTO_VER}，客户端 {}",
-                hello.proto_ver
-            ),
-        ));
-    }
+    proto_gate(hello)?;
 
     let loaded = ctx.security.current();
     let grace_ms = loaded.settings.token_grace_hours as i64 * 3_600_000;
@@ -845,5 +868,55 @@ async fn session_loop(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proto_gate_tests {
+    use super::*;
+
+    fn hello(ver: u16) -> Hello {
+        Hello {
+            proto_ver: ver,
+            client_ver: "0.0.0-test".to_string(),
+            carrier: "tls".to_string(),
+            token: "token".to_string(),
+            name: None,
+            hostname: None,
+        }
+    }
+
+    #[test]
+    fn accepts_the_current_version() {
+        assert!(proto_gate(&hello(PROTO_VER)).is_ok());
+    }
+
+    /// 窗口下限必须放行：这正是「服务端先升、客户端后升」能用起来的前提
+    #[test]
+    fn accepts_the_window_floor() {
+        assert!(
+            proto_gate(&hello(PROTO_VER_MIN)).is_ok(),
+            "兼容窗口下限 {PROTO_VER_MIN} 被拒绝，滚动升级会全量断连"
+        );
+    }
+
+    /// 两侧越界都必须拒绝，且必须报 ProtocolMismatch（客户端据此走长退避）
+    #[test]
+    fn rejects_outside_the_window() {
+        let newer = proto_gate(&hello(PROTO_VER + 1)).expect_err("高于服务端版本必须拒绝");
+        assert_eq!(newer.code, ErrorCode::ProtocolMismatch);
+
+        if PROTO_VER_MIN > 1 {
+            let older = proto_gate(&hello(PROTO_VER_MIN - 1)).expect_err("低于窗口下限必须拒绝");
+            assert_eq!(older.code, ErrorCode::ProtocolMismatch);
+        }
+    }
+
+    /// 拒绝信息要把可接受区间写出来，否则排障只能靠猜
+    #[test]
+    fn rejection_message_states_the_window() {
+        let rejected = proto_gate(&hello(PROTO_VER + 1)).expect_err("应当拒绝");
+        assert!(rejected.message.contains(&PROTO_VER_MIN.to_string()));
+        assert!(rejected.message.contains(&PROTO_VER.to_string()));
     }
 }
