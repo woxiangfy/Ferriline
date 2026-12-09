@@ -32,7 +32,7 @@ jobs:
       - name: 迁移与仓库清洁
         run: |
           # 业务源码目录不允许出现 db / 日志 / 临时产物（AGENTS.md 4.3 零污染）
-          if find crates -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' | grep -q .; then
+          if [ -n "$(find crates -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) -print -quit)" ]; then
             echo "源码目录出现数据库文件"; exit 1
           fi
 
