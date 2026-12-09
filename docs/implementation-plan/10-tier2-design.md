@@ -23,7 +23,7 @@
 | --- | --- | --- | --- | --- | --- |
 | C 配置快照与回滚 | 改错一条策略导致全站 502，想「退回去」 | `store/bundle` + 新表 + 两个 API | 1~1.5 天 | 低 | **1** |
 | D 管理面可选自签 TLS | 单机部署没有反代，管理口令明文过内网 | `admin.rs` + 现成 `cert.rs` | 1 天 | 低 | **2** |
-| E 管理面随机入口路径 | 管理端口暴露在公网/大内网，登录页被日夜扫描与爆破 | `admin.rs` 路由 + 一个配置项 + 本地 path 文件 | 1 天 | 低（URL 可见变更） | **2（与 D 同批）** |
+| E 管理面随机入口路径 | 管理端口暴露在公网/大内网，登录页被日夜扫描与爆破 | `admin.rs` 路由 + 一个配置项 + 本地 path 文件；探针/监控改走前缀 | 1 天 | 低（URL 可见变更） | **2（与 D 同批）** |
 | B 客户端多承载择优 | 弱网/CDN 下承载「能连但很慢」，现在是失败才切 | `client/carrier` 选择逻辑 | 2~3 天 | 中（会污染在线观测） | **3** |
 | A 同隧道多客户端主备 | 主客户端断网，对外服务整条隧道不可用 | `tunnel` supervisor + 迁移 0007 + 管理面 | 4~5 天 | 中高（端口归属与统计口径要重定义） | **4** |
 
@@ -289,6 +289,7 @@ tls_key  = "/etc/frl/admin.key"
 ### 4.3 验收
 
 1. `tls=true` 启动后 `curl -k https://127.0.0.1:18080/healthz` → 200；同端口 `http://` 失败。
+   （与 E 同批落地时这条改为 `{prefix}/healthz`，见 §5.8 第 3 条。）
 2. 登录响应 `Set-Cookie` 带 `Secure`。
 3. 打印的指纹与 `openssl x509 -fingerprint -sha256 -in <cert>` 一致。
 4. `tls=false`（默认）下行为与现在逐字一致（现网升级不受影响）。
@@ -305,6 +306,9 @@ tls_key  = "/etc/frl/admin.key"
 
 **目标**：管理页与全部管理 API 只在**一段随机生成的前缀**下可达；前缀之外的任何路径一律
 `404`，且响应体与「路径本来就不存在」完全一致。
+
+**一条硬约束：没有例外。** `/healthz`、`/readyz`、`/metrics`、`/favicon.ico` 全部在前缀下，
+根路径不留任何可达端点。这条不接受「探针不好配」为由的让步——探针的配法在 §5.3 给了。
 
 **非目标**（三条都要写进文档和 UI 提示，否则会被当成安全边界）：
 
@@ -331,7 +335,8 @@ path = "auto"
   同时 `warn` 一句「文件里的旧前缀已过期」，避免「改了没生效」这类最难查的问题。
 - **校验**（启动即失败，不静默回落）：
   - 长度 8..=64；只允许 `[A-Za-z0-9_-]`，首字符不能是 `-`；
-  - 不能以 `api`、`healthz`、`readyz`、`metrics`、`favicon` 开头（会与例外路径语义打架）；
+  - 不能以 `api`、`healthz`、`readyz`、`metrics`、`favicon` 开头——不是安全问题，是排障时
+    人会下意识把 `/apiXXX/healthz` 读成 `/api/...`，日志里也难区分；
   - 不允许 `.`、`%`、`/`、`\`、`//`（防 `..` 与编码歧义）。`auto` 生成的字符集天然满足。
 - **文件不进配置 bundle**：`export_config` 只导库里的东西，前缀是数据目录里的本地文件。
   否则一次「导出配置发给同事」就把加固送出去了。
@@ -343,33 +348,47 @@ path = "auto"
 配置源：显式 `path` 永远优先，文件只在 `auto` 下被读一次。落地时同步把 `AGENTS.md` 那条
 从四项改成五项，并写明判断标准——**「决定如何到达系统」的键属于 bootstrap 层，其余一律进 DB**。
 
-### 5.3 路由形态
+### 5.3 路由形态（没有例外）
 
 ```
 {prefix}/                 管理页（shell）
 {prefix}/api/...          全部管理 API（登录也在里面）
 {prefix}/favicon.ico
-/healthz  /readyz         例外：容器/LB 探针无法改路径，且响应体只有 ok / 就绪状态
-{prefix}/metrics          Prometheus 抓取（需改抓取配置的 metrics_path，一行）
-其他一切                  404
+{prefix}/healthz          存活探针
+{prefix}/readyz           就绪探针
+{prefix}/metrics          Prometheus 抓取
+其他一切（含 /、/healthz、/readyz、/metrics）   404
 ```
 
-三个决策点，都给了默认值：
+为什么连探针和 `/metrics` 都不豁免：它们恰好是扫描器最先敲的几条路径。留一条，就等于给扫描器
+一个「这个端口后面是 FRL」的确证——那比什么都不藏更糟，因为它只骗过了人，没骗过机器。
+`/metrics` 还额外泄露隧道名、公网端口、客户端名，本来就不该在明面上。
 
-1. **`/metrics` 进前缀**，默认这样。它会暴露隧道名、公网端口、客户端名，属于该藏的东西；
-   Prometheus 侧改 `metrics_path` 即可。若现网抓取配置不能动，提供
-   `[admin] metrics_path = "/metrics"` 单独覆盖（此时它就是明面上的例外，启动日志要提示）。
-2. **`/healthz`、`/readyz` 留在根路径**。探针的路径可配置性在 K8s / 各家 LB / docker healthcheck
-   里并不可靠，而这两个端点不含任何管理信息。这是唯一的无前缀例外。
-3. **兜底用 `fallback`**：统一 404 + `{"code":"not_found","message":"not found"}`。
-   **不做** 301/302 跳到正确前缀（等于把前缀写在响应头里），**也不返回** 401/403
-   （那等于告诉扫描器「这里有东西，只是没登录」）。
+**代价**：探针与监控也必须带前缀，而前缀是随机的，所以只能「先取前缀、再拼 URL」。
+这是本设计唯一需要用户配合的地方，因此把四种环境的配法写死：
+
+| 场景 | 配法 |
+| --- | --- |
+| docker healthcheck | `CMD-SHELL curl -fsS "http://127.0.0.1:8080/$(cat /data/admin.path)/healthz" \|\| exit 1` |
+| k8s | 用 `exec` 探针（`httpGet.path` 是静态字段，塞不进随机值）：`sh -c 'curl -fsS "http://127.0.0.1:8080/$(cat /var/lib/frl/admin.path)/healthz"'` |
+| Prometheus | `metrics_path: "/<prefix>/metrics"`（`frl admin path` 打印可直接粘的一行） |
+| 反代 | 保留前缀转发；**别**配成 `proxy_pass http://127.0.0.1:8080/;`——尾斜杠会把前缀吃掉 |
+
+`frl admin path --hint docker|k8s|prometheus` 直接把上表对应片段打出来（读文件 + 拼字符串，
+十行代码），省得用户自己琢磨拼接。
+
+三个不许做的动作：
+
+1. **不 301/302**：跳转到正确前缀，等于把前缀写进 `Location` 响应头。
+2. **不 401/403**：那是在告诉扫描器「这里有东西，只是没登录」。一律 404，响应体与
+   「路径本来就不存在」逐字相同。
+3. **404 不记 path**：扫描器会把 payload 塞进 URL，原样记下来就是往日志里灌脏数据；
+   只记 method / 状态 / peer。
 
 配套两条，成本几乎为零但很值：
 
 - shell 增加 `<meta name="referrer" content="no-referrer">`，避免前缀经外链 Referer 泄露；
-- 前缀之外的 404 在访问日志里**只记 method / 状态 / peer，不记 path**。扫描器会把 payload
-  塞进 URL，原样记下来就是往日志里灌脏数据。
+- 前缀之外的 404 自增 `frl_admin_miss_total`——这是「有人在扫」的唯一信号，接 fail2ban 也靠它。
 
 ### 5.4 会话与 UI
 
@@ -389,9 +408,15 @@ path = "auto"
 - **`frl admin path`**：直接读 `data_dir/admin.path` 打印，**不走 HTTP**——所以即使前缀全忘、
   连浏览器书签都没了，服务器 owner 永远能拿回来。这是整个设计里最关键的一条。
 - **`frl admin path --reset`**：重新生成并覆盖文件，要求交互确认（或 `--yes`）；旧前缀立即失效，
-  提示「已打开的页面需要重新访问日志里的新入口」。
-- **升级路径**：默认 `path = "/"`，存量部署升级后行为逐字不变；想加固就改成 `"auto"` 重启一次。
-  **不做**「按库是否存在自动决定」——那种隐式行为在排障时最折磨人。
+  提示「已打开的页面需要重新访问日志里的新入口」，并**列出需要同步改的地方**（探针、Prometheus、
+  反代、书签）——重置是唯一会让外部集成 404 的操作，必须显式提醒。
+- **`frl admin path --hint`**：打印 §5.3 的探针/抓取配置片段（见该节表格），省掉一轮「为什么容器
+  一直重启」的排障。
+- **排障第一句话**：探针 404 不等于服务挂了。容器反复重启时先跑 `frl admin path`，再确认探针 URL
+  带了前缀——这是引入本能力后最常见、也最容易误判的故障。
+- **升级路径**：默认 `path = "/"`，存量部署升级后行为逐字不变——此时 `/healthz`、`/metrics` 照旧可用，
+  因为前缀本身就是 `/`。想加固就改成 `"auto"` 重启一次。**不做**「按库是否存在自动决定」——
+  那种隐式行为在排障时最折磨人。
 
 ### 5.6 与 D（TLS）的关系
 
@@ -405,28 +430,36 @@ TLS 之后前缀才真正是「只有拿到链接的人知道」。两者叠起�
 | --- | --- |
 | `admin.path` 文件损坏 / 读失败 | **启动失败**，提示跑 `frl admin path --reset`。不静默回落 `/`（否则加固悄悄失效，最坏的一种） |
 | 显式 `path` 非法 | 启动失败，报出具体不合法的原因 |
-| 前缀之外被探测 | 404 + `frl_admin_miss_total` 自增（这是「有人在扫」的唯一信号，接 fail2ban 也靠它） |
+| 前缀之外被探测（含未带前缀的探针） | 404 + `frl_admin_miss_total` 自增（这是「有人在扫」的唯一信号，接 fail2ban 也靠它）。若来源是容器/LB 探针，日志里会同时出现「404 + 固定 UA + 稳定间隔」，可据此识别是配置问题而不是攻击 |
 | 前缀内未登录 | 401（与今天完全一致） |
 | 前缀被爆破 | 不额外限流（登录已有），靠 `miss/401` 计数与审计发现 |
 | 反代场景 | 反代需保留前缀转发（不去前缀）；文档里写清，别让用户配成 `proxy_pass .../` 把前缀吃掉 |
+| `--reset` 之后 | 所有外部集成（探针、Prometheus、反代、书签）立即 404。这是**预期行为**，不是回归；`--reset` 的提示里要列全需同步的位置 |
 
 ### 5.8 验收
 
-1. `path="auto"` 首启：日志给出 `{prefix}/`；`GET /`、`GET /api/overview`、`GET /metrics`
-   全部 404（`/metrics` 未覆盖时）；`GET /healthz` 仍 200。
+1. `path="auto"` 首启：日志给出 `{prefix}/`；`GET /`、`GET /api/overview`、`GET /healthz`、
+   `GET /readyz`、`GET /metrics`、`GET /favicon.ico` **全部 404**，且六者响应体逐字相同。
+   这条是「没有例外」的唯一硬证据，必须逐条断言，不能只测一两个。
 2. `GET {prefix}/` 与 `GET {prefix}` 均 200；页面能登录、能改隧道、能看统计（证明 BASE 注入对）。
-3. `GET {prefix}/api/overview` 未登录 → **401**（前缀内语义不变，不是 404）。
+3. `GET {prefix}/api/overview` 未登录 → **401**（前缀内语义不变，不是 404）；
+   `GET {prefix}/healthz`、`GET {prefix}/readyz` → 200；`GET {prefix}/metrics` → 200 且含 `frl_up`。
 4. 登录响应 `Set-Cookie` 的 `Path` 是 `{prefix}/`；登出后同一 Cookie 名不再出现。
-5. 重启后前缀不变；删除 `admin.path` 再启动 → 生成新前缀，旧前缀 404。
+5. 重启后前缀不变；删除 `admin.path` 再启动 → 生成新前缀，旧前缀（含其下的 `/healthz`）全部 404。
 6. 扫描 6 条常见路径（`/`、`/api`、`/admin`、`/.env`、`/metrics`、`/favicon.ico`）全部 404，
    且响应体一致；`frl_admin_miss_total` 增加 6。
-7. `path="/"`（默认）时现有 `tcp-e2e.sh` / `sni-e2e.sh` 逐字通过——包括那条
-   「未登录 `/api/overview` → 401」。
+7. 探针合同：按 §5.3 的 `$(cat admin.path)` 写法，docker healthcheck 与 k8s exec 探针在
+   `path="auto"` 下都判健康；把探针改成不带前缀后必须变成不健康（证明探针配错会被发现，而不是被豁免掩盖）。
+8. `path="/"`（默认）时现有 `tcp-e2e.sh` / `sni-e2e.sh` 逐字通过——包括那条
+   「未登录 `/api/overview` → 401」与「`/healthz` → 200」。
 
 ### 5.9 工作量
 
-路由 `nest` + `fallback` + 生成/落盘/校验 + `frl admin path` 0.5 天；
-UI `BASE` 注入 + Cookie `Path` + 启动日志 + e2e 脚本 0.5 天 → **1 天**。
+路由 `nest` + `fallback` + 生成/落盘/校验 + `frl admin path`（含 `--reset` / `--hint`）0.5 天；
+UI `BASE` 注入 + Cookie `Path` + 启动日志 + e2e（6 条路径全 404 + 探针合同）0.5 天 → **1 天**。
+
+「没有例外」不额外加成本，只多两条 e2e 断言；真正的成本已经转移到用户侧：探针与 Prometheus
+必须带前缀，`--hint` 就是为了把这份成本压到「复制粘贴」。
 
 ---
 
