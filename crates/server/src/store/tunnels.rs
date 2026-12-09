@@ -16,6 +16,25 @@ pub struct TunnelSpec<'a> {
     pub rate_kbps: i64,
 }
 
+/// 主机名校验：RFC 1123 风格（字母数字与 `-`，段间 `.`），拒绝通配符与端口
+///
+/// 不做「尽力猜测」是有意的：`*.example.com`、`a.example.com:443` 这类写法在路由
+/// 表里按精确匹配查，永远匹配不到——建成功了却是一条静默不工作的隧道（复审 R8）。
+fn is_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.contains('/') || host.contains(':') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
@@ -63,18 +82,30 @@ impl Store {
             anyhow::bail!("隧道类型非法: {}（可选 tcp/udp/sni）", spec.kind);
         }
         if spec.kind == "sni" {
-            if spec.sni_host.trim().is_empty() {
+            let host = spec.sni_host.trim();
+            if host.is_empty() {
                 anyhow::bail!("sni 隧道必须指定 sni_host（按它分流）");
             }
-            if spec.sni_host.len() > 253 || spec.sni_host.contains('/') {
-                anyhow::bail!("sni_host 不合法: {}", spec.sni_host);
+            // 主机名大小写在 SNI 里不敏感：不归一化就会「建时是 A.example.com、
+            // 分流时按 a.example.com 查」，或者两条只差大小写的隧道同时存在、
+            // 路由表里互相覆盖，其中一条静默失效（复审 R9）。
+            if !is_hostname(host) {
+                anyhow::bail!(
+                    "sni_host 不是合法主机名: {host}（只支持 a-z0-9.- ，不支持通配符与端口）"
+                );
             }
-        } else if !spec.sni_host.is_empty() {
+        } else if !spec.sni_host.trim().is_empty() {
             anyhow::bail!("只有 sni 隧道能设置 sni_host");
+        }
+        // UDP 目前没有可限速的数据面（限速挂在 relay 上，UDP 走的是会话转发）。
+        // 静默接受会让人以为「已经限住了」，不如直接拒绝（复审 R3）。
+        if spec.kind == "udp" && spec.rate_kbps > 0 {
+            anyhow::bail!("UDP 隧道暂不支持限速（rate_kbps），请留空或设为 0");
         }
         // 规则写错要在建隧道时就报错，而不是等到第一条连接被莫名拒绝
         crate::acl::Acl::parse(spec.allow_cidrs, spec.deny_cidrs)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分，这是最容易写错的一处）：
         // - tcp 与 udp 可以共用同一个端口号：不同协议，互不影响；
@@ -96,11 +127,11 @@ impl Store {
                     "SELECT t.kind, t.name, c.name
                        FROM tunnels t JOIN clients c ON c.id = t.client_id
                       WHERE t.public_port = ?
-                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND t.sni_host = ?))
+                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND lower(t.sni_host) = ?))
                       LIMIT 1",
                 )
                 .bind(spec.public_port as i64)
-                .bind(spec.sni_host.trim())
+                .bind(&sni_host)
                 .fetch_optional(&self.pool)
                 .await?
             }
@@ -144,7 +175,7 @@ impl Store {
         .bind(spec.name)
         .bind(spec.kind)
         .bind(spec.public_port as i64)
-        .bind(spec.sni_host.trim())
+        .bind(&sni_host)
         .bind(spec.target_host)
         .bind(spec.target_port as i64)
         .bind(now_ms())
@@ -205,6 +236,9 @@ impl Store {
         let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
         crate::acl::Acl::parse(&allow, &deny).map_err(|err| anyhow::anyhow!("{err}"))?;
         let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
+        if current.kind == "udp" && rate > 0 {
+            anyhow::bail!("UDP 隧道暂不支持限速（rate_kbps），请设为 0");
+        }
         sqlx::query(
             "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, rate_kbps = ? WHERE id = ?",
         )
@@ -363,5 +397,31 @@ impl Store {
             .into_iter()
             .filter_map(|port| u16::try_from(port).ok())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hostname;
+
+    /// 复审 R8：写错的 sni_host 会建出一条「永远匹配不到」的隧道，必须在入口拒绝
+    #[test]
+    fn sni_host_must_be_a_real_hostname() {
+        assert!(is_hostname("a.example.com"));
+        assert!(
+            is_hostname("A.Example.COM"),
+            "大小写在写入前归一，校验阶段不拒绝"
+        );
+        assert!(is_hostname("localhost"));
+        assert!(
+            !is_hostname("*.example.com"),
+            "通配符永不匹配，不能静默接受"
+        );
+        assert!(!is_hostname("a.example.com:443"));
+        assert!(!is_hostname("https://a.example.com"));
+        assert!(!is_hostname("bad..example.com"));
+        assert!(!is_hostname("-bad.example.com"));
+        assert!(!is_hostname(""));
+        assert!(!is_hostname(&"a".repeat(254)));
     }
 }

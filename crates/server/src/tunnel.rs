@@ -115,9 +115,8 @@ pub(crate) struct TunnelPolicy {
 
 impl TunnelPolicy {
     fn new(allow: &str, deny: &str, rate_kbps: i64) -> Self {
-        let parsed = crate::acl::Acl::parse(allow, deny).ok();
         Self {
-            acl: StdMutex::new(parsed),
+            acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
             raw: StdMutex::new((allow.to_string(), deny.to_string())),
             rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
         }
@@ -132,14 +131,17 @@ impl TunnelPolicy {
     }
 
     /// 规则为空时返回 `true`，调用方不必先查 is_open
-    fn permits(&self, ip: IpAddr) -> bool {
+    ///
+    /// `pub(crate)` 是为了让 UDP 数据面也能复用同一份判定：UDP 没有 accept 环节，
+    /// 只能在建会话（收第一个包）时按来源判断。
+    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
         match self.acl() {
             Some(acl) => acl.permits(ip),
             None => true,
         }
     }
 
-    fn rate_bps(&self) -> Option<u64> {
+    pub(crate) fn rate_bps(&self) -> Option<u64> {
         match self.rate_bps.load(Ordering::Relaxed) {
             0 => None,
             value => Some(value),
@@ -150,19 +152,32 @@ impl TunnelPolicy {
     fn apply(&self, allow: &str, deny: &str, rate_kbps: i64) -> bool {
         let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
         if raw.0 == allow && raw.1 == deny {
-            // 解析失败时 acl 为 None，这里不影响放行语义的更新
+            // 规则没变就只动限速，避免不必要的锁竞争
             self.rate_bps
                 .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
             return false;
         }
-        if let Ok(acl) = crate::acl::Acl::parse(allow, deny) {
-            *self.acl.lock().unwrap_or_else(|err| err.into_inner()) = Some(acl);
-            *raw = (allow.to_string(), deny.to_string());
-            self.rate_bps
-                .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
-            return true;
+        *self.acl.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(parse_acl_or_deny(allow, deny));
+        *raw = (allow.to_string(), deny.to_string());
+        self.rate_bps
+            .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
+        true
+    }
+}
+
+/// 解析来源规则；解析失败一律退化成「全部拒绝」并打错误日志
+///
+/// 写库前已校验过（`store::add_tunnel_full` / `set_tunnel_net_policy`），这里仍是
+/// 必要的第二道：手工改库、降级回旧版本留下的数据都可能带非法规则，而「静默放行」
+/// 恰恰是安全策略最不能接受的失效方式。
+fn parse_acl_or_deny(allow: &str, deny: &str) -> crate::acl::Acl {
+    match crate::acl::Acl::parse(allow, deny) {
+        Ok(acl) => acl,
+        Err(err) => {
+            tracing::error!(allow, deny, %err, "来源规则无法解析，已按「拒绝所有来源」处理");
+            crate::acl::Acl::deny_all()
         }
-        false
     }
 }
 
@@ -452,6 +467,7 @@ impl Supervisor {
                             max_sessions,
                             idle: Duration::from_secs(idle_secs),
                             security: Arc::clone(&self.security),
+                            policy: Arc::clone(&policy),
                         });
                         tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
                         Ok(())
@@ -501,14 +517,19 @@ impl Supervisor {
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
-                    // 探测跟着监听走：监听被取消时探测也退出
-                    tokio::spawn(health::probe_loop(
-                        self.registry.clone(),
-                        row.client_id,
-                        row.id,
-                        health,
-                        probe_cancel,
-                    ));
+                    // 探测跟着监听走：监听被取消时探测也退出。
+                    // UDP 除外：探测是「在客户端 TCP 连一次目标」，UDP 目标上必然失败，
+                    // 结果就是所有健康 UDP 隧道在管理面长期显示 down（复审 R5）。
+                    // UDP 没有可用握手的探测手段，保持 unknown 比报一个错的 down 诚实。
+                    if row.kind != "udp" {
+                        tokio::spawn(health::probe_loop(
+                            self.registry.clone(),
+                            row.client_id,
+                            row.id,
+                            health,
+                            probe_cancel,
+                        ));
+                    }
                     changed = true;
                 }
                 Err(message) => {

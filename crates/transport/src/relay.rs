@@ -204,6 +204,10 @@ where
                         bytes = total,
                         "半关闭后对端静默超时，强制收尾"
                     );
+                    // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
+                    // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
+                    // 对端至少拿到干净的 EOF（复审 R7）。
+                    let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
                     return Ok((total, true));
                 }
             },

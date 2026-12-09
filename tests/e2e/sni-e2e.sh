@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# 端到端：SNI 分流（不做 TLS 终结）+ 隧道级 ACL / 限速的回归。
+# 端到端：SNI 分流（不做 TLS 终结）+ 隧道级 ACL / 健康检查的回归。
 #
-# 断言的三件事：
+# 断言的四件事：
 #   1. 同一条端口上，两个域名分别被路由到各自的隧道（计数器各记各的）；
 #   2. 未匹配的 server_name / 不发 ClientHello 的连接被丢弃，不落到任何隧道；
-#   3. 加了 allow_cidrs 的隧道，本机（127.0.0.1）不在白名单时被拒。
+#   3. 加了 allow_cidrs 的隧道，本机（127.0.0.1）不在白名单时被拒；
+#   4. **ACL 对 sni 与 udp 同样生效**：策略只在 tcp accept 循环里判断的话，
+#      这两类隧道会「配了等于没配」，所以本脚本对三种类型各断言一次。
 #
 # 用法：tests/e2e/sni-e2e.sh [KEEP=1]
 set -euo pipefail
@@ -20,6 +22,10 @@ PORT_ECHO=${PORT_ECHO:-19012}
 PORT_TCP=${PORT_TCP:-10012}
 PORT_TCP2=${PORT_TCP2:-10013}
 PORT_DEAD=${PORT_DEAD:-10014}
+PORT_SNI_GUARD=${PORT_SNI_GUARD:-18444}
+PORT_UDP=${PORT_UDP:-10015}
+PORT_UDP_GUARD=${PORT_UDP_GUARD:-10016}
+PORT_UDP_ECHO=${PORT_UDP_ECHO:-19013}
 PORT_NOBODY=${PORT_NOBODY:-19999}
 WAIT_SECS=${WAIT_SECS:-30}
 
@@ -93,8 +99,34 @@ ok "两条 sni 隧道共用 :$PORT_SNI"
 "$FRL" --config frl.toml tunnel add --client sni-a --name dead --kind tcp --port "$PORT_DEAD" \
   --target "127.0.0.1:$PORT_NOBODY" >"$LOGS/t5.log" 2>&1 || die "新增 dead 隧道失败"
 
+# sni + ACL：复审 R1 的回归。接入决策若还留在 tcp accept 循环里，这条隧道会照单全收。
+"$FRL" --config frl.toml tunnel add --client sni-a --name sni-guarded --kind sni \
+  --sni-host guarded.example.com --port "$PORT_SNI_GUARD" \
+  --target "127.0.0.1:$PORT_ECHO" --allow-cidrs "10.0.0.0/8" >"$LOGS/t6.log" 2>&1 \
+  || die "新增带 ACL 的 sni 隧道失败：$(cat "$LOGS/t6.log")"
+
+# udp / udp + ACL：复审 R2 的回归
+"$FRL" --config frl.toml tunnel add --client sni-a --name udp-plain --kind udp \
+  --port "$PORT_UDP" --target "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/t7.log" 2>&1 \
+  || die "新增 udp 隧道失败：$(cat "$LOGS/t7.log")"
+"$FRL" --config frl.toml tunnel add --client sni-a --name udp-guarded --kind udp \
+  --port "$PORT_UDP_GUARD" --target "127.0.0.1:$PORT_UDP_ECHO" \
+  --allow-cidrs "10.0.0.0/8" >"$LOGS/t8.log" 2>&1 || die "新增带 ACL 的 udp 隧道失败"
+
+# 明确拒绝「配了不会生效」的写法：udp 限速、通配符 sni_host（复审 R3 / R8）
+"$FRL" --config frl.toml tunnel add --client sni-a --name udp-rate --kind udp \
+  --port 10017 --target "127.0.0.1:$PORT_UDP_ECHO" --rate-kbps 64 >"$LOGS/t9.log" 2>&1 \
+  && die "udp 隧道限速本应被拒绝（当前数据面不支持）"
+ok "udp 隧道设置限速被明确拒绝，而不是静默无效"
+"$FRL" --config frl.toml tunnel add --client sni-a --name wild --kind sni \
+  --sni-host "*.example.com" --port "$PORT_SNI_GUARD" --target "127.0.0.1:$PORT_ECHO" \
+  >"$LOGS/t10.log" 2>&1 && die "通配符 sni_host 本应被拒绝（永不匹配）"
+ok "通配符 sni_host 被拒绝，不会建出一条永不匹配的隧道"
+
 step "启动 echo / 服务端 / 客户端"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
+PIDS+=($!)
+"$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/echo-udp.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
 PIDS+=($!)
@@ -111,12 +143,12 @@ PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
   case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
-    *'frl_tunnels_running 5'*) break ;;
+    *'frl_tunnels_running 8'*) break ;;
   esac
-  [ "$SECONDS" -lt "$deadline" ] || die "5 条隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/server.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "8 条隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
-ok "客户端上线，5 条隧道 running（含 2 条 sni）"
+ok "客户端上线，8 条隧道 running（含 3 条 sni、2 条 udp）"
 
 metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | head -1; }
 total_of() { metric "frl_tunnel_total{tunnel=\"$1\"" | awk '{print $2}'; }
@@ -147,6 +179,24 @@ step "隧道级 ACL：白名单不含本机时必须拒绝"
 code=$("$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP2" --bytes 4096 --conns 1 >/dev/null 2>&1; echo $?)
 [ "$code" -ne 0 ] || die "ACL 隧道本应拒绝 127.0.0.1"
 ok "127.0.0.1 被 allow_cidrs=10.0.0.0/8 拒绝"
+
+step "SNI 隧道同样执行 ACL（复审 R1 回归）"
+openssl s_client -connect "127.0.0.1:$PORT_SNI_GUARD" -servername guarded.example.com -quiet </dev/null >/dev/null 2>&1 || true
+sleep 0.6
+[ "$(total_of 6)" = "0" ] || die "sni 隧道 ACL 未生效：计数 $(total_of 6) 说明已经建流转发"
+ok "guarded.example.com 被 allow_cidrs 拒绝，未建流"
+
+step "UDP 隧道同样执行 ACL（复审 R2 回归）"
+"$FRL" --config frl.toml udp-bench --addr "127.0.0.1:$PORT_UDP_GUARD" --count 1 >/dev/null 2>&1 || true
+sleep 0.6
+[ "$(total_of 8)" = "0" ] || die "udp 隧道 ACL 未生效：已建会话 $(total_of 8) 条"
+ok "来自 127.0.0.1 的 UDP 包被丢弃，未建会话"
+
+step "回归：不带 ACL 的 UDP 隧道仍可用（ACL 未误伤）"
+"$FRL" --config frl.toml udp-bench --addr "127.0.0.1:$PORT_UDP" --count 20 --size 256 \
+  >"$LOGS/udp.log" 2>&1 || die "普通 UDP 隧道转发失败：$(tail -n 5 "$LOGS/udp.log")"
+grep -q '丢失 0 包' "$LOGS/udp.log" || die "UDP 回包有丢失"
+ok "$(grep '完成：' "$LOGS/udp.log" | tail -1)"
 
 step "回归：普通 tcp 隧道仍可用（ACL 未误伤）"
 "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP" --bytes 262144 --conns 2 >"$LOGS/bench.log" 2>&1 \

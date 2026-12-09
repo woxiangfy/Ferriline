@@ -50,7 +50,10 @@ impl StreamKind {
         })
     }
 
-    /// 是否为受支持的类型字符串
+    /// 是否为受支持的**线格式**类型字符串（不含 `sni`，它属于隧道类型）
+    ///
+    /// 判断「建隧道参数是否合法」请用 [`is_tunnel_kind`]：两者不是同一个集合，
+    /// 用错会让管理与策略层拒绝合法的 `sni`（见 `docs/full-review.md` §11 R10）。
     pub fn is_known(value: &str) -> bool {
         Self::parse(value).is_some()
     }

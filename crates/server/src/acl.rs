@@ -16,6 +16,8 @@ use std::net::IpAddr;
 pub struct Acl {
     allow: Vec<Net>,
     deny: Vec<Net>,
+    /// 「拒绝一切」：规则解析失败时的兜底，保证配置写错不会退化成放行
+    deny_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,11 +32,27 @@ impl Acl {
         Ok(Self {
             allow: parse_list(allow, "allow_cidrs")?,
             deny: parse_list(deny, "deny_cidrs")?,
+            deny_all: false,
         })
+    }
+
+    /// 拒绝一切来源
+    ///
+    /// 用于「规则存在但解析不了」的场景（手工改库、旧版本遗留数据）。宁可断掉，
+    /// 也不能让一条被以为「已限制来源」的隧道实际对全网开放。
+    pub fn deny_all() -> Self {
+        Self {
+            allow: Vec::new(),
+            deny: Vec::new(),
+            deny_all: true,
+        }
     }
 
     /// 该来源是否允许接入
     pub fn permits(&self, peer: IpAddr) -> bool {
+        if self.deny_all {
+            return false;
+        }
         let peer = normalize(peer);
         if self.deny.iter().any(|net| net.contains(peer)) {
             return false;
@@ -206,5 +224,14 @@ mod tests {
         assert!(Acl::parse("not-an-ip", "").is_err());
         assert!(Acl::parse("10.0.0.0/", "").is_err());
         assert!(Acl::parse("2001:db8::/129", "").is_err());
+    }
+
+    /// 解析失败时的兜底必须是「全拒」而不是「全放」——后者等于静默失效
+    #[test]
+    fn deny_all_rejects_every_source() {
+        let acl = Acl::deny_all();
+        assert!(!acl.permits(ip("127.0.0.1")));
+        assert!(!acl.permits(ip("10.0.0.1")));
+        assert!(!acl.permits(ip("2001:db8::1")));
     }
 }

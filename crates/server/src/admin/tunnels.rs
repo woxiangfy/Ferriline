@@ -88,16 +88,23 @@ pub(super) async fn create_tunnel(
         return Err(ApiError::Unprocessable("隧道名称不能为空".to_string()));
     }
     let kind = body.kind.as_deref().unwrap_or("tcp");
-    if !frl_proto::stream::StreamKind::is_known(kind) {
+    // 这里必须用「隧道类型」而不是「线格式类型」：`sni` 在线上是 Tcp，但它是合法的
+    // 建隧道参数。初版用 `StreamKind::is_known` 判断，管理面根本建不出 sni 隧道，
+    // 只有 CLI 能建（复审 R10）。
+    if !frl_proto::stream::is_tunnel_kind(kind) {
         return Err(ApiError::Unprocessable(format!(
-            "隧道类型非法: {kind}（可选 tcp/udp）"
+            "隧道类型非法: {kind}（可选 tcp/udp/sni）"
         )));
     }
-    // 单客户端策略里的 allowed_kinds 在建隧道时就拦住，避免下发后被 客户端拒绝
+    // 单客户端策略里的 allowed_kinds 在建隧道时就拦住，避免下发后被 客户端拒绝。
+    // 判定同样要看线格式：客户端拿到的是 `StreamKind::Tcp`，不会看到 "sni"。
+    let wire_kind = frl_proto::stream::stream_kind_of(kind)
+        .map(|kind| kind.as_str())
+        .unwrap_or(kind);
     let client_policy = ClientPolicy::parse(&client.policy_json).unwrap_or_default();
-    if !client_policy.kind_allowed(kind) {
+    if !client_policy.kind_allowed(wire_kind) {
         return Err(ApiError::Unprocessable(format!(
-            "客户端 {} 的策略不允许类型 {kind}（allowed_kinds={:?}）",
+            "客户端 {} 的策略不允许类型 {wire_kind}（allowed_kinds={:?}）",
             client.name, client_policy.allowed_kinds
         )));
     }

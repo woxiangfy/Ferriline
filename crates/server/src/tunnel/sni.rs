@@ -7,6 +7,8 @@
 //! 证书与密钥始终在客户端侧（这样才不需要证书生命周期管理）。
 
 use super::*;
+// 显式引入 tokio 的 Instant：`super::*` 带进来的是 std 的，不能用于 `timeout_at`
+use tokio::time::{Instant, timeout_at};
 
 /// peek 的缓冲区大小：ClientHello 带 SNI 通常在 200~700 字节，4 KiB 足够覆盖
 /// 常见客户端；不足时按「无匹配」处理，绝不因为多读而阻塞握手。
@@ -56,12 +58,7 @@ async fn handle(
     socket: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
-    // peek 不消费字节：分流只看，不改写，握手仍由客户端与目标完成
-    let mut buf = [0u8; PEEK_BUF];
-    let read = tokio::time::timeout(PEEK_TIMEOUT, socket.peek(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("等待 ClientHello 超时"))??;
-    let host = frl_proto::sni::server_name(&buf[..read]);
+    let host = peek_server_name(&socket).await?;
     let ctx = match host.as_deref().and_then(|host| {
         routes
             .read()
@@ -81,6 +78,44 @@ async fn handle(
             return Ok(());
         }
     };
+    // 接入闸门与普通隧道共用：端口虽然归路由表，来源限制/限速/目标健康仍然属于
+    // 「这条隧道」。漏掉这一步，SNI 隧道的 allow_cidrs 会静默失效（复审 R1）。
+    if !super::tcp::admit(&ctx, peer) {
+        return Ok(());
+    }
     socket.set_nodelay(true).ok();
     super::tcp::forward(&ctx, socket, peer).await
+}
+
+/// 从公网连接上取 SNI：只 peek，不消费字节
+///
+/// 必须允许「分多次到齐」：ClientHello 完全可能跨多个 TCP 段（Chrome 的后量子
+/// 混合密钥交换已经让 ClientHello 涨到 ~1.7 KB，MSS 1460 时天然拆两段）。初版只
+/// peek 一次，拿到的是第一段，若 SNI 扩展落在被截断的部分就会判成「无匹配」并
+/// 断开——表现为「偶发握手失败」（复审 R4）。
+///
+/// 续读的边界由记录头自己给出：只等**同一条 record** 读完，不会因为对端慢而无限
+/// 阻塞；`PEEK_TIMEOUT` 兜底慢速攻击，`PEEK_BUF` 兜底超长记录。
+async fn peek_server_name(socket: &TcpStream) -> Result<Option<String>> {
+    let mut buf = [0u8; PEEK_BUF];
+    let deadline = Instant::now() + PEEK_TIMEOUT;
+    let mut read = 0usize;
+    loop {
+        let n = match timeout_at(deadline, socket.peek(&mut buf)).await {
+            Ok(result) => result?,
+            // 超时就用已经读到的字节做最终判断（不完整即按无匹配处理）
+            Err(_) => break,
+        };
+        read = read.max(n);
+        let name = frl_proto::sni::server_name(&buf[..read]);
+        if name.is_some() {
+            return Ok(name);
+        }
+        match frl_proto::sni::record_len(&buf[..read]) {
+            // 记录头声明的长度还没读满：继续等这一条记录
+            Some(total) if total > read && read < buf.len() => continue,
+            _ => break,
+        }
+    }
+    Ok(frl_proto::sni::server_name(&buf[..read]))
 }

@@ -72,40 +72,8 @@ pub(super) async fn accept_loop(
         };
         match accepted {
             Ok((socket, peer)) => {
-                // 每隧道 accept 限速：超限直接断开并计数（挡扫描与放大）
-                let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
-                if !ctx.rate.allow(per_sec) {
-                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        tunnel_id = ctx.tunnel_id,
-                        %peer,
-                        per_sec,
-                        "公网 accept 速率超限，已丢弃连接"
-                    );
-                    continue;
-                }
-                // 来源白/黑名单：不匹配就直接断开。放在 accept 限速之后，是因为
-                // 限速挡的是「量」，这里挡的是「谁」，两者的计数都进 dropped。
-                if !ctx.policy.permits(peer.ip()) {
-                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(
-                        tunnel_id = ctx.tunnel_id,
-                        %peer,
-                        "来源地址不在隧道允许范围，已拒绝"
-                    );
-                    // 直接丢弃即可：不写流头，客户端侧不会为此建流
-                    drop(socket);
-                    continue;
-                }
-                // 目标已被判死：握手照收再立刻断开，用户侧表现为「秒失败」而不是等到超时
-                if ctx.health.load(Ordering::Relaxed) == super::health::HEALTH_DOWN {
-                    ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(
-                        tunnel_id = ctx.tunnel_id,
-                        %peer,
-                        "目标不可用，已快速拒绝连接"
-                    );
-                    drop(socket);
+                // 三条接入闸门（限速 / 来源 / 健康）在 admit 里，分流路径也必须过它
+                if !admit(&ctx, peer) {
                     continue;
                 }
                 if let Err(err) = socket.set_nodelay(true) {
@@ -130,6 +98,50 @@ pub(super) async fn accept_loop(
         }
     }
     tracing::info!(tunnel_id = ctx.tunnel_id, "隧道监听已停止");
+}
+
+/// 接入决策：accept 限速 → 来源 ACL → 目标健康
+///
+/// 三条必须放在同一个函数里，因为**监听不一定归单条隧道所有**：SNI 分流端口由路由表
+/// 共享，连接在 `sni::handle` 里直接进入 `forward`，根本走不到 per-tunnel 的 accept
+/// 循环。初版把三道闸门写在 accept 循环里，结果 SNI 隧道的 ACL、accept 限速与
+/// 健康摘除全部静默失效（复审 R1）——配置看着生效，实际谁都能连。
+pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
+    // 每隧道 accept 限速：超限直接断开并计数（挡扫描与放大）
+    let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
+    if !ctx.rate.allow(per_sec) {
+        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            tunnel_id = ctx.tunnel_id,
+            %peer,
+            per_sec,
+            "公网 accept 速率超限，已丢弃连接"
+        );
+        return false;
+    }
+    // 来源白/黑名单：不匹配就直接断开。放在 accept 限速之后，是因为
+    // 限速挡的是「量」，这里挡的是「谁」，两者的计数都进 dropped。
+    if !ctx.policy.permits(peer.ip()) {
+        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            tunnel_id = ctx.tunnel_id,
+            %peer,
+            "来源地址不在隧道允许范围，已拒绝"
+        );
+        // 直接丢弃即可：不写流头，客户端侧不会为此建流
+        return false;
+    }
+    // 目标已被判死：握手照收再立刻断开，用户侧表现为「秒失败」而不是等到超时
+    if ctx.health.load(Ordering::Relaxed) == super::health::HEALTH_DOWN {
+        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            tunnel_id = ctx.tunnel_id,
+            %peer,
+            "目标不可用，已快速拒绝连接"
+        );
+        return false;
+    }
+    true
 }
 
 /// 一条公网连接：开流 → 写流头 → 双向转发 → 结算统计与连接日志

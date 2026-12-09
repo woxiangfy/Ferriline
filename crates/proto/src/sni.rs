@@ -16,6 +16,17 @@ const EXT_SERVER_NAME: u16 = 0x0000;
 /// SNI 名字类型：host_name
 const NAME_TYPE_HOST: u8 = 0;
 
+/// 这条 TLS record 的总长度（含 5 字节记录头）
+///
+/// 只用于回答「当前缓冲区里的这条记录读完了没有」：ClientHello 可能跨多个 TCP 段
+/// 到达，调用方据此决定是否继续等同一段剩余部分，而不是把半条记录当成「没有 SNI」。
+pub fn record_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 || buf[0] != RECORD_HANDSHAKE {
+        return None;
+    }
+    Some(5 + u16::from_be_bytes([buf[3], buf[4]]) as usize)
+}
+
 /// 从一段（可能被截断的）TLS 记录里取 SNI，统一转小写
 ///
 /// 返回小写是因为主机名大小写不敏感，而路由表按字符串精确匹配——不归一化会出现
@@ -196,6 +207,20 @@ mod tests {
             let data: Vec<u8> = (0..96u16).map(|i| (i as u8).wrapping_add(seed)).collect();
             let _ = server_name(&data);
         }
+    }
+
+    #[test]
+    fn record_len_tells_caller_how_much_is_still_missing() {
+        let hello = client_hello("example.com");
+        // 完整记录：声明长度与实际长度一致
+        assert_eq!(record_len(&hello), Some(hello.len()));
+        // 截断一半：声明长度不变，调用方据此继续等剩余字节
+        let half = &hello[..hello.len() / 2];
+        assert_eq!(record_len(half), Some(hello.len()));
+        assert_eq!(server_name(half), None, "半条记录不能瞎猜");
+        // 非 handshake 记录与过短输入没有长度语义
+        assert_eq!(record_len(b"GET /"), None);
+        assert_eq!(record_len(&[0x17, 0x03, 0x03, 0x00, 0x10]), None);
     }
 
     #[test]

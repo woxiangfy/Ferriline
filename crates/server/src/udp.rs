@@ -43,6 +43,8 @@ pub struct UdpCtx {
     pub idle: Duration,
     /// 并发流配额用（UDP 会话同样算一条流）
     pub security: Arc<Security>,
+    /// 来源规则：UDP 没有 accept 环节，只能在建会话（收到第一个包）时按来源判断
+    pub policy: Arc<crate::tunnel::TunnelPolicy>,
 }
 
 /// 单会话计数
@@ -103,6 +105,18 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
         if len > UDP_MAX_PAYLOAD {
             ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(tunnel_id = ctx.tunnel_id, len, "UDP 包超出上限，已丢弃");
+            continue;
+        }
+        // 来源规则：每个包都判一次，比「建会话时判一次」更可靠——UDP 源地址可以
+        // 伪造，会话随着源地址走，按包判定才不会漏。初版完全没接这条规则，导致
+        // UDP 隧道的 allow_cidrs/deny_cidrs 配了等于没配（复审 R2）。
+        if !ctx.policy.permits(peer.ip()) {
+            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                tunnel_id = ctx.tunnel_id,
+                %peer,
+                "来源地址不在隧道允许范围，UDP 包已丢弃"
+            );
             continue;
         }
         let payload = &buf[..len];

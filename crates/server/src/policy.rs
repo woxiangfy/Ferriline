@@ -74,7 +74,7 @@ impl ClientPolicy {
             }
         }
         for kind in &self.allowed_kinds {
-            if !frl_proto::stream::StreamKind::is_known(kind.as_str()) {
+            if !frl_proto::stream::is_tunnel_kind(kind.as_str()) {
                 return Err(format!("未知隧道类型: {kind}（可选 tcp/udp）"));
             }
         }

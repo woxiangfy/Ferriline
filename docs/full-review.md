@@ -312,7 +312,7 @@ echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
 
 | 编号 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、44 + 28 + 16（2 ignored）= 88 passed |
+| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、62 + 0 + 36 + 21（6 ignored）= 119 passed |
 | F1 | §8 的 PowerShell 片段 | 422 |
 | F2 | PATCH `{"port_range_start":20000,"port_range_end":10000}` 后 `GET /api/settings` | 422，且两项都保持原值（已修） |
 | F3 | 同一隧道 PATCH `{"name":"x","public_port":<已占用>}` | 409，且 `name` 不变（已修） |
@@ -325,3 +325,81 @@ echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
 | F13 | 新库启动后 `sqlite3 frl.db ".tables"` | 无 `sessions` 表（已修） |
 | 备份 | 启动 60s 后看 `data/backups/` | 出现 `frl-<秒>.db`，且能通过 `integrity_check` |
 | 安全策略整体 | `GET /api/security` 的 `effective` 与 `baseline` 对比 | strict 下 `ip_allowlist_enabled` 恒为 true |
+| R1（§11） | `tests/e2e/sni-e2e.sh` 的「SNI 隧道同样执行 ACL」 | 计数保持 0，未建流 |
+| R2（§11） | 同脚本「UDP 隧道同样执行 ACL」+「不带 ACL 的 UDP 隧道仍可用」 | 前者 `total=0`，后者回包 0 丢失 |
+| R4（§11） | 构造跨两段的 ClientHello（`openssl` + 小 MTU，或把 SNI 放在 extensions 末尾） | 仍能分流，不再判「无匹配」 |
+| R9（§11） | 建 `A.example.com` 与 `a.example.com` 两条同端口隧道 | 第二条报冲突，而不是静默覆盖 |
+
+---
+
+## 11. 第一梯队复审（2026-12-10）
+
+四项能力（SNI 分流 / 隧道 ACL / 健康检查 / 限速）功能上都跑通了，但复审发现它们**挂在
+同一个错位置上**：三道接入闸门（accept 限速、来源 ACL、目标 down 快速拒绝）当时写在
+per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本没有 accept 环节——
+这两条路径天然绕过闸门。表现是「CLI 里配了 `--allow-cidrs`，隧道照样对全网开放」。
+
+一句话结论：**能力可用，但安全策略对其两条数据路径静默失效，必须修**；顺带修掉三处会
+误导运维的语义问题（UDP 健康、UDP 限速、`sni_host` 校验）。
+
+### 11.1 问题清单
+
+| 编号 | 严重度 | 问题 | 位置 | 状态 |
+| --- | --- | --- | --- | --- |
+| R1 | 高 | SNI 隧道绕过全部接入决策：ACL、accept 限速、目标 down 快速拒绝都不生效（`sni::handle` 直接进 `forward`） | `tunnel/sni.rs`、`tunnel/tcp.rs` | **已修**：抽 `admit()`，两条路径共用 |
+| R2 | 高 | UDP 隧道完全不执行来源 ACL：`UdpCtx` 里没有 policy，CLI/API 却能配 `allow_cidrs` | `udp.rs`、`tunnel.rs` | **已修**：按包判定（UDP 源可伪造，按包比按会话可靠） |
+| R3 | 中 | UDP 隧道 `rate_kbps` 静默无效：限速只实现在 `relay`（TCP/SNI） | `store/tunnels.rs` | **已修**：建隧道与 PATCH 都明确拒绝 |
+| R4 | 中 | SNI 只 peek 一次：ClientHello 跨 TCP 段时被当成「无 SNI」并断开，表现为偶发握手失败 | `tunnel/sni.rs`、`proto/src/sni.rs` | **已修**：按记录头长度续读同一条 record |
+| R5 | 中 | UDP 隧道也被 TCP 探测（客户端 `TcpStream::connect`）→ 管理面长期显示 `down` | `tunnel.rs`、`client/session/data.rs` | **已修**：UDP 不启动探测，保持 `unknown` |
+| R6 | 低 | 来源规则解析失败时 `TunnelPolicy` 退化成「放行所有人」（fail-open） | `tunnel.rs` | **已修**：退化成 `Acl::deny_all()` + error 日志 |
+| R7 | 低 | 半关闭兜底收尾时直接返回，未显式半关闭 → 内核缓冲有未读数据时对端拿到 RST 而非 EOF | `transport/src/relay.rs` | **已修**：先 `shutdown()` 再返回 |
+| R8 | 低 | `sni_host` 校验只看长度与 `/`：`*.example.com`、`a.example.com:443` 都能建，但永不匹配 | `store/tunnels.rs` | **已修**：`is_hostname()` + 明确报错 |
+| R9 | 中 | `sni_host` 未归一化大小写：`A.example.com` 与 `a.example.com` 冲突判定漏判，路由表里互相覆盖，先建的那条永不命中 | `store/tunnels.rs`、`tunnel.rs` | **已修**：写入转小写，冲突判定用 `lower()` |
+| R10 | 中 | 管理面根本建不出 SNI 隧道：用「线格式类型」校验「隧道类型」，`sni` 被判非法 | `admin/tunnels.rs` | **已修**：改用 `is_tunnel_kind` |
+| R11 | 低 | `allowed_kinds` 按隧道类型判定，与线格式脱节：策略只允许 `tcp` 时 `sni` 被误拒 | `admin/tunnels.rs`、`policy.rs` | **已修**：按 `stream_kind_of()` 判定 |
+| R12 | 低 | 所有公网监听固定 `0.0.0.0`，纯 IPv6 环境不可用（`sni` 端口同样如此） | `tunnel.rs` | 记录，不改：与既有 TCP/UDP 一致，属既有限制 |
+
+### 11.2 三条必须讲清楚的
+
+**R1 / R2 为什么算「高」**：安全控制失效分两种，报错的那种还好（用户会来问），静默放行的
+那种最坏——运维以为自己限制住了来源，实际公网谁都能连。这两条恰好都属于后者，而且与
+`acl.rs` 模块文档里的承诺（「避免出现『以为拦住了其实没拦』的歧义」）直接冲突。
+
+**R10 是个产品级缺口**：CLI `tunnel add --kind sni` 一直可用，e2e 也一直绿，所以没人发现
+`POST /api/tunnels` 对 `kind=sni` 返回「隧道类型非法: sni（可选 tcp/udp）」。UI 走的就是这个
+接口，等于第一梯队里最有价值的能力在管理面不可达。
+
+**R9 的失效方式很隐蔽**：两条只差大小写的隧道都能建成功，`reconcile_sni` 却按小写建路由表，
+后写的一条覆盖前一条。现象是「其中一条域名永远 404/握手失败」，而库里两条状态都是 running。
+
+### 11.3 改了什么
+
+| 改动 | 说明 |
+| --- | --- |
+| `tunnel/tcp.rs::admit()` | 三条闸门（限速 → ACL → 健康）收进一个函数，`accept_loop` 与 `sni::handle` 共用；返回 `false` 由调用方丢弃连接 |
+| `tunnel/sni.rs::peek_server_name()` | peek 循环：只在「记录头声明的长度还没读满」时继续等，`PEEK_TIMEOUT`（3s）与 `PEEK_BUF`（4 KiB）双重兜底 |
+| `proto/src/sni.rs::record_len()` | 新增：由记录头算出整条 record 长度，供上面判断「还差多少」 |
+| `udp.rs` | `UdpCtx` 增加 `policy`；每个包进来先判来源，不匹配计入 `dropped` |
+| `acl.rs::deny_all()` | 规则解析失败时的兜底，`permits()` 恒 `false` |
+| `tunnel.rs` | `TunnelPolicy` 解析失败一律 fail-closed；UDP 不启动健康探测；UDP 上下文带 policy |
+| `store/tunnels.rs` | `sni_host` 归一化 + `is_hostname()`；UDP 限速在建隧道与 PATCH 两处拒绝 |
+| `admin/tunnels.rs` | `is_tunnel_kind` 取代 `StreamKind::is_known`；`allowed_kinds` 按线格式判定 |
+| `relay.rs` | 静默兜底触发时先 `shutdown()`（5s 上限）再返回，保证对端拿到 EOF |
+| `tests/e2e/sni-e2e.sh` | 新增 sni+ACL、udp+ACL、udp 不受误伤三条断言，以及「udp 限速被拒」「通配符 sni_host 被拒」两条负向断言 |
+
+### 11.4 验证
+
+- `cargo test --all`：**119 passed / 6 ignored**（`frl` 62 / `frl-client` 0 / `frl-proto` 36 / `frl-transport` 21）。
+- `cargo clippy --all-targets` 0 告警；`cargo fmt --all --check` 干净。
+- `tests/e2e/sni-e2e.sh` 全绿：8 条隧道（3 条 sni、2 条 udp）下，分流 / 无匹配丢弃 /
+  三种类型的 ACL / 健康不误杀 / udp 转发校验一致全部通过。
+- 新增断言的有效性：修复前 sni+ACL 那条会看到 `total=1`（已建流转发），udp+ACL 会看到
+  `total=1`（已建会话），所以这两条断言确实能抓住 R1 / R2，不是「怎么改都绿」的摆设。
+
+### 11.5 仍未覆盖（不等同于已确认无问题）
+
+| 项 | 说明 |
+| --- | --- |
+| 限速 e2e | 只有 `relay` 单测覆盖令牌桶（64 KiB @ 32 KiB/s 下界 500 ms）；跑满一个限速场景要几十秒，留到 Linux 环境一并验 |
+| R12 IPv6 | 公网监听统一 `0.0.0.0`，与 ACL 的 `::ffff:` 归一化配合时能工作，但纯 IPv6 部署不可用；属既有限制，需要单独一轮 |
+| 探测成本 | 每隧道 5s 一次 `Probe` 流；1000 条隧道 = 200 流/秒。当前容量目标内可接受，但应在压测里显式测一次（第二梯队 A 会放大这个成本） |
