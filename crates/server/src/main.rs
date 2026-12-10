@@ -1,4 +1,4 @@
-//! `ferriline` 服务端入口：引导顺序 读 TOML → 打开 DB → 生成/加载自签证书 → 监听承载 → 管理面。
+//! `ferriline` 服务端入口：引导顺序 读 TOML → 打开 DB → 生成/加载自签证书 → 监听接入点 → 管理面。
 
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,10 @@ mod allocator;
 mod auth;
 mod bridge;
 mod cert;
+mod cli;
+mod commands;
 mod config;
+mod confighub;
 mod connlog;
 mod enroll;
 mod metrics;
@@ -17,6 +20,8 @@ mod registry;
 mod security;
 mod stats;
 mod store;
+mod timefmt;
+mod tools;
 mod tunnel;
 mod udp;
 
@@ -34,21 +39,15 @@ use crate::config::Config;
 use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::stats::StatsHub;
-use crate::store::{ClientRow, EndpointRow, Store, TunnelRow, now_ms};
+use crate::store::Store;
 
 /// 优雅退出时等待会话收尾的上限
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-mod cli;
-mod commands;
-mod confighub;
-mod timefmt;
-mod tools;
-
 use cli::*;
 use commands::*;
-use timefmt::*;
 use tools::*;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();

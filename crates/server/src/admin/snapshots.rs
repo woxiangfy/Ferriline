@@ -55,9 +55,9 @@ pub(super) async fn get_snapshot(
 
 /// 快照 bundle 里对 UI 不该出现的键
 ///
-/// `config_revision` 与 `admin_password_hash` 回滚时本来就不恢复（PROTECTED_SETTINGS），
-/// 展示出来只是噪音；口令哈希与 token 哈希则完全没必要送到浏览器。
-const REDACT_SETTINGS: [&str; 2] = ["config_revision", "admin_password_hash"];
+/// 就是回滚时本来就不恢复的那两项（`PROTECTED_SETTINGS`）：展示出来只是噪音。
+/// token 哈希与口令哈希则完全没必要送到浏览器。
+const REDACT_SETTINGS: [&str; 2] = crate::store::PROTECTED_SETTINGS;
 
 /// 把 bundle 裁剪成「只够做差异预览」的形态
 fn redact_bundle(mut bundle: Value) -> Value {

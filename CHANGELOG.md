@@ -7,6 +7,14 @@
 
 ### 新增
 
+- **SNI 分流隧道**：`kind=sni` 的隧道按 ClientHello 的 `server_name` 分流，同一 443 可挂多条
+  隧道；只读不终结 TLS，证书与密钥始终留在客户端。主机名大小写归一、非法写法建隧道即报错。
+- **隧道级来源 ACL、限速与健康检查**：`allow_cidrs` / `deny_cidrs`（deny 优先）、
+  `rate_kbps` 每方向限速、服务端借数据面 `Probe` 流探测目标；SNI 与 UDP 路径同样执行接入决策。
+- **数据库快照 CLI**：`frl db backup|restore|check`（`VACUUM INTO` 一致性快照、恢复前必须停服、
+  完整性检查 + schema 版本校验）。
+- **协议兼容窗口与兜底计数器**：`frl_proto_reject_total` / `frl_proto_legacy_total`、
+  `frl_sni_unmatched_total`、`frl_relay_stalled_total`、`frl_admin_miss_total` 进 `/metrics`。
 - **管理面 Web 页面重做**：左侧导航 + 哈希路由（刷新保持、可后退）、统一加载/空状态、
   抽屉与确认弹窗、窄屏表格卡片化（9 页在 390px 宽下无横向溢出）。总览 5s 自动刷新并补
   「最近操作」；客户端与隧道支持搜索/筛选/排序，**单客户端策略由 JSON `prompt` 改为表单**；

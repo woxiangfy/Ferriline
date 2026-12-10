@@ -24,19 +24,6 @@ pub use tokio_rustls::TlsAcceptor;
 pub use yamux::Mode;
 pub use yamux_session::{Stream, YamuxSession};
 
-/// 承载名：`tcp`
-pub const CARRIER_TCP: &str = "tcp";
-/// 承载名：`tls`
-pub const CARRIER_TLS: &str = "tls";
-/// 承载名：`ws`
-pub const CARRIER_WS: &str = "ws";
-/// 承载名：`wss`
-pub const CARRIER_WSS: &str = "wss";
-/// 承载名：`httpupgrade`
-pub const CARRIER_HTTPUPGRADE: &str = "httpupgrade";
-/// 承载名：`quic`
-pub const CARRIER_QUIC: &str = "quic";
-
 /// 未通过鉴权 / 路径不匹配时的伪装响应（设计文档 8.7）
 ///
 /// 只作用于 `ws` / `wss` / `httpupgrade` 的应用层握手阶段：

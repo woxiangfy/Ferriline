@@ -16,7 +16,7 @@
 - **验收（Windows）**：用内置 `frl echo` / `frl bench` 子命令替代 `nc`，经 `10000` 双向传 100 MB 校验一致；100 并发稳定；全部断开后活动流归零；Windows 上用句柄计数确认无泄漏。
 
 ### M2 多客户端 + DB + 热更新
-- SQLite 迁移、clients/tunnels/carriers 仓储、端口分配器、配置 diff。
+- SQLite 迁移、clients/tunnels/endpoints 仓储、端口分配器、配置 diff。
 - `ConfigSync`/`ConfigAck`、`StatsSync`、REST（客户端/隧道/overview、接入码生成）。
 - **验收**：2 个客户端、3 条隧道并行；增删改目标 500ms 内生效且不断其它连接；端口冲突 409；服务端与客户端各自重启后自愈；接入码在客户端可直接使用。
 

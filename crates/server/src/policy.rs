@@ -66,10 +66,8 @@ impl ClientPolicy {
     /// 校验字段取值与规则格式（管理面写入前调用）
     pub fn validate(&self) -> Result<(), String> {
         for carrier in &self.allowed_carriers {
-            if !matches!(
-                carrier.as_str(),
-                "tls" | "tcp" | "ws" | "wss" | "httpupgrade" | "quic"
-            ) {
+            // 方式名只有 `frl_proto::carrier::CARRIERS` 一个来源，这里不再重复一份名单
+            if !frl_proto::carrier::is_known(carrier) {
                 return Err(format!("未知承载: {carrier}"));
             }
         }
@@ -102,8 +100,9 @@ impl ClientPolicy {
             ));
         }
         for carrier in &self.allowed_carriers {
-            // strict 只放行加密承载；明文承载在握手阶段也会被拒，这里提前拦住
-            if matches!(carrier.as_str(), "tcp" | "ws") {
+            // strict 只放行加密承载；明文承载在握手阶段也会被拒，这里提前拦住。
+            // 是否加密以静态元数据为准，不在这里另列一份明文名单
+            if !frl_proto::carrier::get(carrier).is_some_and(|meta| meta.secure) {
                 return Err(format!("strict 下不能允许明文承载 {carrier}"));
             }
         }

@@ -18,7 +18,7 @@ pub(super) enum ApiError {
 
 impl ApiError {
     fn from_anyhow(err: anyhow::Error) -> Self {
-        // 所有「应映射为 409」的领域错误都在这里登记，新增一种只需加一行
+        // 领域错误在 store 侧定义，这里只做「类型 → 状态码」的登记，新增一种只需加一行
         if let Some(conflict) = err.downcast_ref::<TunnelConflict>() {
             return Self::Conflict(conflict.0.clone());
         }
@@ -27,6 +27,10 @@ impl ApiError {
         }
         if let Some(conflict) = err.downcast_ref::<ColumnConflict>() {
             return Self::Conflict(conflict.0.clone());
+        }
+        // 参数非法：与冲突区分开，客户端据此知道「改参数」而不是「换个名字/端口」
+        if let Some(invalid) = err.downcast_ref::<TunnelInvalid>() {
+            return Self::Unprocessable(invalid.0.clone());
         }
         Self::Internal(err.to_string())
     }

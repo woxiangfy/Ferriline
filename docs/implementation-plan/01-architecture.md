@@ -107,13 +107,14 @@ sequenceDiagram
 代价：多一套适配层与测试矩阵。控制：适配层 ≤ 300 行、只做通道转换；统一一致性契约（5.10）+ 矩阵测试；承载可 feature 裁剪。
 
 **ADR-002 代理类型：MVP 只做 TCP + UDP**，`kind` 预留扩展值。
+补充（2026-12-09）：新增 `sni` 隧道——同一个公网端口按 ClientHello 的 `server_name` 分流到不同隧道，只读不终结 TLS，仍属端口映射而非 HTTP 代理。
 
 **ADR-003 端口归服务端所有**：`public_port` 可空，空则分配器在区间内分配；显式指定需校验区间、保留端口、冲突（同协议同端口唯一）。
 
 **ADR-004 DB 为唯一真相，服务端配置最小化**
-TOML 只保留 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log] level` 四项（其余可由 env 覆盖）。承载、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
+TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security]`（`allow_insecure` / `allow_plaintext_token`）、`[log]`（`level` / `format`）；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
 理由：nps 的双来源与「配置改了没生效」是主要运维事故来源；DB 可审计、可回滚、可远程改。
-代价：引导顺序固定（读 TOML → 打开 DB → 建管理员 → 读承载 → 建监听）；DB 损坏时只能靠备份恢复（提供 `frl config export` 导出为文件）。
+代价：引导顺序固定（读 TOML → 打开 DB → 建管理员 → 读接入点 → 建监听）；DB 损坏时只能靠备份恢复（`frl db restore` 或 `frl config import`）。
 
 **ADR-005 存储：SQLite（`sqlx` + bundled）**，WAL + `busy_timeout`，迁移走 `migrations/`。
 
@@ -136,8 +137,9 @@ TOML 只保留 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log
 代价：接入码等同凭据（与 token 同级敏感），且改接入点需重新发放；UI 提供「查看/重置接入码」。为兼容调试，仍支持 `--token <裸 token>` + `--server <addr>`。
 有效期以服务端为准（不进接入码，避免客户端可篡改或与服务端漂移）；接入码内仅保留可选 `exp` 提示，供 客户端本地提前告警。
 
-**ADR-011 管理面不启用 TLS**
+**ADR-011 管理面默认不启用 TLS**
 默认只监听 `127.0.0.1:8080`；远程运维走 SSH 隧道或前置 Nginx（文档给出配置）。若绑定非 loopback，启动 WARN + UI 横幅。理由：管理面 TLS 需要额外证书生命周期管理，而单管理员场景用隧道/反代更简单；等有多人协作再考虑。
+补充（2026-12-10，第二梯队 D）：提供**可选**自签 TLS——`[admin] tls = true` 后只监听 HTTPS，证书落 `data_dir/admin_tls/`；默认行为不变。
 
 **ADR-012 认证用 Bearer token over TLS，不做 HMAC 挑战应答**
 服务端只存 token 的 SHA-256，无法对挑战做验签（验签需要持有明文密钥）；若为此把 token 加密存库，就多了一套密钥管理，收益却不如直接上 mTLS。因此：token 随 `Hello` 在 TLS 通道内传输，服务端常量时间比对，配合限速与 fail2ban。
@@ -152,7 +154,7 @@ TOML 只保留 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log
 **ADR-014 接入面按传输族建模，族内承载自协商，客户端多会话并行**
 接入面不是「一承载一端口」，而是**管理员配置的接入点集合**（0..N，存 DB，热生效）。每个接入点只绑定一个**传输族**（`tcp` 或 `udp`）：
 1. **TCP 接入点内部承载协商**：accept 后 peek 首字节 —— `0x16` 走 TLS 并按 ALPN 分流（`frl/1` → 裸 `tls`；`http/1.1` → 读 HTTP Upgrade，按 `Sec-WebSocket-Key` 区分 `wss` / `httpupgrade`）；明文 `GET` 走明文 `ws` / `httpupgrade`；其余按 yamux 帧当 `tcp` 承载。**UDP 接入点只有 `quic`**，无协商。
-2. 承载是否在该接入点被接受仍由 DB `carriers.enabled` 决定（`strict` 下明文承载即使识别出来也直接关闭）；准入仍只走唯一的 `admit()`，分流器只做识别、不做协议实现（≤120 行）。
+2. 承载是否在该接入点被接受由接入点的 `methods` 集合决定（ADR-015 前是 `carriers.enabled`；`strict` 下明文承载即使识别出来也直接关闭）；准入仍只走唯一的 `admit()`，分流器只做识别、不做协议实现（≤120 行）。
 3. **客户端可同时接入多个接入点**（典型：一个 TCP + 一个 UDP），即同一 `client_id` 持有多条已注册会话。客户端不设族限定，见到接入点就并发接入（单个接入点失败即放弃，不永久排除）。
 4. **数据面选路进 DB，默认主备**：一条会话主用、其余热备；主会话断开时新连接落备用，已建立连接不迁移（TCP 无法迁移，口径同 `10-tier2-design.md` §1.6）。
 
@@ -164,7 +166,7 @@ wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: trans
 **落地状态（2026-12-10）**：四条全部实现。
 
 - 第 1 条：`transport::endpoint::negotiate` 做判定，`bridge::serve_endpoint` 只拿「协商结果」，不再按承载名分叉。
-- 第 2 条：`bridge_endpoints` 表 + `frl endpoint list|add|remove|enable|disable|listen` + `GET|POST|PUT|DELETE /api/endpoints`；分流器里承载是否可用仍查 `carriers.enabled`，准入仍只走 `admit()`。
+- 第 2 条：`bridge_endpoints` 表 + `frl endpoint list|add|remove|enable|disable|listen` + `GET|POST|PUT|DELETE /api/endpoints`；分流器里承载是否可用查该端点的 `methods`（ADR-015 后），准入仍只走 `admit()`。
 - 第 3 条：接入码 v2 用 `x` 写传输族（v1 双读）；客户端按**接入点分组**并发，组内按 `rank` 回退、组间并行。
 - 第 4 条：`registry` 为 `HashMap<client_id, Vec<SessionSlot>>`，`settings.data_plane`（`primary_backup` 默认 / `round_robin`）决定 `session_of` 选哪条；`config_revision` ack、`StatsSync`、`max_streams`、`kick`、配置推送按客户端聚合并覆盖全部会话；`SessionGuard` 只删自己那条。同一客户端在**同一承载**上只保留最新会话（新会话顶掉旧会话并取消其控制面）——否则进程被强杀后残留的 QUIC 会话会成为主会话，把新连接全吞掉。
 - 落地后的两处补强（2026-12-10 第二轮）：① `bridge` 变成监管器（`Bridge::reload`），改接入点/改承载开关不再需要重启——见下条「热重建」；② QUIC 显式设 `max_idle_timeout = 20s` + `keep_alive_interval = 8s`（两端同设，真空闲超时取较小者），让被强杀的客户端能在 20s 内被回收，会话数与在线数不再短时虚高。

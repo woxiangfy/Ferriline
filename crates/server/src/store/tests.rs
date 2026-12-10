@@ -493,6 +493,58 @@ async fn tunnel_update_and_delete() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 参数校验下沉到 store 后，REST 与 CLI 共用同一套规则与同一个错误类型（映射 422）
+#[tokio::test]
+async fn tunnel_param_validation_is_store_side() {
+    let (store, dir) = temp_store().await;
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+
+    fn spec(
+        client_id: i64,
+        name: &'static str,
+        host: &'static str,
+        port: u16,
+    ) -> TunnelSpec<'static> {
+        TunnelSpec {
+            client_id,
+            name,
+            kind: "tcp",
+            public_port: 20_030,
+            sni_host: "",
+            target_host: host,
+            target_port: port,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            rate_kbps: 0,
+        }
+    }
+
+    for (bad, why) in [
+        (spec(id, "   ", "127.0.0.1", 22), "空名称"),
+        (spec(id, "ok", "   ", 22), "空目标主机"),
+        (spec(id, "ok", "127.0.0.1", 0), "目标端口为 0"),
+    ] {
+        let err = store.add_tunnel_full(bad).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<TunnelInvalid>().is_some(),
+            "{why} 应报 TunnelInvalid: {err}"
+        );
+    }
+
+    // update 走同一套校验，管理面因此不必再重复一遍
+    let tunnel = store
+        .add_tunnel(id, "ssh", "tcp", 20_031, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    let err = store
+        .update_tunnel(tunnel, Some(" "), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn used_ports_and_connection_logs() {
     let (store, dir) = temp_store().await;

@@ -68,7 +68,11 @@ pub enum Outcome {
 /// 建立一次会话并维持到断开
 pub async fn connect_once(config: &SessionConfig, target: &Target) -> Result<Outcome> {
     let yamux_config = frl_transport::yamux_session::default_config;
-    let path = target.path.as_deref().unwrap_or("/__frl/bridge");
+    // 旧接入码不带路径时退回历史固定路径；常量统一定义在协议层，避免两处字面量漂移
+    let path = target
+        .path
+        .as_deref()
+        .unwrap_or(frl_proto::carrier::LEGACY_PATH);
     let host = tls::host_of(&target.addr).to_string();
     let pin = config.pin;
 

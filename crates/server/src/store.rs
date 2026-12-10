@@ -1,8 +1,8 @@
 //! SQLite 存储层（sqlx + bundled，无 CGO）。
 //!
-//! M2 起覆盖管理面所需仓储：客户端、隧道、承载、设置、连接日志。
-//! 冲突（端口被占、同名）用 [`TunnelConflict`] / [`ColumnConflict`] 表达，
-//! 供 REST 层映射为 409，而不是笼统的 500。
+//! 覆盖管理面所需仓储：客户端、接入点、隧道、设置、连接日志、审计与配置快照。
+//! 冲突（端口被占、同名）用 [`TunnelConflict`] / [`ColumnConflict`] 表达，参数非法用
+//! [`TunnelInvalid`] 表达，供 REST 层分别映射为 409 / 422，而不是笼统的 500。
 
 use std::path::Path;
 use std::time::Duration;
@@ -110,6 +110,21 @@ impl std::fmt::Display for TunnelConflict {
 }
 
 impl std::error::Error for TunnelConflict {}
+
+/// 隧道参数不合法：类型、名称、目标、sni_host、来源规则、限速（REST 需据此返回 422）
+///
+/// 与 [`TunnelConflict`] 分开是因为状态码不同：参数错是 422（改参数就好），
+/// 冲突是 409（对方占着，改参数也可能还撞）。校验本身放在 store，管理面只管映射。
+#[derive(Debug)]
+pub struct TunnelInvalid(pub String);
+
+impl std::fmt::Display for TunnelInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TunnelInvalid {}
 
 /// 唯一列冲突（如客户端重名）
 #[derive(Debug)]
@@ -356,7 +371,7 @@ mod settings;
 mod snapshots;
 mod tunnels;
 
-pub use snapshots::{SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
+pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use tunnels::TunnelSpec;
 
 #[cfg(test)]

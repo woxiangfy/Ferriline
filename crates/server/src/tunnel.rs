@@ -1,13 +1,13 @@
-//! 隧道数据面（M1 只做 TCP，M2 接入端口分配与热更新）。
+//! 隧道数据面：TCP / UDP / SNI 三种隧道。
 //!
-//! 按 DB 中的隧道定义绑定公网端口；每条公网连接在客户端会话上开一条独立流，
-//! 先写 5 字节流头 `[tunnel_id][kind]`（yamux 惰性建流，不写就永远不发出 SYN），
-//! 再 [`frl_transport::relay`] 双向转发并结算字节数（比 `copy_bidirectional` 多一层
-//! 「半关闭后静默超时」兜底，见 `relay` 模块文档）。
+//! 按 DB 中的隧道定义绑定公网端口（SNI 隧道按域名共享端口，见 [`sni`]）；每条公网
+//! 连接在客户端会话上开一条独立流，先写 5 字节流头 `[tunnel_id][kind]`（yamux 惰性
+//! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay`] 双向转发并结算字节数
+//! （比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见 `relay` 模块文档）。
 //!
-//! supervisor 以「事件通知 + 500ms 兜底轮询」对齐 DB：管理面写完库后调用
-//! [`Supervisor::notify`]，变更在毫秒级生效；轮询保证数据库被外部改动时也能收敛。
-//! M4 会换成纯事件模型。
+//! supervisor 以「事件通知 + 3s 兜底轮询」对齐 DB：管理面写完库后调用
+//! [`Supervisor::notify`]，变更在毫秒级生效；轮询只是兜底（外部直接改库、漏通知），
+//! 收敛慢几秒无妨，高频扫描反而白烧 CPU 与 DB 连接。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -34,7 +34,7 @@ use crate::store::{ConnLogEntry, Store, TunnelRow, now_ms};
 const SYSTEM_ACTOR: &str = "system";
 
 /// supervisor 兜底轮询间隔（事件通知是主路径）
-const RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 /// UDP 会话空闲回收默认值（秒）
 const DEFAULT_UDP_IDLE_SECS: i64 = 60;
 /// UDP 每隧道会话上限默认值

@@ -17,18 +17,18 @@
 | --- | --- | --- |
 | 承载 | **可插拔：`tls`(默认) / `wss` / `httpupgrade` / `quic` / `ws` / `tcp`** | 取自 nps、frp、sing-box 已验证的形态；`kcp` 砍掉（见 2.3） |
 | 多路复用 | **yamux**；`quic` 用原生多流不套 mux | sing-box 同样提供 smux/yamux/h2mux，yamux 跨语言生态最好 |
-| 代理能力（MVP） | **TCP 端口映射 + UDP 端口映射** | HTTP/HTTPS 域名代理不在 MVP 内 |
+| 代理能力（MVP） | **TCP / UDP 端口映射 + SNI 分流** | HTTP/HTTPS 域名代理不在 MVP 内；SNI 只按域名选隧道，不终结 TLS |
 | 客户端配置 | **零配置：一条接入码（token + 端点 + 指纹）** | 可再给 `--log-level`，其余全部服务端下发 |
-| 服务端配置 | **DB 为主**，TOML 仅 `data_dir` + 管理面绑定 + `allow_insecure` + 日志级别 | 承载、端口区间、策略、限额全部在 DB，UI 可改 |
-| 存储 | **SQLite（sqlx，bundled，无 CGO）** | 备份即拷文件 |
-| 管理面 | **不启用 TLS**，默认只监听 `127.0.0.1:8080` | 远程运维走 SSH 隧道或前置反代 |
+| 服务端配置 | **DB 为主**，TOML 仅 bootstrap 层（`data_dir` / `[admin]` / `[security]` 硬开关 / `[log]`） | 接入点与方式、端口区间、策略、限额全部在 DB，UI 可改 |
+| 存储 | **SQLite（sqlx，bundled，无 CGO）** | 备份即拷文件；`frl db backup` / `restore` / `check` |
+| 管理面 | **默认不启用 TLS**，只监听 `127.0.0.1:8080` | 远程运维走 SSH 隧道或前置反代；可选 `[admin] tls = true` |
 | 隧道鉴权 | **Bearer token 随 TLS 传输**，库中只存 SHA-256 | 不做 HMAC 挑战应答（ADR-012）；两道有效期默认不限 |
 | 传输证书 | **首次启动自动生成自签证书，接入码内嵌 SPKI pin** | 用户不碰证书；自定义证书/续期/吊销放到 MVP 之后（ADR-013） |
 | Web UI | **单文件内嵌 HTML（原生 JS/CSS，`include_str!`），零构建** | 无外部请求、无构建链；Budding SDUI 因构建期需拉内部站点而放弃（见 15.7） |
 | 平台 | **Linux 为主，Windows 支持** | 开发与前期验证在 Windows；Linux 专属路径（splice/ulimit/systemd）用 WSL2 + 容器补验 |
 
 **架构三段式**（与 nps 一致，职责边界更硬）：
-1. **管理面**：Web/API 只管数据模型（客户端、隧道、承载、策略），不碰转发路径。
+1. **管理面**：Web/API 只管数据模型（客户端、接入点、隧道、策略），不碰转发路径。
 2. **控制面**：Bridge 会话（承载 + mux 之上）只传心跳、配置同步、错误码，不传业务字节。
 3. **数据面**：服务端按隧道绑定公网端口，每条公网连接在会话上开一条独立流，与控制通道彻底解耦。
 

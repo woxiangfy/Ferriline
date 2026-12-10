@@ -35,6 +35,11 @@ fn is_hostname(host: &str) -> bool {
     })
 }
 
+/// 参数非法（管理面映射为 422）
+fn invalid(message: &str) -> anyhow::Error {
+    anyhow::Error::new(TunnelInvalid(message.to_string()))
+}
+
 impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
@@ -77,34 +82,51 @@ impl Store {
     }
 
     /// 新增隧道的完整定义（`add_tunnel` 是它的简化外壳）
+    ///
+    /// 参数校验全在这里做（REST 与 CLI 共用同一套）：管理面不再重复一遍，避免两处规则
+    /// 漂移成「UI 放过、CLI 拒绝」或反过来。策略相关的判定（单客户端 allowed_kinds、
+    /// 隧道数上限）仍留在管理面，因为它们要读安全策略与单客户端覆盖。
     pub async fn add_tunnel_full(&self, spec: TunnelSpec<'_>) -> Result<i64> {
+        let name = spec.name.trim();
+        if name.is_empty() {
+            return Err(invalid("隧道名称不能为空"));
+        }
         if !frl_proto::stream::is_tunnel_kind(spec.kind) {
-            anyhow::bail!("隧道类型非法: {}（可选 tcp/udp/sni）", spec.kind);
+            return Err(invalid(&format!(
+                "隧道类型非法: {}（可选 tcp/udp/sni）",
+                spec.kind
+            )));
+        }
+        if spec.target_host.trim().is_empty() {
+            return Err(invalid("目标主机不能为空"));
+        }
+        if spec.target_port == 0 {
+            return Err(invalid("目标端口不能为 0"));
         }
         if spec.kind == "sni" {
             let host = spec.sni_host.trim();
             if host.is_empty() {
-                anyhow::bail!("sni 隧道必须指定 sni_host（按它分流）");
+                return Err(invalid("sni 隧道必须指定 sni_host（按它分流）"));
             }
             // 主机名大小写在 SNI 里不敏感：不归一化就会「建时是 A.example.com、
             // 分流时按 a.example.com 查」，或者两条只差大小写的隧道同时存在、
             // 路由表里互相覆盖，其中一条静默失效（复审 R9）。
             if !is_hostname(host) {
-                anyhow::bail!(
+                return Err(invalid(&format!(
                     "sni_host 不是合法主机名: {host}（只支持 a-z0-9.- ，不支持通配符与端口）"
-                );
+                )));
             }
         } else if !spec.sni_host.trim().is_empty() {
-            anyhow::bail!("只有 sni 隧道能设置 sni_host");
+            return Err(invalid("只有 sni 隧道能设置 sni_host"));
         }
         // UDP 目前没有可限速的数据面（限速挂在 relay 上，UDP 走的是会话转发）。
         // 静默接受会让人以为「已经限住了」，不如直接拒绝（复审 R3）。
         if spec.kind == "udp" && spec.rate_kbps > 0 {
-            anyhow::bail!("UDP 隧道暂不支持限速（rate_kbps），请留空或设为 0");
+            return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请留空或设为 0"));
         }
         // 规则写错要在建隧道时就报错，而不是等到第一条连接被莫名拒绝
         crate::acl::Acl::parse(spec.allow_cidrs, spec.deny_cidrs)
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
+            .map_err(|err| invalid(&err.to_string()))?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分，这是最容易写错的一处）：
@@ -155,13 +177,12 @@ impl Store {
         let duplicated: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tunnels WHERE client_id = ? AND name = ?")
                 .bind(spec.client_id)
-                .bind(spec.name)
+                .bind(name)
                 .fetch_one(&self.pool)
                 .await?;
         if duplicated > 0 {
             return Err(anyhow::Error::new(TunnelConflict(format!(
-                "该客户端已有同名隧道: {}",
-                spec.name
+                "该客户端已有同名隧道: {name}"
             ))));
         }
 
@@ -172,7 +193,7 @@ impl Store {
              VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
-        .bind(spec.name)
+        .bind(name)
         .bind(spec.kind)
         .bind(spec.public_port as i64)
         .bind(&sni_host)
@@ -234,10 +255,10 @@ impl Store {
             .trim()
             .to_string();
         let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
-        crate::acl::Acl::parse(&allow, &deny).map_err(|err| anyhow::anyhow!("{err}"))?;
+        crate::acl::Acl::parse(&allow, &deny).map_err(|err| invalid(&err.to_string()))?;
         let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
         if current.kind == "udp" && rate > 0 {
-            anyhow::bail!("UDP 隧道暂不支持限速（rate_kbps），请设为 0");
+            return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请设为 0"));
         }
         sqlx::query(
             "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, rate_kbps = ? WHERE id = ?",
@@ -315,7 +336,22 @@ impl Store {
             return Ok(false);
         };
 
+        if let Some(name) = name
+            && name.trim().is_empty()
+        {
+            return Err(invalid("隧道名称不能为空"));
+        }
+        if let Some(host) = target_host
+            && host.trim().is_empty()
+        {
+            return Err(invalid("目标主机不能为空"));
+        }
+        if target_port == Some(0) {
+            return Err(invalid("目标端口不能为 0"));
+        }
+
         if let Some(name) = name {
+            let name = name.trim();
             let duplicated: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM tunnels WHERE client_id = ? AND name = ? AND id <> ?",
             )
@@ -357,9 +393,9 @@ impl Store {
                  enabled     = COALESCE(?, enabled)
              WHERE id = ?",
         )
-        .bind(name)
+        .bind(name.map(str::trim))
         .bind(public_port.map(|port| port as i64))
-        .bind(target_host)
+        .bind(target_host.map(str::trim))
         .bind(target_port.map(|port| port as i64))
         .bind(enabled.map(|flag| if flag { 1 } else { 0 }))
         .bind(id)

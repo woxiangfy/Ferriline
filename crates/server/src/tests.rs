@@ -1,6 +1,7 @@
 //! CLI 辅助函数单测（目标解析、基准填充、时间格式化）。
 
 use super::*;
+use crate::timefmt::{civil_from_days, format_ms};
 
 #[test]
 fn civil_calendar_matches_known_dates() {
@@ -12,18 +13,6 @@ fn civil_calendar_matches_known_dates() {
 fn format_ms_renders_utc() {
     assert_eq!(format_ms(0), "1970-01-01 00:00:00Z");
     assert_eq!(format_ms(86_400_000), "1970-01-02 00:00:00Z");
-}
-
-#[test]
-fn target_parsing() {
-    assert_eq!(
-        parse_target("127.0.0.1:22").unwrap(),
-        ("127.0.0.1".to_string(), 22)
-    );
-    assert!(parse_target("127.0.0.1").is_err());
-    assert!(parse_target(":22").is_err());
-    assert!(parse_target("host:0").is_err());
-    assert!(parse_target("host:70000").is_err());
 }
 
 #[test]

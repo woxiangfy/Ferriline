@@ -4,9 +4,10 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 服务端集中定义「公网端口 → 客户端 → 内网目标」的映射。
 
 - **零配置客户端**：客户端只吃一条接入码（`frl1://…`），其余配置全部由服务端下发。
-- **一条连接多流**：yamux 多路复用，万级并发只需一条长连接（KCP 语义之外的纯 TCP/UDP 映射）。
-- **六种承载**：`tls` / `wss` / `httpupgrade` / `quic` 默认启用，`tcp` / `ws` 明文承载默认关闭、需显式开启。
-- **只做端口映射**：TCP / UDP，不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
+- **一条连接多流**：yamux 多路复用，万级并发只需一条长连接。
+- **六种接入方式**：`tls` / `wss` / `httpupgrade` / `quic` 默认勾选，`tcp` / `ws` 明文默认关闭、需显式勾选；同一端口按握手内容协商。
+- **TCP / UDP / SNI**：普通端口映射之外，`sni` 隧道可在同一个 443 上按域名分流；只读 ClientHello，不终结 TLS（证书与密钥仍在客户端）。不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
+- **能上生产的细节**：隧道级来源 ACL、每方向限速、目标健康检查、配置快照与回滚；管理面可选自签 TLS 与随机入口路径。
 - **单二进制**：服务端 `frl` 内含管理面 UI、自签证书、echo/bench 自测工具；客户端 `frl-client`。
 
 ## 快速开始
@@ -14,7 +15,7 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 ### 1. 准备服务端
 
 ```bash
-# 最小配置：只允许这四项，其余全在 DB 里
+# 最小配置：只允许这四组键，其余全在 DB 里
 cat > frl.toml <<'EOF'
 data_dir = "./data"
 
@@ -36,11 +37,11 @@ EOF
 ./frl --config frl.toml server
 ```
 
-管理面：<http://127.0.0.1:8080>（默认只监听 loopback，不启用 TLS）。
-默认两个**接入点**（ADR-014：端口归接入点，不归承载）：
+管理面：<http://127.0.0.1:8080>（默认只监听 loopback，不启用 TLS；可选 `[admin] tls = true`，
+或用 `[admin] path = "auto"` 生成随机入口前缀）。
+默认一个**接入点** `default`（ADR-015：端口归接入点，方式勾选挂在端点上）：
 
-- `0.0.0.0:8024/tcp` — tcp 族，`tls` / `wss` / `httpupgrade` 默认启用（`ws` / `tcp` 需显式开启），同一端口按握手内容协商
-- `0.0.0.0:8027/udp` — udp 族，只有 `quic`
+- `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `tls` / `wss` / `httpupgrade`（`ws` / `tcp` 需显式勾选），UDP 面只有 `quic`
 
 ### 2. 建客户端，拿接入码
 
@@ -73,13 +74,16 @@ export FRL_TOKEN="frl1://…" && ./frl-client
 
 | 位置 | 能放什么 |
 | --- | --- |
-| `frl.toml` | 仅 `data_dir`、`[admin] bind`、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
-| SQLite（`data/frl.db`） | 承载、端口区间、保留端口、策略、限额、日志保留期等一切可热改的配置 |
+| `frl.toml` | 仅 `data_dir`、`[admin] bind/tls/tls_cert/tls_key/path`、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
+| SQLite（`data/frl.db`） | 接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期、数据面选路等一切可热改的配置 |
 
 配置文件多写一个键会直接启动失败（`deny_unknown_fields`）——DB 是唯一真相，避免第二配置来源。
+容器场景可用 `FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、`FRL_LOG_FORMAT`、
+`FRL_ALLOW_PLAINTEXT_TOKEN` 覆盖对应项。
 
 数据库每日自动 `VACUUM INTO` 备份到 `data/backups/`，保留最近 7 份；启动时做
-`PRAGMA integrity_check`，损坏则拒绝启动。手工迁移用 `frl config export|import`。
+`PRAGMA integrity_check`，损坏则拒绝启动。手工备份 / 恢复 / 校验用 `frl db backup|restore|check`，
+跨机迁移用 `frl config export|import`。
 
 ## 部署
 
@@ -108,7 +112,7 @@ docker build -f packaging/Dockerfile -t frl:0.1.0 .
 ```bash
 cargo build --release --all      # target/release/frl、target/release/frl-client
 cargo test --all                 # 单测
-tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换承载）
+tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接入方式）
 ```
 
 CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
@@ -136,8 +140,9 @@ CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
 
 ## 状态
 
-`0.1.0`，M0–M9 已完成。已知问题：高并发重复压测后个别连接可能停在转发阶段
-（见 [M8 压测结果](docs/stress-test-m8.txt)），3000 并发单轮稳定通过。
+`0.1.0`（未对外发布），M0–M9 已完成并通过验收。F6（高并发偶发停滞）已修复：
+driver 阻塞交接 + `relay` 半关闭兜底 + 连接看门狗，重复压测不再出现无法收场的停顿
+（见 [全面审查报告](docs/full-review.md) §9.1）。下一步是 0.2：第二梯队 A/B 待做，C/D/E 已落地。
 
 ## 许可证
 

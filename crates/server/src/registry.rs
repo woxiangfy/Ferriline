@@ -92,8 +92,12 @@ impl OnlineSession {
 /// 在线会话注册表
 #[derive(Clone, Default)]
 pub struct Registry {
-    inner: Arc<Mutex<HashMap<u64, OnlineSession>>>,
-    /// 每个客户端的会话集合，按建立先后排列（第 0 条是主）
+    /// 客户端 → 会话集合，按建立先后排列（第 0 条是主）
+    ///
+    /// **单索引**：管理面要的「全部会话」与数据面要的「某客户端的候选会话」都从这一张表
+    /// 派生。早先另存一张按 `session_id` 的表，两表必须同写，于是不得不约定加锁顺序
+    /// （`inner` → `sessions`）防死锁，而且释放路径一漏就是「展示有、选路无」的漂移。
+    /// 会话数在单机是几十到几百，扁平化遍历的代价远小于维护两张表。
     sessions: Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
     /// 每个客户端当前在途的数据流数（含 UDP 会话），用于 `max_streams` 配额
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
@@ -107,9 +111,8 @@ pub struct Registry {
 /// 已接入会话的句柄
 #[derive(Clone)]
 struct SessionSlot {
-    session_id: u64,
-    /// 承载名：同一客户端在同一承载上只保留一条会话（见 `insert`）
-    carrier: String,
+    /// 对外展示的信息（管理面 `/api/sessions`）
+    info: OnlineSession,
     /// 隧道转发用它在会话上开流
     session: Arc<dyn frl_transport::Session>,
     /// 配置热更新：由控制面循环取出后写回控制流
@@ -118,8 +121,6 @@ struct SessionSlot {
     kick: CancellationToken,
     /// 该客户端生效的并发流上限（握手时合并，策略变更时由管理面更新）
     max_streams: Arc<AtomicUsize>,
-    /// 被选路选中过的次数（与 [`OnlineSession`] 里的计数共享同一个原子量）
-    routed: Arc<AtomicU64>,
 }
 
 /// 数据流配额槽：随转发任务结束自动归还
@@ -180,51 +181,37 @@ impl Registry {
     ) -> (SessionGuard, CancellationToken) {
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let kick = CancellationToken::new();
-        let routed = Arc::new(AtomicU64::new(0));
-        let info = OnlineSession {
-            session_id,
-            client_id: client.id,
-            client_name: client.name.clone(),
-            carrier: carrier.to_string(),
-            peer: peer.to_string(),
-            since_ms: now_ms(),
-            routed: Arc::clone(&routed),
+        let slot = SessionSlot {
+            info: OnlineSession {
+                session_id,
+                client_id: client.id,
+                client_name: client.name.clone(),
+                carrier: carrier.to_string(),
+                peer: peer.to_string(),
+                since_ms: now_ms(),
+                routed: Arc::new(AtomicU64::new(0)),
+            },
+            session,
+            config_tx,
+            kick: kick.clone(),
+            max_streams: Arc::new(AtomicUsize::new(max_streams as usize)),
         };
 
-        // 先只拿 sessions 锁算出被顶替的旧会话，再单独拿 inner 锁清理——
-        // `release` 的加锁顺序是 inner → sessions，这里反过来嵌套就会死锁
         let replaced: Vec<(u64, CancellationToken)> = {
             let mut map = self.sessions.lock().await;
             let slots = map.entry(client.id).or_default();
             let replaced: Vec<(u64, CancellationToken)> = slots
                 .iter()
-                .filter(|slot| slot.carrier == carrier)
-                .map(|slot| (slot.session_id, slot.kick.clone()))
+                .filter(|old| old.info.carrier == carrier)
+                .map(|old| (old.info.session_id, old.kick.clone()))
                 .collect();
             if !replaced.is_empty() {
-                slots.retain(|slot| slot.carrier != carrier);
+                slots.retain(|old| old.info.carrier != carrier);
             }
-            slots.push(SessionSlot {
-                session_id,
-                carrier: carrier.to_string(),
-                session,
-                config_tx,
-                kick: kick.clone(),
-                max_streams: Arc::new(AtomicUsize::new(max_streams as usize)),
-                routed,
-            });
+            slots.push(slot);
             replaced
         };
 
-        if !replaced.is_empty() {
-            let mut inner = self.inner.lock().await;
-            for (old_id, _) in &replaced {
-                inner.remove(old_id);
-            }
-            inner.insert(session_id, info.clone());
-        } else {
-            self.inner.lock().await.insert(session_id, info);
-        }
         for (old_id, old_kick) in &replaced {
             tracing::info!(
                 client = %client.name,
@@ -238,7 +225,6 @@ impl Registry {
 
         (
             SessionGuard {
-                inner: Arc::clone(&self.inner),
                 sessions: Arc::clone(&self.sessions),
                 streams: Arc::clone(&self.streams),
                 session_id,
@@ -251,14 +237,20 @@ impl Registry {
 
     /// 当前在线会话（同一客户端可能出现多条）
     pub async fn snapshot(&self) -> Vec<OnlineSession> {
-        let mut list: Vec<OnlineSession> = self.inner.lock().await.values().cloned().collect();
+        let mut list: Vec<OnlineSession> = {
+            let map = self.sessions.lock().await;
+            map.values()
+                .flatten()
+                .map(|slot| slot.info.clone())
+                .collect()
+        };
         list.sort_by_key(|item| (item.since_ms, item.session_id));
         list
     }
 
     /// 在线会话数（同一客户端的多条会话分别计数）
     pub async fn len(&self) -> usize {
-        self.inner.lock().await.len()
+        self.sessions.lock().await.values().map(Vec::len).sum()
     }
 
     /// 在线客户端数（按客户端去重）
@@ -278,33 +270,17 @@ impl Registry {
             Selection::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed) % slots.len(),
         };
         let slot = slots.get(picked)?;
-        // 计数只增不减、且在持有 sessions 锁时自增：不需要再拿 inner 锁，
-        // 也就不会和 `release`（inner → sessions）的加锁顺序凑成死锁
-        slot.routed.fetch_add(1, Ordering::Relaxed);
+        slot.info.routed.fetch_add(1, Ordering::Relaxed);
         Some(Arc::clone(&slot.session))
     }
 
     /// 某客户端当前各条会话的承载名（按建立顺序，管理面展示与排障用）
-    ///
-    /// 先把 session_id 取出来再放锁查明细：`release` 是「inner → sessions」的加锁顺序，
-    /// 这里若反过来嵌套就会和它凑成死锁。
     pub async fn sessions_of(&self, client_id: i64) -> Vec<String> {
-        let ids: Vec<u64> = {
-            let map = self.sessions.lock().await;
-            match map.get(&client_id) {
-                Some(slots) => slots.iter().map(|slot| slot.session_id).collect(),
-                None => return Vec::new(),
-            }
-        };
-        let inner = self.inner.lock().await;
-        ids.into_iter()
-            .map(|id| {
-                inner
-                    .get(&id)
-                    .map(|item| item.carrier.clone())
-                    .unwrap_or_default()
-            })
-            .collect()
+        let map = self.sessions.lock().await;
+        match map.get(&client_id) {
+            Some(slots) => slots.iter().map(|slot| slot.info.carrier.clone()).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// 在线客户端列表（用于配置变更后广播）
@@ -400,18 +376,16 @@ impl Registry {
 
 /// 从注册表移除一条会话，返回「该客户端是否已完全离线」
 async fn release(
-    inner: &Arc<Mutex<HashMap<u64, OnlineSession>>>,
     sessions: &Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
     streams: &Arc<StdMutex<HashMap<i64, usize>>>,
     session_id: u64,
     client_id: i64,
 ) -> bool {
-    inner.lock().await.remove(&session_id);
     let offline = {
         let mut map = sessions.lock().await;
         match map.get_mut(&client_id) {
             Some(slots) => {
-                slots.retain(|slot| slot.session_id != session_id);
+                slots.retain(|slot| slot.info.session_id != session_id);
                 if slots.is_empty() {
                     map.remove(&client_id);
                     true
@@ -434,7 +408,6 @@ async fn release(
 
 /// 会话守卫：随会话结束自动从注册表移除自己那一条
 pub struct SessionGuard {
-    inner: Arc<Mutex<HashMap<u64, OnlineSession>>>,
     sessions: Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
     session_id: u64,
@@ -451,7 +424,6 @@ impl SessionGuard {
     pub async fn finish(mut self) -> bool {
         self.finished = true;
         release(
-            &self.inner,
             &self.sessions,
             &self.streams,
             self.session_id,
@@ -466,14 +438,13 @@ impl Drop for SessionGuard {
         if self.finished {
             return;
         }
-        let inner = Arc::clone(&self.inner);
         let sessions = Arc::clone(&self.sessions);
         let streams = Arc::clone(&self.streams);
         let session_id = self.session_id;
         let client_id = self.client_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                release(&inner, &sessions, &streams, session_id, client_id).await;
+                release(&sessions, &streams, session_id, client_id).await;
             });
         }
     }

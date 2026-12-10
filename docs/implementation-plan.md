@@ -10,7 +10,7 @@
 | 分册 | 内容 | 何时读 |
 | --- | --- | --- |
 | [00-overview.md](implementation-plan/00-overview.md) | 定位、目标与非目标、与 nps / frp / sing-box 的对标结论 | 接手项目时先读 |
-| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~013 全部理由 | 改动前确认约束来源 |
+| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~015 全部理由 | 改动前确认约束来源 |
 | [02-protocol.md](implementation-plan/02-protocol.md) | 分层、帧格式、消息集、错误码、承载一致性契约 | 改协议 / 加承载前必读 |
 | [03-server-design.md](implementation-plan/03-server-design.md) | 模块划分、端口分配、隧道 supervisor、管理面与数据模型 | 改服务端前必读 |
 | [04-client-design.md](implementation-plan/04-client-design.md) | 零配置接入码、端点回退、重连与本地目标校验 | 改客户端前必读 |

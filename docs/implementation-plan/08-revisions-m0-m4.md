@@ -76,7 +76,7 @@ Windows 端到端验收（本机实测）：
 | `allocator.rs`（新） | 端口区间与保留端口从设置项读取（`port_range_start`/`port_range_end`/`port_range_reserved`，默认 10000–20000）；显式端口校验区间与保留；自动分配按「DB 已占用 + 保留 + bind 试探」扫描 |
 | `connlog.rs`（新） | 连接日志批量落盘：有界通道（8192）+ 每 200 条或 500ms 刷盘，满了丢弃并告警；退出前 drain；每 10min 按 `log_retention_days`（默认 7 天）清理 |
 | `stats.rs`（新） | `StatsHub`：内存保存每个客户端最近一次 `StatsSync` 全量快照，会话结束即清除；供 `/api/tunnels/{id}/stats` 展示 客户端视角 |
-| `tunnel.rs` | supervisor 改为「`Notify` 事件 + 500ms 兜底轮询」；diff 覆盖目标/归属变化（只更新内存路由并推送配置，不重建监听）与端口变化（重建监听）；每条连接结束写一条连接日志；修正 `bytes_in/bytes_out` 方向（此前把两者写反：`copy_bidirectional` 的返回值顺序是 a→b、b→a） |
+| `tunnel.rs` | supervisor 改为「`Notify` 事件 + 500ms 兜底轮询」（现行 3s，见 `docs/changes/2026-12-10.md` §15：事件是主路径，轮询只为兜住外部直接改库）；diff 覆盖目标/归属变化（只更新内存路由并推送配置，不重建监听）与端口变化（重建监听）；每条连接结束写一条连接日志；修正 `bytes_in/bytes_out` 方向（此前把两者写反：`copy_bidirectional` 的返回值顺序是 a→b、b→a） |
 | `bridge.rs` | 处理 `StatsSync`；`ConfigAck.failed` 逐条 WARN（含 tunnel_id 与 code）；`Registry::kick` 改为取消会话级 `CancellationToken`——**不能**用 `session.close()`，yamux 优雅关闭会等所有流关闭，而控制流正被会话循环持有，互等会让会话变僵尸（仍在注册表计数、却不再响应）；会话结束时清除该客户端的统计，`close()` 加 2s 超时兜底 |
 | `admin.rs` | REST：`/api/overview`、`/api/clients`（GET/POST）、`/api/clients/{id}`（PATCH/DELETE）、`/api/clients/{id}/enroll`、`/api/tunnels`（GET/POST）、`/api/tunnels/{id}`（PATCH/DELETE）、`/api/tunnels/{id}/stats`、`/api/logs/connections`；统一错误体 `{code, message}`；`/api/*` 暂只允许 loopback 来源（M5 才有登录态） |
 | `client/src/session.rs` | 隧道表改为「定义 + 计数」，`ConfigSync` 替换时按 id 保留计数句柄；数据面统计开流数与双向字节；每 30s 上报一次 `StatsSync` |
@@ -138,7 +138,7 @@ Windows 端到端验收（实测）：
 | `transport/quic.rs`（新） | `quic`：quinn 端点（ALPN `frl/1`），证书校验复用同一套 SPKI pin；`QuicStream` 用 `futures-io` 兼容层包成 tokio 流；`QuicClientSession` 持有端点避免被 drop；客户端 3s 握手超时用于 UDP 受限场景快速失败 |
 | `transport/tls.rs` | 抽出 `certs_from_pem`/`key_from_pem`/`client_config_with_pin`，TLS 与 QUIC 共用 pin 校验器 |
 | `server/bridge.rs` | 按承载名分派：`tcp/tls/ws/wss/httpupgrade` 走 TCP（可选 TLS + 可选应用层握手）再套 yamux；`quic` 用原生双向流；新增 QUIC accept 循环与统一的 `carrier_secure` 表 |
-| `server/store.rs` | 默认承载改为 6 个并幂等补齐（`INSERT OR IGNORE`）：`tls:8024`、`wss:8026/__frl/bridge`、`httpupgrade:8028/__frl/bridge`、`quic:8027/udp` 默认开启，`tcp:8025`、`ws:8029` 默认关闭 |
+| `server/store.rs` | 默认承载改为 6 个并幂等补齐（`INSERT OR IGNORE`）：`tls:8024`、`wss:8026/__frl/bridge`、`httpupgrade:8028/__frl/bridge`、`quic:8027/udp` 默认开启，`tcp:8025`、`ws:8029` 默认关闭。**ADR-015 后改为只播种一个接入点 `0.0.0.0:8024`（勾 `tls`+`wss`+`httpupgrade`+`quic`），仅当表为空** |
 | `server/enroll.rs` | 接入码端点排序改为 wss → tls → httpupgrade → quic → ws → tcp（减少 UDP 受限网络的试错） |
 | `client/src/session.rs` | 按端点 `carrier` 逐种拨号；不支持的承载明确报错；QUIC 单独 3s 超时 |
 

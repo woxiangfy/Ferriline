@@ -84,30 +84,24 @@ pub(super) async fn create_tunnel(
     .ok_or_else(|| ApiError::NotFound("客户端不存在（给 client_id 或 client_name）".to_string()))?;
 
     let name = body.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::Unprocessable("隧道名称不能为空".to_string()));
-    }
     let kind = body.kind.as_deref().unwrap_or("tcp");
-    // 这里必须用「隧道类型」而不是「线格式类型」：`sni` 在线上是 Tcp，但它是合法的
-    // 建隧道参数。初版用 `StreamKind::is_known` 判断，管理面根本建不出 sni 隧道，
-    // 只有 CLI 能建（复审 R10）。
-    if !frl_proto::stream::is_tunnel_kind(kind) {
-        return Err(ApiError::Unprocessable(format!(
-            "隧道类型非法: {kind}（可选 tcp/udp/sni）"
-        )));
+    // 类型、名称、目标、sni_host、来源规则与限速的合法性统一由 store 校验（写库前一次做完），
+    // 这里只保留「策略」相关的两道闸门——它们要读安全策略与单客户端覆盖，store 拿不到：
+    //
+    // 1) 单客户端策略里的 allowed_kinds 在建隧道时就拦住，避免下发后被 客户端拒绝。
+    //    判定要看线格式：客户端拿到的是 `StreamKind::Tcp`，不会看到 "sni"。
+    if let Some(wire_kind) = frl_proto::stream::stream_kind_of(kind) {
+        let client_policy = ClientPolicy::parse(&client.policy_json).unwrap_or_default();
+        if !client_policy.kind_allowed(wire_kind.as_str()) {
+            return Err(ApiError::Unprocessable(format!(
+                "客户端 {} 的策略不允许类型 {}（allowed_kinds={:?}）",
+                client.name,
+                wire_kind.as_str(),
+                client_policy.allowed_kinds
+            )));
+        }
     }
-    // 单客户端策略里的 allowed_kinds 在建隧道时就拦住，避免下发后被 客户端拒绝。
-    // 判定同样要看线格式：客户端拿到的是 `StreamKind::Tcp`，不会看到 "sni"。
-    let wire_kind = frl_proto::stream::stream_kind_of(kind)
-        .map(|kind| kind.as_str())
-        .unwrap_or(kind);
-    let client_policy = ClientPolicy::parse(&client.policy_json).unwrap_or_default();
-    if !client_policy.kind_allowed(wire_kind) {
-        return Err(ApiError::Unprocessable(format!(
-            "客户端 {} 的策略不允许类型 {wire_kind}（allowed_kinds={:?}）",
-            client.name, client_policy.allowed_kinds
-        )));
-    }
+    // 2) 隧道数上限
     let loaded = state.security.current();
     let existing = state.store.count_tunnels_of_client(client.id).await?;
     if existing >= loaded.settings.max_tunnels_per_client as i64 {
@@ -116,13 +110,8 @@ pub(super) async fn create_tunnel(
             client.name, loaded.settings.max_tunnels_per_client
         )));
     }
-    let target_host = body.target_host.trim();
-    if target_host.is_empty() || body.target_port == 0 {
-        return Err(ApiError::Unprocessable(
-            "目标地址必须为 host:port 且端口不为 0".to_string(),
-        ));
-    }
 
+    let target_host = body.target_host.trim();
     let (id, public_port) = state
         .writer
         .create(
@@ -181,16 +170,14 @@ pub(super) async fn update_tunnel(
     let target_host = object.get("target_host").and_then(Value::as_str);
     let target_port = match object.get("target_port").and_then(Value::as_u64) {
         Some(port) => {
-            if port == 0 || port > u16::MAX as u64 {
+            // 只做 JSON 数字到 u16 的边界检查；`0` 与空主机名由 store 校验（同 CLI 一套规则）
+            if port > u16::MAX as u64 {
                 return Err(ApiError::Unprocessable("target_port 非法".to_string()));
             }
             Some(port as u16)
         }
         None => None,
     };
-    if target_host.is_some_and(|host| host.trim().is_empty()) {
-        return Err(ApiError::Unprocessable("target_host 不能为空".to_string()));
-    }
     let public_port = match object.get("public_port").and_then(Value::as_u64) {
         Some(port) => {
             if port == 0 || port > u16::MAX as u64 {

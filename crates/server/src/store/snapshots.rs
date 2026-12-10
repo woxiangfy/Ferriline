@@ -20,11 +20,12 @@ pub const SNAPSHOT_KEEP: i64 = 50;
 /// 默认保留天数
 pub const SNAPSHOT_RETENTION_DAYS: i64 = 90;
 
-/// 回滚时永不删除的设置项
+/// 回滚时永不删除、展示时也不该出现的设置项
 ///
 /// `config_revision`：由 `record_config_on` 自己写，删了也无意义；
 /// `admin_password_hash`：删了回滚就会把管理员锁在门外——回滚是运维手段，不能反噬登录。
-const PROTECTED_SETTINGS: [&str; 2] = ["config_revision", "admin_password_hash"];
+/// 回滚与 UI 裁剪共用这一份：两处各写一份名单迟早会漂移。
+pub const PROTECTED_SETTINGS: [&str; 2] = ["config_revision", "admin_password_hash"];
 
 /// 是否是「写事务撞车」类错误
 ///

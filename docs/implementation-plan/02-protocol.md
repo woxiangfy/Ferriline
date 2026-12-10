@@ -63,7 +63,7 @@ Framing      控制流：长度前缀帧（JSON）
 ```
 
 - `payload_len` 上限 1 MiB（`ConfigSync` 上限 4 MiB，超出拒绝并断开）。
-- 数据流流头固定 5 字节：`tunnel_id: u32 BE | kind: u8`（`1=tcp`、`2=udp`）。
+- 数据流流头固定 5 字节：`tunnel_id: u32 BE | kind: u8`（`1=tcp`、`2=udp`、`3=probe`）。`sni` 隧道在线上仍是 `tcp`（分流只发生在服务端监听侧）；`probe` 是健康检查流，不承载用户数据。
 
 ### 5.5 控制消息
 
@@ -72,7 +72,7 @@ Framing      控制流：长度前缀帧（JSON）
 | `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突） |
 | `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...]}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2） |
 | `Ping` / `Pong` | client → server / server → client | `{ts}` | **客户端单向发 `Ping`，服务端只回 `Pong`**；两侧均以「90s 未收到任何消息」判死 |
-| `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled}], policy}` | 全量快照 + 生效策略 |
+| `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni` |
 | `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
 | `StatsSync` | 客户端 → server | `{ts, per_tunnel:{open_streams, bytes_in, bytes_out}}` | 30s 一次，供 UI 展示 |
 | `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
@@ -82,8 +82,8 @@ Framing      控制流：长度前缀帧（JSON）
 
 1. 服务端为公网连接分配 `stream = session.open_stream()`。
 2. 写流头 `tunnel_id + kind`。
-3. `copy_bidirectional`（32 KiB 缓冲）：Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
-4. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输。
+3. `relay` 双向转发（32 KiB 缓冲，支持每方向限速）：语义同 `copy_bidirectional`，另在一侧半关闭后对静默的另一侧做 60s 兜底收尾。Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
+4. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输；若 60s 内既无新字节也无 FIN，强制结束。
 5. 任一侧错误或超过 `max_stream_lifetime`（默认 0=不限）即关闭流并结算统计。
 
 ### 5.7 UDP 封装

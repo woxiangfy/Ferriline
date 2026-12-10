@@ -21,8 +21,8 @@ cargo test --all                    # 单元 + 集成
 cargo build --all                   # 产物：target/debug/frl.exe、frl-client.exe
 ```
 
-当前测试基线：proto 26、transport 12（2 个 `#[ignore]` 压测用例）、server 43（合计 81 通过），
-另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
+当前测试基线：proto 42、transport 24（6 个 `#[ignore]` 压测 / 排查用例）、server 81，
+合计 147 通过 / 6 ignored；另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
 
 ### 0.1 端到端环境模板
 
@@ -47,12 +47,12 @@ level = "info"
 | 用途 | 端口 |
 | --- | --- |
 | 管理面 | 127.0.0.1:18080 |
-| tls 承载 | 127.0.0.1:18024 |
+| 接入点（默认 `default`） | 127.0.0.1:18024（同端口号 TCP/UDP 可共存） |
 | 内置 echo | 19001 / 19002 / 19003 |
 | 隧道公网端口 | 10001 起 |
 
-> `frl carrier enable tls --listen 127.0.0.1:18024` 必须在**启动服务端之前**执行；
-> 承载变更目前需要重启服务端才生效。
+> 接入点是 DB 配置，用 `frl endpoint methods|listen` 改库即可；服务端未启动时首启直接读取，
+> 已在运行则调一次 `POST /api/endpoints/reload`（或管理面「重载监听」）热生效，**不需要重启**。
 
 ### 0.2 常用命令速查
 
@@ -60,8 +60,9 @@ level = "info"
 $frl = (Resolve-Path '.\target\debug\frl.exe').Path
 $client = (Resolve-Path '.\target\debug\frl-client.exe').Path
 
-& $frl --config $Root\frl.toml carrier enable tls --listen 127.0.0.1:18024
-& $frl --config $Root\frl.toml client add --name 客户端 -a      # 打印接入码（只显示一次）
+& $frl --config $Root\frl.toml endpoint methods 1 tls           # 默认接入点只留 tls
+& $frl --config $Root\frl.toml endpoint listen 1 127.0.0.1:18024
+& $frl --config $Root\frl.toml client add --name 客户端         # 打印接入码（只显示一次）
 & $frl --config $Root\frl.toml tunnel add --client client-a --name t1 --kind tcp --target 127.0.0.1:19001
 # --port 省略即自动分配（10000–20000，见设置项 port_range_*）
 

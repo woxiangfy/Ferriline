@@ -312,7 +312,7 @@ echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
 
 | 编号 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、62 + 0 + 36 + 21（6 ignored）= 119 passed |
+| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、81 + 0 + 42 + 24（6 ignored）= 147 passed |
 | F1 | §8 的 PowerShell 片段 | 422 |
 | F2 | PATCH `{"port_range_start":20000,"port_range_end":10000}` 后 `GET /api/settings` | 422，且两项都保持原值（已修） |
 | F3 | 同一隧道 PATCH `{"name":"x","public_port":<已占用>}` | 409，且 `name` 不变（已修） |

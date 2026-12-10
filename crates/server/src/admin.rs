@@ -1,8 +1,10 @@
 //! 管理面（REST + 内嵌 UI）。
 //!
-//! 不启用 TLS，默认只监听 loopback（ADR-011）。认证为单管理员 + Argon2id 口令，
-//! 会话 Cookie 只存内存，写操作要求 `X-CSRF-Token`（见 [`crate::auth`]）。
-//! `/healthz`、`/readyz`、`/metrics` 不鉴权：它们供本机探针与 Prometheus 抓取。
+//! 默认只监听 loopback、不启用 TLS（ADR-011）；`[admin] tls = true` 时只提供 HTTPS，
+//! `[admin] path = "auto"` 时全部路由挂到随机前缀下（探针与 `/metrics` 也不例外）。
+//! 认证为单管理员 + Argon2id 口令，会话 Cookie 只存内存，写操作要求 `X-CSRF-Token`
+//! （见 [`crate::auth`]）。`/healthz`、`/readyz`、`/metrics` 不鉴权：它们供本机探针与
+//! Prometheus 抓取。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ use crate::registry::Registry;
 use crate::security::{self, Security};
 use crate::stats::StatsHub;
 use crate::store::{
-    AuditEntry, ClientRow, ColumnConflict, Store, TunnelConflict, TunnelRow, now_ms,
+    AuditEntry, ClientRow, ColumnConflict, Store, TunnelConflict, TunnelInvalid, TunnelRow, now_ms,
 };
 
 /// 内嵌管理页（零构建，单文件）

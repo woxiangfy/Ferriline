@@ -1,0 +1,323 @@
+//! 会话生命周期：控制流握手、配置下发、读循环与控制面收尾。
+//!
+//! 一条会话 = 一条承载连接上的 yamux 会话（QUIC 则为原生多流）。首条入站流是控制流，
+//! 之后数据流由 `tunnel`/`udp` 在需要时打开——本模块只管控制流，不碰业务字节。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use frl_proto::msg::{
+    ConfigAck, ConfigSync, ErrorMsg, Hello, HelloAck, MsgType, Ping, PolicyView, Pong, Reason,
+    StatsSync,
+};
+use frl_proto::{DEAD_AFTER_SECS, HEARTBEAT_SECS, HELLO_TIMEOUT_SECS, VERSION};
+use frl_transport::frameio;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::BridgeCtx;
+use super::auth::authorize;
+use crate::store::{ClientRow, now_ms};
+
+/// `Hello` 阶段超时（等待控制流 + 等待首帧）
+const HELLO_TIMEOUT: Duration = Duration::from_secs(HELLO_TIMEOUT_SECS);
+/// 客户端最后活跃时间的落库间隔
+const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+/// 在线会话重新校验（停用 / 凭据到期）的间隔，设计文档 8.6 要求 30s 内断开
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
+/// 拒绝接入后等 Error 帧落到 socket 的时间
+///
+/// `serve` 返回后 `YamuxSession` 会被 drop 并 abort driver；如果此时 Error 帧还躺在
+/// 流的发送队列里没被 driver 取出写走，对端只会看到 EOF，无法区分「鉴权失败」与
+/// 「网络抖动」，也就不会走长退避。
+const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(150);
+
+/// 会话级流程：控制流 → Hello → 鉴权 → HelloAck/ConfigSync → 会话循环
+pub(super) async fn serve_session(
+    ctx: Arc<BridgeCtx>,
+    session: Arc<dyn frl_transport::Session>,
+    peer: SocketAddr,
+    carrier: String,
+    promised: Vec<String>,
+) -> Result<()> {
+    let secure = ctx.carrier_secure(&carrier);
+
+    // 首条入站流固定为控制流
+    let mut ctrl = timeout(HELLO_TIMEOUT, session.accept_stream())
+        .await
+        .map_err(|_| anyhow!("等待控制流超时"))??;
+
+    let (msg_type, _flags, payload) = timeout(HELLO_TIMEOUT, frameio::read_frame_auto(&mut ctrl))
+        .await
+        .map_err(|_| anyhow!("等待 Hello 超时"))??;
+
+    if MsgType::from_u8(msg_type) != Some(MsgType::Hello) {
+        return Err(anyhow!("首帧不是 Hello（type={msg_type}）"));
+    }
+    let hello: Hello = frameio::parse_msg(&payload)?;
+
+    let (client, policy) = match authorize(&ctx, &hello, &carrier, secure, peer.ip()).await {
+        Ok(ok) => ok,
+        Err(reject) => {
+            tracing::warn!(
+                %peer,
+                carrier = %carrier,
+                reason = reject.reason.map(Reason::as_str).unwrap_or("-"),
+                "鉴权失败: {}",
+                reject.message
+            );
+            // 计数并累计 fail2ban（端口扫描/爆破的直觉反馈）
+            let settings = ctx.security.current().settings.clone();
+            if ctx.security.abuse().record_failure(peer.ip(), &settings) {
+                tracing::warn!(
+                    %peer,
+                    block_secs = settings.block_secs,
+                    "该 IP 失败次数达到阈值（fail2ban），已临时封禁"
+                );
+            }
+            let _ = frameio::write_msg(
+                &mut ctrl,
+                MsgType::Error,
+                &ErrorMsg {
+                    code: reject.code,
+                    reason: reject.reason,
+                    message: reject.message,
+                    tunnel_id: None,
+                },
+            )
+            .await;
+            tokio::time::sleep(REJECT_FLUSH_DELAY).await;
+            return Ok(());
+        }
+    };
+
+    let loaded = ctx.security.current();
+    let max_streams = policy.effective_max_streams(loaded.settings.max_streams_per_client);
+
+    frameio::write_msg(
+        &mut ctrl,
+        MsgType::HelloAck,
+        &HelloAck {
+            server_ver: VERSION.to_string(),
+            heartbeat_secs: HEARTBEAT_SECS,
+            config_revision: 0,
+            max_streams,
+            // 只承诺这个端口真能服务的方式：客户端据此不再白试不支持的那些
+            carriers: promised,
+        },
+    )
+    .await?;
+
+    // 下发该客户端的隧道与策略（M1 起是真实快照）
+    let revision = ctx.store.config_revision().await?;
+    let tunnel_defs = ctx.store.tunnel_defs(client.id).await?;
+    frameio::write_msg(
+        &mut ctrl,
+        MsgType::ConfigSync,
+        &ConfigSync {
+            revision,
+            tunnels: tunnel_defs,
+            policy: PolicyView {
+                target_allowlist: policy.target_allowlist.clone(),
+                max_streams,
+                allowed_kinds: policy.allowed_kinds.clone(),
+            },
+        },
+    )
+    .await?;
+
+    ctx.store.mark_enrolled(client.id).await?;
+    ctx.store
+        .set_online(
+            client.id,
+            true,
+            Some(&carrier),
+            Some(&hello.client_ver),
+            hello.hostname.as_deref(),
+        )
+        .await?;
+
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let (guard, kick) = ctx
+        .registry
+        .insert(
+            &client,
+            &carrier,
+            &peer.to_string(),
+            Arc::clone(&session),
+            config_tx,
+            max_streams,
+        )
+        .await;
+    tracing::info!(
+        client = %client.name,
+        %peer,
+        carrier = %carrier,
+        client= %hello.client_ver,
+        "客户端已接入"
+    );
+    // 掉线期间探测可能把目标误判成不可用（探的是已死未收的旧会话）；
+    // 客户端既然回来了，健康状态就该重新判，而不是让它先吃几秒「快速拒绝」
+    ctx.tunnels.reset_health(client.id).await;
+
+    let result = session_loop(&ctx, &client, ctrl, config_rx, kick).await;
+
+    // 返回 false 表示该客户端还有别的会话在线（ADR-014：tcp 族 + udp 族可以并行），
+    // 这时不能写回离线，也不能清统计——清掉就等于把仍在线的备线当成断线
+    let offline = guard.finish().await;
+    // 优雅关闭最多等 2s：对端异常时 yamux 可能一直在等流关闭，
+    // 超时后直接 drop（YamuxSession::Drop 会 abort driver 并关闭底层连接）
+    let _ = timeout(Duration::from_secs(2), session.close()).await;
+    if offline {
+        ctx.stats.remove_client(client.id).await;
+        ctx.store
+            .set_online(client.id, false, None, None, None)
+            .await?;
+    }
+    tracing::info!(client = %client.name, carrier = %carrier, "客户端会话已断开");
+    result
+}
+
+/// 已接入会话的读循环：心跳应答 + 配置确认 + 配置热推送 + 踢下线
+async fn session_loop(
+    ctx: &BridgeCtx,
+    client: &ClientRow,
+    ctrl: frl_transport::BoxStream,
+    mut config_rx: mpsc::Receiver<ConfigSync>,
+    kick: CancellationToken,
+) -> Result<()> {
+    let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
+    let mut last_touch = Instant::now();
+    // 停用 / 凭据到期必须在 30s 内断开已建立的会话（设计文档 8.6）
+    let mut revalidate = tokio::time::interval(REVALIDATE_INTERVAL);
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 读与写必须拆开：配置推送要在同一个 select 里写控制流
+    let (mut reader, mut writer) = tokio::io::split(ctrl);
+
+    loop {
+        tokio::select! {
+            _ = kick.cancelled() => {
+                tracing::info!(client = %client.name, "管理面要求断开会话");
+                return Ok(());
+            }
+            _ = ctx.cancel.cancelled() => {
+                // 优雅退出：先告诉 客户端什么时候回来，再断开；否则 客户端会按指数退避慢慢等
+                tracing::info!(client = %client.name, "服务端正在退出，通知 客户端稍后重连");
+                let _ = frameio::write_msg(
+                    &mut writer,
+                    MsgType::GoAway,
+                    &frl_proto::msg::GoAway {
+                        reason: "服务端正在重启".to_string(),
+                        retry_after_ms: 3_000,
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            _ = revalidate.tick() => {
+                let Some(row) = ctx.store.client_by_id(client.id).await? else {
+                    tracing::warn!(client = %client.name, "客户端已被删除，断开会话");
+                    return Ok(());
+                };
+                let reason = if row.enabled == 0 {
+                    Some("客户端已被停用")
+                } else if row.token_expires_at.is_some_and(|deadline| now_ms() > deadline) {
+                    Some("凭据已到期")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    tracing::warn!(client = %client.name, reason, "会话已失效，主动断开");
+                    let _ = frameio::write_msg(
+                        &mut writer,
+                        MsgType::GoAway,
+                        &frl_proto::msg::GoAway {
+                            reason: reason.to_string(),
+                            retry_after_ms: 60_000,
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            frame = timeout(dead_after, frameio::read_frame_auto(&mut reader)) => {
+                let Ok(frame) = frame else {
+                    tracing::info!(client = %client.name, "心跳超时，断开会话");
+                    return Ok(());
+                };
+                let (msg_type, _flags, payload) = match frame {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        tracing::debug!(client = %client.name, error = %err, "控制流读取失败");
+                        return Ok(());
+                    }
+                };
+
+                match MsgType::from_u8(msg_type) {
+                    Some(MsgType::Ping) => {
+                        let ping: Ping = frameio::parse_msg(&payload)?;
+                        frameio::write_msg(&mut writer, MsgType::Pong, &Pong { ts: ping.ts }).await?;
+                    }
+                    Some(MsgType::Pong) => {}
+                    Some(MsgType::ConfigAck) => {
+                        let ack: ConfigAck = frameio::parse_msg(&payload)?;
+                        if ack.failed.is_empty() {
+                            tracing::debug!(
+                                client = %client.name,
+                                revision = ack.revision,
+                                applied = ack.applied,
+                                "配置已应用"
+                            );
+                        } else {
+                            // 客户端侧应用失败：不改 state（state 只表示服务端是否在监听），
+                            // 先记日志让运维在服务端日志里能看到具体隧道与原因
+                            for failed in &ack.failed {
+                                tracing::warn!(
+                                    client = %client.name,
+                                    revision = ack.revision,
+                                    tunnel_id = failed.id,
+                                    code = %failed.code,
+                                    "客户端未能应用隧道配置"
+                                );
+                            }
+                        }
+                    }
+                    Some(MsgType::StatsSync) => {
+                        let stats: StatsSync = frameio::parse_msg(&payload)?;
+                        ctx.stats.report(client.id, stats).await;
+                    }
+                    Some(MsgType::Error) => {
+                        let err: ErrorMsg = frameio::parse_msg(&payload)?;
+                        tracing::warn!(client = %client.name, code = ?err.code, "客户端报告错误: {}", err.message);
+                    }
+                    Some(other) => {
+                        tracing::debug!(client = %client.name, ?other, "忽略未处理的控制消息");
+                    }
+                    None => {
+                        tracing::debug!(client = %client.name, msg_type, "忽略未知消息类型");
+                    }
+                }
+
+                if last_touch.elapsed() >= TOUCH_INTERVAL {
+                    ctx.store.touch_client(client.id).await?;
+                    last_touch = Instant::now();
+                }
+            }
+            Some(sync) = config_rx.recv() => {
+                if let Err(err) = frameio::write_msg(&mut writer, MsgType::ConfigSync, &sync).await {
+                    tracing::debug!(client = %client.name, error = %err, "下发配置失败");
+                    return Ok(());
+                }
+                tracing::debug!(
+                    client = %client.name,
+                    revision = sync.revision,
+                    tunnels = sync.tunnels.len(),
+                    "已推送配置快照"
+                );
+            }
+        }
+    }
+}

@@ -8,32 +8,43 @@
 
 ```
 crates/server/src/
-├─ main.rs            # 装配：配置 → DB → 证书 → 承载 → 隧道监督 → 管理面 → 信号
+├─ main.rs            # 装配：配置 → DB → 证书 → 接入点 → 隧道监督 → 管理面 → 信号
 ├─ cli.rs             # 命令行参数定义（仅描述，不含行为）
-├─ commands.rs        # 管理子命令：client / endpoint / setting / tunnel / admin / config
+├─ commands.rs        # 管理子命令根：只做 mod + 再导出
+│  └─ client / endpoint / setting / tunnel / config / admin / db
 ├─ tools.rs           # 内置自测：echo / bench / udp-bench（不依赖 DB）
 ├─ timefmt.rs         # 时间格式化（不引入日期库）
-├─ config.rs          # 最小 TOML（4 项）+ env 覆盖
-├─ bridge.rs          # 接入面：接入点监听注册（同端口 TCP+UDP 双 socket）、并发限流、握手鉴权、控制循环
-├─ registry.rs        # 在线会话注册表（数据面与管理面共享）
+├─ config.rs          # 最小 TOML（4 组键）+ env 覆盖
+├─ bridge.rs          # 接入面装配与热重载：接入点监听注册（同端口 TCP+UDP 双 socket）、差量启停
+│  ├─ admit.rs        # 准入（封禁/探测限流/并发上限）、承载协商、accept 循环
+│  ├─ auth.rs         # 协议版本闸门 + `Hello` 阶段校验（拒绝原因 → Error 帧）
+│  └─ session.rs      # 控制流握手、HelloAck/ConfigSync、会话读循环与收尾
+├─ registry.rs        # 在线会话注册表（client_id → 会话集合；选路与配额）
 ├─ confighub.rs       # 配置版本 + 快照 + 推送（隧道/策略变更共用）
 ├─ tunnel.rs          # 隧道 supervisor：与 DB diff、起停监听、计数
-│  └─ tcp.rs          # 公网监听、accept 限速、单连接转发
+│  ├─ tcp.rs          # 公网监听、accept 限速、单连接转发
+│  ├─ sni.rs          # SNI 分流：按端口 accept、读 ClientHello、查路由表
+│  └─ health.rs       # 目标健康检查（借数据面开 Probe 流）
 ├─ udp.rs             # UDP 会话表与转发
+├─ acl.rs             # 隧道级来源地址过滤（CIDR，deny 优先）
 ├─ allocator.rs       # 端口区间；TunnelWriter 把「分配 + 写库」放进同一临界区
-├─ security.rs        # 预设/策略矩阵、连接与探测限流
+├─ security.rs        # 预设/策略矩阵（取值、合并、校验、运行时计数）
+│  └─ abuse.rs        # fail2ban 与探测限流的滑动窗口状态
 ├─ policy.rs          # 单客户端策略（目标白名单 / 类型 / 流上限）
 ├─ enroll.rs          # 接入码生成（端点 × 方式拆 tcp/udp 条目，顺序取自 frl_proto::carrier::rank）
 ├─ auth.rs            # 管理面登录、会话、口令
 ├─ cert.rs            # 自签证书与 SPKI 指纹
 ├─ connlog.rs         # 连接日志批量落盘 + 保留期清理
 ├─ stats.rs           # 客户端上报统计的聚合
+├─ metrics.rs         # 进程级兜底计数器（探测丢弃、协议拒绝等）
+├─ ui/index.html      # 内嵌单页管理面（include_str!，零构建）
 ├─ store.rs           # 仓储根：类型、打开/迁移、种子
-│  └─ clients / tunnels / endpoints / settings / logs / audit / bundle / tests
+│  └─ clients / tunnels / endpoints / settings / logs / audit / bundle
+│     / snapshots / backup / tests
 └─ admin.rs           # 路由装配、鉴权中间件
-   ├─ error.rs        # 领域错误 → HTTP 状态码（可映射 409 的错误统一登记）
+   ├─ error.rs        # 领域错误 → HTTP 状态码（冲突 409 / 参数非法 422 统一登记）
    └─ login / overview / clients / tunnels / endpoints / settings / policy_api
-      / health / logs / audit
+      / snapshots / health / logs / audit
 ```
 
 依赖方向：`main → admin/tunnel/bridge`；`admin → store/security/confighub/registry`；
@@ -71,31 +82,43 @@ CREATE TABLE tunnels (
   id           INTEGER PRIMARY KEY,
   client_id    INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
   name         TEXT    NOT NULL,
-  kind         TEXT    NOT NULL CHECK (kind IN ('tcp','udp')),
+  kind         TEXT    NOT NULL CHECK (kind IN ('tcp','udp','sni')),
   public_port  INTEGER NOT NULL,
+  sni_host     TEXT    NOT NULL DEFAULT '',  -- sni 隧道必填，其它类型为空串
   target_host  TEXT    NOT NULL,
   target_port  INTEGER NOT NULL,
+  allow_cidrs  TEXT    NOT NULL DEFAULT '',  -- 来源白名单（逗号分隔，空 = 不限）
+  deny_cidrs   TEXT    NOT NULL DEFAULT '',  -- 来源黑名单，优先于白名单
+  rate_kbps    INTEGER NOT NULL DEFAULT 0,   -- 每方向限速，0 = 不限
   enabled      INTEGER NOT NULL DEFAULT 1,
   state        TEXT    NOT NULL DEFAULT 'stopped',
   last_error   TEXT,
   created_at   INTEGER NOT NULL,
-  UNIQUE (kind, public_port),
+  UNIQUE (kind, public_port, sni_host),
   UNIQUE (client_id, name)
 );
 
 -- ADR-014：接入面按接入点建模，管理员决定 0..N 个（迁移 0008）。
--- ADR-015：接入点 = 一个 ip:port + 该端口允许的接入方式列表（迁移 0010）。
--- 同端口同时勾 TCP 族与 quic 时服务端 bind 两个 socket（UDP 先、TCP 后）。
+-- ADR-015：接入点 = 一个 ip:port + 该端口允许的接入方式（迁移 0010）。
+-- methods 是 JSON 数组；quic 走 UDP，其余走 TCP，同一端口号因此可同时 bind 两个 socket。
 CREATE TABLE IF NOT EXISTS bridge_endpoints (
   id        INTEGER PRIMARY KEY,
   name      TEXT    NOT NULL UNIQUE,
-  transport TEXT    NOT NULL,            -- 迁移 0010 后恒为 'tcp'（族由方式决定），保留列仅为兼容
   listen    TEXT    NOT NULL,            -- 如 0.0.0.0:8024
   path      TEXT    NOT NULL,            -- ws/wss/httpupgrade 升级路径，自动生成 /ws/<hex>
-  methods   TEXT    NOT NULL,            -- 逗号分隔，如 tls,wss,httpupgrade,quic
+  methods   TEXT    NOT NULL,            -- JSON 数组，如 ["tls","wss","quic"]
   enabled   INTEGER NOT NULL DEFAULT 1
 );
 -- 原 carriers 表（承载元数据的 DB 副本）已随迁移 0010 删除；方式是否可用由端点 methods 决定。
+
+-- 配置快照（迁移 0007）：每次配置变更或回滚落一条完整 bundle
+CREATE TABLE config_snapshots (
+  revision    INTEGER PRIMARY KEY,
+  actor       TEXT    NOT NULL,
+  reason      TEXT    NOT NULL DEFAULT '',
+  bundle_json TEXT    NOT NULL,
+  created_at  INTEGER NOT NULL
+);
 
 CREATE TABLE connection_logs (
   id INTEGER PRIMARY KEY, tunnel_id INTEGER NOT NULL, client_id INTEGER NOT NULL,
@@ -137,7 +160,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
-- `copy_bidirectional` 返回后写字节数；实时活动流计数入指标。
+- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；实时活动流计数入指标。
 
 ### 6.5.1 多会话注册表口径（ADR-014）
 
@@ -156,7 +179,8 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET | `/api/auth/me` | 当前用户 |
 | GET | `/api/overview` | 在线数、隧道数、活动连接、流量、承载分布（在线数取自内存注册表） |
 | GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数）；同一客户端可有多行 |
-| GET / POST | `/api/clients` | 列表 / 新建（**返回接入码**） || GET | `/api/clients/{id}/enroll` | 重新生成接入码（可选重签 token） |
+| GET / POST | `/api/clients` | 列表 / 新建（**返回接入码**） |
+| GET | `/api/clients/{id}/enroll` | 重新生成接入码（可选重签 token） |
 | PATCH / DELETE | `/api/clients/{id}` | 改名/启停/删除 |
 | POST | `/api/clients/{id}/token` | 轮换 token（含宽限期、是否立即踢出） |
 | POST | `/api/clients/{id}/kick` | `GoAway` 踢下线 |
@@ -169,6 +193,10 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选，`path` 自动生成只读）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |
 | POST | `/api/endpoints/{id}/rotate-path` | 应急更换该端点的握手路径（旧接入码立即失效，需重发） |
+| GET | `/api/config/snapshots` | 配置快照列表（revision / actor / reason / 时间 / 大小） |
+| GET | `/api/config/snapshots/{revision}` | 单条快照（不下发口令哈希与 token 哈希） |
+| GET | `/api/config/current` | 与快照同构的当前配置（回滚差异预览） |
+| POST | `/api/config/rollback` | 回滚到指定 revision（产生新 revision；口令与版本号不回滚） |
 | GET | `/api/audit` | 审计日志 |
 | GET / PATCH | `/api/settings` | 9 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`；数值项越界 422、枚举值非法 422，未知键 400 |
 | GET | `/metrics` | Prometheus 文本，管理面同端口，**免鉴权** |
@@ -179,15 +207,16 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 ### 6.7 Web UI
 
-**形态**：`crates/server/src/ui/index.html` 单文件（约 25 KB），`include_str!` 编译进二进制，`GET /` 直接返回整页。无构建步骤、无外部请求、无 CDN 依赖，断网可用；品牌图标以 data URI 内嵌，另有 `/favicon.ico` 路由指向 `assets/brand/favicon.ico`（免鉴权，缓存 1 天）。
+**形态**：`crates/server/src/ui/index.html` 单文件（约 120 KB），`include_str!` 编译进二进制，`GET /` 直接返回整页（启动时按 `[admin] path` 注入前缀）。无构建步骤、无外部请求、无 CDN 依赖，断网可用；品牌图标以 data URI 内嵌，另有 `/favicon.ico` 路由指向内置副本（免鉴权，缓存 1 天）。
 
-**交互**：左侧导航切页（登录 / 总览 / 客户端 / 隧道 / 接入点 / 安全策略 / 审计 / 设置 / 连接日志），每页一个 `render*` 函数；`api()` 统一封装 fetch——自动带 `X-CSRF-Token`、401 回登录页、错误体 `{code,message}` 直接展示。REST 是唯一契约，改字段时 UI 与后端必须同次改。
+**交互**：左侧导航切页（登录 / 总览 / 客户端 / 隧道 / 接入点 / 安全策略 / 设置 / 配置快照 / 连接日志 / 审计），每页一个 `render*` 函数；`api()` 统一封装 fetch——自动带 `X-CSRF-Token`、401 回登录页、错误体 `{code,message}` 直接展示。REST 是唯一契约，改字段时 UI 与后端必须同次改。
 
 **页面要点**：
 
 - 客户端页：新增后**一次性**展示接入码 + 复制按钮；列表带「主机 / 版本」列（`client_hostname` / `client_version`）；行内可改策略、轮换 token、踢下线。
-- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角）。
-- 安全策略页：预设切换、IP 白名单强制、伪装响应，以及 13 个数值项。
+- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角），可编辑来源 ACL、限速与 SNI。
+- 安全策略页：预设与伪装、容量、限流 / 封禁、凭据有效期四组（13 个数值项）。
+- 配置快照页：历史列表、差异预览与精确回滚。
 - 审计页：默认展示 200 条，只读。
 
 **已放弃**：Budding SDUI、`/api/ui/schema`、构建期拉取脚本与 `assets/ui/manifest.json`（原因见 ADR-006；诉求由单文件方案原样满足）。
@@ -197,7 +226,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ### 6.8 可观测性
 
 - 日志：`tracing` + 可选 JSON，默认 info；连接级 trace 需 `--log-level debug`。输出到非终端时自动关闭 ANSI 颜色码，便于 grep。
-- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_dropped_total{tunnel,kind}`。无 histogram（延迟分位靠外部计时）。
+- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total`、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}`。无 histogram（延迟分位靠外部计时）。
 - 健康检查：`/healthz`（进程 + DB）、`/readyz`（承载与监听就绪），均免鉴权。
 - 优雅退出：`ready=false` → 取消监听与会话循环（写 `GoAway{retry_after_ms:3000}`）→ 轮询会话数直到 0 或 5s（`SHUTDOWN_GRACE`）→ 留 300ms 给连接日志刷盘 → 退出。Unix 监听 SIGTERM，Windows 只监听 Ctrl-C。
 
