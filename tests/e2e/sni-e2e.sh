@@ -70,14 +70,42 @@ bind = "127.0.0.1:$PORT_ADMIN"
 level = "debug"
 EOF
 
-step "接入点只勾 $CARRIER（ADR-015：方式跟着接入点走）"
-"$FRL" --config frl.toml endpoint methods 1 "$CARRIER" >"$LOGS/endpoint.log" 2>&1 \
+step "接入点承载 $CARRIER（ADR-015/016：方式跟着接入点走，路径服务器级）"
+case "$CARRIER" in
+  wss|httpupgrade|quic) ENDPOINT_METHODS="$CARRIER" ;;
+  *) ENDPOINT_METHODS="$CARRIER,wss" ;;
+esac
+"$FRL" --config frl.toml endpoint methods 1 "$ENDPOINT_METHODS" >"$LOGS/endpoint.log" 2>&1 \
   || die "设置接入方式失败：$(cat "$LOGS/endpoint.log")"
 
 step "签发接入码与隧道"
 "$FRL" --config frl.toml client add --name sni-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
 INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
 [ -n "$INVITE" ] || die "未解析到接入码"
+
+# 调试承载（tls/ws/tcp）不在接入码里，用裸 token + --pin/--path 启动
+case "$CARRIER" in
+  wss|httpupgrade|quic)
+    CLIENT_ARGS=(--token "$INVITE" --server "127.0.0.1:8024")
+    ;;
+  *)
+    TOKEN=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['t'])" "$INVITE")
+    PIN=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['pin'])" "$INVITE")
+    BRIDGE_PATH=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['p'])" "$INVITE")
+    [ -n "$TOKEN" ] && [ -n "$PIN" ] && [ -n "$BRIDGE_PATH" ] || die "调试承载未能从接入码解出 token/pin/path"
+    CLIENT_ARGS=(--token "$TOKEN" --pin "$PIN" --carrier "$CARRIER" --path "$BRIDGE_PATH" \
+      --server "127.0.0.1:8024")
+    ;;
+esac
 
 "$FRL" --config frl.toml tunnel add --client sni-a --name alpha --kind sni \
   --sni-host alpha.example.com --port "$PORT_SNI" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t1.log" 2>&1 \
@@ -135,7 +163,7 @@ until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
   sleep 0.3
 done
 
-"$FRLC" --token "$INVITE" >"$LOGS/client.log" 2>&1 &
+"$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))

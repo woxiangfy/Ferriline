@@ -1,66 +1,69 @@
-//! 接入码生成：把 token、接入点列表、证书 pin 打包成一条字符串（ADR-010 / ADR-014 / ADR-015）。
+//! 接入码生成：把 token、服务器级握手路径、允许的方式并集、证书 pin 打包成一条字符串
+//! （ADR-010 / ADR-015 / ADR-016）。
 //!
-//! v2 起接入码只描述**接入点**（地址 + 该端口允许的方式），不写「用哪条承载」——
-//! 那由服务端在端口上按连接内容协商。ADR-015 让方式跟着端点走，于是同一个 `host:port`
-//! 会写两条端点：`x=tcp`（TLS / WSS / HTTP 升级 / 明文）与 `x=udp`（QUIC）。
+//! 接入码**不含地址**：服务端的公网 IP / 端口映射由客户端用 `--server` 显式给出
+//! （`--server host:8024,8443` 为有序故障切换列表），避免把 NAT 后的错误地址固化进凭据。
+//! 握手路径是服务器级设置，所有接入点共用；方式取所有启用接入点的并集，只声明
+//! `wss` / `httpupgrade` / `quic`（见 [`frl_proto::carrier::advertised`]）。
 
 use frl_proto::carrier;
-use frl_proto::invite::{Invite, InviteEndpoint};
+use frl_proto::invite::Invite;
 
 use crate::store::EndpointRow;
 
-/// 从 `host:port` 中取出端口
-fn port_of(listen: &str) -> Option<u16> {
+/// 按监听地址排序的启用接入点
+pub fn enabled_endpoints(endpoints: &[EndpointRow]) -> Vec<&EndpointRow> {
+    let mut list: Vec<&EndpointRow> = endpoints.iter().filter(|row| row.enabled != 0).collect();
+    list.sort_by(|a, b| a.listen.cmp(&b.listen));
+    list
+}
+
+/// 从 `host:port` 中取出端口（生成客户端启动命令时用）
+pub fn listen_port(listen: &str) -> Option<u16> {
     listen.rsplit_once(':')?.1.parse::<u16>().ok()
 }
 
-/// 生成接入码；`public_host` 是服务端对外可达的主机名或 IP
+/// 接入码里要声明的接入方式：启用接入点方式的并集
 ///
-/// 只收接入点：写进接入码是「连哪个地址、这个地址接受哪些方式」，
-/// 具体协商由服务端在端口上完成。tcp 条目排在前（绝大多数部署先通 TCP）。
-pub fn build_invite(
-    public_host: &str,
-    endpoints: &[EndpointRow],
-    pin: &str,
-    token: &str,
-    name: &str,
-) -> String {
-    let mut sorted: Vec<&EndpointRow> = endpoints.iter().filter(|row| row.enabled != 0).collect();
-    sorted.sort_by(|a, b| a.listen.cmp(&b.listen));
-
-    // 分两趟收集：tcp 条目整体排在 udp 前面
-    let mut tcp_points: Vec<InviteEndpoint> = Vec::new();
-    let mut udp_points: Vec<InviteEndpoint> = Vec::new();
-    for row in sorted {
-        let Some(port) = port_of(&row.listen) else {
+/// 只保留可对外声明的方式（wss / httpupgrade / quic）；裸 tls 与明文方式仅供调试。
+/// 返回空表示「没有可用接入点」——调用方必须拒绝发码，否则客户端拿到的码连接必失败。
+pub fn invite_methods(endpoints: &[EndpointRow]) -> Vec<String> {
+    let mut all = Vec::new();
+    for row in enabled_endpoints(endpoints) {
+        if listen_port(&row.listen).is_none() {
             continue;
-        };
-        let addr = format!("{public_host}:{port}");
-        let methods = carrier::normalize(&row.method_list());
-        let tcp: Vec<String> = methods
-            .iter()
-            .filter(|method| !carrier::is_udp(method))
-            .cloned()
-            .collect();
-        let udp: Vec<String> = methods
-            .iter()
-            .filter(|method| carrier::is_udp(method))
-            .cloned()
-            .collect();
-        if !tcp.is_empty() {
-            tcp_points.push(
-                InviteEndpoint::point("tcp", addr.as_str())
-                    .with_path(row.path.clone())
-                    .with_methods(tcp),
-            );
         }
-        if !udp.is_empty() {
-            udp_points.push(InviteEndpoint::point("udp", addr.as_str()).with_methods(udp));
-        }
+        all.extend(row.method_list());
     }
+    carrier::normalize(&all)
+        .into_iter()
+        .filter(|name| carrier::advertised(name))
+        .collect()
+}
 
-    let points: Vec<InviteEndpoint> = tcp_points.into_iter().chain(udp_points).collect();
-    let mut invite = Invite::new(token, points, pin);
+/// 生成地址提示：`host:8024,8443`（按启用接入点的监听顺序）
+///
+/// 只用于界面 / CLI 展示启动命令；接入码本身不含地址。客户端把这组地址当作
+/// 有序候选：只用第一个，故障时才切下一个。
+pub fn port_hint(endpoints: &[EndpointRow], host: &str) -> Option<String> {
+    let ports: Vec<u16> = enabled_endpoints(endpoints)
+        .into_iter()
+        .filter_map(|row| listen_port(&row.listen))
+        .collect();
+    let first = *ports.first()?;
+    let mut text = format!("{host}:{first}");
+    for port in &ports[1..] {
+        text.push_str(&format!(",{port}"));
+    }
+    Some(text)
+}
+
+/// 生成接入码
+///
+/// `methods` 必须是 [`invite_methods`] 的结果且非空（调用方负责校验）；`path` 来自
+/// `store.bridge_path()`。
+pub fn build_invite(path: &str, methods: &[String], pin: &str, token: &str, name: &str) -> String {
+    let mut invite = Invite::new(token, path, methods.to_vec(), pin);
     invite.name = Some(name.to_string());
     invite.encode()
 }
@@ -74,91 +77,87 @@ mod tests {
             id,
             name: name.to_string(),
             listen: listen.to_string(),
-            path: "/ws/a1b2c3d4e5f6".to_string(),
             methods: serde_json::to_string(methods).unwrap(),
             enabled,
         }
     }
 
-    fn invite_of(rows: &[EndpointRow]) -> Invite {
+    fn invite_of(rows: &[EndpointRow]) -> frl_proto::invite::Invite {
         let pin = frl_proto::invite::format_pin(&[0u8; 32]);
-        let text = build_invite("ferriline.example.com", rows, &pin, "tok", "laptop");
-        Invite::parse(&text).unwrap()
+        let methods = invite_methods(rows);
+        let text = build_invite("/ws/server", &methods, &pin, "tok", "laptop");
+        frl_proto::invite::Invite::parse(&text).unwrap()
     }
 
     #[test]
-    fn one_port_serves_both_tcp_and_udp() {
-        let rows = vec![endpoint(
-            1,
-            "default",
-            "0.0.0.0:8024",
-            &["wss", "tls", "quic"],
-            1,
-        )];
+    fn invite_is_flat_and_uses_method_union() {
+        let rows = vec![
+            endpoint(1, "second", "0.0.0.0:8443", &["quic"], 1),
+            endpoint(2, "first", "0.0.0.0:8024", &["wss", "httpupgrade"], 1),
+        ];
         let invite = invite_of(&rows);
-        // 同一个端口两条端点：tcp 在前、udp 在后
-        assert_eq!(invite.endpoints.len(), 2);
-        assert_eq!(invite.endpoints[0].transport.as_deref(), Some("tcp"));
-        assert_eq!(invite.endpoints[0].addr, "ferriline.example.com:8024");
+        assert_eq!(invite.version, frl_proto::invite::INVITE_VERSION);
+        assert_eq!(invite.path, "/ws/server");
         assert_eq!(
-            invite.endpoints[0].methods.as_deref(),
-            Some(&["wss".to_string(), "tls".to_string()][..])
+            invite.methods,
+            vec![
+                "wss".to_string(),
+                "httpupgrade".to_string(),
+                "quic".to_string()
+            ]
         );
-        assert_eq!(invite.endpoints[1].transport.as_deref(), Some("udp"));
-        assert_eq!(invite.endpoints[1].addr, "ferriline.example.com:8024");
-        assert_eq!(
-            invite.endpoints[1].methods.as_deref(),
-            Some(&["quic".to_string()][..])
-        );
-        // 路径按端点带上，客户端不用猜
-        assert_eq!(
-            invite.endpoints[0].path.as_deref(),
-            Some("/ws/a1b2c3d4e5f6")
-        );
-        assert!(invite.endpoints[1].path.is_none());
         assert_eq!(invite.token, "tok");
         assert_eq!(invite.name.as_deref(), Some("laptop"));
     }
 
     #[test]
-    fn only_udp_endpoint_has_no_tcp_entry() {
-        let rows = vec![endpoint(1, "quic-only", "0.0.0.0:8443", &["quic"], 1)];
-        let invite = invite_of(&rows);
-        assert_eq!(invite.endpoints.len(), 1);
-        assert_eq!(invite.endpoints[0].transport.as_deref(), Some("udp"));
+    fn debug_and_plaintext_methods_are_not_advertised() {
+        let rows = vec![endpoint(
+            1,
+            "mix",
+            "0.0.0.0:8024",
+            &["tls", "ws", "tcp", "wss"],
+            1,
+        )];
+        assert_eq!(invite_methods(&rows), vec!["wss".to_string()]);
     }
 
     #[test]
     fn disabled_endpoint_is_skipped() {
         let rows = vec![
-            endpoint(1, "old", "0.0.0.0:8099", &["tls"], 0),
-            endpoint(2, "live", "0.0.0.0:8024", &["tls"], 1),
+            endpoint(1, "old", "0.0.0.0:8099", &["wss"], 0),
+            endpoint(2, "live", "0.0.0.0:8024", &["wss"], 1),
         ];
-        let invite = invite_of(&rows);
-        assert_eq!(invite.endpoints.len(), 1);
-        assert_eq!(invite.endpoints[0].addr, "ferriline.example.com:8024");
+        assert_eq!(invite_methods(&rows), vec!["wss".to_string()]);
     }
 
     #[test]
-    fn endpoint_without_methods_is_not_advertised() {
-        // 勾不出任何方式 = 这个端口服务不了连接，写进接入码只会让客户端白试
-        let rows = vec![endpoint(1, "empty", "0.0.0.0:8024", &[], 1)];
-        let pin = frl_proto::invite::format_pin(&[0u8; 32]);
-        let text = build_invite("ferriline.example.com", &rows, &pin, "tok", "laptop");
-        assert_eq!(
-            Invite::parse(&text),
-            Err(frl_proto::invite::InviteError::MissingEndpoints)
+    fn no_usable_endpoint_yields_no_methods() {
+        let rows = vec![
+            endpoint(1, "empty", "0.0.0.0:8024", &[], 1),
+            endpoint(2, "debug", "0.0.0.0:8443", &["tls", "tcp"], 1),
+            endpoint(3, "off", "0.0.0.0:9443", &["wss"], 0),
+            endpoint(4, "bad-listen", "0.0.0.0", &["wss"], 1),
+        ];
+        assert!(
+            invite_methods(&rows).is_empty(),
+            "没有可声明方式时应由调用方拒绝发码"
         );
     }
 
     #[test]
-    fn listen_without_port_is_skipped() {
-        let rows = vec![endpoint(1, "bad", "0.0.0.0", &["tls"], 1)];
-        let pin = frl_proto::invite::format_pin(&[0u8; 32]);
-        let text = build_invite("ferriline.example.com", &rows, &pin, "tok", "laptop");
+    fn port_hint_joins_endpoints_in_order() {
+        let rows = vec![
+            endpoint(1, "second", "0.0.0.0:8443", &["wss"], 1),
+            endpoint(2, "first", "0.0.0.0:8024", &["wss"], 1),
+            endpoint(3, "bad", "0.0.0.0", &["wss"], 1),
+            endpoint(4, "off", "0.0.0.0:8099", &["wss"], 0),
+        ];
         assert_eq!(
-            Invite::parse(&text),
-            Err(frl_proto::invite::InviteError::MissingEndpoints)
+            port_hint(&rows, "example.com").as_deref(),
+            Some("example.com:8024,8443")
         );
+        assert_eq!(port_hint(&[], "example.com"), None);
+        assert_eq!(listen_port("0.0.0.0"), None);
     }
 }

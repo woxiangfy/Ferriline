@@ -165,9 +165,12 @@ pub(super) async fn tcp_endpoint_loop(
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                // 每个连接克隆一次计划：管理面刚改过配置时，新连接立刻按新集合协商
-                let allowed = Arc::new(plan.tcp_allowed.clone());
-                let promised = plan.carrier_names();
+                // 每个连接重新取一次计划：服务器级握手路径或方式改了，新连接立刻按新值协商，
+                // 不必重绑监听（重绑会短暂停掉 accept，且对路径这种纯判定参数没有必要）。
+                // 接入点被删除时本循环会随 reload 取消，这里的 fallback 只兜竞态。
+                let current = ctx.plan(&endpoint).unwrap_or_else(|| plan.clone());
+                let allowed = Arc::new(current.tcp_allowed.clone());
+                let promised = current.carrier_names();
                 let decoy = decoy_of(&ctx);
                 tokio::spawn(async move {
                     if let Err(err) =

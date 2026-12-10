@@ -61,14 +61,14 @@ Copy-Item "frl-$V-x86_64-pc-windows-msvc\frl-client.exe" C:\frl-client\
 Copy-Item "frl-$V-x86_64-pc-windows-msvc\packaging\windows-service.ps1" C:\frl-client\
 
 # 接入码写文件：不要用 Set-Content -Encoding utf8（PowerShell 5.1 会写 UTF-8 BOM，
-# 客户端只 trim 不剥 BOM，会把接入码误判成裸 token，报「必须提供 --server」）
+# 客户端只 trim 不剥 BOM，会把接入码误判成裸 token，转而报「必须提供 --pin」）
 [IO.File]::WriteAllText('C:\frl-client\client.token', 'frl1://…')
 # 只留 SYSTEM 读 + Administrators 读写；接入码等同凭据
 icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
 
 cd C:\frl-client
 .\windows-service.ps1 -Action install -Name frl-client -Exe C:\frl-client\frl-client.exe `
-  -Args '--token-file C:\frl-client\client.token'
+  -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
 ```
 
 隧道从 `stopped` 变 `running` 后，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
@@ -189,7 +189,7 @@ WinSW 备选：把 `WinSW-x64.exe` 改名为 `frl-service.exe`，同目录放 `f
 
 ### 4.1 接入码放文件，不放进命令行
 
-`--token` 会留在服务参数里（`nssm get frl-client AppParameters`、`sc qc`、事件日志都能看到），等同于把凭据明文贴在机器上。用 `--token-file`，并把文件 ACL 收紧：
+`--token` 会留在服务参数里（`nssm get frl-client AppParameters`、`sc qc`、事件日志都能看到），等同于把凭据明文贴在机器上。用 `--token-file`，并把文件 ACL 收紧。地址不进接入码，`--server` 仍需在参数里给出（它不是凭据）：
 
 ```powershell
 icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
@@ -197,7 +197,7 @@ icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administ
 
 也支持环境变量 `FRL_TOKEN`（`nssm set frl-client AppEnvironmentExtra FRL_TOKEN=frl1://…`），但同样会进服务配置，不如文件。
 
-**写文件时避开 BOM**：客户端读文件只做 `trim()`，不剥 UTF-8 BOM。PowerShell 5.1 的 `Set-Content -Encoding utf8` 默认写 BOM，结果文件首字节变成 `EF BB BF`，`frl1://` 不再匹配 scheme、被当成裸 token，报「使用裸 token 时必须提供 --server」——完全指错方向（已实测）。用 `[IO.File]::WriteAllText`（.NET 默认无 BOM）、`Set-Content -Encoding ascii`（接入码是纯 ASCII）或 PowerShell 7 的 `utf8NoBOM`。
+**写文件时避开 BOM**：客户端读文件只做 `trim()`，不剥 UTF-8 BOM。PowerShell 5.1 的 `Set-Content -Encoding utf8` 默认写 BOM，结果文件首字节变成 `EF BB BF`，`frl1://` 不再匹配 scheme、被当成裸 token，转而报「tls 承载必须提供 --pin」——完全指错方向（已实测）。用 `[IO.File]::WriteAllText`（.NET 默认无 BOM）、`Set-Content -Encoding ascii`（接入码是纯 ASCII）或 PowerShell 7 的 `utf8NoBOM`。
 
 反过来，`frl.toml` 带 BOM 不影响：TOML 解析器会剥掉（已用 `--check-config` 实测），所以第 1 节的 `Set-Content -Encoding utf8` 无需改。
 
@@ -206,10 +206,10 @@ icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administ
 ```powershell
 # 服务方式
 .\windows-service.ps1 -Action install -Name frl-client -Exe C:\frl-client\frl-client.exe `
-  -Args '--token-file C:\frl-client\client.token'
+  -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
 
 # 前台跑（排障时用，Ctrl-C 退出，日志直接打屏幕）
-.\frl-client.exe --token-file C:\frl-client\client.token --log-level debug
+.\frl-client.exe --token-file C:\frl-client\client.token --server 1.2.3.4:8024 --log-level debug
 ```
 
 客户端日志默认写 `C:\frl-client\logs\frl-client.log`（脚本按 exe 所在目录取 `logs\`）。
@@ -284,7 +284,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 | 隧道 `running` 但外网连不上 | 先本机验：`Test-NetConnection 127.0.0.1 -Port 10000`；不过则目标服务/映射有问题，过则是防火墙入站规则漏了 |
 | 客户端日志反复「换下一个候选」 | 出站被拦（公司网络/杀软）；UDP `8024` 尤其容易漏放行（quic 用）；服务端防火墙入站规则是否含 UDP |
 | 「服务端证书指纹不匹配」 | 换过机器或换过证书 → 重发接入码（pin 变了），不是网络问题 |
-| 客户端报「使用裸 token 时必须提供 --server」 | token 文件带 UTF-8 BOM（`Set-Content -Encoding utf8` 的产物）→ 用 `[IO.File]::WriteAllText` 重写，或 `Set-Content -Encoding ascii` |
+| 客户端报「tls 承载必须提供 --pin」 | token 文件带 UTF-8 BOM（`Set-Content -Encoding utf8` 的产物）→ 用 `[IO.File]::WriteAllText` 重写，或 `Set-Content -Encoding ascii` |
 | TLS 握手随机失败 | 时钟漂移：`w32tm /resync` |
 | 配置检查报未知键 / 路径乱码 | 双引号里的 `\f`、`\t` 被当转义 → 改单引号字面量或正斜杠 |
 | 中文路径 / 带空格路径 | 可以用，但命令里必须加引号；服务参数改完用 `nssm get frl AppParameters` 核对 |

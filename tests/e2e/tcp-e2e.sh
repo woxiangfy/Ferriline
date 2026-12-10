@@ -96,10 +96,14 @@ $PLAINTEXT_SEC
 level = "info"
 EOF
 
-step "准备：接入点 127.0.0.1:$PORT_CARRIER（只勾 $CARRIER 一种接入方式）"
-# ADR-015：方式跟着接入点走。首启只播种一个接入点（0.0.0.0:8024，默认勾全部加密方式），
-# 这里改成只允许 $CARRIER，并挪到测试端口。
-"$FRL" --config frl.toml endpoint methods 1 "$CARRIER" >"$LOGS/endpoint.log" 2>&1 \
+step "准备：接入点 127.0.0.1:$PORT_CARRIER（承载 $CARRIER）"
+# ADR-015：方式跟着接入点走。ADR-016 起接入码只声明 wss/httpupgrade/quic；裸 tls 与
+# 明文 ws/tcp 降为调试方式，本脚本要验它们时额外勾一个 wss，让发码能通过。
+case "$CARRIER" in
+  wss|httpupgrade|quic) ENDPOINT_METHODS="$CARRIER" ;;
+  *) ENDPOINT_METHODS="$CARRIER,wss" ;;
+esac
+"$FRL" --config frl.toml endpoint methods 1 "$ENDPOINT_METHODS" >"$LOGS/endpoint.log" 2>&1 \
   || die "设置接入方式失败：$(cat "$LOGS/endpoint.log")"
 "$FRL" --config frl.toml endpoint listen 1 "127.0.0.1:$PORT_CARRIER" >>"$LOGS/endpoint.log" 2>&1 \
   || die "接入点监听设置失败"
@@ -111,6 +115,30 @@ step "签发接入码与隧道"
 INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
 [ -n "$INVITE" ] || die "未解析到接入码：$(cat "$LOGS/client-add.log")"
 ok "接入码 ${#INVITE} 字符"
+
+# 接入码只含 wss/httpupgrade/quic；调试承载（tls/ws/tcp）用裸 token + --pin/--path。
+case "$CARRIER" in
+  wss|httpupgrade|quic)
+    CLIENT_ARGS=(--token "$INVITE" --server "127.0.0.1:$PORT_CARRIER")
+    ;;
+  *)
+    TOKEN=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['t'])" "$INVITE")
+    PIN=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['pin'])" "$INVITE")
+    BRIDGE_PATH=$(python -c "
+import base64,json,sys
+body=sys.argv[1][len('frl1://'):]
+print(json.loads(base64.urlsafe_b64decode(body+'=='))['p'])" "$INVITE")
+    [ -n "$TOKEN" ] && [ -n "$PIN" ] && [ -n "$BRIDGE_PATH" ] || die "调试承载未能从接入码解出 token/pin/path"
+    CLIENT_ARGS=(--token "$TOKEN" --pin "$PIN" --carrier "$CARRIER" --path "$BRIDGE_PATH" \
+      --server "127.0.0.1:$PORT_CARRIER")
+    ;;
+esac
 
 "$FRL" --config frl.toml tunnel add --client e2e-a --name t1 --kind tcp \
   --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
@@ -131,7 +159,7 @@ until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
 done
 ok "服务端就绪（/healthz 200）"
 
-"$FRLC" --token "$INVITE" >"$LOGS/client.log" 2>&1 &
+"$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))

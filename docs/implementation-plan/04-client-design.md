@@ -7,18 +7,26 @@
 ### 7.1 零配置
 
 ```bash
-# 唯一必需参数
-frl-client --token "frl1://eyJ2IjoxLCJ0Ijoi..."
+# 必需：接入码 + 该服务器的地址（接入码不含地址）
+frl-client --token "frl1://eyJ2IjozLCJ0Ijoi..." --server 1.2.3.4:8024
+
+# 同一服务器的多个候选入口（逗号分隔，按优先级；只用第一个，故障才切下一个）
+frl-client --token "frl1://..." --server 1.2.3.4:8024,8025
+
+# 多台独立服务器：重复 --token / --server，按顺序一一配对
+frl-client --token "frl1://A..." --server 1.1.1.1:8024 \
+           --token "frl1://B..." --server 2.2.2.2:8443
 
 # 可选
-frl-client --token-file /etc/frl-client/client.token   # systemd EnvironmentFile 更省事
+frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
 frl-client --log-level debug --log-format json
-frl-client --server 10.0.0.5:8024 --token <裸token>   # 调试用，绕过接入码
+frl-client --server 10.0.0.5:8024 --token <裸token> --pin sha256:...   # 调试用，绕过接入码
 ```
 
 - 无配置文件；所有隧道与策略由服务端下发。
-- 环境变量 `FRL_TOKEN` 等价于 `--token`。
-- 不持久化任何状态（token 即身份）；仅内存中缓存「每个接入点的最近成败」以加速重连（ADR-014 后：接入码只给接入点，承载在接入点内协商）。
+- 环境变量 `FRL_TOKEN` 等价于一条 `--token`。
+- 一条码的 token/pin 只属于一台服务器；地址由 `--server` 显式给，避免 NAT 场景写错公网 IP。
+- 不持久化任何状态（token 即身份）；仅内存中缓存「每个候选的最近成败」以加速重连（ADR-014 后：承载在接入点内协商）。
 - 需要覆盖的只有日志级别/格式；并发上限等由服务端策略决定（本地硬上限防止误配）。
 
 ### 7.2 会话状态机
@@ -29,27 +37,26 @@ stateDiagram-v2
   Parsing --> Connecting: 解析接入码成功
   Parsing --> Fatal: 格式非法
   Connecting --> Handshaking: 承载通道建立
-  Connecting --> NextEndpoint: 失败（连续 3 次）
-  NextEndpoint --> Connecting: 切换端点
+  Connecting --> NextAddress: 连续 3 次失败 / 8s 无会话
+  NextAddress --> Connecting: 切换地址
   Handshaking --> Ready: HelloAck
-  Handshaking --> NextEndpoint: 握手失败/超时
-  Handshaking --> BackoffLong: unauthorized
+  Handshaking --> NextAddress: 全部承载被拒
+  Handshaking --> BackoffLong: unauthorized / 协议不兼容
   BackoffLong --> Connecting: 60s 起退避（上限 30min）
   Ready --> Applying: ConfigSync
   Applying --> Ready: ConfigAck
-  Ready --> Connecting: 心跳超时/连接错误（同端点退避）
+  Ready --> Connecting: 心跳超时/连接错误（同地址退避）
   Ready --> Draining: Ctrl-C
   Draining --> [*]
 ```
 
-- 同一端点内退避重试；连续 3 次失败降级下一个端点；全部失败回到第一个端点。
-- **接入码 v2（ADR-014/015）的候选展开**：接入码按端点拆条目（`x`: `tcp|udp`，各带 `m` 方式列表与 `p` 握手路径）。客户端优先用条目里的 `m` 展开候选（顺序即列表顺序）；`m` 缺失（旧服务端）时回退——`udp` 端点即 `quic`，`tcp` 端点按 `frl_proto::carrier::rank` 依次试 `wss → tls → httpupgrade → ws → tcp`（顺序仍由 `carrier.rs` 单点定义）。这些候选共用**同一个端口**，服务端按连接内容判定方式，所以「换候选」只是换一种握手方式；升级路径直接用条目里的 `p`（不再依赖固定路径）。
+- 同一地址内退避重试；8s 无会话建立、全部承载被拒、连续 3 次失败、或 60s 内断开 3 次 → 切下一个地址；鉴权失败/协议不兼容不切换（长退避）；地址上仍有会话在线时，另一族失败不触发切换；全部地址失败 → 退避 1s→30s 后从第一个地址重来。切到后面的地址后不主动切回。
+- **接入码 v3 的展开**：扁平的 `p` 是服务器级握手路径，`m` 是启用接入点方式并集（只含 `wss` / `httpupgrade` / `quic`，见 `frl_proto::carrier::advertised`）。客户端按族拆成两组（tcp / udp），族内按 `m` 顺序展开承载；`--server` 给出的每个地址共享同一份方式与路径，组成有序故障切换列表。v1/v2 旧码明确拒绝。
 - **握手被拒即换下一个**：`Error::CarrierRejected`、TLS/WS/HTTP 握手失败属于确定性结果，立刻换下一种，
   不像网络故障那样等「连续 3 次」；一轮候选全被拒后仍按指数退避，避免空转。
   真·网络故障（连接被拒、超时、读失败）保留原有的 3 次 + 退避。
-- **多接入点并行（ADR-014 第 4 条）**：候选按「接入点」**分组**——组内是回退链（同一端口上换握手方式），
-  组间是并行（每个接入点一个监督任务，互不影响）。`--server` 调试模式就是只有一个组的退化情形。
-  客户端侧不设族限定：接入码给了几个接入点就连几个，单个接入点整轮被拒只影响它自己。
+- **多服务器 / 多族并行**：每台服务器一个地址监督器（按 `--server` 顺序切地址），同一地址内 tcp / udp 两族并行持有会话；
+  族内候选回落只换承载，不跨地址。多台服务器之间互不影响。`--server` 调试模式是只有一个服务器、一个承载的退化情形。
 - 选路在**服务端**（`settings.data_plane`，默认主备）：客户端只负责把会话维持在线，不猜「这次该用哪条」。
   一个接入点最终只保留一条会话；同一承载上重复接入（客户端重启）时新会话顶掉旧会话。
 - `unauthorized` 不做快速重试（避免持续打服务端），并打印可操作的提示。

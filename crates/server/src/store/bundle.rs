@@ -47,7 +47,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             .map(|(key, value)| SettingEntry { key, value })
             .collect();
     let endpoints = sqlx::query_as::<_, EndpointRow>(
-        "SELECT id, name, listen, path, methods, enabled FROM bridge_endpoints ORDER BY name",
+        "SELECT id, name, listen, methods, enabled FROM bridge_endpoints ORDER BY name",
     )
     .fetch_all(&mut *conn)
     .await?
@@ -55,7 +55,6 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     .map(|row| EndpointExport {
         name: row.name,
         listen: row.listen,
-        path: row.path,
         methods: row.methods,
         enabled: row.enabled,
     })
@@ -136,14 +135,15 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     .collect();
 
     Ok(ConfigBundle {
-        // v3：`carriers` 换成 `endpoints`（方式跟着接入点走，ADR-015）。
-        // 旧文件照样能读：端点字段按 `serde(default)` 缺省，`carriers` 键被忽略——
-        // 用它回滚不会动接入点的监听与方式，只回滚设置/客户端/隧道。
+        // v4：ADR-016 把握手路径升为 settings.bridge_path，端点不再导出 `path`。
+        // 旧文件照样能读：端点里多余的 `path` 键被 serde 忽略，设置里的 bridge_path 随
+        // `settings` 一起回滚。
         //
+        // v3：`carriers` 换成 `endpoints`（方式跟着接入点走，ADR-015）。
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 3,
+        version: 4,
         exported_at: now_ms(),
         settings,
         endpoints,
@@ -172,22 +172,17 @@ pub(super) async fn import_config_on(
     }
 
     for endpoint in &bundle.endpoints {
-        // 路径只在旧快照缺 `path` 时才生成：有值就照抄，否则回滚会和已发出的接入码错位
-        let path = if endpoint.path.is_empty() {
-            super::endpoints::random_path()
-        } else {
-            endpoint.path.clone()
-        };
+        // 握手路径是服务器级设置（ADR-016），随 settings 一起导出/导入；
+        // 端点只保存监听与方式，旧快照里的 `path` 字段被 serde 忽略。
         let result = sqlx::query(
-            "INSERT INTO bridge_endpoints (name, listen, path, methods, enabled)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO bridge_endpoints (name, listen, methods, enabled)
+             VALUES (?, ?, ?, ?)
              ON CONFLICT(name) DO UPDATE SET
-                 listen = excluded.listen, path = excluded.path,
+                 listen = excluded.listen,
                  methods = excluded.methods, enabled = excluded.enabled",
         )
         .bind(&endpoint.name)
         .bind(&endpoint.listen)
-        .bind(path)
         .bind(&endpoint.methods)
         .bind(endpoint.enabled)
         .execute(&mut *conn)

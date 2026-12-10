@@ -68,7 +68,7 @@ $client = (Resolve-Path '.\target\debug\frl-client.exe').Path
 
 Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'echo', '--listen', '127.0.0.1:19001')
 Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'server')
-Start-Process $client -ArgumentList @('--token', $invite)
+Start-Process $client -ArgumentList @('--token', $invite, '--server', '127.0.0.1:18024')
 
 & $frl --config $Root\frl.toml bench --addr 127.0.0.1:10001 --bytes 1048576 --conns 4
 ```

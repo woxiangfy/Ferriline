@@ -254,11 +254,8 @@ pub async fn serve(
             "/api/endpoints/{id}",
             axum::routing::delete(delete_endpoint),
         )
-        // 换握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
-        .route(
-            "/api/endpoints/{id}/rotate-path",
-            post(rotate_endpoint_path),
-        )
+        // 换服务器级握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
+        .route("/api/endpoints/rotate-path", post(rotate_bridge_path))
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/security", get(get_security).patch(patch_security))
         .route(

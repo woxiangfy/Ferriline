@@ -24,12 +24,16 @@ Framing      控制流：长度前缀帧（JSON）
 
 | 名称 | 底层 | mux | 能穿过 | 适用场景 | 加密 | 默认 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `tls` | TCP + TLS 1.3 | yamux | 任意出网端口 | 公网默认 | 是 | 开 |
-| `wss` | TLS + WebSocket | yamux | Nginx/CDN 反代、只放 443 | 最易穿透 | 是 | 开 |
+| `tls` | TCP + TLS 1.3（ALPN `frl/1`） | yamux | 任意出网端口 | 调试 / 直连排障（不进接入码） | 是 | 关 |
+| `wss` | TLS + WebSocket（ALPN `http/1.1`） | yamux | Nginx/CDN 反代、只放 443 | 公网默认、最易穿透 | 是 | 开 |
 | `httpupgrade` | TLS + HTTP/1.1 Upgrade（无 WS 帧） | yamux | Nginx / 支持 Upgrade 的网关 | 比 wss 更省 | 是（固定） | 开 |
-| `quic` | QUIC | 原生多流 | UDP 可达 | 弱网、移动网络 | 是 | 开 |
-| `ws` | 明文 WebSocket | yamux | 内网代理 | 隔离网调试 | 否 | 关 |
-| `tcp` | 裸 TCP | yamux | 任意端口 | 内网/已有加密链路 | 否 | 关 |
+| `quic` | QUIC（ALPN `frl/1`） | 原生多流 | UDP 可达 | 弱网、移动网络 | 是 | 开 |
+| `ws` | 明文 WebSocket | yamux | 内网代理 | 隔离网调试（不进接入码） | 否 | 关 |
+| `tcp` | 裸 TCP | yamux | 任意端口 | 内网/已有加密链路（不进接入码） | 否 | 关 |
+
+> ADR-016：接入码只声明 `wss` / `httpupgrade` / `quic`。TCP 接入面的 ALPN 统一为 `http/1.1`，避免 ClientHello 里出现自定义协议名；裸 `tls` 保留 `frl/1`，只用于本地排障。
+
+
 
 预期开销（M8 实测校准）：
 
@@ -45,12 +49,14 @@ Framing      控制流：长度前缀帧（JSON）
 
 ### 5.3 接入码、端点回退与能力探测
 
-- 接入码结构见 ADR-010；客户端解析后得到接入点列表（ADR-015：同端口按族拆 `x=tcp` / `x=udp` 两条，各带 `m` 方式列表与 `p` 握手路径）。客户端把每条展开成回退链：`udp` 端点即 `quic`；`tcp` 端点按接入码 `m` 里的顺序（缺省时按 `frl_proto::carrier::rank`，实现值为 `wss → tls → httpupgrade → ws → tcp`，把 UDP 受限网络最易失败的 `quic` 留给 udp 条目）。
-- 启动按序尝试，成功即停；同一会话**不切承载**（避免抖动）；连续 3 次失败才降级下一端点；全部失败则回到第一个端点重来，退避 1s→30s。
-- 会话稳定 10 分钟后重置失败计数，避免偶发抖动导致长期降级。
+- 接入码结构见 ADR-010 / ADR-016。v3 是**扁平**载荷：`{v,t,p,m,pin,name?}`。`p` 是服务器级握手路径（所有接入点共用）；`m` 是所有启用接入点方式的并集，只声明 `wss` / `httpupgrade` / `quic`（裸 `tls` 与明文方式仅调试，不进码）。**不含地址**，客户端用 `--server host:port[,port]` 给出有序候选。v1/v2 是「端点数组 + 地址」的旧形态，明确拒绝（项目未发布，无存量码）。
+- 客户端把 `m` 按族展开：`udp` 族即 `quic`；`tcp` 族为 `wss → httpupgrade`（顺序按 `m`，即 `frl_proto::carrier::rank`）。**同一地址内两族并行持有**会话；地址列表是有序故障切换候选，同一时刻只使用一个地址。
+- 多台独立服务器：token/pin 各不相同，必须各持一条码；一个进程要同时接入时重复 `--token` / `--server`，按出现顺序一一配对，数量不一致直接报错。
+- 地址切换阈值（ADR-016）：8s 内没有任何会话建立、该地址全部承载被拒、连续 3 次建连失败、或 60s 内断开 3 次 → 切到下一个地址；鉴权失败或协议不兼容不切换（分别 60s→30min / 5min 长退避）；地址上仍有会话在线时，另一族失败不触发切换；全部地址都失败 → 退避 1s→30s 后从第一个地址重来。**切到后面的地址后不主动切回**。
+- 会话稳定 10 分钟后重置退避与失败计数，避免偶发抖动导致长期降级。
 - **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
 - 服务端不按承载分别监听：一个接入点（`bridge_endpoints`）一个端口号，TCP socket 上按握手内容协商方式（ADR-014），UDP socket 上只有 `quic`（ADR-015：同端口双族是勾选方式的自然结果）。端点没勾的方式直接拒（不静默降级成别的方式）。
-- ws / wss / httpupgrade 的升级路径**每端点自动生成**（`/ws/<hex>`，ADR-015 第 3 条），随接入码下发，不做配置项。
+- ws / wss / httpupgrade 的升级路径是**服务器级设置** `bridge_path`（ADR-016，迁移 0011 删除 `bridge_endpoints.path`）：所有接入点共用 `/ws/<hex>`，随接入码 `p` 下发，不做普通配置项；`frl endpoint rotate-path` 应急轮换（轮换后旧码全部失效）。
 - `Hello` 携带 `carrier`，写入审计与指标；`HelloAck` 回传该端点勾选的方式列表（只承诺本端口支持的）。
 
 ### 5.4 控制帧格式

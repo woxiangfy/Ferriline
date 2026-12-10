@@ -938,7 +938,7 @@ async function renderClients() {
       event.target.reset();
       ok(`客户端 ${data.client.name} 已创建`);
       await renderClients();
-      showInvite(data.invite, data.client.name);
+      showInvite(data.invite, data.client.name, data.server_hint);
     } catch (err) { fail("创建失败", err.message); }
     finally { setBusy(btn, false); }
   };
@@ -968,7 +968,7 @@ async function renderClients() {
     try {
       const data = await api("POST", `/api/clients/${id}/token`, { kick: true });
       await renderClients();
-      showInvite(data.invite, `客户端 ${client ? client.name : id} 的新接入码`);
+      showInvite(data.invite, `客户端 ${client ? client.name : id} 的新接入码`, data.server_hint);
       ok("接入码已重置");
     } catch (err) { fail("重置失败", err.message); }
     finally { setBusy(btn, false); }
@@ -1117,9 +1117,10 @@ async function renderClients() {
   }
 }
 
-function showInvite(invite, name) {
+function showInvite(invite, name, serverHint) {
   const box = document.getElementById("invite-box");
   if (!box) return;
+  const target = serverHint || "<服务器IP>:<端口>";
   box.innerHTML = `
     <div class="notice warn" style="align-items:flex-start">
       ${svg("warn")}
@@ -1127,7 +1128,8 @@ function showInvite(invite, name) {
         <b>${esc(name)} 的接入码（只展示这一次）</b>
         <div class="invite" style="margin-top:8px"><code>${esc(invite)}</code>
           <button class="btn ghost sm" data-copy-invite>复制</button></div>
-        <div class="hint" style="margin-top:8px">在客户端机器上执行：<span class="mono">frl-client --token "&lt;接入码&gt;"</span></div>
+        <div class="hint" style="margin-top:8px">在客户端机器上执行：<span class="mono">frl-client --token "&lt;接入码&gt;" --server ${esc(target)}</span></div>
+        <div class="hint" style="margin-top:4px">接入码不含地址；若服务器有多个入口，用逗号按优先级排列（如 <span class="mono">host:8024,8443</span>）并换成客户端实际可达的公网 IP / 端口映射。客户端平时只用第一个，第一个故障或不稳定时才切下一个，切走后不主动切回。</div>
       </div>
       <button class="icon-btn" data-dismiss title="稍后再说">${svg("close")}</button>
     </div>`;
@@ -1443,7 +1445,8 @@ async function renderEndpoints() {
       <h3 style="margin:0 0 4px">接入点</h3>
       <p class="hint" style="margin:0 0 10px">一个接入点 = 一个监听端口 + 它<b>允许的接入方式</b>。
         勾了 QUIC 就占用这个端口的 UDP，勾其它方式就占用 TCP——端口号相同，两者互不影响。
-        接入码里会写明每个端口支持哪些方式，客户端不必猜。</p>
+        接入码里写的是服务器支持的方式<b>并集</b>（wss / httpupgrade / quic），所有接入点共用同一条握手路径，
+        客户端不必猜。</p>
       <div style="display:grid;gap:2px">${rows || '<div class="hint">还没有接入点，服务端不会接受任何客户端接入</div>'}</div>
       <div class="form-actions">
         <button class="btn" type="submit">保存接入点</button>
@@ -1671,7 +1674,7 @@ async function renderSecurity() {
 // ---------- 设置 ----------
 const SETTING_GROUPS = [
   { title: "公网与端口", desc: "接入码和自动分配的端口区间", fields: [
-    { key: "public_host", label: "公网主机名", tip: "接入码里展示给客户端的地址", placeholder: "tunnel.example.com" },
+    { key: "public_host", label: "公网主机名", tip: "生成客户端启动命令时的地址提示（不再写进接入码）", placeholder: "tunnel.example.com" },
     { key: "port_range_start", label: "端口区间起点", type: "number", placeholder: "10000", from: "start" },
     { key: "port_range_end", label: "端口区间终点", type: "number", placeholder: "20000", from: "end" },
     { key: "port_range_reserved", label: "保留端口", tip: "逗号分隔，不会自动分配", placeholder: "10022, 10443" },

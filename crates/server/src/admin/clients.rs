@@ -112,6 +112,8 @@ pub(super) async fn create_client(
     if state.store.client_by_name(name).await?.is_some() {
         return Err(ApiError::Conflict(format!("客户端名称已存在: {name}")));
     }
+    // 没有可声明的接入方式时先拒绝：否则客户端会拿到一条连不上的码，排查成本更高
+    ensure_enrollable(&state).await?;
 
     let now = now_ms();
     // 未显式指定有效期时采用安全策略里的默认值（0 = 不限）
@@ -133,7 +135,7 @@ pub(super) async fn create_client(
             body.remark.as_deref(),
         )
         .await?;
-    let invite = build_invite(&state, &token, name).await?;
+    let (invite, server_hint) = build_invite(&state, &token, name).await?;
     let client = state
         .store
         .client_by_id(id)
@@ -157,6 +159,7 @@ pub(super) async fn create_client(
         Json(json!({
             "client": client_json(&client, 0, false, &[]),
             "invite": invite,
+            "server_hint": server_hint,
         })),
     ))
 }
@@ -290,13 +293,15 @@ pub(super) async fn rotate_invite(
     let Some(client) = state.store.client_by_id(id).await? else {
         return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
     };
+    // 轮换会立刻作废旧 token：先确认新码发得出去，避免「旧码废了、新码没有」
+    ensure_enrollable(state).await?;
     let grace_hours = state.security.current().settings.token_grace_hours;
     let token = state
         .store
         .reset_client_token(id, grace_hours as i64 * 3_600_000)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
-    let invite = build_invite(state, &token, &client.name).await?;
+    let (invite, server_hint) = build_invite(state, &token, &client.name).await?;
     if kick {
         state.registry.kick(id).await;
     }
@@ -314,6 +319,7 @@ pub(super) async fn rotate_invite(
     .await;
     Ok(Json(json!({
         "invite": invite,
+        "server_hint": server_hint,
         "rotated": true,
         "kicked": kick,
         "grace_hours": grace_hours,
@@ -347,19 +353,32 @@ pub(super) async fn kick_client(
     Ok(Json(json!({ "kicked": kicked })))
 }
 
-/// 生成接入码：公网主机名 + 已启用接入点 + 证书 pin（ADR-015：方式跟着接入点走）
+/// 没有可声明的接入方式时拒绝发码（新建与轮换共用）
+async fn ensure_enrollable(state: &AdminState) -> Result<(), ApiError> {
+    let endpoints = state.store.bridge_endpoints().await?;
+    if crate::enroll::invite_methods(&endpoints).is_empty() {
+        return Err(ApiError::Unprocessable(
+            "没有可用的接入点：请先启用至少一个接入点，并勾选 wss / httpupgrade / quic 之一"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 生成接入码与地址提示：服务器级路径 + 方式并集 + 证书 pin
+///
+/// 返回 `(接入码, 客户端地址提示)`。提示用「公网主机名 + 各接入点端口」拼出，
+/// 只用于界面展示启动命令；接入码本身不含地址，NAT 场景由运维改成实际可达地址。
 pub(super) async fn build_invite(
     state: &AdminState,
     token: &str,
     name: &str,
-) -> Result<String, ApiError> {
+) -> Result<(String, Option<String>), ApiError> {
     let endpoints = state.store.bridge_endpoints().await?;
+    let methods = crate::enroll::invite_methods(&endpoints);
+    let path = state.store.bridge_path().await?;
     let public_host = state.store.public_host().await?;
-    Ok(crate::enroll::build_invite(
-        &public_host,
-        &endpoints,
-        &state.pin,
-        token,
-        name,
-    ))
+    let invite = crate::enroll::build_invite(&path, &methods, &state.pin, token, name);
+    let server_hint = crate::enroll::port_hint(&endpoints, &public_host);
+    Ok((invite, server_hint))
 }

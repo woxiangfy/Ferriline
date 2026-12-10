@@ -1,10 +1,14 @@
 //! 接入码编解码。
 //!
-//! 形如 `frl1://<base64url(JSON)>`，内嵌 token、接入点列表、服务端证书 SPKI 指纹。
-//! 有效期不进接入码：一律以服务端为准，避免客户端篡改或与服务端漂移。
+//! 形如 `frl1://<base64url(JSON)>`，内嵌 token、服务器级握手路径、允许的接入方式、
+//! 服务端证书 SPKI 指纹。**地址不进接入码**：服务端的公网 IP / 端口映射由客户端在连接时
+//! 用 `--server` 显式提供，避免把 NAT 后的错误地址固化进凭据。有效期也不进接入码：
+//! 一律以服务端为准。
 //!
-//! v2（ADR-014）起端点含义变了：v1 的 `c` 是「承载」（一个承载一个端口），v2 的 `x` 是
-//! 「接入点的传输族」（`tcp` / `udp`），具体承载在该接入点内协商。解析保留 v1 双读。
+//! v3 起载荷是扁平的：`{"v":3,"t":"...","p":"/ws/<hex>","m":["wss","quic"],"pin":"sha256:..."}`。
+//! `p` 是**服务器级**握手路径（所有接入点共用）；`m` 是所有启用接入点方式的并集，只作为
+//! 「这台服务器支持哪些接入方式」的提示。客户端用 `--server host:port[,port]` 给出有序地址，
+//! 同一时刻只用一个地址，故障时才切下一个。v1 / v2 已明确不支持（项目未发布，无存量码）。
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,79 +17,8 @@ use sha2::{Digest, Sha256};
 
 /// 接入码 scheme
 pub const SCHEME: &str = "frl1://";
-/// 当前接入码版本（v2：接入点模型）
-pub const INVITE_VERSION: u8 = 2;
-/// 仍可解析的最低版本（v1 走旧的「按承载回退」语义）
-pub const INVITE_VERSION_MIN: u8 = 1;
-
-/// 单个端点 / 接入点
-///
-/// v1：`{"c":"tls","a":"host:8024"}`；v2：`{"x":"tcp","a":"host:8024"}`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InviteEndpoint {
-    /// v1：承载名（`tls` / `wss` / `httpupgrade` / `quic` / `ws` / `tcp`）
-    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
-    pub carrier: Option<String>,
-    /// v2：传输族（`tcp` / `udp`）
-    #[serde(rename = "x", default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<String>,
-    /// `host:port`
-    #[serde(rename = "a")]
-    pub addr: String,
-    /// 握手路径（ADR-015 起由服务端按接入点自动生成，客户端照用即可）
-    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// v2 补充：该接入点允许的接入方式
-    ///
-    /// 缺省时客户端按族内全部已实现方式依次试（旧接入码行为）。带上它之后客户端不再
-    /// 白试这个端口并不支持的方式——「这个端口只开 WSS」才有意义。
-    /// 老客户端不认识这个键，serde 默认忽略未知字段，故属向后兼容的增量。
-    #[serde(rename = "m", default, skip_serializing_if = "Option::is_none")]
-    pub methods: Option<Vec<String>>,
-}
-
-impl InviteEndpoint {
-    /// v1 形态：指定承载
-    pub fn new(carrier: impl Into<String>, addr: impl Into<String>) -> Self {
-        Self {
-            carrier: Some(carrier.into()),
-            transport: None,
-            addr: addr.into(),
-            path: None,
-            methods: None,
-        }
-    }
-
-    /// v2 形态：指定接入点的传输族
-    pub fn point(transport: impl Into<String>, addr: impl Into<String>) -> Self {
-        Self {
-            carrier: None,
-            transport: Some(transport.into()),
-            addr: addr.into(),
-            path: None,
-            methods: None,
-        }
-    }
-
-    pub fn with_path(mut self, path: impl Into<String>) -> Self {
-        self.path = Some(path.into());
-        self
-    }
-
-    pub fn with_methods<I, S>(mut self, methods: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.methods = Some(methods.into_iter().map(Into::into).collect());
-        self
-    }
-
-    /// 该端点是否靠承载指定（v1 语义）
-    pub fn is_carrier(&self) -> bool {
-        self.carrier.is_some()
-    }
-}
+/// 当前接入码版本（v3：扁平，去地址与端点数组）
+pub const INVITE_VERSION: u8 = 3;
 
 /// 接入码载荷
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,10 +29,13 @@ pub struct Invite {
     /// 客户端 token
     #[serde(rename = "t")]
     pub token: String,
-    /// 有序端点列表（按序尝试）
-    #[serde(rename = "e")]
-    pub endpoints: Vec<InviteEndpoint>,
-    /// 服务端证书 SPKI SHA-256，格式 `sha256:<hex>`（V1 必填，服务端总是下发）
+    /// 服务器级握手路径（`/ws/<hex>`，所有接入点共用）
+    #[serde(rename = "p")]
+    pub path: String,
+    /// 允许的接入方式（所有启用接入点方式的并集，按规范化顺序）
+    #[serde(rename = "m")]
+    pub methods: Vec<String>,
+    /// 服务端证书 SPKI SHA-256，格式 `sha256:<hex>`（必填，服务端总是下发）
     #[serde(rename = "pin")]
     pub pin: String,
     /// 客户端显示名（可选）
@@ -110,13 +46,15 @@ pub struct Invite {
 impl Invite {
     pub fn new(
         token: impl Into<String>,
-        endpoints: Vec<InviteEndpoint>,
+        path: impl Into<String>,
+        methods: Vec<String>,
         pin: impl Into<String>,
     ) -> Self {
         Self {
             version: INVITE_VERSION,
             token: token.into(),
-            endpoints,
+            path: path.into(),
+            methods,
             pin: pin.into(),
             name: None,
         }
@@ -129,6 +67,9 @@ impl Invite {
     }
 
     /// 解析接入码，兼容首尾空白
+    ///
+    /// 只接受 v3：v1 / v2 是「端点数组 + 地址」的旧形态，与当前「地址外置、路径全局」的
+    /// 连接模型不兼容。项目尚未发布，旧码直接拒绝并提示重新索取，比兼容两套模型更安全。
     pub fn parse(text: &str) -> Result<Self, InviteError> {
         let text = text.trim();
         let body = text
@@ -138,27 +79,19 @@ impl Invite {
             .decode(body)
             .map_err(|_| InviteError::InvalidBase64)?;
         let invite: Self = serde_json::from_slice(&raw).map_err(|_| InviteError::InvalidJson)?;
-        if invite.version < INVITE_VERSION_MIN || invite.version > INVITE_VERSION {
+        if invite.version != INVITE_VERSION {
             return Err(InviteError::UnsupportedVersion(invite.version));
         }
         if invite.token.is_empty() {
             return Err(InviteError::MissingToken);
         }
-        if invite.endpoints.is_empty() {
-            return Err(InviteError::MissingEndpoints);
+        if invite.path.trim().is_empty() {
+            return Err(InviteError::MissingPath);
         }
-        // 每个端点必须能判定「怎么连」：v1 靠承载，v2 靠传输族
-        for endpoint in &invite.endpoints {
-            let carrier_ok = endpoint
-                .carrier
-                .as_deref()
-                .is_some_and(|name| !name.is_empty());
-            let transport_ok = matches!(endpoint.transport.as_deref(), Some("tcp") | Some("udp"));
-            if !carrier_ok && !transport_ok {
-                return Err(InviteError::InvalidEndpoint(endpoint.addr.clone()));
-            }
+        if invite.methods.is_empty() {
+            return Err(InviteError::MissingMethods);
         }
-        // 指纹必须合法：否则 客户端到建连阶段才失败，报错点离原因太远
+        // 指纹必须合法：否则客户端到建连阶段才失败，报错点离原因太远
         parse_pin(&invite.pin)?;
         Ok(invite)
     }
@@ -212,14 +145,14 @@ pub enum InviteError {
     InvalidBase64,
     #[error("接入码 JSON 解析失败")]
     InvalidJson,
-    #[error("接入码版本 {0} 不受支持")]
+    #[error("接入码版本 {0} 不受支持（当前为 v3，请向服务端重新索取）")]
     UnsupportedVersion(u8),
     #[error("接入码缺少 token")]
     MissingToken,
-    #[error("接入码缺少端点")]
-    MissingEndpoints,
-    #[error("接入码端点 {0} 无法判定连接方式（v1 需要 c，v2 需要 x=tcp|udp）")]
-    InvalidEndpoint(String),
+    #[error("接入码缺少握手路径")]
+    MissingPath,
+    #[error("接入码缺少接入方式")]
+    MissingMethods,
     #[error("证书指纹格式非法（应为 sha256:<64 位 hex>）")]
     InvalidPin,
 }
@@ -231,14 +164,17 @@ mod tests {
     fn sample() -> Invite {
         let mut invite = Invite::new(
             "test-token",
-            vec![
-                InviteEndpoint::new("tls", "127.0.0.1:8024"),
-                InviteEndpoint::new("wss", "example.com:443").with_path("/__frl/bridge"),
-            ],
+            "/ws/abc123",
+            vec!["wss".into(), "quic".into()],
             format_pin(&[7u8; 32]),
         );
         invite.name = Some("local".into());
         invite
+    }
+
+    fn decode_json(invite: &Invite) -> String {
+        let body = invite.encode().strip_prefix(SCHEME).unwrap().to_string();
+        String::from_utf8(URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap()
     }
 
     #[test]
@@ -248,6 +184,16 @@ mod tests {
         assert!(text.starts_with(SCHEME));
         assert_eq!(Invite::parse(&text).unwrap(), invite);
         assert_eq!(invite.pin_bytes().unwrap(), [7u8; 32]);
+    }
+
+    #[test]
+    fn v3_is_flat_without_addresses_or_endpoint_array() {
+        let json = decode_json(&sample());
+        assert!(json.contains("\"p\":\"/ws/abc123\""), "{json}");
+        assert!(json.contains("\"m\":[\"wss\",\"quic\"]"), "{json}");
+        assert!(!json.contains("\"e\""), "v3 不应再有端点数组: {json}");
+        assert!(!json.contains("\"a\""), "v3 不应再带地址: {json}");
+        assert!(!json.contains("\"x\""), "v3 不应再带传输族: {json}");
     }
 
     #[test]
@@ -269,10 +215,48 @@ mod tests {
         );
 
         let mut invite = sample();
-        invite.endpoints.clear();
+        invite.version = 2;
         assert_eq!(
             Invite::parse(&invite.encode()),
-            Err(InviteError::MissingEndpoints)
+            Err(InviteError::UnsupportedVersion(2)),
+            "v2 旧形态应明确拒绝"
+        );
+
+        let mut invite = sample();
+        invite.version = 1;
+        assert_eq!(
+            Invite::parse(&invite.encode()),
+            Err(InviteError::UnsupportedVersion(1)),
+            "v1 旧形态应明确拒绝"
+        );
+
+        let mut invite = sample();
+        invite.token.clear();
+        assert_eq!(
+            Invite::parse(&invite.encode()),
+            Err(InviteError::MissingToken)
+        );
+
+        let mut invite = sample();
+        invite.path.clear();
+        assert_eq!(
+            Invite::parse(&invite.encode()),
+            Err(InviteError::MissingPath)
+        );
+
+        let mut invite = sample();
+        invite.path = "   ".into();
+        assert_eq!(
+            Invite::parse(&invite.encode()),
+            Err(InviteError::MissingPath),
+            "纯空白路径等同于缺失"
+        );
+
+        let mut invite = sample();
+        invite.methods.clear();
+        assert_eq!(
+            Invite::parse(&invite.encode()),
+            Err(InviteError::MissingMethods)
         );
 
         let mut invite = sample();
@@ -280,56 +264,6 @@ mod tests {
         assert_eq!(
             Invite::parse(&invite.encode()),
             Err(InviteError::InvalidPin)
-        );
-    }
-
-    #[test]
-    fn parse_v1_invite_still_works() {
-        // v1 存量接入码必须继续可解析：承载写在 c 里，没有 x
-        let v1 = r#"{"v":1,"t":"token","e":[{"c":"tls","a":"example.com:8024"}],"pin":"sha256:0707070707070707070707070707070707070707070707070707070707070707"}"#;
-        let text = format!("{SCHEME}{}", URL_SAFE_NO_PAD.encode(v1.as_bytes()));
-        let invite = Invite::parse(&text).unwrap();
-        assert_eq!(invite.version, 1);
-        assert_eq!(invite.endpoints[0].carrier.as_deref(), Some("tls"));
-        assert!(invite.endpoints[0].transport.is_none());
-    }
-
-    #[test]
-    fn v2_point_carries_transport_not_carrier() {
-        let invite = Invite::new(
-            "test-token",
-            vec![
-                InviteEndpoint::point("tcp", "example.com:8024"),
-                InviteEndpoint::point("udp", "example.com:8027"),
-            ],
-            format_pin(&[7u8; 32]),
-        );
-        assert_eq!(invite.version, INVITE_VERSION);
-        let parsed = Invite::parse(&invite.encode()).unwrap();
-        assert_eq!(parsed.endpoints[0].transport.as_deref(), Some("tcp"));
-        assert!(parsed.endpoints[1].carrier.is_none());
-        // 序列化里不应出现空 c 字段（v2 不带承载）
-        let body = invite.encode().strip_prefix(SCHEME).unwrap().to_string();
-        let json = String::from_utf8(URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
-        assert!(!json.contains("\"c\""), "v2 接入点不应序列化承载: {json}");
-    }
-
-    #[test]
-    fn endpoint_without_carrier_or_transport_is_rejected() {
-        let invite = Invite::new(
-            "test-token",
-            vec![InviteEndpoint {
-                carrier: None,
-                transport: Some("sctp".into()),
-                addr: "example.com:1".into(),
-                path: None,
-                methods: None,
-            }],
-            format_pin(&[7u8; 32]),
-        );
-        assert_eq!(
-            Invite::parse(&invite.encode()),
-            Err(InviteError::InvalidEndpoint("example.com:1".into()))
         );
     }
 

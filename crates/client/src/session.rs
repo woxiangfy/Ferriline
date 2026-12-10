@@ -66,7 +66,14 @@ pub enum Outcome {
 }
 
 /// 建立一次会话并维持到断开
-pub async fn connect_once(config: &SessionConfig, target: &Target) -> Result<Outcome> {
+///
+/// `on_ready` 在 `HelloAck` 成功后、进入转发循环之前调用一次：地址监督器用它判断
+/// 「这个地址已经建立过会话」，从而不会因为长时间稳定在线而误判超时切换。
+pub async fn connect_once(
+    config: &SessionConfig,
+    target: &Target,
+    on_ready: impl FnOnce(),
+) -> Result<Outcome> {
     let yamux_config = frl_transport::yamux_session::default_config;
     // 旧接入码不带路径时退回历史固定路径；常量统一定义在协议层，避免两处字面量漂移
     let path = target
@@ -170,6 +177,7 @@ pub async fn connect_once(config: &SessionConfig, target: &Target) -> Result<Out
         carriers = ?ack.carriers,
         "已接入服务端"
     );
+    on_ready();
 
     // 数据面与控制面同时存在：控制面（心跳/配置）维持会话，数据面接受服务端开的流
     let table = TunnelTable::new();

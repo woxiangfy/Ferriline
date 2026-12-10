@@ -11,7 +11,7 @@
 #
 # 安装（管理员 PowerShell）：
 #   .\windows-service.ps1 -Action install -Exe 'C:\frl\frl.exe' -Args '--config C:\frl\frl.toml server'
-#   .\windows-service.ps1 -Action install -Name frl-client -Exe 'C:\frl\frl-client.exe' -Args '--token-file C:\frl-client\client.token'
+#   .\windows-service.ps1 -Action install -Name frl-client -Exe 'C:\frl\frl-client.exe' -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
 # 卸载：
 #   .\windows-service.ps1 -Action uninstall -Name frl
 #

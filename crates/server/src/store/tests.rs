@@ -609,9 +609,10 @@ async fn seed_one_endpoint_serving_tcp_and_udp_on_the_same_port() {
         methods.iter().any(|name| !frl_proto::carrier::is_udp(name)),
         "默认应勾上 TCP 族方式: {methods:?}"
     );
-    // 握手路径自动生成：固定路径本身就是指纹
-    assert_ne!(endpoints[0].path, "/__frl/bridge");
-    assert!(endpoints[0].path.starts_with("/ws/"));
+    // 握手路径是服务器级设置：自动生成、所有接入点共用
+    let path = store.bridge_path().await.unwrap();
+    assert_ne!(path, "/__frl/bridge");
+    assert!(path.starts_with("/ws/"));
 
     // 管理员改过后再打开库，播种不能再覆盖
     store.set_endpoint_listen(id, "0.0.0.0:443").await.unwrap();
@@ -638,13 +639,19 @@ async fn seed_one_endpoint_serving_tcp_and_udp_on_the_same_port() {
     );
     let endpoints = store.bridge_endpoints().await.unwrap();
     assert_eq!(endpoints.len(), 2);
+    assert_eq!(
+        store.bridge_path().await.unwrap(),
+        path,
+        "增删接入点不应改变服务器级握手路径"
+    );
 
-    // 换握手路径：只影响指定的端点
-    let target = endpoints.iter().find(|row| row.name == "edge").unwrap();
-    let rotated = store.rotate_endpoint_path(target.id).await.unwrap();
-    let rotated = rotated.expect("换路径应返回新值");
-    assert_ne!(rotated, target.path);
-    assert_eq!(store.rotate_endpoint_path(9999).await.unwrap(), None);
+    // 换服务器级握手路径：换完落库，重开库仍是新值
+    let rotated = store.rotate_bridge_path("test").await.unwrap();
+    assert_ne!(rotated, path);
+    assert_eq!(store.bridge_path().await.unwrap(), rotated);
+    drop(store);
+    let store = Store::open(&dir).await.expect("重开测试库");
+    assert_eq!(store.bridge_path().await.unwrap(), rotated);
 
     let _ = std::fs::remove_dir_all(dir);
 }

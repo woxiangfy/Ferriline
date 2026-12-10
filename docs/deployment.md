@@ -71,6 +71,8 @@ install -d -o frl-client -g frl-client -m 750 /etc/frl-client
 install -m 600 -o frl-client -g frl-client /dev/null /etc/frl-client/client.token
 echo 'frl1://…' > /etc/frl-client/client.token      # 粘贴上面拿到的接入码，属主不变
 cp packaging/frl-client.service /etc/systemd/system/
+# 编辑 unit，把 ExecStart 里的 --server 改成客户端实际可达的地址（NAT 后写公网 IP:端口）
+$EDITOR /etc/systemd/system/frl-client.service
 systemctl enable --now frl-client
 ```
 
@@ -169,7 +171,7 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 ### 4.1 接入码怎么给
 
 `frl client add --name X` 或 UI「新建」都会输出一条 `frl1://…`，**只显示一次**。  
-它内含 token（身份）与 pin（服务端公钥指纹），等同凭据：
+它内含 token（身份）、pin（服务端公钥指纹）、握手路径与允许方式，**不含地址**；客户端启动时用 `--server` 给出实际可达的 `ip:端口`（接入码绑定一台服务器，多台服务器各一条码）。它与 token 等同凭据：
 
 - 走加密 IM / 密码管理器传递，别贴群里、别进工单。
 - 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；  
@@ -182,7 +184,7 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 `--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。用文件或环境变量：
 
 ```bash
-frl-client --token-file /etc/frl-client/client.token
+frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
 # 或 EnvironmentFile=/etc/frl-client/client.env（含 FRL_TOKEN=…）
 ```
 

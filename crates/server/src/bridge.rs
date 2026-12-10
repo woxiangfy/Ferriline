@@ -135,7 +135,8 @@ pub struct Bridge {
 /// 可能同时有两条 accept 循环：同一个端口号上 TCP 与 UDP 各一份（端口空间独立）。
 struct Running {
     listen: String,
-    /// 监听参数指纹（地址 + 路径 + 方式）：变了就得重绑，未变则保留在线会话
+    /// 监听参数指纹（地址 + 方式）：变了就得重绑，未变则保留在线会话。
+    /// 握手路径是服务器级设置，不在指纹里（accept 时现取计划，无需重绑）。
     signature: String,
     cancel: CancellationToken,
     handles: Vec<tokio::task::JoinHandle<()>>,
@@ -287,8 +288,9 @@ impl Bridge {
         let mut report = ReloadReport::default();
         let mut running = self.running.lock().await;
 
-        // 1) 停：被删、停用、或监听参数（地址 / 路径 / 方式）变了的。
-        //    路径与方式变化也要重绑，否则 HTTP 族会继续按旧路径判定、按旧集合协商。
+        // 1) 停：被删、停用、或监听参数（地址 / 方式）变了的。
+        //    方式变化必须重绑，否则协商集合会不对；路径是服务器级设置，已在上面随
+        //    `Routing` 一起更新，不需要重绑（重绑会掐断在线会话）。
         let stale: Vec<String> = running
             .iter()
             .filter(
@@ -350,6 +352,8 @@ impl Bridge {
     /// 监听里——这正是「一个端口同时开 TCP 与 UDP」的实现方式，不需要额外的开关。
     async fn read_routing(&self) -> Result<Routing> {
         let rows = self.ctx.store.bridge_endpoints().await?;
+        // 握手路径是服务器级设置：所有接入点共用同一条，客户端切换地址后仍用接入码里的 `p`
+        let path = self.ctx.store.bridge_path().await?;
         let mut endpoints: HashMap<String, EndpointPlan> = HashMap::new();
         for row in rows.iter().filter(|row| row.enabled != 0) {
             let methods = frl_proto::carrier::normalize(&row.method_list());
@@ -360,7 +364,6 @@ impl Bridge {
                 );
                 continue;
             }
-            let path = row.path.clone();
             let tcp_names: Vec<String> = methods
                 .iter()
                 .filter(|method| !frl_proto::carrier::is_udp(method))
@@ -454,9 +457,10 @@ impl Bridge {
     }
 }
 
-/// 监听参数指纹：地址 + 路径 + 方式
+/// 监听参数指纹：地址 + 方式
 ///
-/// 任一变化都要重绑：路径变了 HTTP 族会继续按旧路径判定，方式变了协商集合会不对。
+/// 路径不在其中：它是服务器级设置，变化时 `reload` 会先更新协商计划（`Routing`），
+/// 监听器本身按新计划判定，不需要重绑（重绑会掐断在线会话）。
 fn endpoint_signature(row: &EndpointRow) -> String {
-    format!("{}|{}|{}", row.listen, row.path, row.methods)
+    format!("{}|{}", row.listen, row.methods)
 }

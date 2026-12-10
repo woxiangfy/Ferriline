@@ -50,6 +50,9 @@ pub struct ClientRow {
 }
 
 /// 接入点记录（ADR-015：一个 `ip:port` + 该端口允许的接入方式）
+///
+/// 握手路径不在端点里：ADR-016 起它是服务器级设置（`settings.bridge_path`），
+/// 所有接入点共用一条路径，故障切换后客户端仍用同一个 `p`。
 #[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EndpointRow {
@@ -57,8 +60,6 @@ pub struct EndpointRow {
     pub name: String,
     /// `ip:port`
     pub listen: String,
-    /// 自动生成的握手路径（不对外开放配置：固定路径本身就是指纹）
-    pub path: String,
     /// 允许的接入方式，JSON 数组如 `["tls","wss","quic"]`
     ///
     /// 没有 `transport` 列：方式自带传输族（quic 走 UDP，其余走 TCP），
@@ -228,8 +229,6 @@ pub struct SettingEntry {
 pub struct EndpointExport {
     pub name: String,
     pub listen: String,
-    #[serde(default)]
-    pub path: String,
     pub methods: String,
     pub enabled: i64,
 }

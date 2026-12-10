@@ -31,7 +31,7 @@ crates/server/src/
 ├─ security.rs        # 预设/策略矩阵（取值、合并、校验、运行时计数）
 │  └─ abuse.rs        # fail2ban 与探测限流的滑动窗口状态
 ├─ policy.rs          # 单客户端策略（目标白名单 / 类型 / 流上限）
-├─ enroll.rs          # 接入码生成（端点 × 方式拆 tcp/udp 条目，顺序取自 frl_proto::carrier::rank）
+├─ enroll.rs          # 接入码生成（服务器级路径 + 启用端点方式并集；不含地址）
 ├─ auth.rs            # 管理面登录、会话、口令
 ├─ cert.rs            # 自签证书与 SPKI 指纹
 ├─ connlog.rs         # 连接日志批量落盘 + 保留期清理
@@ -100,13 +100,13 @@ CREATE TABLE tunnels (
 
 -- ADR-014：接入面按接入点建模，管理员决定 0..N 个（迁移 0008）。
 -- ADR-015：接入点 = 一个 ip:port + 该端口允许的接入方式（迁移 0010）。
+-- ADR-016：握手路径升为服务器级 settings.bridge_path（迁移 0011 删除 path 列）。
 -- methods 是 JSON 数组；quic 走 UDP，其余走 TCP，同一端口号因此可同时 bind 两个 socket。
 CREATE TABLE IF NOT EXISTS bridge_endpoints (
   id        INTEGER PRIMARY KEY,
   name      TEXT    NOT NULL UNIQUE,
   listen    TEXT    NOT NULL,            -- 如 0.0.0.0:8024
-  path      TEXT    NOT NULL,            -- ws/wss/httpupgrade 升级路径，自动生成 /ws/<hex>
-  methods   TEXT    NOT NULL,            -- JSON 数组，如 ["tls","wss","quic"]
+  methods   TEXT    NOT NULL,            -- JSON 数组，如 ["wss","httpupgrade","quic"]
   enabled   INTEGER NOT NULL DEFAULT 1
 );
 -- 原 carriers 表（承载元数据的 DB 副本）已随迁移 0010 删除；方式是否可用由端点 methods 决定。
@@ -148,7 +148,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 ### 6.4 监听器与承载生命周期
 
-- 接入点：**监听由接入点（`bridge_endpoints`）决定，热重建**。`bridge::Bridge` 持有会话上下文与运行中的监听集合，`reload()` 按 DB 差量启停：改端口/启停/增删接入点、改方式集合（signature = `listen|path|methods`）都立即生效，写操作返回 `applied` 与 `started/stopped/failed`，**不再返回 `restart_required`**。方式集合只替换协商集合，新连接按新集合协商、在线会话不受影响；停掉或改端口的接入点会断开其上的会话（客户端自动重连到其余接入点）。`POST /api/endpoints/reload` 供 CLI 改库后手动重载。证书首次启动生成后固定使用（换证书仍需重启，ADR-013）。
+- 接入点：**监听由接入点（`bridge_endpoints`）决定，热重建**。`bridge::Bridge` 持有会话上下文与运行中的监听集合，`reload()` 按 DB 差量启停：改端口/启停/增删接入点、改方式集合（signature = `listen|methods`）都立即生效，写操作返回 `applied` 与 `started/stopped/failed`，**不再返回 `restart_required`**；握手路径是服务器级设置（ADR-016），变化时只更新协商计划、不重绑监听。方式集合只替换协商集合，新连接按新集合协商、在线会话不受影响；停掉或改端口的接入点会断开其上的会话（客户端自动重连到其余接入点）。`POST /api/endpoints/reload` 供 CLI 改库后手动重载。证书首次启动生成后固定使用（换证书仍需重启，ADR-013）。
 - 隧道：写库 → 广播 `ConfigChanged{revision}` → diff：
   - 新增 → bind + spawn；删除 → cancel；目标变化 → 只更新内存路由（不重建监听）；端口变化 → 删除 + 新增。
 - 全量 `ConfigSync` 推给在线 客户端 ，收到 `ConfigAck` 后更新 `state`。
@@ -190,9 +190,9 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET | `/api/tunnels/{id}/stats` | 实时流数、字节数 |
 | GET | `/api/logs/connections` | 连接日志查询 |
 | GET / PATCH | `/api/security` | 全局策略与预设 |
-| GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选，`path` 自动生成只读）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
+| GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选；ADR-016：握手路径为服务器级只读设置，列表额外返回 `bridge_path`）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |
-| POST | `/api/endpoints/{id}/rotate-path` | 应急更换该端点的握手路径（旧接入码立即失效，需重发） |
+| POST | `/api/endpoints/rotate-path` | 应急轮换**服务器级**握手路径（旧接入码立即失效，需重发） |
 | GET | `/api/config/snapshots` | 配置快照列表（revision / actor / reason / 时间 / 大小） |
 | GET | `/api/config/snapshots/{revision}` | 单条快照（不下发口令哈希与 token 哈希） |
 | GET | `/api/config/current` | 与快照同构的当前配置（回滚差异预览） |

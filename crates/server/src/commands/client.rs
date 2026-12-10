@@ -26,6 +26,14 @@ pub(crate) async fn client_command(
             let token_expires_at =
                 (token_ttl_days > 0).then(|| now + (token_ttl_days as i64) * 86_400 * 1000);
 
+            let endpoints = store.bridge_endpoints().await?;
+            let methods = enroll::invite_methods(&endpoints);
+            if methods.is_empty() {
+                anyhow::bail!(
+                    "没有可用的接入点：请先启用至少一个接入点，并勾选 wss / httpupgrade / quic 之一"
+                );
+            }
+
             let (id, token) = store
                 .add_client(
                     &name,
@@ -39,18 +47,35 @@ pub(crate) async fn client_command(
             if server_cert.generated {
                 println!("提示：本次新建了自签证书，旧接入码将全部失效");
             }
-            let endpoints = store.bridge_endpoints().await?;
             let public_host = store.public_host().await?;
-            let invite =
-                enroll::build_invite(&public_host, &endpoints, &server_cert.pin, &token, &name);
+            let path = store.bridge_path().await?;
+            let invite = enroll::build_invite(&path, &methods, &server_cert.pin, &token, &name);
 
             println!("已创建客户端 #{id} {name}");
             println!("接入码（只展示一次，请立即保存）:");
             println!();
             println!("{invite}");
             println!();
-            println!("客户端启动命令:");
-            println!("  frl-client --token \"{invite}\"");
+            match enroll::port_hint(&endpoints, &public_host) {
+                Some(hint) => {
+                    let count = enroll::enabled_endpoints(&endpoints)
+                        .into_iter()
+                        .filter(|row| enroll::listen_port(&row.listen).is_some())
+                        .count();
+                    if count > 1 {
+                        println!(
+                            "提示：服务器有 {count} 个接入点；客户端按顺序尝试，只在当前地址故障时才切下一个"
+                        );
+                    }
+                    println!("客户端启动命令（地址按实际公网 IP / 端口映射调整）:");
+                    println!("  frl-client --token \"{invite}\" --server {hint}");
+                }
+                None => {
+                    println!("警告：没有可用的接入点，客户端无法连接；请先添加并启用接入点");
+                    println!("客户端启动命令:");
+                    println!("  frl-client --token \"{invite}\" --server <服务器地址>:<端口>");
+                }
+            }
             Ok(())
         }
         ClientAction::List => {

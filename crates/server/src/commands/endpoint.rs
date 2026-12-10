@@ -9,6 +9,11 @@ pub(crate) async fn endpoint_command(store: &Store, action: EndpointAction) -> R
     match action {
         EndpointAction::List => {
             print_endpoints(&store.bridge_endpoints().await?);
+            println!();
+            println!(
+                "服务器级握手路径（所有接入点共用）: {}",
+                store.bridge_path().await?
+            );
             Ok(())
         }
         EndpointAction::Add {
@@ -84,11 +89,9 @@ pub(crate) async fn endpoint_command(store: &Store, action: EndpointAction) -> R
             print_endpoints(&store.bridge_endpoints().await?);
             Ok(())
         }
-        EndpointAction::RotatePath { id } => {
-            let Some(path) = store.rotate_endpoint_path(id).await? else {
-                bail!("接入点不存在: {id}");
-            };
-            println!("接入点 {id} 的握手路径已换成 {path}");
+        EndpointAction::RotatePath => {
+            let path = store.rotate_bridge_path("cli").await?;
+            println!("服务器级握手路径已换成 {path}");
             println!(
                 "注意：已发出的接入码全部失效，需要给客户端重新生成；服务端在运行时请点「重载监听」生效"
             );

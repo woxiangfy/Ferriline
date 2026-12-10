@@ -62,11 +62,13 @@ EOF
 ### 4. 在目标机器上跑客户端
 
 ```bash
-./frl-client --token "frl1://…"
+./frl-client --token "frl1://…" --server 1.2.3.4:8024
 # 或从文件/环境变量读取，避免进 shell history
-./frl-client --token-file ./token.txt
-export FRL_TOKEN="frl1://…" && ./frl-client
+./frl-client --token-file ./token.txt --server 1.2.3.4:8024
+export FRL_TOKEN="frl1://…" && ./frl-client --server 1.2.3.4:8024
 ```
+
+`--server` 必须给：接入码只含 token/pin/路径/方式，不含地址（公网 IP 与 NAT 端口映射由部署者决定）。同一服务器的多个入口可用逗号分隔，如 `--server 1.2.3.4:8024,8025`，客户端按顺序作为故障切换候选：平时只用第一个，故障或不稳定才切下一个。
 
 隧道状态从 `stopped` 变为 `running` 后，访问 `服务端IP:10000` 即等于访问客户端的 `127.0.0.1:22`。
 

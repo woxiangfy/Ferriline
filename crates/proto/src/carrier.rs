@@ -96,11 +96,20 @@ pub fn is_udp(name: &str) -> bool {
     name == "quic"
 }
 
-/// 新建接入点时默认勾上的方式：全部加密方式（明文要人显式勾）
+/// 是否写进接入码
+///
+/// TCP 族只声明 HTTP 类（wss / httpupgrade）：它们的 ALPN 统一是标准 `http/1.1`，
+/// ClientHello 与普通 HTTPS 流量一致。裸 `tls`（ALPN `frl/1`）会暴露自定义协议特征，
+/// 与明文 `ws` / `tcp` 一起降为调试方式——仍可显式启用，但不进接入码。
+pub fn advertised(name: &str) -> bool {
+    matches!(name, "wss" | "httpupgrade" | "quic")
+}
+
+/// 新建接入点时默认勾上的方式：接入码会声明的那些（调试方式要人显式勾）
 pub fn default_methods() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = CARRIERS
         .iter()
-        .filter(|meta| meta.implemented && meta.secure)
+        .filter(|meta| meta.implemented && advertised(meta.name))
         .map(|meta| meta.name)
         .collect();
     names.sort_by_key(|name| rank(name));
@@ -142,12 +151,24 @@ mod tests {
     }
 
     #[test]
-    fn default_methods_are_all_encrypted() {
+    fn default_methods_are_only_advertised_ones() {
         let methods = default_methods();
-        assert!(methods.contains(&"tls"));
+        assert!(methods.contains(&"wss"));
+        assert!(methods.contains(&"httpupgrade"));
         assert!(methods.contains(&"quic"));
+        assert!(!methods.contains(&"tls"), "裸 tls 仅供调试，不进接入码");
         assert!(!methods.contains(&"tcp"), "明文不该默认勾上");
         assert!(!methods.contains(&"ws"), "明文不该默认勾上");
+    }
+
+    #[test]
+    fn advertised_is_http_family_plus_quic() {
+        for name in ["wss", "httpupgrade", "quic"] {
+            assert!(advertised(name), "{name} 应进接入码");
+        }
+        for name in ["tls", "ws", "tcp"] {
+            assert!(!advertised(name), "{name} 只应作为调试方式");
+        }
     }
 
     #[test]

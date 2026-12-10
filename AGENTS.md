@@ -10,7 +10,7 @@
 - **技术栈**：Rust 2024 edition（`rust-version = 1.85`）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
 - **交付形态**：两个二进制 —— `frl`（服务端）与 `frl-client`（客户端）；`packaging/` 提供 Dockerfile、systemd unit（`frl.service`、`frl-client.service`）、`windows-service.ps1`。
 - **平台**：日常开发与首轮验收在 Windows 10/11；发布目标是 Linux（systemd / Docker）。Linux 专属行为（splice、ulimit、fd 上限）用 WSL2 与容器补验。
-- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地。ADR-014（接入面按传输族建模）与 **ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、握手路径每端点自动生成（`/ws/<hex>`，不暴露为配置项，`frl endpoint rotate-path` 应急轮换）、接入码带 `m` / `p` 字段（两端 serde 均忽略未知字段）。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
+- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端用 `--server host:port1,port2` 给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器用重复 `--token`/`--server` 按序配对。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
 
 ## 二、仓库结构
 
@@ -38,7 +38,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：147 passed / 6 ignored，四个 crate 分别为 81 / 0 / 42 / 24）
+- **运行测试**：`cargo test --all`（基线：164 passed / 6 ignored，四个 crate 分别为 81 / 18 / 41 / 24）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -46,8 +46,8 @@
 - **长稳压测**：`FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture`（真实 socket + 短连接多轮；`FRL_STRESS_TRACE=1` 打开 yamux 轨迹；`FRL_STRESS_RELAY=1` 用生产同款 `relay` 压，用来验证半关闭兜底；`FRL_STRESS_TIMEOUT_SECS` 调停滞判定时长）
 - **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
 - **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
-- **启动客户端**：`cargo run -p frl-client -- --token "frl1://…"`
-- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--rate-kbps`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`（`frl carrier *` 已随 ADR-015 删除）
+- **启动客户端**：`cargo run -p frl-client -- --token "frl1://…" --server 1.2.3.4:8024`
+- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--rate-kbps`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`（`frl carrier *` 已随 ADR-015 删除）
 - **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（本机无 Docker，镜像未实测）
 - **CI / 发布**：`.github/workflows/ci.yml` 在 push / PR 上跑全量门禁与三平台构建；打 `v*` 标签触发 `release.yml` 出 Linux / Windows / macOS 压缩包；e2e 由 `e2e.yml` 手动触发（可选承载与并发数）
@@ -64,8 +64,8 @@
   3. **数据面**每条公网连接在会话上开独立流，流上**零编码透传**，与控制通道彻底解耦。
 - **承载与协议解耦**：新增承载只实现「拨号 / 监听 + 双向字节通道」（`Carrier` / `Session`），帧、鉴权、配置同步、流语义不得感知承载。适配层保持薄（目标 ≤ 300 行），优先用现成 crate，不手写协议栈。
 - **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format`；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖（见 `config.rs`）。判断标准：**「决定如何到达系统」的键属于 bootstrap 层（`bind`、`tls`、`path`），只能在 TOML；其余一律进 DB**。`data_dir/admin.path` 是 `path = "auto"` 生成的状态文件（像证书、DB 文件），不是第二个配置源。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期一律进 DB（UI / CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
-- **客户端零配置**：任何需要改客户端配置文件才能生效的设计都视为回归；客户端只接受一条接入码（+ `--log-level`）。
-- **协议兼容**：wire 变更（消息字段、错误码、`frl1://` scheme、ALPN `frl/1`、`/__frl/*` 路径、指标前缀）必须**两端同次修改**，并在变更记录里显式标注。协议未发布也无法豁免此约束——两端版本不一致时排障成本极高。
+- **客户端最小输入**：任何需要改客户端配置文件才能生效的设计都视为回归；客户端只接受「一条接入码 + 一组**有序** `--server` 地址」（+ `--log-level`）。地址按优先级作为故障切换候选，平时只用第一个；地址不进接入码（公网 IP / NAT 端口映射只有运维知道），多台独立服务器各持一条码。
+- **协议兼容**：wire 变更（消息字段、错误码、`frl1://` scheme、ALPN `frl/1` 与 `http/1.1`、`/__frl/*` 路径、指标前缀）必须**两端同次修改**，并在变更记录里显式标注。协议未发布也无法豁免此约束——两端版本不一致时排障成本极高。
 - **安全默认值只收紧不放宽**：弱化安全的开关只能经 TOML（`allow_insecure`）；`strict` 预设下单客户端策略只能收紧不能放宽（这是 F1 修复过的回归点，勿再破坏）。
 - **硬性红线**：四个 crate 均 `#![forbid(unsafe_code)]`；不自研加密 / 混淆协议（ADR-009，加密只用 TLS / QUIC 的 AEAD）；SQLite 只用 `sqlite-bundled`，禁止引入 CGO 或系统库依赖。
 - **重构与修复并重**：发现技术债导致 Bug 频发，优先内聚性修复；超出范围则登记到 `docs/full-review.md` 的遗留问题清单，不要隐式绕过。
@@ -84,14 +84,14 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 147 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 164 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建），步骤参考 `docs/milestone-acceptance.md`。
 
 ### 4.4 其他约定
 
 - **短名规范**：服务端二进制 `frl`、客户端 `frl-client`（后者 10 字符，规避 Linux `comm` 15 字符截断）；库 `frl.db`、配置 `frl.toml`、systemd 账户 `frl` / `frl-client`。新增命名一律用 `frl`，不要回退到 `ferriline-*`。品牌名 `Ferriline` / `ferriline` 只出现在用户可见文案与图标里。
-- **已冻结的协议标识**（改动即断兼容，需双端同步 + 变更记录）：接入码 scheme `frl1://`、ALPN `frl/1`、HTTP 桥探测路径 `/__frl/probe`、会话 cookie `frl_sid`、Prometheus 指标前缀 `frl_`。注：ADR-015 后桥接握手路径改为每端点自动生成的 `/ws/<hex>`（随接入码下发），固定路径 `/__frl/bridge` 不再使用；探测路径 `/__frl/probe` 仍未实现。
+- **已冻结的协议标识**（改动即断兼容，需双端同步 + 变更记录）：接入码 scheme `frl1://`、ALPN `frl/1`（QUIC 与调试用裸 `tls`）与 `http/1.1`（TCP 接入面的 `wss`/`httpupgrade`）、HTTP 桥探测路径 `/__frl/probe`、会话 cookie `frl_sid`、Prometheus 指标前缀 `frl_`。注：ADR-016 后握手路径是服务器级设置 `bridge_path`（`/ws/<hex>`，随接入码下发），固定路径 `/__frl/bridge` 不再使用；探测路径 `/__frl/probe` 仍未实现。
 - **敏感信息**：token 库里只存 SHA-256；接入码等同凭据，日志、文档、截图一律脱敏（示例统一用 `frl1://…` 省略形式，域名用 `ferriline.example.com`）。`frl config export` 产物含 token 哈希，按密钥保管，不入库。
 - **依赖引入**：新增 workspace 依赖先确认无 CGO、无 OpenSSL 系统库、`default-features` 收敛；Windows 与 Linux 双平台编译通过才算引入成功。
 - **文档与注释**：正文中文，命令与标识符英文小写；命令示例不要写在反引号里再加大写（历史踩坑）。

@@ -149,8 +149,8 @@ pub(super) enum EndpointAction {
     Listen { id: i64, listen: String },
     /// 改允许的接入方式（逗号分隔，覆盖原集合）
     Methods { id: i64, methods: String },
-    /// 换一个握手路径（路径被扫到时的应急手段；旧接入码会失效）
-    RotatePath { id: i64 },
+    /// 换服务器级握手路径（路径被扫到时的应急手段；旧接入码会失效）
+    RotatePath,
 }
 
 #[derive(Debug, Subcommand)]

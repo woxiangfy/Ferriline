@@ -1,10 +1,12 @@
-//! 接入点仓储（ADR-015）。
+//! 接入点仓储（ADR-015 / ADR-016）。
 //!
 //! 一个接入点 = 一个 `ip:port` + 该端口允许的接入方式。没有「传输族」列：方式自带族
 //! （[`frl_proto::carrier::is_udp`]：quic 走 UDP，其余走 TCP），所以同一个端口号可以
 //! 同时开 TCP 与 UDP —— 两者端口空间本来就独立。
 //!
-//! 握手路径在这里生成，且**只在这里**：它是接入点的属性，不对外开放配置。
+//! 握手路径是**服务器级**设置（`settings.bridge_path`），不对外开放配置，也不随端点增删
+//! 变化：固定路径就是指纹，随机路径由这里生成；所有接入点共用同一条，故障切换后客户端
+//! 继续用接入码里的 `p`。
 
 use anyhow::Result;
 use rand::RngExt;
@@ -26,7 +28,7 @@ impl Store {
     /// 全部接入点（按监听地址排序，保证启动日志与 UI 稳定）
     pub async fn bridge_endpoints(&self) -> Result<Vec<EndpointRow>> {
         let rows = sqlx::query_as::<_, EndpointRow>(
-            "SELECT id, name, listen, path, methods, enabled FROM bridge_endpoints
+            "SELECT id, name, listen, methods, enabled FROM bridge_endpoints
              ORDER BY listen, id",
         )
         .fetch_all(&self.pool)
@@ -34,18 +36,47 @@ impl Store {
         Ok(rows)
     }
 
+    /// 服务器级握手路径（所有接入点共用）
+    ///
+    /// 正常由迁移 0011 写入；万一缺失就生成并落库——**不能**每次调用现生成，
+    /// 否则桥接监听与接入码会拿到两个不同路径，客户端永远连不上。
+    pub async fn bridge_path(&self) -> Result<String> {
+        if let Some(path) = self.setting("bridge_path").await? {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Ok(path.to_string());
+            }
+        }
+        let path = random_path();
+        self.set_setting("bridge_path", &path).await?;
+        Ok(path)
+    }
+
+    /// 轮换服务器级握手路径，返回新路径
+    ///
+    /// 只给「路径已被扫到」的应急场景用：换完已发出的接入码全部失效，必须重新生成。
+    /// 路径是配置的一部分，必须落快照，否则「换回去」没有退路。
+    pub async fn rotate_bridge_path(&self, actor: &str) -> Result<String> {
+        let path = random_path();
+        self.set_settings_recorded(
+            &[("bridge_path".to_string(), path.clone())],
+            actor,
+            "bridge path rotate",
+        )
+        .await?;
+        Ok(path)
+    }
+
     /// 新增接入点；名称重复时返回 `false`
     ///
-    /// `methods` 必须是已规范化的 JSON（调用方负责校验与排序），`path` 由
-    /// [`random_path`] 生成——不接受外部传入，避免把固定路径写回库里。
+    /// `methods` 必须是已规范化的 JSON（调用方负责校验与排序）。
     pub async fn add_endpoint(&self, name: &str, listen: &str, methods: &str) -> Result<bool> {
         let affected = sqlx::query(
-            "INSERT OR IGNORE INTO bridge_endpoints (name, listen, path, methods, enabled)
-             VALUES (?, ?, ?, ?, 1)",
+            "INSERT OR IGNORE INTO bridge_endpoints (name, listen, methods, enabled)
+             VALUES (?, ?, ?, 1)",
         )
         .bind(name)
         .bind(listen)
-        .bind(random_path())
         .bind(methods)
         .execute(&self.pool)
         .await?
@@ -117,20 +148,6 @@ impl Store {
         Ok(affected > 0)
     }
 
-    /// 换一个握手路径，返回新路径（不存在返回 `None`）
-    ///
-    /// 只给「路径已被扫到」的应急场景用：换完已发出的接入码全部失效，必须重新生成。
-    pub async fn rotate_endpoint_path(&self, id: i64) -> Result<Option<String>> {
-        let path = random_path();
-        let affected = sqlx::query("UPDATE bridge_endpoints SET path = ? WHERE id = ?")
-            .bind(&path)
-            .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok((affected > 0).then_some(path))
-    }
-
     /// 补齐默认接入点（幂等）
     ///
     /// 只在表为空时播种：首启与存量库升级后，都回到「一个端口同时开 TCP 与 UDP」的形态，
@@ -145,12 +162,11 @@ impl Store {
         }
         let methods = serde_json::to_string(&frl_proto::carrier::default_methods())?;
         sqlx::query(
-            "INSERT OR IGNORE INTO bridge_endpoints (name, listen, path, methods, enabled)
-             VALUES (?, ?, ?, ?, 1)",
+            "INSERT OR IGNORE INTO bridge_endpoints (name, listen, methods, enabled)
+             VALUES (?, ?, ?, 1)",
         )
         .bind("default")
         .bind("0.0.0.0:8024")
-        .bind(random_path())
         .bind(methods)
         .execute(&self.pool)
         .await?;

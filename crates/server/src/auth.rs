@@ -139,13 +139,13 @@ impl Auth {
 /// 生成 Argon2id 口令哈希（PHC 字符串，自带盐）
 pub fn hash_password(password: &str) -> Result<String> {
     use argon2::Argon2;
-    use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+    use argon2::password_hash::PasswordHasher;
     if password.chars().count() < 8 {
         bail!("口令至少 8 个字符");
     }
-    let salt = SaltString::generate(&mut OsRng);
+    // argon2 0.6 起盐由 `hash_password` 内部用 OS RNG 自动生成，不再手动传 `SaltString`
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|err| anyhow::anyhow!("生成口令哈希失败: {err}"))
 }
@@ -153,7 +153,8 @@ pub fn hash_password(password: &str) -> Result<String> {
 /// 校验口令
 pub fn verify_password(hash: &str, password: &str) -> bool {
     use argon2::Argon2;
-    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use argon2::password_hash::PasswordVerifier;
+    use argon2::password_hash::phc::PasswordHash;
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
     };

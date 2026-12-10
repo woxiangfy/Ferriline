@@ -84,7 +84,6 @@ pub(super) async fn list_endpoints(
                 "id": endpoint.id,
                 "name": endpoint.name,
                 "listen": endpoint.listen,
-                "path": endpoint.path,
                 "methods": methods,
                 "enabled": endpoint.enabled != 0,
                 "running": live.is_some(),
@@ -92,10 +91,11 @@ pub(super) async fn list_endpoints(
             })
         })
         .collect();
-    // 新建接入点时默认勾哪些方式由服务端定（安全默认：全部加密方式），
+    // 新建接入点时默认勾哪些方式由服务端定（安全默认：接入码会声明的方式），
     // 前端不重复一份，免得两边漂移
     Ok(Json(json!({
         "items": items,
+        "bridge_path": state.store.bridge_path().await?,
         "default_methods": frl_proto::carrier::default_methods(),
     })))
 }
@@ -242,23 +242,20 @@ pub(super) async fn delete_endpoint(
     Ok(Json(reload_json(state.bridge.reload().await)))
 }
 
-/// 换握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
-pub(super) async fn rotate_endpoint_path(
+/// 换服务器级握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
+pub(super) async fn rotate_bridge_path(
     State(state): State<AdminState>,
     axum::Extension(session): axum::Extension<SessionInfo>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some(path) = state.store.rotate_endpoint_path(id).await? else {
-        return Err(ApiError::NotFound(format!("接入点不存在: {id}")));
-    };
+    let path = state.store.rotate_bridge_path(&session.user).await?;
     audit_op(
         &state,
         &session,
         &peer,
         "endpoint.rotate_path",
-        Some(id.to_string()),
-        Some("已换新握手路径（旧接入码失效）".to_string()),
+        Some("bridge_path".to_string()),
+        Some("已换新服务器级握手路径（旧接入码失效）".to_string()),
     )
     .await;
     let mut body = reload_json(state.bridge.reload().await);

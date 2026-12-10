@@ -104,13 +104,12 @@ import base64,json,sys
 body=sys.argv[1][len('frl1://'):]
 print(json.loads(base64.urlsafe_b64decode(body+'=='))['pin'])" "$INVITE")
 [ -n "$TOKEN" ] || die "未解析到 token"
-# 握手路径只随接入码走（每个接入点自动生成）。try_carrier 用 --server 直连，
-# 客户端拿不到路径，这里从接入码的 tcp 条目里解出来显式传 --path。
+# 握手路径只随接入码走（服务级设置，所有接入点共用）。try_carrier 用 --server 直连，
+# 客户端拿不到路径，这里从接入码顶层的 `p` 里解出来显式传 --path。
 BRIDGE_PATH=$(python -c "
 import base64,json,sys
 body=sys.argv[1][len('frl1://'):]
-eps=json.loads(base64.urlsafe_b64decode(body+'=='))['e']
-print(next(ep['p'] for ep in eps if ep.get('x')=='tcp' and ep.get('p')))" "$INVITE")
+print(json.loads(base64.urlsafe_b64decode(body+'==')).get('p',''))" "$INVITE")
 [ -n "$BRIDGE_PATH" ] || die "未解析到握手路径"
 "$FRL" --config frl.toml tunnel add --client ap-a --name ap1 --kind tcp \
   --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
@@ -189,12 +188,12 @@ try_carrier wss "127.0.0.1:$PORT_AP"
 try_carrier httpupgrade "127.0.0.1:$PORT_AP"
 try_carrier quic "127.0.0.1:$PORT_AP"
 
-# 多会话（ADR-014 第 4 条 + ADR-015 同端口）：接入码里同一个端点拆出 tcp 与 udp 两条，客户端并行持有两条会话，
-# 服务端按 `data_plane` 选路（默认主备）。这一步放在最后：客户端被强杀时 quic 会话要等空闲
-# 超时才回收，放中间会污染后面「断开后会话归零」的断言。
-step "多会话：接入码（tcp + udp 两个接入点）并行接入"
+# 多会话（ADR-014 第 4 条 + ADR-015 同端口）：接入码的方式并集含 wss/httpupgrade/quic，
+# 客户端在同一地址上拆出 TCP 族与 UDP 族两条会话并行持有，服务端按 `data_plane` 选路（默认主备）。
+# 这一步放在最后：客户端被强杀时 quic 会话要等空闲超时才回收，放中间会污染后面「断开后会话归零」的断言。
+step "多会话：同一地址上 TCP 族 + UDP 族并行接入"
 grep -qE 'data_plane="?primary_backup"?' "$LOGS/server.log" || die "服务端未按默认主备策略启动"
-MSYS2_ARG_CONV_EXCL="*" "$FRLC" --token="$INVITE" >"$LOGS/client-multi.log" 2>&1 &
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" --token="$INVITE" --server "127.0.0.1:$PORT_AP" >"$LOGS/client-multi.log" 2>&1 &
 MULTI_PID=$!
 PIDS+=("$MULTI_PID")
 deadline=$((SECONDS + WAIT_SECS))

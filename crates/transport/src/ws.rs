@@ -22,11 +22,10 @@ use crate::Error;
 const MAX_FRAME: usize = 64 * 1024;
 
 fn ws_config() -> WebSocketConfig {
-    WebSocketConfig {
-        max_message_size: Some(MAX_FRAME),
-        max_frame_size: Some(MAX_FRAME),
-        ..Default::default()
-    }
+    // 0.30 起 `WebSocketConfig` 为 `#[non_exhaustive]`，只能走 builder
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME))
 }
 
 fn ws_error(err: tokio_tungstenite::tungstenite::Error) -> io::Error {
@@ -75,7 +74,8 @@ where
             this.offset = 0;
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => {
-                    this.buffer = data;
+                    // 0.30 起 binary 载荷是 `Bytes`，这里转成 `Vec<u8>` 便于按偏移切分
+                    this.buffer = data.to_vec();
                 }
                 // 协议只走 binary；文本帧视为噪声跳过，控制帧由库处理
                 Poll::Ready(Some(Ok(Message::Text(_))))
@@ -108,7 +108,7 @@ where
             Poll::Ready(Err(err)) => return Poll::Ready(Err(ws_error(err))),
             Poll::Pending => return Poll::Pending,
         }
-        if let Err(err) = inner.as_mut().start_send(Message::Binary(data.to_vec())) {
+        if let Err(err) = inner.as_mut().start_send(Message::binary(data.to_vec())) {
             return Poll::Ready(Err(ws_error(err)));
         }
         // 数据已进入 sink 队列；flush 未完成不算错误，下次 poll_ready/flush 会继续推进
