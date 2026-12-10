@@ -39,6 +39,26 @@ pub fn stalled_total() -> u64 {
     STALLED_TOTAL.load(Ordering::Relaxed)
 }
 
+// ── Windows 半关闭可靠性兜底 ──────────────────────────────────────────────
+// 实测 Windows 下 `TcpStream::poll_shutdown` 偶发返回 Ok 却没把 FIN 真正发出去
+// （tokio 把 mio 的 `NotConnected` 映射成了 Ok，见 tokio #4665），并且 mio 偶发
+// 漏掉 FIN 的就绪通知——数据其实已到读缓冲，但 read 永远 Pending。两种现象都会
+// 让 relay 的半关闭链路死锁：一侧等不到对端的 EOF，整条连接永久挂住（F6）。
+// 下面的常量驱动两个兜底：读侧自唤醒（重 poll）+ shutdown 后确认并重试。
+// 已用纯 TCP（无 relay / 无 yamux）对照复现，确认根因不在多路复用层。
+
+/// pending 的读每隔多久重新 poll 一次，兜住「漏就绪通知」
+const READ_SELF_WAKE: Duration = Duration::from_millis(250);
+
+/// 本方 shutdown 之后等对端确认收尾的宽限
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// 对端在宽限内没确认时，重试 shutdown 的次数
+const SHUTDOWN_RETRIES: usize = 4;
+
+/// 两次重试 shutdown 之间的间隔
+const SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 转发结果
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RelayReport {
@@ -183,6 +203,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let done_tx = mine_done.clone();
     let _notify = DoneGuard(mine_done);
 
     let mut buf = vec![0u8; 16 * 1024];
@@ -194,8 +215,13 @@ where
         if deadline.is_none() && *peer_done.borrow() {
             deadline = Some(Instant::now() + idle);
         }
-        let read = match deadline {
-            Some(at) => match timeout_at(at, reader.read(&mut buf)).await {
+        // 无论是否已 arm 静默截止，读都带自唤醒：Windows 下 FIN 的就绪通知可能
+        // 被漏掉（数据已到读缓冲，但 read 永远 Pending），定时重 poll 能捞回来。
+        let read: io::Result<usize> = match deadline {
+            Some(at) => match tokio::select! {
+                r = timeout_at(at, reader.read(&mut buf)) => r,
+                _ = tokio::time::sleep(READ_SELF_WAKE) => continue,
+            } {
                 Ok(result) => result,
                 Err(_) => {
                     STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -211,19 +237,18 @@ where
                     return Ok((total, true));
                 }
             },
-            None => {
-                tokio::select! {
-                    result = reader.read(&mut buf) => result,
-                    changed = peer_done.changed() => {
-                        // 发送端没来得及置位就消失了：按「对端已结束」处理，
-                        // 否则这里会立刻再次就绪、空转成忙循环
-                        if changed.is_err() && !*peer_done.borrow() {
-                            deadline = Some(Instant::now() + idle);
-                        }
-                        continue;
+            None => tokio::select! {
+                result = reader.read(&mut buf) => result,
+                changed = peer_done.changed() => {
+                    // 发送端没来得及置位就消失了：按「对端已结束」处理，
+                    // 否则这里会立刻再次就绪、空转成忙循环
+                    if changed.is_err() && !*peer_done.borrow() {
+                        deadline = Some(Instant::now() + idle);
                     }
+                    continue;
                 }
-            }
+                _ = tokio::time::sleep(READ_SELF_WAKE) => continue,
+            },
         };
         let n = read?;
         if n == 0 {
@@ -239,9 +264,42 @@ where
         }
     }
 
-    // 读到 EOF：把 FIN 转给对方。失败也不影响本方向已经搬完的字节数
-    let _ = writer.shutdown().await;
+    // 读到 EOF：把 FIN 转给对方，并等对端确认。Windows 下这次 shutdown 可能没
+    // 真发出 FIN，对端就永远收不到 EOF——确认不到就重试几次补回来。
+    confirm_shutdown(&mut writer, &done_tx, &mut peer_done).await;
     Ok((total, false))
+}
+
+/// 调用 shutdown 并等待对端泵也收尾（= 对端读到了我方转过去的 EOF）；
+/// 宽限内没等到就重试 shutdown，尽量把丢失的 FIN 补回来。
+async fn confirm_shutdown<W>(
+    writer: &mut W,
+    mine_done: &watch::Sender<bool>,
+    peer_done: &mut watch::Receiver<bool>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let _ = writer.shutdown().await;
+    // 先通知对端「我这方向已结束」，让对端立刻 arm 静默截止；之后的重试只是
+    // 尽力把丢失的 FIN 补回来，不能阻塞对端的兜底（否则静默收尾被平白推迟）。
+    let _ = mine_done.send(true);
+    for _ in 0..SHUTDOWN_RETRIES {
+        if peer_finished(peer_done).await {
+            return;
+        }
+        let _ = writer.shutdown().await;
+        tokio::time::sleep(SHUTDOWN_RETRY_INTERVAL).await;
+    }
+    // 重试耗尽仍未确认：FIN 大概率确实丢了，交还给对端泵的静默兜底（满 idle 后
+    // 强制收尾）。不在这里钳制对端截止——合法长响应也会长时间不返回，误伤代价更高。
+}
+
+/// 对端泵是否已收尾（读到 EOF 并 return / 被 drop）
+async fn peer_finished(peer_done: &mut watch::Receiver<bool>) -> bool {
+    matches!(
+        tokio::time::timeout(SHUTDOWN_GRACE, peer_done.wait_for(|&done| done)).await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]

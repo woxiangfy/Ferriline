@@ -291,9 +291,10 @@
       .kv dt { margin-top: 8px; }
       .toasts { left: 12px; right: 12px; bottom: 74px; max-width: none; }
       .drawer { width: 100%; }
-      .carrier-row { grid-template-columns: 1fr auto !important; row-gap: 8px !important; }
-      .carrier-row > :nth-child(2) { grid-column: 2; grid-row: 1; }
-      .carrier-row > :nth-child(3), .carrier-row > :nth-child(4) { grid-column: 1 / -1; }
+      .endpoint-row { grid-template-columns: 1fr auto !important; row-gap: 8px !important; }
+      .endpoint-row > :nth-child(2) { grid-column: 1 / -1; }
+      .endpoint-row > :nth-child(3), .endpoint-row > :nth-child(4),
+      .endpoint-row > :nth-child(5) { grid-column: 1 / -1; }
       .sec-row { align-items: flex-start; flex-direction: column; gap: 8px; }
       .sec-row > div:last-child { width: 100%; }
       .sec-row input[type="number"], .sec-row select { flex: 1; width: auto !important; }
@@ -392,10 +393,10 @@ const ICONS = {
 };
 
 const PAGES = [
-  { key: "overview", label: "总览", icon: "overview", sub: "实时状态与承载健康度" },
+  { key: "overview", label: "总览", icon: "overview", sub: "实时状态与接入点健康度" },
   { key: "clients", label: "客户端", icon: "clients", sub: "接入身份、凭据与单机策略" },
   { key: "tunnels", label: "隧道", icon: "tunnels", sub: "公网端口、目标与来源限制" },
-  { key: "carriers", label: "承载", icon: "carriers", sub: "服务端监听方式，改动需重启" },
+  { key: "endpoints", label: "接入点", icon: "carriers", sub: "监听端口与它允许的接入方式" },
   { key: "security", label: "安全策略", icon: "security", sub: "全局容量、限流与封禁阈值" },
   { key: "settings", label: "设置", icon: "settings", sub: "公网主机、端口区间与日志保留" },
   { key: "snapshots", label: "配置快照", icon: "snapshots", sub: "变更历史与精确回滚" },
@@ -459,6 +460,20 @@ function toast(msg, kind = "info", detail = "") {
 }
 const ok = (m, d) => toast(m, "ok", d);
 const fail = (m, d) => toast(m, "err", d);
+
+/// 展示一次「配置 + 热重载」的结果：写库成功但重建监听失败时不能报成功
+function reportReload(title, result) {
+  if (!result || result.applied !== false) {
+    const parts = [result?.note];
+    if (result?.started?.length) parts.push(`新增监听 ${result.started.join("、")}`);
+    if (result?.stopped?.length) parts.push(`停止 ${result.stopped.join("、")}`);
+    if (result?.failed?.length) parts.push(`失败 ${result.failed.join("；")}`);
+    if (result?.failed?.length) fail(title + "（部分未生效）", parts.filter(Boolean).join(" · "));
+    else ok(title, parts.filter(Boolean).join(" · "));
+  } else {
+    fail(title + "（未生效）", result.error || result.note);
+  }
+}
 
 // ---------- 网络 ----------
 function apiError(message, code, status) {
@@ -644,7 +659,7 @@ async function route() {
   renderTabs();
   const render = {
     overview: renderOverview, clients: renderClients,
-    tunnels: renderTunnels, carriers: renderCarriers, security: renderSecurity,
+    tunnels: renderTunnels, endpoints: renderEndpoints, security: renderSecurity,
     settings: renderSettings, snapshots: renderSnapshots, logs: renderLogs, audit: renderAudit,
   }[page.key];
   loading(true);
@@ -754,7 +769,7 @@ async function renderOverview() {
   const cards = [
     { k: "在线客户端", v: `${data.clients_online}<small>/ ${data.clients_total}</small>`,
       d: data.clients_total === 0 ? "还没有登记任何客户端" : allOffline ? "全部离线" : `${data.clients_online} 台已接入`, icon: "clients" },
-    { k: "在线会话", v: fmtNum(data.sessions_online), d: data.sessions_online ? "承载会话已建立" : "无活跃会话", icon: "tunnels" },
+    { k: "在线会话", v: fmtNum(data.sessions_online), d: data.sessions_online ? "接入会话已建立" : "无活跃会话", icon: "tunnels" },
     { k: "运行中的隧道", v: `${data.tunnels_running}<small>/ ${data.tunnels_total}</small>`,
       d: tunnelIssue
         ? `${data.tunnels_enabled - data.tunnels_running} 条已启用但未监听`
@@ -766,15 +781,13 @@ async function renderOverview() {
     { k: "配置版本", v: `#${fmtNum(data.config_revision)}`, d: "每次变更递增", icon: "snapshots" },
     { k: "运行时长", v: fmtDuration(data.uptime_secs), d: `启动于 ${fmtTime(Date.now() - data.uptime_secs * 1000)}`, icon: "settings" },
   ];
-  const carriers = data.carriers || [];
-  const enabledCarriers = carriers.filter((c) => c.enabled);
-  const carrierRows = (state.showAllCarriers ? carriers : enabledCarriers.length ? enabledCarriers : carriers)
-    .map((c) => [
-      `<span class="mono">${esc(c.name)}</span>`,
-      `<span class="tag ${c.enabled ? "on" : "off"}">${c.enabled ? "监听中" : "停用"}</span>`,
-      `<span class="mono">${esc(c.listen)}</span>`,
-      c.secure ? `<span class="tag info plain">TLS</span>` : `<span class="tag warn plain">明文</span>`,
-    ]);
+  const endpoints = data.endpoints || [];
+  const endpointRows = endpoints.map((e) => [
+    `<span class="mono">${esc(e.listen)}</span>`,
+    `<span class="mono">${esc((e.methods || []).map(methodLabel).join(" · "))}</span>`,
+    e.running ? `<span class="tag on">监听中</span>` : `<span class="tag warn">未监听</span>`,
+    `<span class="mono hint">${esc(e.name)}</span>`,
+  ]);
   const auditRows = (audit.items || []).map((row) => [
     ago(row.at),
     `<span class="mono">${esc(row.action)}</span>`,
@@ -795,13 +808,11 @@ async function renderOverview() {
 
     <div class="section">
       <div class="section-head">
-        <h2>承载</h2>
-        <span class="desc">${enabledCarriers.length} / ${carriers.length} 监听中</span>
-        <span class="spacer"></span>
-        ${enabledCarriers.length && enabledCarriers.length !== carriers.length
-          ? `<button class="btn ghost sm" id="toggle-carriers">${state.showAllCarriers ? "只看启用" : "显示全部"}</button>` : ""}
+        <h2>接入点</h2>
+        <span class="desc">${data.endpoints_running} / ${data.endpoints_total} 监听中</span>
+        <span class="spacer"></span><a class="hint" href="#/endpoints">管理 →</a>
       </div>
-      ${table([{ label: "名称" }, { label: "状态" }, { label: "监听地址" }, { label: "加密" }], carrierRows, { empty: "没有配置承载" })}
+      ${table([{ label: "监听" }, { label: "接入方式" }, { label: "状态" }, { label: "名称" }], endpointRows, { empty: "没有启用中的接入点，客户端无处接入" })}
     </div>
 
     <div class="section">
@@ -812,8 +823,6 @@ async function renderOverview() {
       ${table([{ label: "时间" }, { label: "动作" }, { label: "对象" }, { label: "操作者" }], auditRows, { empty: "还没有操作记录" })}
     </div>`;
 
-  const toggle = document.getElementById("toggle-carriers");
-  if (toggle) toggle.onclick = () => { state.showAllCarriers = !state.showAllCarriers; renderOverview(); };
   autoRefresh(5000, renderOverview);
 }
 
@@ -850,12 +859,18 @@ async function renderClients() {
     const status = c.online
       ? `<span class="tag on">在线</span>`
       : c.enabled ? `<span class="tag off">离线</span>` : `<span class="tag warn">已停用</span>`;
+    // 在线时展示「当前实际在跑哪几条会话」（一个客户端可同时从多个接入点接入）；
+    // 离线时退回最近一次接入用的方式
+    const live = (c.carriers || []).filter(Boolean).map(methodLabel);
+    const carrierCell = live.length
+      ? `${esc(live.join(" + "))}${live.length > 1 ? ` <span class="tag on">${live.length} 路</span>` : ""}`
+      : esc(c.last_carrier ? methodLabel(c.last_carrier) : "-");
     return [
       `<span class="mono hint">#${c.id}</span>`,
       `<b>${esc(c.name)}</b>${c.remark ? `<div class="sub">${esc(c.remark)}</div>` : ""}`,
       status,
       `<span class="num">${c.tunnels}</span>`,
-      esc(c.last_carrier || "-"),
+      carrierCell,
       `${esc(c.client_hostname || "未接入过")}${c.client_version ? `<div class="sub">${esc(c.client_version)}</div>` : ""}`,
       ago(c.last_seen_at),
       expired ? `<span class="tag err">已过期</span>` : c.token_expires_at ? ago(c.token_expires_at) : `<span class="hint">不限</span>`,
@@ -865,7 +880,7 @@ async function renderClients() {
   });
   const cols = [
     { label: "ID", hideMobile: true }, { label: "名称" }, { label: "状态" }, { label: "隧道" },
-    { label: "承载", hideMobile: true }, { label: "主机 / 版本" }, { label: "最近接入" }, { label: "凭据到期" },
+    { label: "接入方式", hideMobile: true }, { label: "主机 / 版本" }, { label: "最近接入" }, { label: "凭据到期" },
     { label: "操作", cls: "actions", noLabel: true },
   ];
 
@@ -1051,17 +1066,17 @@ async function renderClients() {
     const current = await api("GET", `/api/clients/${client.id}/policy`);
     const p = current.policy || {};
     const arr = (v) => (Array.isArray(v) ? v.join("\n") : "");
-    const carriers = ["tls", "tcp", "ws", "wss", "httpupgrade", "quic"];
+    const carriers = METHOD_ORDER;
     const kinds = ["tcp", "udp", "sni"];
     const box = drawer({
       title: `${client.name} 的策略`, sub: `生效预设：${current.preset}；留空表示不限制`,
       body: `
         <div class="notice info">${svg("info")}<div>策略只能收紧，不能突破安全预设与全局上限。保存 IP 白名单变更会立即断开该客户端当前会话。</div></div>
         <form id="policy-form">
-          <label class="field"><span class="lbl">允许的承载</span>
+          <label class="field"><span class="lbl">允许的接入方式</span>
             <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:2px">
               ${carriers.map((c) => `<label style="display:flex;align-items:center;gap:6px;font-size:12.5px">
-                <input type="checkbox" name="carriers" value="${c}" ${(p.allowed_carriers || []).includes(c) ? "checked" : ""}>${c}</label>`).join("")}
+                <input type="checkbox" name="carriers" value="${c}" ${(p.allowed_carriers || []).includes(c) ? "checked" : ""}>${methodLabel(c)}</label>`).join("")}
             </div>
             <span class="tip">全不勾 = 不限制</span></label>
           <label class="field" style="margin-top:14px"><span class="lbl">允许的隧道类型</span>
@@ -1373,57 +1388,167 @@ async function renderTunnels() {
   }
 }
 
-// ---------- 承载 ----------
-async function renderCarriers() {
-  const data = await api("GET", "/api/carriers");
-  const items = data.items || [];
-  const pathable = (name) => ["ws", "wss", "httpupgrade"].includes(name);
+// ---------- 接入点 ----------
+// 方式名是协议名，直接用会很生硬；这里给一层人话标签，配置里仍存原值
+const METHOD_LABELS = {
+  wss: "WSS", tls: "TLS", httpupgrade: "HTTP 升级", quic: "QUIC",
+  ws: "明文 WS", tcp: "明文 TCP",
+};
+const METHOD_HINTS = {
+  wss: "TLS 上的 WebSocket：看起来就是一个正常站点",
+  tls: "裸 TLS，开销最小",
+  httpupgrade: "HTTP/1.1 Upgrade 握手，特征与普通 HTTP 请求一致",
+  quic: "UDP 上的 QUIC；同一个端口号即可与 TCP 并存",
+  ws: "不加密的 WebSocket（明文，内网用）",
+  tcp: "不加密的裸 TCP（明文，内网用）",
+};
+const METHOD_ORDER = ["wss", "tls", "httpupgrade", "quic", "ws", "tcp"];
+const methodLabel = (name) => METHOD_LABELS[name] || name;
+
+function methodChecks(selected, cls) {
+  return METHOD_ORDER.map((name) => `<label title="${esc(METHOD_HINTS[name] || "")}"
+        style="display:flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;white-space:nowrap">
+        <input type="checkbox" class="${cls}" value="${name}" ${(selected || []).includes(name) ? "checked" : ""}>${methodLabel(name)}
+      </label>`).join("");
+}
+
+async function renderEndpoints() {
+  const points = await api("GET", "/api/endpoints");
+  const items = points.items || [];
+  const defaults = points.default_methods || [];
+  // 运行态以服务端监管器为准：DB 是期望态，热重载失败时两者会不一致，
+  // 必须一眼能看出「哪一行其实没在听」，否则改完端口以为生效了最难查
+  const liveTag = (p) => (p.running
+    ? `<span class="tag on">生效中</span>`
+    : (p.enabled ? `<span class="tag warn">未监听</span>` : `<span class="tag off">已停用</span>`));
+  const rows = items.map((p) => `<div class="endpoint-row" data-id="${p.id}"
+        style="display:grid;grid-template-columns:minmax(130px,1fr) minmax(140px,180px) minmax(250px,2fr) 46px 52px;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="mono" style="font-size:13px">${esc(p.name)}</span>${liveTag(p)}
+      </div>
+      <input class="e-listen" value="${esc(p.listen)}" placeholder="0.0.0.0:443" spellcheck="false"
+        title="${p.active_listen ? `实际监听 ${esc(p.active_listen)}` : "尚未监听"}" />
+      <div class="e-methods" style="display:flex;flex-wrap:wrap;gap:2px 14px">${methodChecks(p.methods, "e-m")}</div>
+      <label class="switch" title="${p.enabled ? "已启用" : "已停用"}">
+        <input type="checkbox" class="e-enabled" ${p.enabled ? "checked" : ""} />
+        <span></span></label>
+      <button class="btn ghost sm e-del" type="button" data-name="${esc(p.name)}">删除</button>
+    </div>`).join("");
+
   document.getElementById("page").innerHTML = `
     <div class="notice warn">${svg("warn")}<div>
-      承载的监听在服务端启动时建立，<b>保存后需要重启服务端</b>才会真正生效；
-      改动监听地址前请确认新端口可达，否则管理面之外的接入会中断。</div></div>
-    <form class="form-card" id="carrier-form">
-      <div style="display:grid;gap:2px">
-        ${items.map((c) => `<div class="carrier-row" data-name="${esc(c.name)}"
-            style="display:grid;grid-template-columns:minmax(150px,180px) 46px minmax(160px,1fr) minmax(150px,1fr);gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)">
-          <div style="display:flex;align-items:center;gap:8px">
-            <span class="mono" style="font-size:13px">${esc(c.name)}</span>
-            ${c.secure ? '<span class="tag info plain">TLS</span>' : '<span class="tag warn plain">明文</span>'}
-          </div>
-          <label class="switch" title="${c.enabled ? "已启用" : "已停用"}">
-            <input type="checkbox" class="c-enabled" ${c.enabled ? "checked" : ""} />
-            <span></span></label>
-          <input class="c-listen" value="${esc(c.listen)}" placeholder="0.0.0.0:8025" spellcheck="false" />
-          <input class="c-path" value="${esc(c.path || "")}" placeholder="${pathable(c.name) ? "如 /__frl/bridge" : "不适用"}"
-            ${pathable(c.name) ? "" : "disabled"} spellcheck="false" />
-        </div>`).join("")}
-      </div>
+      保存后<b>立即重建监听，不需重启</b>；改动监听地址或接入方式会断开该端口上的在线会话
+      （客户端会自行重连到其余接入点），所以建议<b>先加新接入点、再停旧的</b>。</div></div>
+    <form class="form-card" id="endpoint-form">
+      <h3 style="margin:0 0 4px">接入点</h3>
+      <p class="hint" style="margin:0 0 10px">一个接入点 = 一个监听端口 + 它<b>允许的接入方式</b>。
+        勾了 QUIC 就占用这个端口的 UDP，勾其它方式就占用 TCP——端口号相同，两者互不影响。
+        接入码里会写明每个端口支持哪些方式，客户端不必猜。</p>
+      <div style="display:grid;gap:2px">${rows || '<div class="hint">还没有接入点，服务端不会接受任何客户端接入</div>'}</div>
       <div class="form-actions">
-        <button class="btn" type="submit">保存承载设置</button>
-        <span class="hint" id="carrier-dirty"></span>
+        <button class="btn" type="submit">保存接入点</button>
+        <button class="btn ghost" type="button" id="endpoint-reload">重载监听</button>
+        <span class="hint" id="endpoint-dirty"></span>
+      </div>
+    </form>
+    <form class="form-card" id="endpoint-add">
+      <h3 style="margin:0 0 4px">新增接入点</h3>
+      <p class="hint" style="margin:0 0 10px">端口可以自定义。已被占用的端口会显示「未监听」，
+        换一个端口或先停掉占用它的接入点即可。</p>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+        <label class="field" style="flex:0 0 150px"><span class="lbl">名称</span>
+          <input name="name" placeholder="edge" spellcheck="false" required></label>
+        <label class="field" style="flex:0 0 180px"><span class="lbl">监听地址</span>
+          <input name="listen" placeholder="0.0.0.0:443" spellcheck="false" required></label>
+        <div class="field" style="flex:1 1 280px"><span class="lbl">接入方式</span>
+          <div style="display:flex;flex-wrap:wrap;gap:2px 14px;padding:7px 0">${methodChecks(defaults, "a-m")}</div>
+        </div>
+        <button class="btn" type="submit">添加</button>
       </div>
     </form>`;
 
-  const form = document.getElementById("carrier-form");
-  const collect = () => [...form.querySelectorAll(".carrier-row")].map((row) => ({
-    name: row.dataset.name,
-    enabled: row.querySelector(".c-enabled").checked,
-    listen: row.querySelector(".c-listen").value.trim(),
-    path: row.querySelector(".c-path").disabled ? null : (row.querySelector(".c-path").value.trim() || null),
+  const reloadBtn = document.getElementById("endpoint-reload");
+  if (reloadBtn) {
+    reloadBtn.onclick = async () => {
+      setBusy(reloadBtn, true, "重载监听");
+      try {
+        reportReload("监听已重建", await api("POST", "/api/endpoints/reload"));
+        await renderEndpoints();
+      } catch (err) { fail("重载失败", err.message); }
+      finally { setBusy(reloadBtn, false); }
+    };
+  }
+
+  const form = document.getElementById("endpoint-form");
+  const collectPoints = () => [...form.querySelectorAll("[data-id]")].map((row) => ({
+    id: Number(row.dataset.id),
+    enabled: row.querySelector(".e-enabled").checked,
+    listen: row.querySelector(".e-listen").value.trim(),
+    methods: [...row.querySelectorAll(".e-m:checked")].map((el) => el.value),
   }));
-  const initial = JSON.stringify(collect());
-  const dirty = () => { document.getElementById("carrier-dirty").textContent = JSON.stringify(collect()) === initial ? "" : "有未保存的改动"; };
-  form.addEventListener("input", dirty);
-  form.addEventListener("change", dirty);
+  const pointInitial = JSON.stringify(collectPoints());
+  const pointDirty = () => {
+    const hint = document.getElementById("endpoint-dirty");
+    if (!hint) return;
+    const changed = JSON.stringify(collectPoints()) !== pointInitial;
+    const empty = collectPoints().some((p) => p.enabled && p.methods.length === 0);
+    hint.textContent = empty ? "已启用的接入点至少要勾一个方式" : (changed ? "有未保存的改动" : "");
+  };
+  form.addEventListener("input", pointDirty);
+  form.addEventListener("change", pointDirty);
   form.onsubmit = async (e) => {
     e.preventDefault();
+    const payload = collectPoints();
+    if (payload.some((p) => p.enabled && p.methods.length === 0)) {
+      fail("保存失败", "已启用的接入点至少要勾一个接入方式");
+      return;
+    }
     const btn = form.querySelector('button[type="submit"]');
     setBusy(btn, true, "保存");
     try {
-      const result = await api("PUT", "/api/carriers", collect());
-      ok("承载设置已保存", result.note || "重启服务端后生效");
-      await renderCarriers();
+      reportReload("接入点已保存", await api("PUT", "/api/endpoints", payload));
+      await renderEndpoints();
     } catch (err) { fail("保存失败", err.message); }
+    finally { setBusy(btn, false); }
+  };
+
+  form.querySelectorAll(".e-del").forEach((btn) => {
+    btn.onclick = async () => {
+      const name = btn.dataset.name;
+      const sure = await confirmModal({
+        title: `删除接入点「${name}」`,
+        body: `<div class="body">这个端口将不再接受接入，其上的在线会话会被断开；用这个端口连进来的客户端会重连到其余接入点，没有其余接入点就会掉线。</div>`,
+        confirmText: "删除", danger: true,
+      });
+      if (!sure) return;
+      setBusy(btn, true, "删除");
+      try {
+        reportReload("已删除", await api("DELETE", "/api/endpoints/" + encodeURIComponent(btn.closest("[data-id]").dataset.id)));
+        await renderEndpoints();
+      } catch (err) { fail("删除失败", err.message); }
+      finally { setBusy(btn, false); }
+    };
+  });
+
+  const add = document.getElementById("endpoint-add");
+  add.onsubmit = async (e) => {
+    e.preventDefault();
+    const methods = [...add.querySelectorAll(".a-m:checked")].map((el) => el.value);
+    if (methods.length === 0) {
+      fail("添加失败", "至少勾一个接入方式");
+      return;
+    }
+    const btn = add.querySelector('button[type="submit"]');
+    setBusy(btn, true, "添加");
+    try {
+      const result = await api("POST", "/api/endpoints", {
+        name: add.querySelector('[name="name"]').value.trim(),
+        listen: add.querySelector('[name="listen"]').value.trim(),
+        methods,
+      });
+      reportReload("已新增接入点", result);
+      await renderEndpoints();
+    } catch (err) { fail("添加失败", err.message); }
     finally { setBusy(btn, false); }
   };
 }
@@ -1439,8 +1564,8 @@ const SECURITY_GROUPS = [
     { key: "max_clients", label: "客户端总数", min: 0 },
     { key: "max_tunnels_per_client", label: "单客户端隧道数", min: 0 },
     { key: "max_streams_per_client", label: "单客户端并发流", min: 0 },
-    { key: "max_conns_global", label: "承载连接总数", min: 0 },
-    { key: "max_conns_per_ip", label: "单 IP 承载连接", min: 0 },
+    { key: "max_conns_global", label: "接入连接总数", min: 0 },
+    { key: "max_conns_per_ip", label: "单 IP 接入连接", min: 0 },
   ] },
   { title: "限流与封禁", desc: "失败尝试与探测的处置", fields: [
     { key: "accept_rate_per_tunnel", label: "每隧道 accept 速率", unit: "次/秒", min: 0, tip: "0 = 不限" },
@@ -1484,7 +1609,7 @@ async function renderSecurity() {
     ${data.preset === "strict" ? `<div class="notice warn">${svg("warn")}<div>
       <b>strict 预设下只能收紧。</b>任何放宽项都会被拒绝（422）。保存成功后 fail2ban 状态会清空。</div></div>` : ""}
     <div class="notice info">${svg("info")}<div>
-      三层合并：预设基线 → 本页全局参数 → 单客户端策略。当前预设 <b>${esc(data.preset)}</b>${data.secure_carriers_only ? "，只放行加密承载" : ""}。
+      三层合并：预设基线 → 本页全局参数 → 单客户端策略。当前预设 <b>${esc(data.preset)}</b>${data.secure_carriers_only ? "，只放行加密方式" : ""}。
       <code>allow_plaintext_token</code>=${data.allow_plaintext_token}、<code>allow_insecure</code>=${data.allow_insecure}
       只能在 TOML 修改。</div></div>
     <form id="security-form">
@@ -1556,6 +1681,11 @@ const SETTING_GROUPS = [
     { key: "udp_session_idle_secs", label: "UDP 会话空闲回收", unit: "秒", type: "number", placeholder: "60" },
     { key: "max_udp_sessions_per_tunnel", label: "每隧道 UDP 会话上限", type: "number", placeholder: "8192" },
   ] },
+  { title: "数据面", desc: "同一客户端有多个接入点时，数据流走哪一条会话", fields: [
+    { key: "data_plane", label: "选路策略", type: "select",
+      tip: "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条，多条会话一起用",
+      options: [["primary_backup", "主备（默认）"], ["round_robin", "轮转"]] },
+  ] },
   { title: "管理面", desc: "登录名与口令", fields: [
     { key: "admin_username", label: "管理员用户名", tip: "改完请用新用户名重新登录", placeholder: "admin" },
   ] },
@@ -1570,6 +1700,14 @@ async function renderSettings() {
     const fallback = f.from === "start" ? range.start : f.from === "end" ? range.end : "";
     const value = items[f.key] !== undefined ? items[f.key] : (fallback ?? "");
     const placeholder = f.placeholder || "使用默认";
+    if (f.type === "select") {
+      const cur = items[f.key] !== undefined ? items[f.key] : f.options[0][0];
+      return `<label class="field"><span class="lbl">${f.label}</span>
+        <select name="${f.key}">${f.options
+          .map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`)
+          .join("")}</select>
+        ${f.tip ? `<span class="tip">${f.tip}</span>` : ""}</label>`;
+    }
     return `<label class="field"><span class="lbl">${f.label}${f.unit ? ` <span class="tip">${f.unit}</span>` : ""}</span>
       <input name="${f.key}" ${f.type === "number" ? 'type="number" min="0"' : ""} value="${esc(value)}"
         placeholder="${esc(placeholder)}" spellcheck="false" />
@@ -1662,16 +1800,17 @@ async function renderSettings() {
 
 // ---------- 配置快照 ----------
 function bundleIndex(bundle) {
-  const map = { tunnels: new Map(), clients: new Map(), settings: new Map(), carriers: new Map() };
+  const map = { tunnels: new Map(), clients: new Map(), settings: new Map(), endpoints: new Map() };
   (bundle.tunnels || []).forEach((t) => map.tunnels.set(`${t.client}/${t.name}`, t));
   (bundle.clients || []).forEach((c) => map.clients.set(c.name, c));
   (bundle.settings || []).forEach((s) => map.settings.set(s.key, s.value));
-  (bundle.carriers || []).forEach((c) => map.carriers.set(c.name, c));
+  // v3 以前是 carriers（方式挂在全局），现在跟着接入点走
+  (bundle.endpoints || []).forEach((e) => map.endpoints.set(e.name, e));
   return map;
 }
 function diffBundle(target, current) {
   const a = bundleIndex(target), b = bundleIndex(current);
-  const out = { removed: [], added: [], changed: [], settingChanges: [], carrierChanges: [] };
+  const out = { removed: [], added: [], changed: [], settingChanges: [], endpointChanges: [] };
   for (const [key, t] of a.tunnels) {
     const now = b.tunnels.get(key);
     if (!now) {
@@ -1698,16 +1837,19 @@ function diffBundle(target, current) {
     else if (Number(c.enabled) !== Number(now.enabled)) out.changed.push({ key: `客户端 ${key}`, fields: [`启用 ${Number(now.enabled) ? "是" : "否"} → ${Number(c.enabled) ? "是" : "否"}`] });
   }
   for (const [key, v] of a.settings) if (b.settings.get(key) !== v) out.settingChanges.push(`${key}: ${b.settings.get(key) ?? "（默认）"} → ${v}`);
-  for (const [key, v] of a.carriers) {
-    const now = b.carriers.get(key);
+  const methodsOf = (raw) => {
+    try { return (JSON.parse(raw || "[]") || []).map(methodLabel).join(" · "); } catch (_) { return raw || "-"; }
+  };
+  for (const [key, v] of a.endpoints) {
+    const now = b.endpoints.get(key);
     if (!now) continue;
     const fields = [];
     if (Number(v.enabled) !== Number(now.enabled)) fields.push(`启用 ${Number(now.enabled) ? "是" : "否"} → ${Number(v.enabled) ? "是" : "否"}`);
     if (v.listen !== now.listen) fields.push(`监听 ${now.listen} → ${v.listen}`);
-    if ((v.path || "") !== (now.path || "")) fields.push(`路径 ${now.path || "-"} → ${v.path || "-"}`);
-    if (fields.length) out.carrierChanges.push({ key, fields });
+    if ((v.methods || "") !== (now.methods || "")) fields.push(`方式 ${methodsOf(now.methods)} → ${methodsOf(v.methods)}`);
+    if (fields.length) out.endpointChanges.push({ key, fields });
   }
-  out.total = out.added.length + out.removed.length + out.changed.length + out.settingChanges.length + out.carrierChanges.length;
+  out.total = out.added.length + out.removed.length + out.changed.length + out.settingChanges.length + out.endpointChanges.length;
   return out;
 }
 async function renderSnapshots() {
@@ -1761,7 +1903,7 @@ async function renderSnapshots() {
       + block("将被删除", diff.removed, "")
       + block("将被修改", diff.changed, "")
       + block("设置项变化", diff.settingChanges, "")
-      + block("承载变化", diff.carrierChanges.map((c) => ({ key: c.key, fields: c.fields })), "");
+      + block("接入点变化", diff.endpointChanges, "");
   }
 
   document.querySelectorAll("#page [data-diff]").forEach((b) => b.onclick = () => {
@@ -1819,7 +1961,7 @@ async function renderSnapshots() {
 }
 function reasonText(reason) {
   const map = { tunnels: "隧道变更", clients: "客户端变更", "settings": "设置变更", policy: "策略变更",
-    carriers: "承载变更", rollback: "回滚", import: "配置导入", system: "系统" };
+    endpoints: "接入点变更", rollback: "回滚", import: "配置导入", system: "系统" };
   return map[reason] || reason || "-";
 }
 

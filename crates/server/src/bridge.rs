@@ -17,10 +17,12 @@ use frl_proto::msg::{
 use frl_proto::{
     DEAD_AFTER_SECS, HEARTBEAT_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, PROTO_VER_MIN, VERSION,
 };
+use frl_transport::endpoint::{Allowed, negotiate};
 use frl_transport::tls;
 use frl_transport::yamux_session::default_config;
 use frl_transport::{Mode, TlsAcceptor, frameio};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -29,7 +31,7 @@ use crate::policy::ClientPolicy;
 use crate::registry::Registry;
 use crate::security::{self, Security};
 use crate::stats::StatsHub;
-use crate::store::{CarrierRow, ClientRow, Store, now_ms};
+use crate::store::{ClientRow, EndpointRow, Store, now_ms};
 
 /// 承载建连与 TLS 握手超时
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(frl_proto::CONNECT_TIMEOUT_SECS);
@@ -47,9 +49,6 @@ const ABUSE_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 /// 流的发送队列里没被 driver 取出写走，对端只会看到 EOF，无法区分「鉴权失败」与
 /// 「网络抖动」，也就不会走长退避。
 const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(150);
-
-/// ws/wss/httpupgrade 的默认路径
-const DEFAULT_BRIDGE_PATH: &str = "/__frl/bridge";
 
 /// 并发连接限制器：全局 + 每 IP；上限来自安全策略（热更新后下一次 accept 即生效）
 struct ConnectionLimiter {
@@ -112,6 +111,10 @@ impl Drop for ConnectionGuard {
 }
 
 /// 承载接入上下文
+///
+/// 只放「所有接入点共享」的东西：会话收尾要用的存储、注册表、安全策略，以及协商判定要的
+/// 承载集合。接入点与承载集合都是**热可换**的（见 [`Bridge::reload`]），所以后者不在这里
+/// 构造期冻结，而是放在 [`Routing`] 后面按需替换；证书在进程生命周期内不变。
 pub struct BridgeCtx {
     pub store: Store,
     pub registry: Registry,
@@ -121,16 +124,113 @@ pub struct BridgeCtx {
     pub security: Arc<Security>,
     /// 进程级退出信号：会话收到后回 `GoAway` 再断开，让 客户端 3s 后重连
     pub cancel: CancellationToken,
+    /// 隧道监管器：客户端重新接入时复位健康状态（见 `Supervisor::reset_health`）
+    tunnels: Arc<crate::tunnel::Supervisor>,
     allow_plaintext_token: bool,
-    acceptor: Option<TlsAcceptor>,
+    /// 接入点上的 TLS 接收器（ALPN 同时列 `frl/1` 与 `http/1.1`）
+    acceptor: TlsAcceptor,
     limiter: Arc<ConnectionLimiter>,
-    /// 实际监听中的承载名单（`HelloAck` 只承诺这些）
-    carrier_names: Vec<String>,
-    /// 承载名 → 是否自带加密（鉴权时的明文拦截要用）
-    carrier_secure: HashMap<String, bool>,
+    /// 数据面证书：新增 udp 接入点时要就地起 quinn 端点
+    cert_pem: String,
+    key_pem: String,
+    routing: StdMutex<Routing>,
 }
 
-/// 启动所有已启用的承载监听；返回实际绑定的列表
+/// 接入面上「能被协商出来」的承载集合
+///
+/// 换承载开关（`carriers.enabled`）时整块替换：新连接按新集合协商，已建立的会话不受影响
+/// （会话的承载在握手时就定了，中途改集合只该影响后来者）。
+#[derive(Clone, Default)]
+struct Routing {
+    /// 端点名 → 该端点的协商计划
+    endpoints: HashMap<String, EndpointPlan>,
+}
+
+/// 单个接入点允许谈什么（ADR-015：方式跟着端点走，不再是全局一套）
+#[derive(Clone, Default)]
+struct EndpointPlan {
+    /// tcp 侧候选（按 rank 排序：日志、`HelloAck`、协商判定三处同序）
+    tcp_allowed: Vec<Allowed>,
+    /// tcp 侧可服务的方式名单（`HelloAck` 只承诺这些）
+    carrier_names: Vec<String>,
+    /// 是否接受 quic（占 UDP 端口）
+    quic: bool,
+}
+
+impl EndpointPlan {
+    /// 该端点是否需要监听（两个族都空，它就是死的）
+    fn listens(&self) -> bool {
+        !self.tcp_allowed.is_empty() || self.quic
+    }
+}
+
+impl BridgeCtx {
+    fn routing_guard(&self) -> std::sync::MutexGuard<'_, Routing> {
+        self.routing.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 取某个接入点的协商计划（每次 accept 取一次快照，改配置立刻影响新连接）
+    fn plan(&self, endpoint: &str) -> Option<EndpointPlan> {
+        self.routing_guard().endpoints.get(endpoint).cloned()
+    }
+
+    /// 该方式是否自带加密（鉴权时的明文拦截要用）
+    ///
+    /// 直接查代码常量：这是「方式是什么」的事实，不随配置变化，没必要进 `Routing`。
+    fn carrier_secure(&self, carrier: &str) -> bool {
+        frl_proto::carrier::get(carrier).is_some_and(|meta| meta.secure)
+    }
+}
+
+/// 接入点监管器
+///
+/// 「监听」不再是一次性动作：管理面改接入点（增删、改端口、停用）后调 [`Bridge::reload`]
+/// 按 DB 与运行状态的差量启停，不用重启进程——重启会掐断所有在线会话，而改一个端口
+/// 本来不该有这种代价。
+pub struct Bridge {
+    ctx: Arc<BridgeCtx>,
+    /// 运行中的接入点：名称 → 任务。它同时是 `reload` 的串行锁，
+    /// 两个管理面请求同时点「重载」不会互相抢同一个端口
+    running: Mutex<HashMap<String, Running>>,
+}
+
+/// 一个接入点的运行态
+///
+/// 可能同时有两条 accept 循环：同一个端口号上 TCP 与 UDP 各一份（端口空间独立）。
+struct Running {
+    listen: String,
+    /// 监听参数指纹（地址 + 路径 + 方式）：变了就得重绑，未变则保留在线会话
+    signature: String,
+    cancel: CancellationToken,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// 一个接入点的运行态快照
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveEndpoint {
+    pub name: String,
+    pub listen: String,
+}
+
+/// 一次热重载的结果（管理面回显与日志用）
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ReloadReport {
+    /// 新开始监听的接入点（`名称@地址`）
+    pub started: Vec<String>,
+    /// 被停掉的接入点（名称）
+    pub stopped: Vec<String>,
+    /// 失败的接入点（`名称: 原因`）——成功的照常生效，不因一个端口被占就整体回滚
+    pub failed: Vec<String>,
+}
+
+impl ReloadReport {
+    /// 是否有失败项
+    pub fn has_failure(&self) -> bool {
+        !self.failed.is_empty()
+    }
+}
+
+/// 建立监管器并完成首次监听
 ///
 /// 装配函数，参数多但彼此语义独立（存储、注册表、统计、安全策略、证书、取消令牌），
 /// 收进结构体反而会让调用方多绕一层，故保留扁平签名。
@@ -143,30 +243,14 @@ pub async fn start(
     allow_plaintext_token: bool,
     cert_pem: &str,
     key_pem: &str,
+    tunnels: Arc<crate::tunnel::Supervisor>,
     cancel: CancellationToken,
-) -> Result<Vec<(String, String)>> {
-    let rows = store.carriers().await?;
-    let mut enabled: Vec<CarrierRow> = Vec::new();
-    for row in rows.into_iter().filter(|row| row.enabled != 0) {
-        // DB 里出现本版本未实现的承载只告警跳过，不能假装在服务
-        if frl_proto::carrier::implemented(&row.name) {
-            enabled.push(row);
-        } else {
-            tracing::warn!(
-                carrier = %row.name,
-                "该承载在本版本未实现，已跳过（避免误以为在提供服务）"
-            );
-        }
-    }
-    if enabled.is_empty() {
-        return Err(anyhow!("没有已启用的承载，至少启用 tls 或 tcp"));
-    }
-
-    let acceptor = if enabled.iter().any(|row| row.secure != 0) {
-        Some(tls::acceptor_from_pem(cert_pem, key_pem).context("构造 TLS 接收器失败")?)
-    } else {
-        None
-    };
+) -> Result<Arc<Bridge>> {
+    // 接入点要同时接受裸 tls 与 HTTP 族，ALPN 必须两个都列上。
+    // 无条件建接收器：只开明文承载时它只是用不上，构造代价可忽略，
+    // 换来的是「之后在管理面启用加密承载」不需要重启。
+    let acceptor = tls::acceptor_from_pem_alpn(cert_pem, key_pem, &[tls::ALPN, tls::ALPN_HTTP])
+        .context("构造 TLS 接收器失败")?;
 
     let ctx = Arc::new(BridgeCtx {
         store,
@@ -174,19 +258,21 @@ pub async fn start(
         stats,
         security: Arc::clone(&security),
         cancel: cancel.clone(),
+        tunnels,
         allow_plaintext_token,
         acceptor,
         limiter: ConnectionLimiter::new(),
-        carrier_names: enabled.iter().map(|row| row.name.clone()).collect(),
-        carrier_secure: enabled
-            .iter()
-            .map(|row| (row.name.clone(), row.secure != 0))
-            .collect(),
+        cert_pem: cert_pem.to_string(),
+        key_pem: key_pem.to_string(),
+        routing: StdMutex::new(Routing::default()),
+    });
+    let bridge = Arc::new(Bridge {
+        ctx: Arc::clone(&ctx),
+        running: Mutex::new(HashMap::new()),
     });
 
     // fail2ban 状态定期清理，避免长期运行时 HashMap 无限增长
     {
-        let security = Arc::clone(&security);
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(ABUSE_PRUNE_INTERVAL);
@@ -201,62 +287,273 @@ pub async fn start(
         });
     }
 
-    let mut bound = Vec::new();
-    let mut tcp_listeners = Vec::new();
-    for row in enabled {
-        if row.name == "quic" {
-            let addr: SocketAddr = row
-                .listen
-                .parse()
-                .with_context(|| format!("quic 承载监听地址非法: {}", row.listen))?;
-            let endpoint = frl_transport::quic::server_endpoint(addr, cert_pem, key_pem)
-                .with_context(|| format!("quic 承载绑定 {} 失败", row.listen))?;
-            bound.push((row.name.clone(), row.listen.clone()));
-            let ctx = Arc::clone(&ctx);
-            let cancel = cancel.clone();
-            let carrier = row.name.clone();
-            tokio::spawn(async move {
-                quic_accept_loop(ctx, endpoint, carrier, cancel).await;
-            });
-            continue;
-        }
-        let listener = TcpListener::bind(&row.listen)
+    let report = bridge.reload().await.context("首次建立接入点监听失败")?;
+    // 一个都没绑上就等于没在服务：启动阶段必须硬失败，不能起个「活着但不接客」的进程
+    if report.started.is_empty() {
+        return Err(anyhow!(
+            "没有任何接入点成功建立监听：{}",
+            if report.failed.is_empty() {
+                "（没有已启用的接入点）".to_string()
+            } else {
+                report.failed.join("；")
+            }
+        ));
+    }
+    Ok(bridge)
+}
+
+impl Bridge {
+    /// 运行中的接入点，管理面展示「实际在听什么」用
+    pub async fn running(&self) -> Vec<LiveEndpoint> {
+        let mut list: Vec<LiveEndpoint> = self
+            .running
+            .lock()
             .await
-            .with_context(|| format!("承载 {} 绑定 {} 失败", row.name, row.listen))?;
-        bound.push((row.name.clone(), row.listen.clone()));
-        tcp_listeners.push((row, listener));
+            .iter()
+            .map(|(name, task)| LiveEndpoint {
+                name: name.clone(),
+                listen: task.listen.clone(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
     }
 
-    for (row, listener) in tcp_listeners {
-        let ctx = Arc::clone(&ctx);
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            accept_loop(ctx, row, listener, cancel).await;
-        });
+    /// 按 DB 差量重建接入点监听
+    ///
+    /// 顺序是**先停后启**：同一端口不先关就绑不上。停掉的接入点上的在线会话会被断开
+    /// （客户端按退避重连到剩下的接入点），这是改端口的必然代价，日志里会写清楚。
+    pub async fn reload(&self) -> Result<ReloadReport> {
+        let routing = self.read_routing().await?;
+        let endpoints: Vec<EndpointRow> = self
+            .ctx
+            .store
+            .bridge_endpoints()
+            .await?
+            .into_iter()
+            .filter(|row| row.enabled != 0)
+            .collect();
+
+        // 协商计划先换：新连接立刻按新集合协商，已有会话不受影响
+        let names_changed = {
+            let mut guard = self.ctx.routing_guard();
+            let mut before: Vec<String> = guard.endpoints.keys().cloned().collect();
+            before.sort();
+            *guard = routing;
+            let mut after: Vec<String> = guard.endpoints.keys().cloned().collect();
+            after.sort();
+            before != after
+        };
+        if names_changed {
+            tracing::info!("接入面端点集合已更新（新连接生效）");
+        }
+
+        let mut report = ReloadReport::default();
+        let mut running = self.running.lock().await;
+
+        // 1) 停：被删、停用、或监听参数（地址 / 路径 / 方式）变了的。
+        //    路径与方式变化也要重绑，否则 HTTP 族会继续按旧路径判定、按旧集合协商。
+        let stale: Vec<String> = running
+            .iter()
+            .filter(
+                |(name, task)| match endpoints.iter().find(|row| &row.name == *name) {
+                    Some(row) => endpoint_signature(row) != task.signature,
+                    None => true,
+                },
+            )
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            if let Some(task) = running.remove(&name) {
+                task.cancel.cancel();
+                let listen = task.listen.clone();
+                // 等它真正释放端口再绑新的：accept 在 select 里，取消后立即返回
+                for handle in task.handles {
+                    let _ = timeout(Duration::from_secs(2), handle).await;
+                }
+                tracing::info!(endpoint = %name, %listen, "接入点监听已停止");
+                report.stopped.push(name);
+            }
+        }
+
+        // 2) 启：新增与（刚停下的）变更项
+        for endpoint in &endpoints {
+            if running.contains_key(&endpoint.name) {
+                continue;
+            }
+            match self.spawn_endpoint(endpoint).await {
+                Ok(task) => {
+                    tracing::info!(
+                        endpoint = %endpoint.name,
+                        listen = %endpoint.listen,
+                        methods = %endpoint.methods,
+                        "接入点已开始监听"
+                    );
+                    report
+                        .started
+                        .push(format!("{}@{}", endpoint.name, endpoint.listen));
+                    running.insert(endpoint.name.clone(), task);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        endpoint = %endpoint.name,
+                        listen = %endpoint.listen,
+                        error = %err,
+                        "接入点监听失败（其余接入点照常服务）"
+                    );
+                    report.failed.push(format!("{}: {err}", endpoint.name));
+                }
+            }
+        }
+        Ok(report)
     }
-    Ok(bound)
+
+    /// 从 DB 推导「每个接入点允许谈什么」
+    ///
+    /// 方式自带传输族：`quic` 归 UDP，其余归 TCP。同一个端点因此可能同时出现在两个族的
+    /// 监听里——这正是「一个端口同时开 TCP 与 UDP」的实现方式，不需要额外的开关。
+    async fn read_routing(&self) -> Result<Routing> {
+        let rows = self.ctx.store.bridge_endpoints().await?;
+        let mut endpoints: HashMap<String, EndpointPlan> = HashMap::new();
+        for row in rows.iter().filter(|row| row.enabled != 0) {
+            let methods = frl_proto::carrier::normalize(&row.method_list());
+            if methods.is_empty() {
+                tracing::warn!(
+                    endpoint = %row.name,
+                    "接入点没有勾选任何接入方式（或全部未实现），已跳过"
+                );
+                continue;
+            }
+            let path = row.path.clone();
+            let tcp_names: Vec<String> = methods
+                .iter()
+                .filter(|method| !frl_proto::carrier::is_udp(method))
+                .cloned()
+                .collect();
+            let tcp_allowed: Vec<Allowed> = tcp_names
+                .iter()
+                .map(|name| Allowed::new(name.clone(), path.clone()))
+                .collect();
+            let quic = methods
+                .iter()
+                .any(|method| frl_proto::carrier::is_udp(method));
+            let plan = EndpointPlan {
+                tcp_allowed,
+                carrier_names: tcp_names,
+                quic,
+            };
+            if !plan.listens() {
+                continue;
+            }
+            endpoints.insert(row.name.clone(), plan);
+        }
+        if endpoints.is_empty() {
+            return Err(anyhow!(
+                "没有可服务的接入点：至少需要一个已启用、且勾了接入方式的接入点"
+            ));
+        }
+        Ok(Routing { endpoints })
+    }
+
+    /// 为一个接入点建监听并起接受循环
+    ///
+    /// 两个族都要绑：先把 socket 全绑上再起循环，避免「UDP 绑成功、TCP 失败」留下一个
+    /// 没人收的半开端口。
+    async fn spawn_endpoint(&self, endpoint: &EndpointRow) -> Result<Running> {
+        let plan = self
+            .ctx
+            .plan(&endpoint.name)
+            .ok_or_else(|| anyhow!("接入点没有可服务的接入方式"))?;
+        if !plan.listens() {
+            return Err(anyhow!("接入点没有可服务的接入方式"));
+        }
+
+        let cancel = self.ctx.cancel.child_token();
+        let ctx = Arc::clone(&self.ctx);
+        let listen = endpoint.listen.clone();
+        let addr: SocketAddr = listen
+            .parse()
+            .with_context(|| format!("监听地址非法: {listen}"))?;
+
+        let quic = if plan.quic {
+            Some(
+                frl_transport::quic::server_endpoint(addr, &ctx.cert_pem, &ctx.key_pem)
+                    .with_context(|| format!("绑定 {listen}/udp 失败"))?,
+            )
+        } else {
+            None
+        };
+        let tcp = if plan.tcp_allowed.is_empty() {
+            None
+        } else {
+            Some(
+                TcpListener::bind(&listen)
+                    .await
+                    .with_context(|| format!("绑定 {listen}/tcp 失败"))?,
+            )
+        };
+
+        let mut handles = Vec::new();
+        if let Some(quic) = quic {
+            handles.push(tokio::spawn(quic_accept_loop(
+                Arc::clone(&ctx),
+                quic,
+                endpoint.name.clone(),
+                vec!["quic".to_string()],
+                cancel.clone(),
+            )));
+        }
+        if let Some(listener) = tcp {
+            handles.push(tokio::spawn(tcp_endpoint_loop(
+                Arc::clone(&ctx),
+                endpoint.name.clone(),
+                listener,
+                plan,
+                cancel.clone(),
+            )));
+        }
+
+        Ok(Running {
+            listen,
+            signature: endpoint_signature(endpoint),
+            cancel,
+            handles,
+        })
+    }
+}
+
+/// 监听参数指纹：地址 + 路径 + 方式
+///
+/// 任一变化都要重绑：路径变了 HTTP 族会继续按旧路径判定，方式变了协商集合会不对。
+fn endpoint_signature(row: &EndpointRow) -> String {
+    format!("{}|{}|{}", row.listen, row.path, row.methods)
 }
 
 /// QUIC 接入循环：一条连接即一条会话
 async fn quic_accept_loop(
     ctx: Arc<BridgeCtx>,
-    endpoint: frl_transport::quic::Endpoint,
-    carrier: String,
+    quic: frl_transport::quic::Endpoint,
+    name: String,
+    promised: Vec<String>,
     cancel: CancellationToken,
 ) {
-    tracing::info!(carrier = %carrier, listen = %endpoint.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| "-".into()), "承载开始接受连接");
+    let listen = quic
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "-".to_string());
+    tracing::info!(endpoint = %name, %listen, "接入点开始接受连接（QUIC）");
     loop {
         let incoming = tokio::select! {
             _ = cancel.cancelled() => break,
-            item = endpoint.accept() => item,
+            item = quic.accept() => item,
         };
         let Some(connecting) = incoming else { break };
         let remote = connecting.remote_address();
-        let Some(slot) = admit(&ctx, remote.ip(), &carrier) else {
+        let Some(slot) = admit(&ctx, remote.ip(), "quic") else {
             continue;
         };
         let ctx = Arc::clone(&ctx);
-        let carrier = carrier.clone();
+        let promised = promised.clone();
         tokio::spawn(async move {
             let conn = match timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(Ok(conn)) => conn,
@@ -270,24 +567,34 @@ async fn quic_accept_loop(
                 }
             };
             let session = Arc::new(frl_transport::quic::QuicSession::new(conn));
-            let result = serve_session(ctx, session, remote, carrier.clone()).await;
+            let result = serve_session(ctx, session, remote, "quic".to_string(), promised).await;
             if let Err(err) = result {
-                tracing::debug!(%remote, carrier = %carrier, error = %err, "会话结束");
+                tracing::debug!(%remote, carrier = "quic", error = %err, "会话结束");
             }
             drop(slot);
         });
     }
-    tracing::info!(carrier = %carrier, "承载监听已停止");
+    tracing::info!(endpoint = %name, "接入点监听已停止（QUIC）");
 }
 
-async fn accept_loop(
+/// 一个 TCP 接入点的接受循环（ADR-014：端口只认传输族，承载靠协商）
+async fn tcp_endpoint_loop(
     ctx: Arc<BridgeCtx>,
-    row: CarrierRow,
+    endpoint: String,
     listener: TcpListener,
+    plan: EndpointPlan,
     cancel: CancellationToken,
 ) {
-    tracing::info!(carrier = %row.name, listen = %row.listen, "承载开始接受连接");
-    let secure = row.secure != 0;
+    let listen = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "-".to_string());
+    tracing::info!(
+        endpoint = %endpoint,
+        %listen,
+        carriers = ?plan.carrier_names,
+        "接入点开始接受连接（TCP，方式按连接内容协商）"
+    );
     loop {
         let accepted = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -298,31 +605,29 @@ async fn accept_loop(
                 if let Err(err) = socket.set_nodelay(true) {
                     tracing::debug!(error = %err, "设置 TCP_NODELAY 失败");
                 }
-                let Some(slot) = admit(&ctx, peer.ip(), &row.name) else {
+                let Some(slot) = admit(&ctx, peer.ip(), &endpoint) else {
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                let carrier = row.name.clone();
-                let path = row
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_BRIDGE_PATH.to_string());
+                // 每个连接克隆一次计划：管理面刚改过配置时，新连接立刻按新集合协商
+                let allowed = Arc::new(plan.tcp_allowed.clone());
+                let promised = plan.carrier_names.clone();
                 let decoy = decoy_of(&ctx);
                 tokio::spawn(async move {
                     if let Err(err) =
-                        serve_tcp(ctx, socket, peer, carrier, secure, path, decoy, slot).await
+                        serve_endpoint(ctx, socket, peer, allowed, promised, decoy, slot).await
                     {
-                        tracing::debug!(%peer, error = %err, "会话结束");
+                        tracing::debug!(%peer, error = %format!("{err:#}"), "会话结束");
                     }
                 });
             }
             Err(err) => {
-                tracing::warn!(carrier = %row.name, error = %err, "accept 失败");
+                tracing::warn!(endpoint = %endpoint, error = %err, "accept 失败");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
-    tracing::info!(carrier = %row.name, "承载监听已停止");
+    tracing::info!(endpoint = %endpoint, "接入点监听已停止");
 }
 
 /// 建连准入：fail2ban 封禁 → 探测限流 → 全局/单 IP 连接数
@@ -358,72 +663,34 @@ fn decoy_of(ctx: &BridgeCtx) -> frl_transport::Decoy {
     }
 }
 
-/// 处理一条 TCP 族承载连接：TLS（可选）→ 承载握手 → yamux → 会话
+/// 处理一条接入点连接：协商承载（TLS/HTTP 判定在 `transport::endpoint`）→ yamux → 会话
 ///
-/// 参数由 accept 循环逐一准备好后传入，拆分结构体只会让所有权转移更绕，故保留。
-#[allow(clippy::too_many_arguments)]
-async fn serve_tcp(
+/// 承载压缩成「协商结果」，本层不再按承载名分叉；准入仍只走 [`admit`]。
+async fn serve_endpoint(
     ctx: Arc<BridgeCtx>,
     socket: TcpStream,
     peer: SocketAddr,
-    carrier: String,
-    secure: bool,
-    path: String,
+    allowed: Arc<Vec<Allowed>>,
+    promised: Vec<String>,
     decoy: frl_transport::Decoy,
     _slot: ConnectionGuard,
 ) -> Result<()> {
-    let io: frl_transport::BoxStream = if secure {
-        let acceptor = ctx
-            .acceptor
-            .as_ref()
-            .ok_or_else(|| anyhow!("承载 {carrier} 缺少 TLS 配置"))?;
-        let stream = timeout(CONNECT_TIMEOUT, acceptor.accept(socket))
-            .await
-            .map_err(|_| anyhow!("TLS 握手超时"))?
-            .context("TLS 握手失败")?;
-        Box::new(stream)
-    } else {
-        Box::new(socket)
-    };
-
-    // ws/wss/httpupgrade 在字节通道上再做一次应用层握手，之后统一交给 yamux
-    let session: Arc<dyn frl_transport::Session> = match carrier.as_str() {
-        "ws" | "wss" => {
-            let stream = timeout(
-                CONNECT_TIMEOUT,
-                frl_transport::ws::server_with(io, &path, decoy),
-            )
-            .await
-            .map_err(|_| anyhow!("WebSocket 握手超时"))?
-            .context("WebSocket 握手失败")?;
-            Arc::new(frl_transport::YamuxSession::new(
-                stream,
-                Mode::Server,
-                default_config(),
-            ))
-        }
-        "httpupgrade" => {
-            let stream = timeout(
-                CONNECT_TIMEOUT,
-                frl_transport::httpupgrade::server_with(io, &path, decoy),
-            )
-            .await
-            .map_err(|_| anyhow!("httpupgrade 握手超时"))?
-            .context("httpupgrade 握手失败")?;
-            Arc::new(frl_transport::YamuxSession::new(
-                stream,
-                Mode::Server,
-                default_config(),
-            ))
-        }
-        _ => Arc::new(frl_transport::YamuxSession::new(
-            io,
-            Mode::Server,
-            default_config(),
-        )),
-    };
-
-    serve_session(ctx, session, peer, carrier).await
+    let negotiated = negotiate(
+        socket,
+        Some(&ctx.acceptor),
+        &allowed,
+        decoy,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .context("接入点承载协商失败")?;
+    let carrier = negotiated.carrier;
+    let session: Arc<dyn frl_transport::Session> = Arc::new(frl_transport::YamuxSession::new(
+        negotiated.io,
+        Mode::Server,
+        default_config(),
+    ));
+    serve_session(ctx, session, peer, carrier, promised).await
 }
 
 /// 会话级流程：控制流 → Hello → 鉴权 → HelloAck/ConfigSync → 会话循环
@@ -432,8 +699,9 @@ async fn serve_session(
     session: Arc<dyn frl_transport::Session>,
     peer: SocketAddr,
     carrier: String,
+    promised: Vec<String>,
 ) -> Result<()> {
-    let secure = ctx.carrier_secure.get(&carrier).copied().unwrap_or(false);
+    let secure = ctx.carrier_secure(&carrier);
 
     // 首条入站流固定为控制流
     let mut ctrl = timeout(HELLO_TIMEOUT, session.accept_stream())
@@ -495,7 +763,8 @@ async fn serve_session(
             heartbeat_secs: HEARTBEAT_SECS,
             config_revision: 0,
             max_streams,
-            carriers: ctx.carrier_names.clone(),
+            // 只承诺这个端口真能服务的方式：客户端据此不再白试不支持的那些
+            carriers: promised,
         },
     )
     .await?;
@@ -548,21 +817,25 @@ async fn serve_session(
         client= %hello.client_ver,
         "客户端已接入"
     );
+    // 掉线期间探测可能把目标误判成不可用（探的是已死未收的旧会话）；
+    // 客户端既然回来了，健康状态就该重新判，而不是让它先吃几秒「快速拒绝」
+    ctx.tunnels.reset_health(client.id).await;
 
     let result = session_loop(&ctx, &client, ctrl, config_rx, kick).await;
 
-    let was_latest = guard.finish().await;
+    // 返回 false 表示该客户端还有别的会话在线（ADR-014：tcp 族 + udp 族可以并行），
+    // 这时不能写回离线，也不能清统计——清掉就等于把仍在线的备线当成断线
+    let offline = guard.finish().await;
     // 优雅关闭最多等 2s：对端异常时 yamux 可能一直在等流关闭，
     // 超时后直接 drop（YamuxSession::Drop 会 abort driver 并关闭底层连接）
     let _ = timeout(Duration::from_secs(2), session.close()).await;
-    ctx.stats.remove_client(client.id).await;
-    // 只有最新会话才能清在线状态，避免快速重连时把新会话写成离线
-    if was_latest {
+    if offline {
+        ctx.stats.remove_client(client.id).await;
         ctx.store
             .set_online(client.id, false, None, None, None)
             .await?;
     }
-    tracing::info!(client = %client.name, "客户端已断开");
+    tracing::info!(client = %client.name, carrier = %carrier, "客户端会话已断开");
     result
 }
 

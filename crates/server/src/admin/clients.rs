@@ -1,12 +1,21 @@
 use super::*;
 
 /// `online` 以内存注册表为准（DB 的 `clients.online` 只用于重启后兜底展示）
-pub(super) fn client_json(client: &ClientRow, tunnel_count: usize, online: bool) -> Value {
+///
+/// `carriers` 是该客户端当前各条会话的承载名（ADR-014 后一个客户端可同时持有
+/// tcp 族与 udp 族两条会话，列表页据此展示「实际在跑哪些承载」）。
+pub(super) fn client_json(
+    client: &ClientRow,
+    tunnel_count: usize,
+    online: bool,
+    carriers: &[String],
+) -> Value {
     json!({
         "id": client.id,
         "name": client.name,
         "enabled": client.enabled != 0,
         "online": online,
+        "carriers": carriers,
         "remark": client.remark,
         "client_version": client.client_version,
         "client_hostname": client.client_hostname,
@@ -25,16 +34,20 @@ pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json
     let tunnels = state.store.tunnels().await?;
     let online: std::collections::HashSet<i64> =
         state.registry.client_ids().await.into_iter().collect();
-    let items: Vec<Value> = clients
-        .iter()
-        .map(|client| {
-            let count = tunnels
-                .iter()
-                .filter(|tunnel| tunnel.client_id == client.id)
-                .count();
-            client_json(client, count, online.contains(&client.id))
-        })
-        .collect();
+    let mut items = Vec::with_capacity(clients.len());
+    for client in &clients {
+        let count = tunnels
+            .iter()
+            .filter(|tunnel| tunnel.client_id == client.id)
+            .count();
+        let carriers = state.registry.sessions_of(client.id).await;
+        items.push(client_json(
+            client,
+            count,
+            online.contains(&client.id),
+            &carriers,
+        ));
+    }
     Ok(Json(json!({ "items": items })))
 }
 
@@ -53,6 +66,8 @@ pub(super) async fn list_sessions(State(state): State<AdminState>) -> Json<Value
                 "carrier": session.carrier,
                 "peer": session.peer,
                 "since_ms": session.since_ms,
+                // 被选路选中过的次数：多会话时判断「这条线在不在干活」的直接证据
+                "routed": session.routed(),
             })
         })
         .collect();
@@ -140,7 +155,7 @@ pub(super) async fn create_client(
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "client": client_json(&client, 0, false),
+            "client": client_json(&client, 0, false, &[]),
             "invite": invite,
         })),
     ))
@@ -202,8 +217,9 @@ pub(super) async fn update_client(
         )),
     )
     .await;
-    let online = state.registry.session_of(client.id).await.is_some();
-    Ok(Json(client_json(&client, tunnels.len(), online)))
+    let carriers = state.registry.sessions_of(client.id).await;
+    let online = !carriers.is_empty();
+    Ok(Json(client_json(&client, tunnels.len(), online, &carriers)))
 }
 
 pub(super) async fn delete_client(
@@ -331,17 +347,17 @@ pub(super) async fn kick_client(
     Ok(Json(json!({ "kicked": kicked })))
 }
 
-/// 生成接入码：公网主机名 + 已启用承载 + 证书 pin
+/// 生成接入码：公网主机名 + 已启用接入点 + 证书 pin（ADR-015：方式跟着接入点走）
 pub(super) async fn build_invite(
     state: &AdminState,
     token: &str,
     name: &str,
 ) -> Result<String, ApiError> {
-    let carriers = state.store.carriers().await?;
+    let endpoints = state.store.bridge_endpoints().await?;
     let public_host = state.store.public_host().await?;
     Ok(crate::enroll::build_invite(
         &public_host,
-        &carriers,
+        &endpoints,
         &state.pin,
         token,
         name,

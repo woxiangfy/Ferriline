@@ -173,7 +173,23 @@ pub async fn server_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let (head, mut io) = crate::http::read_head(io).await.map_err(head_error)?;
+    let (head, io) = crate::http::read_head(io).await.map_err(head_error)?;
+    server_from_head(head, io, expected_path, decoy).await
+}
+
+/// 用「已经读到的握手头」继续完成服务端握手
+///
+/// 接入点分流器（[`crate::endpoint`]）必须先读一遍头才能判断这条连接是 `ws` 还是
+/// `httpupgrade`，因此把头原样带进来，避免再读一次（对端不会重发）。
+pub async fn server_from_head<S>(
+    head: Vec<u8>,
+    mut io: S,
+    expected_path: &str,
+    decoy: crate::Decoy,
+) -> Result<WsStream<Prefixed<S>>, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let head_text = String::from_utf8_lossy(&head);
     let request_line = head_text
         .split("\r\n")

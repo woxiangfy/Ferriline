@@ -152,7 +152,7 @@ pub fn cookie_path(prefix: &str) -> String {
 const FAVICON_ICO: &[u8] = include_bytes!("ui/favicon.ico");
 
 /// 设置项白名单（UI 可改，且都能热生效或只需重启承载）
-const SETTING_KEYS: [&str; 8] = [
+const SETTING_KEYS: [&str; 9] = [
     "public_host",
     "port_range_start",
     "port_range_end",
@@ -161,6 +161,8 @@ const SETTING_KEYS: [&str; 8] = [
     "udp_session_idle_secs",
     "max_udp_sessions_per_tunnel",
     "admin_username",
+    // 数据面选路：`primary_backup`（默认）| `round_robin`
+    "data_plane",
 ];
 
 /// 管理面 TLS 材料
@@ -194,6 +196,8 @@ pub struct AdminState {
     pub admin_user: String,
     /// 安全策略（UI 可改，热生效）
     pub security: Arc<Security>,
+    /// 接入点监管器：改接入点/承载后调 `reload` 立即生效（ADR-014，不需重启）
+    pub bridge: Arc<crate::bridge::Bridge>,
     /// 管理面是否走 TLS（决定会话 Cookie 要不要带 `Secure`）
     pub secure_cookie: bool,
     /// 注入过入口前缀的管理页 HTML（启动时渲染一次，不每请求替换上百 KB）
@@ -236,7 +240,23 @@ pub async fn serve(
             patch(update_tunnel).delete(delete_tunnel),
         )
         .route("/api/tunnels/{id}/stats", get(tunnel_stats))
-        .route("/api/carriers", get(list_carriers).put(update_carriers))
+        .route(
+            "/api/endpoints",
+            get(list_endpoints)
+                .post(create_endpoint)
+                .put(update_endpoints),
+        )
+        // 手动重载：DB 被 CLI 改过、或上次重载有失败项时用（不重启进程）
+        .route("/api/endpoints/reload", post(reload_endpoints))
+        .route(
+            "/api/endpoints/{id}",
+            axum::routing::delete(delete_endpoint),
+        )
+        // 换握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
+        .route(
+            "/api/endpoints/{id}/rotate-path",
+            post(rotate_endpoint_path),
+        )
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/security", get(get_security).patch(patch_security))
         .route(
@@ -443,8 +463,8 @@ async fn favicon() -> impl IntoResponse {
 }
 
 mod audit;
-mod carriers;
 mod clients;
+mod endpoints;
 mod error;
 mod health;
 mod login;
@@ -456,8 +476,8 @@ mod snapshots;
 mod tunnels;
 
 use self::audit::*;
-use self::carriers::*;
 use self::clients::*;
+use self::endpoints::*;
 use self::error::*;
 use self::health::*;
 use self::login::*;

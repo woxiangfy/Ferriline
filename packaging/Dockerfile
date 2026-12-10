@@ -1,14 +1,17 @@
 # ferriline 单镜像（服务端 + 客户端）
 #
 # 构建：docker build -f packaging/Dockerfile -t frl:dev .
-# 运行：docker run -d --name frl -p 8024:8024 -p 10000-10100:10000-10100 \
-#         -v frl-data:/var/lib/frl frl:dev
+# 运行：docker run -d --name frl -p 8024:8024/tcp -p 8027:8027/udp \
+#         -p 10000-10100:10000-10100 -v frl-data:/var/lib/frl frl:dev
 #
 # 说明：
-# - 承载监听默认在容器内的 127.0.0.1，必须改 listen 为 0.0.0.0 才能被外部访问
-#   （`frl carrier enable tls --listen 0.0.0.0:8024`）；
-# - 公网端口范围建议显式映射（`-p 10000-10100:10000-10100`），否则隧道绑定不到宿主机；
-# - 管理面默认只监听 127.0.0.1:8080，需要远程访问时用 `-p 127.0.0.1:8080:8080` 再走 SSH 隧道。
+# - ADR-014 后端口归**接入点**：默认两个接入点 `0.0.0.0:8024`（tcp 族，族内协商
+#   tls/wss/httpupgrade）与 `0.0.0.0:8027`（udp 族，只有 quic），容器内已是 0.0.0.0，
+#   映射端口即可，不需要再改 listen；
+# - 公网端口范围建议显式映射（`-p 10000-10100:10000-10100`），否则隧道绑在容器命名空间里，
+#   宿主机访问不到；
+# - 管理面默认只监听 127.0.0.1:8080，需要远程访问时用 `-p 127.0.0.1:8080:8080` 再走 SSH 隧道；
+# - 完整部署步骤见仓库 docs/deployment.md。
 
 FROM rust:1-slim AS build
 WORKDIR /src
@@ -41,6 +44,7 @@ USER frl
 WORKDIR /var/lib/frl
 ENV FRL_LOG_LEVEL=info
 VOLUME ["/var/lib/frl"]
-EXPOSE 8024 8025 8026 8027 8028 8029
+# 只有两个接入点在监听；隧道端口段是运行期按隧道定义绑定，EXPOSE 无法枚举
+EXPOSE 8024/tcp 8027/udp
 ENTRYPOINT ["frl", "--config", "/etc/frl/frl.toml"]
 CMD ["server"]

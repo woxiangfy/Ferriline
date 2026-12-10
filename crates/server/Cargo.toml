@@ -35,3 +35,8 @@ tokio-util = "0.7.20"
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+# 只给单元测试实现 `frl_transport::Session` 的假会话用（该 trait 是 async_trait）；
+# 与 frl-transport 同一个 crate 版本，不进产物
+async-trait = "0.1.89"

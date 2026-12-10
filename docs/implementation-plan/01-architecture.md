@@ -1,4 +1,4 @@
-# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~013）
+# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~014）
 
 > 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
 
@@ -11,18 +11,14 @@ flowchart LR
   U["公网用户 / 运维"]
 
   subgraph S["服务端 Ferriline（公网主机）"]
-    C1["carrier: tls :8024"]
-    C2["carrier: wss :8026 /__frl/bridge"]
-    C3["carrier: quic :8027/udp"]
+    E1["接入点 default · 0.0.0.0:8024<br/>TCP: tls · wss · httpupgrade（按首字节 + ALPN 协商）<br/>UDP: quic（同端口号，双 socket）"]
     MUX["会话层<br/>yamux 或 QUIC 原生多流"]
     REG["隧道注册表"]
     L1["TCP 监听 :10001"]
     L2["UDP 监听 :10002"]
     ADMIN["管理面 127.0.0.1:8080<br/>REST + 内嵌单页 UI"]
     DB[("SQLite")]
-    C1 --> MUX
-    C2 --> MUX
-    C3 --> MUX
+    E1 --> MUX
     MUX --> REG
     L1 --> REG
     L2 --> REG
@@ -45,8 +41,9 @@ flowchart LR
 
   U --> L1
   U --> L2
-  C2 <-->|"一条长连接 / 多流"| AG1
-  C1 <-->|"一条长连接 / 多流"| AG2
+  E1 <-->|"会话 1：TCP 面"| AG1
+  E1 <-->|"会话 2：UDP 面（同一端口号，同客户端并行）"| AG1
+  E1 <-->|"会话 1：TCP 面"| AG2
 ```
 
 ### 3.2 客户端接入时序（零配置）
@@ -56,9 +53,10 @@ sequenceDiagram
   participant A as frl-client
   participant S as Ferriline 服务端
 
-  A->>A: 解析接入码（token + 端点列表 + SPKI pin）
-  A->>S: 按序尝试端点（wss → tls → quic）
+  A->>A: 解析接入码（token + 接入点列表 + SPKI pin）
+  A->>S: 对所有接入点并发建连（TCP 面与 UDP 面各一条）
   S-->>A: TLS / QUIC 握手（按 pin 校验服务端证书）
+  S->>S: TCP 面按首字节 + ALPN 判定承载（tls / wss / httpupgrade / ws / tcp）
   A->>S: open_stream + Hello{proto_ver, carrier, token}
   S->>S: SHA-256(token) 查表 → 校验启用/过期/白名单/承载策略
   S-->>A: HelloAck{heartbeat, config_revision, carriers}
@@ -78,7 +76,7 @@ sequenceDiagram
 
   U->>S: connect :10001
   S->>S: 查 tunnel_id → 客户端在线? 配额够?
-  S->>A: 会话 open_stream + 流头 {tunnel_id, kind=tcp}
+  S->>A: 按选路策略取会话 → open_stream + 流头 {tunnel_id, kind=tcp}
   A->>A: 校验 tunnel_id 归属 + target_allowlist
   A->>T: connect 127.0.0.1:22
   A-->>S: 流可用（首字节回传即证明）
@@ -92,7 +90,8 @@ sequenceDiagram
 ### 3.4 进程内任务模型
 
 - 1 个 `tokio` 多线程 runtime（默认 `worker_threads = CPU`）。
-- 每个承载一个 accept/listen 任务：`tcp`/`tls` 直接握手；`ws`/`wss`/`httpupgrade` 走 Upgrade；`quic` 走端点 accept。
+- 每个接入点两个 accept/listen 任务（ADR-015：一个接入点一个端口号）：TCP socket 在 accept 后按首字节 + ALPN 分流接入方式（`tls` / `wss` / `httpupgrade` / `ws` / `tcp`），UDP socket 只有 `quic`；每个任务只承诺该端点勾选的方式。
+- 每个客户端可同时持有多条会话（典型 TCP 面 + UDP 面各一条）：读控制帧、心跳、下发配置、执行 `GoAway` 各一条任务；数据面选哪条会话按 DB 策略，默认主备。
 - 每个 客户端会话一个任务：读控制帧、心跳、下发配置、执行 `GoAway`。
 - 每条业务连接 1 个转发任务（TCP）或 1 个 UDP 会话任务。
 - 管理面独立 `axum` server，独立端口、独立中间件栈。
@@ -131,10 +130,10 @@ TOML 只保留 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log
 **ADR-009 不自研加密与混淆协议**：加密只用 TLS 1.3 / QUIC 的 AEAD；混淆仅限流量整形（帧大小抖动、pad 到固定块）、伪装响应（未授权探测返回可配置假 404）、伪装路径（`path`/`Host` 可配）。
 
 **ADR-010 客户端零配置：一条接入码**
-接入码是单个字符串，内嵌 token、端点列表（含承载、地址、path）、服务端证书 SPKI 指纹、可选显示名：
-`frl1://<base64url({"v":1,"t":"<token>","e":[{"c":"wss","a":"ferriline.example.com:8026","p":"/__frl/bridge"},{"c":"tls","a":"ferriline.example.com:8024"}],"pin":"sha256:…"})>`
-理由：客户端不需要「服务端地址 + 端口 + path + CA 路径 + 传输类型」五个配置项，也不需要在自签证书时关校验；一条码即可上线，且能承载多端点回退。
-代价：接入码等同凭据（与 token 同级敏感），且改端点需重新发放；UI 提供「查看/重置接入码」。为兼容调试，仍支持 `--token <裸 token>` + `--server <addr>`。
+接入码是单个字符串，内嵌 token、**接入点列表**（传输族 + 地址，不含具体承载）、服务端证书 SPKI 指纹、可选显示名：
+`frl1://<base64url({"v":2,"t":"<token>","e":[{"x":"tcp","a":"ferriline.example.com:8024"},{"x":"udp","a":"ferriline.example.com:8024"}],"pin":"sha256:…"})>`
+理由：客户端不需要「服务端地址 + 端口 + CA 路径 + 传输类型」四个配置项，也不需要在自签证书时关校验；一条码即可上线。接入点数量由管理员决定（可只给一个），承载在该接入点内协商（ADR-014），因此接入码不写承载。
+代价：接入码等同凭据（与 token 同级敏感），且改接入点需重新发放；UI 提供「查看/重置接入码」。为兼容调试，仍支持 `--token <裸 token>` + `--server <addr>`。
 有效期以服务端为准（不进接入码，避免客户端可篡改或与服务端漂移）；接入码内仅保留可选 `exp` 提示，供 客户端本地提前告警。
 
 **ADR-011 管理面不启用 TLS**
@@ -149,5 +148,40 @@ TOML 只保留 `data_dir`、`[admin] bind`、`[security] allow_insecure`、`[log
 理由：证书申请/续期/上传私钥/吊销是独立的复杂工程，先挪出 MVP 关键路径；SPKI pin 的强度足够。
 代价：换证书或换机器后需重新发放接入码；不支持用户自带证书。
 后续：自定义证书（DB 只存路径）、热重载、mTLS、内置 CA 签发。
+
+**ADR-014 接入面按传输族建模，族内承载自协商，客户端多会话并行**
+接入面不是「一承载一端口」，而是**管理员配置的接入点集合**（0..N，存 DB，热生效）。每个接入点只绑定一个**传输族**（`tcp` 或 `udp`）：
+1. **TCP 接入点内部承载协商**：accept 后 peek 首字节 —— `0x16` 走 TLS 并按 ALPN 分流（`frl/1` → 裸 `tls`；`http/1.1` → 读 HTTP Upgrade，按 `Sec-WebSocket-Key` 区分 `wss` / `httpupgrade`）；明文 `GET` 走明文 `ws` / `httpupgrade`；其余按 yamux 帧当 `tcp` 承载。**UDP 接入点只有 `quic`**，无协商。
+2. 承载是否在该接入点被接受仍由 DB `carriers.enabled` 决定（`strict` 下明文承载即使识别出来也直接关闭）；准入仍只走唯一的 `admit()`，分流器只做识别、不做协议实现（≤120 行）。
+3. **客户端可同时接入多个接入点**（典型：一个 TCP + 一个 UDP），即同一 `client_id` 持有多条已注册会话。客户端不设族限定，见到接入点就并发接入（单个接入点失败即放弃，不永久排除）。
+4. **数据面选路进 DB，默认主备**：一条会话主用、其余热备；主会话断开时新连接落备用，已建立连接不迁移（TCP 无法迁移，口径同 `10-tier2-design.md` §1.6）。
+
+理由：环境放行是按**传输族**分的（TCP 端口 / UDP 端口），不是按承载分的。把承载绑死在端口上，会逼管理员为「TLS 化的一次协议变体」各开一个端口，并把接入码塞满本网络里不可达的候选。
+wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: transport、`a`: addr）」，`INVITE_VERSION` → 2；客户端保留 v1 双读（v1 走旧回退链）。流头、`Hello`、`PROTO_VER` 不变（`Hello.carrier` 仅作观测，服务端以自己判定为准）。
+注册表影响：`registry` 由 `HashMap<client_id, SessionSlot>` 改为按 `(client_id, session_id)` 的集合；`session_of` 改为按策略选会话；`config_revision` ack、`StatsSync`、`max_streams` 预算、`kick`、在线数与 `max_clients` 全部按「客户端」聚合；`SessionGuard` 结束只删自己的槽（现状按 `client_id` 删会串台）。
+代价：接入面是客户端第一跳，分流器出错影响全部接入；多会话使注册表、confighub、统计、踢线全部改口径。控制：每种承载组合各一条 e2e + 多会话 e2e；过渡期**不保留**「按承载多端口」并存模式，避免出现第二套入口。
+
+**落地状态（2026-12-10）**：四条全部实现。
+
+- 第 1 条：`transport::endpoint::negotiate` 做判定，`bridge::serve_endpoint` 只拿「协商结果」，不再按承载名分叉。
+- 第 2 条：`bridge_endpoints` 表 + `frl endpoint list|add|remove|enable|disable|listen` + `GET|POST|PUT|DELETE /api/endpoints`；分流器里承载是否可用仍查 `carriers.enabled`，准入仍只走 `admit()`。
+- 第 3 条：接入码 v2 用 `x` 写传输族（v1 双读）；客户端按**接入点分组**并发，组内按 `rank` 回退、组间并行。
+- 第 4 条：`registry` 为 `HashMap<client_id, Vec<SessionSlot>>`，`settings.data_plane`（`primary_backup` 默认 / `round_robin`）决定 `session_of` 选哪条；`config_revision` ack、`StatsSync`、`max_streams`、`kick`、配置推送按客户端聚合并覆盖全部会话；`SessionGuard` 只删自己那条。同一客户端在**同一承载**上只保留最新会话（新会话顶掉旧会话并取消其控制面）——否则进程被强杀后残留的 QUIC 会话会成为主会话，把新连接全吞掉。
+- 落地后的两处补强（2026-12-10 第二轮）：① `bridge` 变成监管器（`Bridge::reload`），改接入点/改承载开关不再需要重启——见下条「热重建」；② QUIC 显式设 `max_idle_timeout = 20s` + `keep_alive_interval = 8s`（两端同设，真空闲超时取较小者），让被强杀的客户端能在 20s 内被回收，会话数与在线数不再短时虚高。
+
+**热重建（接入点）**：`Bridge` 持有「会话上下文 + 运行中的监听集合」，`reload()` 读 DB 与运行态做差量——先停（被删/停用/改端口/改传输族）再启（新增与变更）。停掉的接入点上的在线会话会被断开，客户端自行重连到其余接入点，所以文档口径是「先加新接入点、再停旧的」。承载开关同一机制：`routing` 整块替换，**新连接**按新集合协商，在线会话不受影响。管理面 `POST /api/endpoints/reload` 提供手动重载（CLI 只写库，跑着的服务端点一次即可生效，不必重启）。
+
+**ADR-015 接入点 = 一个 `ip:port` + 该端口允许的接入方式列表**
+ADR-014 的「传输族接入点」仍然把 tcp/udp 建成两行（`default-tcp` / `default-udp`），UI 上还出现了「承载页 + 监听列」这种没人能理解的遗留。ADR-015 把概念收敛成一句话：**管理员自定义接入点 = 一个监听地址 + 一个勾选的接入方式集合**。
+1. **方式自带传输族**：`tls` / `wss` / `ws` / `httpupgrade` / `tcp` 走 TCP，`quic` 走 UDP。同一接入点同时勾了 TCP 族与 `quic` 时，服务端在**同一个端口号**上分别 bind TCP 与 UDP（先绑 UDP 再绑 TCP，避免半开状态被探测）。「TCP 和 UDP 可以同端口」不再是开关或特判，而是勾选方式后的自然结果。
+2. **`carriers` 表整张删除**（迁移 0010）。它存的本就是 `proto::carrier::CARRIERS` 常量的副本（secure / path / implemented / rank 全是编译期事实），真正只能存 DB 的只有 enabled 开关；开关挂到端点之后（每端口一个方式集合），这张表失去存在理由。全局「关掉某种承载」= 把所有端点上的该方式取消勾选。
+3. **握手路径自动生成，不暴露为配置项**：每个接入点建库时用 `random_path()` 生成 `/ws/<hex>` 随机升级路径，取代固定 `/__frl/bridge`——固定路径本身就是指纹，与伪装初衷相悖。路径只随接入码走（tcp 条目的 `p` 字段），管理员与客户端都不需要感知它；`frl endpoint rotate-path` 提供应急换路径（会使旧接入码失效，需重发）。
+4. **接入码 v3 字段（版本号仍为 2）**：同一接入点按族拆成两条 `e` 元素（`x=tcp` / `x=udp`），各带 `m`（该端点允许的方式列表）与 `p`（握手路径，仅 tcp 条目）。客户端优先用接入码里的 `m`，缺失（旧服务端）回退为族内全部已实现方式；未知字段照旧忽略，两端无需同步升级。
+
+理由：管理员的心智模型是「在防火墙上开一个口子」，不是「为每种协议开一个口子」。方式集合挂在端口上之后，UI 只需要一个勾选列表，CLI 一个参数（`--methods tls,wss,quic`），没有第二层概念。
+wire 影响：接入码 payload 多了 `m` / `p` 字段（serde 忽略未知字段，旧客户端可读）；`carriers` 相关的 REST（`/api/carriers`）与 CLI（`frl carrier *`）删除。流头、帧、`Hello` / `HelloAck` 语义不变（`HelloAck.carriers` 改为只承诺**本端点**勾选的方式）。
+代价：`bridge` 的协商集合按端点聚合（`EndpointPlan`），reload 的 signature = `listen|path|methods`。控制：`access-point-e2e.sh` 覆盖「同端口 TCP 三方式 + UDP quic + 未勾选方式被拒 + 热重建」。
+
+**落地状态（ADR-015，2026-12-10）**：迁移 0010 合并 tcp/udp 端点并删除 `carriers`；`bridge_endpoints` 加 `path` / `methods`；播种改为单端点 `0.0.0.0:8024`（勾 tls+wss+httpupgrade+quic，同端口双族）；管理面接入点页支持自定义增删改与方式勾选；`frl endpoint add/listen/methods/rotate-path`；导出快照升 v3（`carriers` → `endpoints`）。
 
 ---

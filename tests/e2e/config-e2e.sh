@@ -16,7 +16,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 PORT_ADMIN=${PORT_ADMIN:-18081}
-PORT_CARRIER=${PORT_CARRIER:-18030}
 PORT_ECHO=${PORT_ECHO:-19012}
 PORT_T1=${PORT_T1:-10018}
 PORT_T2=${PORT_T2:-10019}
@@ -83,12 +82,7 @@ step "准备：设置口令、签发客户端"
   || die "设置口令失败"
 "$FRL" --config frl.toml client add --name e2e-c >"$LOGS/client-add.log" 2>&1 \
   || die "client add 失败"
-for c in tls tcp ws wss httpupgrade quic; do
-  "$FRL" --config frl.toml carrier disable "$c" >/dev/null 2>&1 || true
-done
-"$FRL" --config frl.toml carrier enable tls --listen "127.0.0.1:$PORT_CARRIER" >"$LOGS/carrier.log" 2>&1 \
-  || die "启用承载失败"
-ok "tls 承载 127.0.0.1:$PORT_CARRIER"
+ok "接入点保持播种默认（方式跟着接入点走，ADR-015）"
 
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)

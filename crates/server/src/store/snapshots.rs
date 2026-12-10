@@ -251,7 +251,7 @@ impl Store {
             revision: next,
             from: revision,
             settings: report.settings,
-            carriers: report.carriers,
+            endpoints: report.endpoints,
             clients: report.clients,
             tunnels: report.tunnels,
             deleted_tunnels: deleted,

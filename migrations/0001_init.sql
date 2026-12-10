@@ -1,4 +1,4 @@
--- M0 初始 schema：客户端、隧道、承载、日志、设置、管理会话
+-- M0 初始 schema：客户端、隧道、承载、日志、设置
 -- 时间戳统一用毫秒（INTEGER）
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -44,10 +44,7 @@ CREATE TABLE IF NOT EXISTS carriers (
   listen     TEXT    NOT NULL,
   -- 该承载是否自带加密：决定是否套 TLS，也决定是否允许携带 token
   secure     INTEGER NOT NULL DEFAULT 0,
-  path       TEXT,
-  tls_cert   TEXT,
-  tls_key    TEXT,
-  extra_json TEXT    NOT NULL DEFAULT '{}'
+  path       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS connection_logs (
@@ -77,10 +74,4 @@ CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_logs(at DESC);
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  id         TEXT PRIMARY KEY,
-  user       TEXT    NOT NULL,
-  expires_at INTEGER NOT NULL
 );

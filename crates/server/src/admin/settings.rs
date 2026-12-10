@@ -86,6 +86,11 @@ pub(super) async fn patch_settings(
                     ));
                 }
             }
+            "data_plane" if !matches!(text.as_str(), "primary_backup" | "round_robin") => {
+                return Err(ApiError::Unprocessable(format!(
+                    "data_plane 取值非法: {text}（可选 primary_backup / round_robin）"
+                )));
+            }
             _ => {}
         }
         items.push((key.clone(), text));
@@ -158,5 +163,14 @@ pub(super) async fn patch_settings(
         ),
     )
     .await;
+    // 选路策略改完立刻生效：不重启也不影响在途的流，只影响后续新建的数据流
+    if let Some((_, value)) = items
+        .iter()
+        .find(|(key, _)| key == crate::registry::Selection::KEY)
+    {
+        let selection = crate::registry::Selection::parse(Some(value));
+        state.registry.set_selection(selection);
+        tracing::info!(data_plane = selection.as_str(), "数据面选路策略已热更新");
+    }
     Ok(Json(json!({ "ok": true, "revision": revision })))
 }

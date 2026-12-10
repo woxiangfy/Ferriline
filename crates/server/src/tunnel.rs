@@ -280,6 +280,31 @@ impl Supervisor {
         }
     }
 
+    /// 客户端重新接入时把隧道健康状态退回 unknown
+    ///
+    /// `down` 只对「客户端在线时目标到底通不通」有意义。客户端掉线到被回收之间，
+    /// 探测拿到的是**已死但还没被摘掉**的会话（QUIC 要等空闲超时），于是把目标
+    /// 误判成 down；若不复位，客户端刚回来就会撞上「隧道不可用，快速拒绝」。
+    /// 退回 unknown 后由下一次探测（≤5s）重新判定，宁可多试一次也不误拒。
+    pub async fn reset_health(&self, client_id: i64) {
+        let map = self.running.lock().await;
+        let mut cleared = Vec::new();
+        for (id, run) in map.iter() {
+            if run.client_id == client_id
+                && run.health.swap(health::HEALTH_UNKNOWN, Ordering::Relaxed) == health::HEALTH_DOWN
+            {
+                cleared.push(*id);
+            }
+        }
+        if !cleared.is_empty() {
+            tracing::info!(
+                client_id,
+                tunnels = ?cleared,
+                "客户端重新接入，隧道健康状态已复位（等下一次探测重判）"
+            );
+        }
+    }
+
     /// 首轮对齐 + 起后台任务
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         self.reconcile().await?;

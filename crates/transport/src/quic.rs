@@ -20,6 +20,32 @@ use crate::tls::{ALPN, certs_from_pem, client_config_with_pin, key_from_pem};
 /// 复用 quinn 的类型，调用方无需直接依赖 quinn
 pub use quinn::{Connection, Endpoint};
 
+/// 空闲超时：对端静默超过这个时长即判定连接已死
+///
+/// QUIC 没有 TCP 的 FIN/RST 握手：客户端被强杀（`kill -9`、断电、拔网线）时对端不会
+/// 发任何东西，只能靠「多久没收到包」判定。quinn 默认 30s（RFC 9308 建议值）对
+/// 服务端回收会话偏慢——一个死会话会一直占着注册表、并在主备选路里被优先选中。
+/// 这里收到 20s：客户端每 15s 有一次控制面心跳、每 8s 有一次 keep-alive，
+/// 存活链路不可能静默 20s，而丢 3~4 个包仍不会误判。
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// keep-alive 间隔：让 NAT 映射不因「没流量」被中间设备提前回收
+///
+/// 存活时另有控制面心跳，这里主要是给空闲连接兜底；两端都开，往返都有包可计数。
+pub const KEEP_ALIVE: Duration = Duration::from_secs(8);
+
+/// 统一的传输参数：空闲超时 + keep-alive
+///
+/// 必须两端都设：QUIC 的真空闲超时取双方通告值的**较小者**，只设一端等于没设。
+fn transport_config() -> Result<quinn::TransportConfig, Error> {
+    let mut transport = quinn::TransportConfig::default();
+    let idle = quinn::IdleTimeout::try_from(IDLE_TIMEOUT)
+        .map_err(|_| Error::Quic("QUIC 空闲超时取值非法".to_string()))?;
+    transport.max_idle_timeout(Some(idle));
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    Ok(transport)
+}
+
 /// 服务端 QUIC 端点（监听 UDP）
 pub fn server_endpoint(
     bind: SocketAddr,
@@ -34,7 +60,8 @@ pub fn server_endpoint(
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = QuicServerConfig::try_from(tls)
         .map_err(|err| Error::Quic(format!("QUIC 服务端 TLS 配置失败: {err}")))?;
-    let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport = Arc::new(transport_config()?);
     quinn::Endpoint::server(config, bind).map_err(|err| Error::Quic(err.to_string()))
 }
 
@@ -48,7 +75,9 @@ pub fn client_endpoint(pin: [u8; 32]) -> Result<quinn::Endpoint, Error> {
             .map_err(|_| Error::Quic("本地 UDP 绑定地址非法".to_string()))?,
     )
     .map_err(|err| Error::Quic(err.to_string()))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport_config()?));
+    endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
 

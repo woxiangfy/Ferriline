@@ -45,12 +45,13 @@ Framing      控制流：长度前缀帧（JSON）
 
 ### 5.3 接入码、端点回退与能力探测
 
-- 接入码结构见 ADR-010；客户端解析后得到有序端点列表，顺序由 `enroll.rs` 生成，实现值为 `wss → tls → httpupgrade → quic → ws → tcp`（把 UDP 受限网络最易失败的 `quic` 排在后面）。
+- 接入码结构见 ADR-010；客户端解析后得到接入点列表（ADR-015：同端口按族拆 `x=tcp` / `x=udp` 两条，各带 `m` 方式列表与 `p` 握手路径）。客户端把每条展开成回退链：`udp` 端点即 `quic`；`tcp` 端点按接入码 `m` 里的顺序（缺省时按 `frl_proto::carrier::rank`，实现值为 `wss → tls → httpupgrade → ws → tcp`，把 UDP 受限网络最易失败的 `quic` 留给 udp 条目）。
 - 启动按序尝试，成功即停；同一会话**不切承载**（避免抖动）；连续 3 次失败才降级下一端点；全部失败则回到第一个端点重来，退避 1s→30s。
 - 会话稳定 10 分钟后重置失败计数，避免偶发抖动导致长期降级。
 - **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
-- 服务端每个承载独立监听、独立 TLS 配置；关掉一个不影响其它。
-- `Hello` 携带 `carrier`，写入审计与指标；`HelloAck` 回传服务端支持的承载列表。
+- 服务端不按承载分别监听：一个接入点（`bridge_endpoints`）一个端口号，TCP socket 上按握手内容协商方式（ADR-014），UDP socket 上只有 `quic`（ADR-015：同端口双族是勾选方式的自然结果）。端点没勾的方式直接拒（不静默降级成别的方式）。
+- ws / wss / httpupgrade 的升级路径**每端点自动生成**（`/ws/<hex>`，ADR-015 第 3 条），随接入码下发，不做配置项。
+- `Hello` 携带 `carrier`，写入审计与指标；`HelloAck` 回传该端点勾选的方式列表（只承诺本端口支持的）。
 
 ### 5.4 控制帧格式
 

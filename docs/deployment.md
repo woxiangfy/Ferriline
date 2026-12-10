@@ -1,0 +1,316 @@
+# 部署手册（简化版）
+
+面向**单机自托管**的最小可用部署：一台有公网 IP 的服务器跑服务端，若干内网机器跑客户端。  
+不覆盖高可用、多节点、集群调度——那需要外部负载均衡与会话粘滞，不在当前范围。
+
+全流程约 10 分钟。只想知道命令的看第 1 节，想知道为什么的看后面。
+
+> **Windows 请看 [`deployment-windows.md`](deployment-windows.md)。** 本文命令全部是 Linux 的
+> （systemd / `/etc` / `ufw`），在 Windows 上一条都不能直接照抄——路径、防火墙、服务注册
+> 三处完全不同；协议、配置、DB 一致。
+
+> **命令约定**：第 1 节给的是可直接复制的完整命令（都带 `--config /etc/frl/frl.toml`）；  
+> 后面各节为了简洁省略了这个参数。**实际执行时别省**——`--config` 默认值是相对路径  
+> `frl.toml`，与 systemd unit 用的 `/etc/frl/frl.toml` 不是一个文件，省了就会读到空配置。
+
+
+
+---
+
+## 1. 一分钟版
+
+```bash
+# 服务端（以 root 执行安装，之后所有 frl 命令都用 frl 账户跑）
+install -m755 frl /usr/local/bin/frl
+useradd --system --home /var/lib/frl --shell /usr/sbin/nologin frl 2>/dev/null || true
+install -d /var/lib/frl /etc/frl
+chown -R frl:frl /var/lib/frl /etc/frl
+
+cat > /etc/frl/frl.toml <<'EOF'
+data_dir = "/var/lib/frl"
+
+[admin]
+bind = "127.0.0.1:8080"
+
+[security]
+allow_insecure = false
+allow_plaintext_token = false
+
+[log]
+level = "info"
+EOF
+chown frl:frl /etc/frl/frl.toml
+
+sudo -u frl frl --config /etc/frl/frl.toml --check-config       # 自检，不启动
+sudo -u frl frl --config /etc/frl/frl.toml admin set-password   # 必须先设，否则管理面无法登录
+cp packaging/frl.service /etc/systemd/system/
+systemctl enable --now frl
+
+# 开放接入点（同一个端口号的 TCP 与 UDP 都要放）
+ufw allow 8024/tcp && ufw allow 8024/udp
+ufw allow 10000:20000/tcp                          # 隧道端口段，按需收窄
+
+# 建客户端，拿接入码（只显示一次）
+sudo -u frl frl --config /etc/frl/frl.toml client add --name laptop
+
+# 建映射：内网 127.0.0.1:22 → 服务端 10000
+sudo -u frl frl --config /etc/frl/frl.toml tunnel add \
+  --client laptop --name ssh --kind tcp --target 127.0.0.1:22
+```
+
+> **CLI 一定要用 `frl` 账户跑。** 这些子命令直接写 SQLite；用 root 跑会生成 `root:root` 的  
+> `frl.db`，之后 systemd 里的 `frl` 用户打不开，表现为「启动即报数据库错误」，而错误信息不会  
+> 提权限。已经踩了用 `chown -R frl:frl /var/lib/frl` 补救。
+
+客户端机器上：
+
+```bash
+install -m755 frl-client /usr/local/bin/frl-client
+useradd --system --home /nonexistent --shell /usr/sbin/nologin frl-client 2>/dev/null || true
+install -d -o frl-client -g frl-client -m 750 /etc/frl-client
+install -m 600 -o frl-client -g frl-client /dev/null /etc/frl-client/client.token
+echo 'frl1://…' > /etc/frl-client/client.token      # 粘贴上面拿到的接入码，属主不变
+cp packaging/frl-client.service /etc/systemd/system/
+systemctl enable --now frl-client
+```
+
+> **token 文件的属主必须是 `frl-client` 本身**（`-o frl-client -g frl-client` + `600`）。  
+> 用 root 建一个 600 的文件，service 以 `frl-client` 身份运行时读不到，日志报  
+> 「读取接入码文件失败: Permission denied」，而 unit 看起来完全正常。
+
+看到隧道从 `stopped` 变 `running`，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
+
+---
+
+## 2. 端口清单（必须先想清楚）
+
+| 端口            | 用途                                                                              | 默认监听        | 谁能访问            |
+| ------------- | ------------------------------------------------------------------------------- | ----------- | --------------- |
+| `8024/tcp`    | **接入点 `default`**（TCP 面：默认勾选 `tls` / `wss` / `httpupgrade`，同一端口按握手内容区分；`ws` / `tcp` 需显式勾选） | `0.0.0.0`   | 公网，客户端来连        |
+| `8024/udp`    | **同一个接入点的 UDP 面**（`quic`，与 TCP 同端口号，ADR-015：勾了 `quic` 就自动多绑一个 UDP socket）         | `0.0.0.0`   | 公网，客户端来连        |
+| `10000–20000` | 隧道对外端口（自动分配区间）                                                                  | 按隧道定义临时绑    | 公网，**最终用户**来连   |
+| `8080`        | 管理面 REST + UI                                                                   | `127.0.0.1` | 只本机（靠 SSH 隧道访问） |
+
+ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上。默认播种**一个**接入点  
+`default`（`0.0.0.0:8024`，同时勾 `tls` + `wss` + `httpupgrade` + `quic`），由 `bridge_endpoints`  
+表持有，只在表为空时播种。所以：
+
+- 不需要为 `wss`、`httpupgrade`、`quic` 各开一个端口——TCP 三种方式在 8024 上按握手内容区分，`quic` 用同端口号的 UDP。
+- 防火墙记得同时放行 8024 的 TCP **和** UDP；只放行 UDP 时只有 `quic` 可用，只放行 TCP 时客户端走 TCP 面。
+- 新增接入点（比如换端口绕封）用 `frl endpoint add --name ap2 --listen 0.0.0.0:8443 --methods tls,wss,quic`，  
+  然后**点管理面的「重载监听」或 `POST /api/endpoints/reload`**，不用重启。
+- `quic` 建议保持勾选：它是客户端并行的第二条路，TCP 被限速/丢包时它是唯一退路。
+
+---
+
+## 3. 服务端细节
+
+### 3.1 `frl.toml` 能写什么
+
+只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）：
+
+| 键                                                        | 说明                                                                  |
+| -------------------------------------------------------- | ------------------------------------------------------------------- |
+| `data_dir`                                               | 数据目录：`frl.db`、`tls/`、`backups/`，以及按需出现的 `admin_tls/` 与 `admin.path` |
+| `[admin] bind` / `tls` / `tls_cert` / `tls_key` / `path` | 怎么到达管理面（bootstrap 层，不能放 DB）                                         |
+| `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
+| `[log] level` / `format`                                 | 日志                                                                  |
+
+其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期、数据面选路）**全在 DB**，  
+由 UI / CLI 修改后热生效。这是「DB 是唯一真相」的落地，不是遗漏。
+
+容器化时可以用环境变量覆盖，免去改文件：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、  
+`FRL_LOG_FORMAT`、`FRL_ALLOW_PLAINTEXT_TOKEN`。
+
+### 3.2 首次启动会做什么
+
+1. 建库并跑迁移（迁移**编译期内嵌**，二进制换了就自动升级 schema）。
+2. `data_dir/tls/` 下生成自签证书（ECDSA P-256，有效期到 4096 年）。**这个证书决定了接入码里的 `pin`**。
+3. 播种默认接入点 `default`：`0.0.0.0:8024`，同时勾 `tls` + `wss` + `httpupgrade` + `quic`（TCP 与 UDP 同端口号，仅当表为空），并生成随机握手路径。
+4. 校验数据库完整性，损坏则**拒绝启动**（从 `data_dir/backups/` 恢复）。
+
+首次部署时先跑一次 `admin set-password`；没设口令时管理面拒绝登录。  
+它直接写库，所以服务端在跑也能设，但**已登录的会话仍然有效**，要强制下线得重启。
+
+### 3.3 管理面怎么进去
+
+默认只监听 loopback、不启用 TLS，这是安全默认值，别改。三种进入方式：
+
+**A. SSH 隧道（推荐，零配置）**
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@服务器
+# 本地浏览器打开 http://127.0.0.1:8080
+```
+
+**B. 反代 + 真证书**：nginx/Caddy 挂域名与证书，后端指 `127.0.0.1:8080`。  
+管理面自己不必开 TLS。
+
+**C. 管理面直连公网**（只在前面没有反代时）
+
+```toml
+[admin]
+bind = "0.0.0.0:8443"
+tls = true
+tls_cert = "/etc/letsencrypt/live/ferriline.example.com/fullchain.pem"
+tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
+```
+
+开了 `tls = true` 就**不再监听明文**（不做 80→443 跳转）。自签会在浏览器报警，  
+所以直连公网时应当配真证书。
+
+**入口路径**：`[admin] path` 默认 `"/"`；设 `"auto"` 会生成 22 字符随机前缀（落在 `data_dir/admin.path`），  
+扫不到也就猜不到。忘了前缀用 `frl admin path` 打印，`frl admin path --reset` 重来。
+
+---
+
+## 4. 客户端
+
+### 4.1 接入码怎么给
+
+`frl client add --name X` 或 UI「新建」都会输出一条 `frl1://…`，**只显示一次**。  
+它内含 token（身份）与 pin（服务端公钥指纹），等同凭据：
+
+- 走加密 IM / 密码管理器传递，别贴群里、别进工单。
+- 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；  
+  怀疑泄露就用「轮换 token」（`POST /api/clients/{id}/token`，换 token 并踢下线）。  
+  CLI 只能 `client add` / `client list`，重发必须走管理面。
+- 换服务端证书后**所有旧接入码失效**，必须重发（pin 变了）。
+
+### 4.2 别把 token 写进命令行
+
+`--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。用文件或环境变量：
+
+```bash
+frl-client --token-file /etc/frl-client/client.token
+# 或 EnvironmentFile=/etc/frl-client/client.env（含 FRL_TOKEN=…）
+```
+
+`frl-client.service` 已经按这个方式写好。文件属性两件事都要对：`600` **且**属主是 `frl-client`。
+
+### 4.3 Windows
+
+完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。
+这里只提示三条最容易踩的：
+
+- **不能用 `sc.exe create` 挂服务**——`frl` 是控制台程序，没有 SCM 的 service dispatcher，
+  `Start-Service` 会报 1053 并杀掉进程。用 `packaging/windows-service.ps1`（NSSM 包装，
+  重定向 stdout 到文件并轮转）。
+- **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，
+  相对路径会在那儿建库，不报错但找不回来。
+- **防火墙要手工放行**——SYSTEM 身份运行没有「是否允许访问网络」弹窗，`8024/tcp`、`8024/udp`、
+  隧道端口段全部要建入站规则。
+
+```powershell
+.\packaging\windows-service.ps1 -Action install -Name frl-client `
+  -Exe 'C:\frl-client\frl-client.exe' -Args '--token-file C:\frl-client\client.token'
+```
+
+token 文件只授管理员与 `SYSTEM`（`icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。
+
+---
+
+## 5. 容器
+
+```bash
+docker build -f packaging/Dockerfile -t frl:0.1.0 .
+
+cat > /srv/frl/frl.toml <<'EOF'
+data_dir = "/var/lib/frl"
+[admin]
+bind = "127.0.0.1:8080"
+EOF
+
+docker run -d --name frl --restart=always \
+  -v /srv/frl/frl.toml:/etc/frl/frl.toml:ro \
+  -v frl-data:/var/lib/frl \
+  -p 8024:8024/tcp -p 8024:8024/udp \
+  -p 10000-10100:10000-10100 \
+  frl:0.1.0
+```
+
+三个坑：
+
+- 镜像的 `ENTRYPOINT` 固定读 `/etc/frl/frl.toml`，**文件不存在会退回默认配置**（`data_dir=./data`，  
+  在容器里等于 `/var/lib/frl/data`）。数据仍在卷内、不会立刻丢，但路径和文档/备份脚本的假设不一致，  
+  迁移或异地备份时最容易漏掉它。必须有这个文件并写 `data_dir = "/var/lib/frl"`。
+- 隧道端口段必须显式 `-p`，否则服务端在自己网络命名空间里绑了端口，宿主机访问不到。
+- 管理面默认 loopback，要远程访问用 `-p 127.0.0.1:8080:8080` 再走 SSH 隧道，别 `-p 8080:8080`。
+
+---
+
+## 6. 日常运维
+
+下面所有 `frl` 命令同样用服务账户执行（`sudo -u frl frl --config /etc/frl/frl.toml …`），  
+理由同第 1 节：它们会写 `data_dir`，用 root 跑出来的文件 systemd 里的 `frl` 用户用不了。
+
+### 备份
+
+```bash
+frl db backup                                  # VACUUM INTO，不需停服，输出到 data_dir/backups
+frl db check                                   # 完整性 + schema 版本
+```
+
+服务端每天自动备份一次、保留 7 份，但**异地备份要自己做**（`backups/` 在同一块盘上，  
+盘挂了备份也挂）。
+
+### 升级
+
+```bash
+systemctl stop frl
+install -m755 frl.new /usr/local/bin/frl       # 换二进制
+systemctl start frl                            # 启动时自动跑迁移，不需要手动执行
+```
+
+迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动。
+
+### 回滚
+
+```bash
+systemctl stop frl
+ls data/backups/                                # 文件名是 frl-<unix 秒>.db
+frl db restore --in data/backups/frl-1765332000.db --force
+install -m755 frl.old /usr/local/bin/frl
+systemctl start frl
+```
+
+顺序不能反：先恢复库再启动，否则新二进制会把 schema 再升一次。
+
+### 配置快照
+
+```bash
+frl config export --out frl-config.json        # 含 token 哈希，按密钥保管
+frl config import --in frl-config.json --dry-run
+```
+
+换机器时用它搬配置，比搬 `frl.db` 更安全（不带历史日志与在线状态）。
+
+---
+
+## 7. 排障对照表
+
+| 现象                  | 先查什么                                                                           |
+| ------------------- | ------------------------------------------------------------------------------ |
+| 管理面打不开              | `ss -ltnp \| grep 8080`；是不是只监听了 loopback；`[admin] path` 是否改过（`frl admin path`） |
+| 管理面能开、登录 401        | 口令没设或忘了 → `frl admin set-password`；设完需重启才能踢掉旧会话                                |
+| 客户端连不上，日志反复「换下一个候选」 | 接入点端口/防火墙；端点勾选了哪些方式（`frl endpoint list`）；`quic` 是否被 UDP 挡住                           |
+| 客户端日志出现「服务端证书指纹不匹配」 | 服务端换过证书/换过机器 → 重发接入码（这不是网络问题）                                                  |
+| 隧道一直 `stopped`      | 客户端不在线（`/api/sessions` 空）；或客户端没跑、token 失效                                      |
+| 隧道 `running` 但连上就断  | 目标端口写错/目标服务没起；`journalctl -u frl-client -f` 看客户端侧报错                            |
+| 启动报「数据库完整性检查未通过」    | 从 `data_dir/backups/` 挑最近一份 `frl db restore`                                   |
+| 启动报端口占用             | 上一个实例没退干净：`ss -ltnp \| grep 8024`，或 systemd 的 `Restart=always` 在抢跑             |
+| TLS 握手随机失败          | 服务器时间漂移（`timedatectl`）；自签证书不校有效期，但签名与时钟仍相关                                     |
+
+日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frl-client -f`；  
+需要结构化就用 `[log] format = "json"`。
+
+---
+
+## 8. 不要做的事
+
+- **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
+- **别把接入码写进命令行、脚本参数、CI 变量日志**——它就是凭据。
+- **别手改 `migrations/*.sql`**——sqlx 校验 checksum，改了服务端起不来。
+- **别把 `data_dir` 设成共享盘/NFS**——SQLite 的 WAL 在 NFS 上不可靠。
+- **别用 `root` 跑服务端**——unit 里已经限定 `frl` 账户 + `CAP_NET_BIND_SERVICE`，够用。
+- **别指望 `frl db backup` 替代异地备份**——同盘快照挡不住磁盘故障。

@@ -33,10 +33,10 @@ pub(super) async fn client_command(
             if server_cert.generated {
                 println!("提示：本次新建了自签证书，旧接入码将全部失效");
             }
-            let carriers = store.carriers().await?;
+            let endpoints = store.bridge_endpoints().await?;
             let public_host = store.public_host().await?;
             let invite =
-                enroll::build_invite(&public_host, &carriers, &server_cert.pin, &token, &name);
+                enroll::build_invite(&public_host, &endpoints, &server_cert.pin, &token, &name);
 
             println!("已创建客户端 #{id} {name}");
             println!("接入码（只展示一次，请立即保存）:");
@@ -195,10 +195,10 @@ pub(super) async fn config_command(store: &Store, action: ConfigAction) -> Resul
             }
             std::fs::write(&out, text).with_context(|| format!("写入失败: {}", out.display()))?;
             println!(
-                "已导出到 {}：设置 {}、承载 {}、客户端 {}、隧道 {}",
+                "已导出到 {}：设置 {}、接入点 {}、客户端 {}、隧道 {}",
                 out.display(),
                 bundle.settings.len(),
-                bundle.carriers.len(),
+                bundle.endpoints.len(),
                 bundle.clients.len(),
                 bundle.tunnels.len()
             );
@@ -212,9 +212,9 @@ pub(super) async fn config_command(store: &Store, action: ConfigAction) -> Resul
                 serde_json::from_str(&text).context("解析配置 JSON 失败")?;
             if dry_run {
                 println!(
-                    "dry-run：将导入 设置 {}、承载 {}、客户端 {}、隧道 {}",
+                    "dry-run：将导入 设置 {}、接入点 {}、客户端 {}、隧道 {}",
                     bundle.settings.len(),
-                    bundle.carriers.len(),
+                    bundle.endpoints.len(),
                     bundle.clients.len(),
                     bundle.tunnels.len()
                 );
@@ -222,9 +222,9 @@ pub(super) async fn config_command(store: &Store, action: ConfigAction) -> Resul
             }
             let report = store.import_config(&bundle).await?;
             println!(
-                "导入完成：设置 {}、承载 {}、客户端 {}、隧道 {}；跳过 {} 条",
+                "导入完成：设置 {}、接入点 {}、客户端 {}、隧道 {}；跳过 {} 条",
                 report.settings,
-                report.carriers,
+                report.endpoints,
                 report.clients,
                 report.tunnels,
                 report.skipped.len()
@@ -232,53 +232,178 @@ pub(super) async fn config_command(store: &Store, action: ConfigAction) -> Resul
             for skipped in &report.skipped {
                 println!("  跳过: {skipped}");
             }
-            println!("承载变更需要重启服务端才能生效；在线客户端会在下次对齐时拿到新配置");
+            println!(
+                "接入点与方式变更需要重启服务端（或用管理面「重载监听」）才生效；在线客户端会在下次对齐时拿到新配置"
+            );
             Ok(())
         }
     }
 }
 
-pub(super) async fn carrier_command(store: &Store, action: CarrierAction) -> Result<()> {
+pub(super) async fn endpoint_command(store: &Store, action: EndpointAction) -> Result<()> {
     match action {
-        CarrierAction::List => {
-            print_carriers(&store.carriers().await?);
+        EndpointAction::List => {
+            print_endpoints(&store.bridge_endpoints().await?);
             Ok(())
         }
-        CarrierAction::Enable { name, listen } => {
-            let ok = store.set_carrier(&name, true, listen.as_deref()).await?;
-            if !ok {
-                bail!("承载不存在: {name}");
+        EndpointAction::Add {
+            name,
+            listen,
+            methods,
+        } => {
+            if listen.parse::<std::net::SocketAddr>().is_err() {
+                bail!("监听地址非法: {listen}（形如 0.0.0.0:443）");
             }
-            println!("已启用承载 {name}（重启服务端后生效）");
-            print_carriers(&store.carriers().await?);
-            Ok(())
-        }
-        CarrierAction::Disable { name } => {
-            let ok = store.set_carrier(&name, false, None).await?;
-            if !ok {
-                bail!("承载不存在: {name}");
+            let methods = match methods {
+                Some(text) => parse_methods(&text)?,
+                None => frl_proto::carrier::default_methods()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            };
+            let json = serde_json::to_string(&methods)?;
+            if !store.add_endpoint(&name, &listen, &json).await? {
+                bail!("接入点名称已存在: {name}");
             }
-            println!("已禁用承载 {name}（重启服务端后生效）");
+            println!(
+                "已新增接入点 {name}（{listen}，方式 {}）；服务端在运行时请在管理面点「重载监听」生效（无需重启）",
+                methods.join(",")
+            );
+            print_endpoints(&store.bridge_endpoints().await?);
             Ok(())
         }
+        EndpointAction::Remove { id } => {
+            if !store.delete_endpoint(id).await? {
+                bail!("接入点不存在: {id}");
+            }
+            println!("已删除接入点 {id}；服务端在运行时请在管理面点「重载监听」生效（无需重启）");
+            print_endpoints(&store.bridge_endpoints().await?);
+            Ok(())
+        }
+        EndpointAction::Enable { id } => {
+            if !store.set_endpoint_enabled(id, true).await? {
+                bail!("接入点不存在: {id}");
+            }
+            println!("已启用接入点 {id}；服务端在运行时请在管理面点「重载监听」生效（无需重启）");
+            print_endpoints(&store.bridge_endpoints().await?);
+            Ok(())
+        }
+        EndpointAction::Disable { id } => {
+            if !store.set_endpoint_enabled(id, false).await? {
+                bail!("接入点不存在: {id}");
+            }
+            println!("已禁用接入点 {id}；服务端在运行时请在管理面点「重载监听」生效（无需重启）");
+            print_endpoints(&store.bridge_endpoints().await?);
+            Ok(())
+        }
+        EndpointAction::Listen { id, listen } => {
+            if !store.set_endpoint_listen(id, &listen).await? {
+                bail!("接入点不存在: {id}");
+            }
+            println!(
+                "接入点 {id} 监听改为 {listen}；服务端在运行时请在管理面点「重载监听」生效（无需重启）"
+            );
+            print_endpoints(&store.bridge_endpoints().await?);
+            Ok(())
+        }
+        EndpointAction::Methods { id, methods } => {
+            let methods = parse_methods(&methods)?;
+            let json = serde_json::to_string(&methods)?;
+            if !store.set_endpoint_methods(id, &json).await? {
+                bail!("接入点不存在: {id}");
+            }
+            println!(
+                "接入点 {id} 的方式改为 {}；服务端在运行时请在管理面点「重载监听」生效（无需重启）",
+                methods.join(",")
+            );
+            print_endpoints(&store.bridge_endpoints().await?);
+            Ok(())
+        }
+        EndpointAction::RotatePath { id } => {
+            let Some(path) = store.rotate_endpoint_path(id).await? else {
+                bail!("接入点不存在: {id}");
+            };
+            println!("接入点 {id} 的握手路径已换成 {path}");
+            println!(
+                "注意：已发出的接入码全部失效，需要给客户端重新生成；服务端在运行时请点「重载监听」生效"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// 解析逗号分隔的方式列表（大小写不敏感，未知项直接报错而不是静默丢掉）
+fn parse_methods(text: &str) -> Result<Vec<String>> {
+    let mut list = Vec::new();
+    for raw in text.split(',') {
+        let name = raw.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if !frl_proto::carrier::is_known(&name) || !frl_proto::carrier::implemented(&name) {
+            bail!(
+                "未知接入方式: {name}（可选：{}）",
+                frl_proto::carrier::CARRIERS
+                    .iter()
+                    .filter(|meta| meta.implemented)
+                    .map(|meta| meta.name)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        list.push(name);
+    }
+    if list.is_empty() {
+        bail!("接入方式不能为空");
+    }
+    Ok(frl_proto::carrier::normalize(&list))
+}
+
+pub(super) fn print_endpoints(endpoints: &[EndpointRow]) {
+    println!(
+        "{:<4} {:<16} {:<22} {:<6} 接入方式",
+        "ID", "名称", "监听", "启用"
+    );
+    for endpoint in endpoints {
+        println!(
+            "{:<4} {:<16} {:<22} {:<6} {}",
+            endpoint.id,
+            endpoint.name,
+            endpoint.listen,
+            if endpoint.enabled != 0 { "是" } else { "否" },
+            endpoint.method_list().join(",")
+        );
     }
 }
 
 pub(super) async fn setting_command(store: &Store, action: SettingAction) -> Result<()> {
     match action {
         SettingAction::List => {
-            for key in ["public_host"] {
+            for key in ["public_host", crate::registry::Selection::KEY] {
                 let value = store.setting(key).await?;
-                println!(
-                    "{key} = {}",
-                    value.unwrap_or_else(|| "（未设置）".to_string())
-                );
+                let shown = match (key, value) {
+                    (_, Some(value)) => value,
+                    (crate::registry::Selection::KEY, None) => "primary_backup（默认）".to_string(),
+                    _ => "（未设置）".to_string(),
+                };
+                println!("{key} = {shown}");
             }
             Ok(())
         }
         SettingAction::Set { key, value } => {
+            // 选路策略是枚举值：写错一个词不报错、静默退回主备，比直接拒绝更难查
+            if key == crate::registry::Selection::KEY
+                && !matches!(value.as_str(), "primary_backup" | "round_robin")
+            {
+                bail!("data_plane 取值非法: {value}（可选 primary_backup / round_robin）");
+            }
             store.set_setting(&key, &value).await?;
-            println!("已写入 {key} = {value}");
+            if key == crate::registry::Selection::KEY {
+                // 运行中的服务端把它缓存在内存里；CLI 只写库，热生效走管理面
+                println!("已写入 {key} = {value}（运行中的服务端请用管理面改，可热生效）");
+            } else {
+                println!("已写入 {key} = {value}");
+            }
             Ok(())
         }
     }
@@ -401,23 +526,6 @@ pub(super) fn parse_target(target: &str) -> Result<(String, u16)> {
         bail!("目标端口不能为 0");
     }
     Ok((host.to_string(), port))
-}
-
-pub(super) fn print_carriers(carriers: &[CarrierRow]) {
-    println!(
-        "{:<14} {:<6} {:<8} {:<6} 路径",
-        "名称", "启用", "监听", "加密"
-    );
-    for carrier in carriers {
-        println!(
-            "{:<14} {:<6} {:<8} {:<6} {}",
-            carrier.name,
-            if carrier.enabled != 0 { "是" } else { "否" },
-            carrier.listen,
-            if carrier.secure != 0 { "是" } else { "否" },
-            carrier.path.clone().unwrap_or_else(|| "-".to_string())
-        );
-    }
 }
 
 /// 数据库快照：备份 / 恢复 / 校验

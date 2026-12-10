@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::stats::StatsHub;
-use crate::store::{CarrierRow, ClientRow, Store, TunnelRow, now_ms};
+use crate::store::{ClientRow, EndpointRow, Store, TunnelRow, now_ms};
 
 /// 优雅退出时等待会话收尾的上限
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
         }
         Command::Server => run_server(config, store).await,
         Command::Client { action } => client_command(&config, &store, action).await,
-        Command::Carrier { action } => carrier_command(&store, action).await,
+        Command::Endpoint { action } => endpoint_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
         Command::Tunnel { action } => tunnel_command(&store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
@@ -146,7 +146,17 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
         cancel.clone(),
     ));
     let ready = Arc::new(AtomicBool::new(false));
-    let registry = Registry::new();
+    // 数据面选路策略进 DB（ADR-014 第 4 条）：默认主备，管理面改完热生效
+    let registry = Registry::new().with_selection(crate::registry::Selection::parse(
+        store
+            .setting(crate::registry::Selection::KEY)
+            .await?
+            .as_deref(),
+    ));
+    tracing::info!(
+        data_plane = registry.selection().as_str(),
+        "数据面选路策略已加载"
+    );
     let stats = StatsHub::new();
     let connlog = ConnLogger::start(store.clone(), cancel.clone());
 
@@ -168,19 +178,28 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
             decoy = loaded.settings.decoy_response.as_str(),
             "安全策略已加载"
         );
-        // 只要启用了明文承载就告警：strict 下是「不会生效」，其它预设下是「流量不加密」。
-        // 后者过去只在 strict 分支里检查，导致 balanced 启用 tcp/ws 时静默运行（F11）。
-        for row in store.carriers().await? {
-            if row.enabled != 0 && row.secure == 0 {
+        // 只要有接入点勾了明文方式就告警：strict 下是「不会生效」，其它预设下是
+        // 「流量不加密」。后者过去只在 strict 分支里检查，导致 balanced 勾了 tcp/ws
+        // 时静默运行（F11）。
+        for row in store.bridge_endpoints().await? {
+            if row.enabled == 0 {
+                continue;
+            }
+            for method in row.method_list() {
+                if frl_proto::carrier::get(&method).is_none_or(|meta| meta.secure) {
+                    continue;
+                }
                 if loaded.preset.requires_secure_carrier() {
                     tracing::warn!(
-                        carrier = %row.name,
-                        "strict 预设下明文承载不会接受接入（DB 已启用也不生效）"
+                        endpoint = %row.name,
+                        %method,
+                        "strict 预设下明文方式不会接受接入（接入点已勾选也不生效）"
                     );
                 } else {
                     tracing::warn!(
-                        carrier = %row.name,
-                        "明文承载已启用：该承载上的流量不加密（建议内网使用或前置反代）"
+                        endpoint = %row.name,
+                        %method,
+                        "接入点勾了明文方式：该方式上的流量不加密（建议内网使用或前置反代）"
                     );
                 }
             }
@@ -256,6 +275,21 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
     // 管理面入口前缀：`[admin] path` 决定，`auto` 时读/生成 data_dir/admin.path
     let admin_prefix = admin::resolve_prefix(&config)?;
 
+    // 接入点监管器必须先于管理面建立：管理面改接入点时直接调它的 `reload`，
+    // 而 `reload` 依赖已构造好的会话上下文
+    let bridge = bridge::start(
+        store.clone(),
+        registry.clone(),
+        stats.clone(),
+        Arc::clone(&security),
+        config.security.allow_plaintext_token,
+        &server_cert.cert_pem,
+        &server_cert.key_pem,
+        Arc::clone(&tunnels),
+        cancel.clone(),
+    )
+    .await?;
+
     let admin_addr = admin::serve(
         &config.admin.bind,
         admin::AdminState {
@@ -275,6 +309,7 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
             auth,
             admin_user,
             security: Arc::clone(&security),
+            bridge: Arc::clone(&bridge),
             secure_cookie: config.admin.tls,
             shell: admin::render_shell(&admin_prefix),
             cookie_path: admin::cookie_path(&admin_prefix),
@@ -299,19 +334,12 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
         ),
     }
 
-    let bound = bridge::start(
-        store.clone(),
-        registry.clone(),
-        stats,
-        Arc::clone(&security),
-        config.security.allow_plaintext_token,
-        &server_cert.cert_pem,
-        &server_cert.key_pem,
-        cancel.clone(),
-    )
-    .await?;
-    for (carrier, listen) in &bound {
-        tracing::info!(carrier = %carrier, listen = %listen, "承载已就绪");
+    for live in bridge.running().await {
+        tracing::info!(
+            endpoint = %live.name,
+            listen = %live.listen,
+            "接入点已就绪"
+        );
     }
 
     tunnels.start().await?;

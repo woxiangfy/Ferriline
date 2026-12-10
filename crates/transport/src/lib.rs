@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod endpoint;
 pub mod frameio;
 mod http;
 pub mod httpupgrade;
@@ -100,4 +101,10 @@ pub enum Error {
     HttpUpgrade(String),
     #[error("QUIC 错误: {0}")]
     Quic(String),
+    /// 接入点明确拒绝某种承载（未启用 / 路径不匹配 / 缺 TLS）
+    ///
+    /// 与网络错误分开是有意的：这类失败是确定性的，重试同一种承载不会有别的结果，
+    /// 客户端据此立刻换下一种握手方式，而不是当成抖动重试。
+    #[error("接入点拒绝该承载: {0}")]
+    CarrierRejected(String),
 }

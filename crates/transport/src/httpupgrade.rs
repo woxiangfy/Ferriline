@@ -66,8 +66,23 @@ pub async fn server_with<S>(io: S, expected_path: &str, decoy: crate::Decoy) -> 
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (head, mut io) = read_head(io).await?;
-    let mut lines = head.lines();
+    let (head, io) = crate::http::read_head(io).await.map_err(head_error)?;
+    server_from_head(head, io, expected_path, decoy).await
+}
+
+/// 用「已经读到的握手头」继续完成 101 握手（接入点分流后调用，避免重复读头）
+pub async fn server_from_head<S>(
+    head: Vec<u8>,
+    mut io: S,
+    expected_path: &str,
+    decoy: crate::Decoy,
+) -> Result<S, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let text = String::from_utf8(head)
+        .map_err(|_| Error::HttpUpgrade("握手头不是合法 UTF-8".to_string()))?;
+    let mut lines = text.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();

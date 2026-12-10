@@ -96,7 +96,7 @@ Windows 端到端验收（`%TEMP%\frl-m6-e2e.ps1`，全部通过）：
 | `server/store.rs` | `ConfigBundle`/`ClientExport`/`TunnelExport`/`ImportReport`；`export_config()` 与 `import_config()`（settings upsert、carriers `ON CONFLICT(name)`、clients `ON CONFLICT(name)`、tunnels `ON CONFLICT(client_id,name)`，逐条 try 并收集 `skipped`，最后递增 `config_revision`） |
 | `server/main.rs`（CLI） | `frl config export --out <file>`（默认 `frl-config.json`）、`frl config import --in <file> [--dry-run]`；导入完成后提示「承载变更需重启、在线客户端下次对齐生效」 |
 | `connlog.rs` | 连接日志按 `log_retention_days` 清理的同时，按固定 **180 天** 清理 `audit_logs`（审计不受连接日志保留期影响） |
-| `packaging/`（新） | `frl.service`（`StateDirectory`、`ProtectSystem=strict`、`KillSignal=SIGTERM`、`TimeoutStopSec=15`）、`frl-client.service`（`--token-file`、`RestrictAddressFamilies`、`NoNewPrivileges`）、`Dockerfile`（rust 多阶段 → debian-slim，非 root 运行）、`windows-service.ps1`（`sc.exe create` + `failure` 自动重启 + 卸载） |
+| `packaging/`（新） | `frl.service`（`StateDirectory`、`ProtectSystem=strict`、`KillSignal=SIGTERM`、`TimeoutStopSec=15`）、`frl-client.service`（`--token-file`、`RestrictAddressFamilies`、`NoNewPrivileges`）、`Dockerfile`（rust 多阶段 → debian-slim，非 root 运行）、`windows-service.ps1`（`sc.exe create` + `failure` 自动重启 + 卸载；**2026-12-10 已改为 NSSM 包装**——`sc.exe` 挂控制台程序会报 1053，见 `docs/changes/2026-12-10.md` §10） |
 
 Windows 端到端验收（`%TEMP%\frl-m7-e2e.ps1`，全部通过）：
 

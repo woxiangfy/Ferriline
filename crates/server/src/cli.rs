@@ -34,10 +34,10 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: ClientAction,
     },
-    /// 承载管理
-    Carrier {
+    /// 接入点管理（ADR-015：一个端口 + 它允许的接入方式，同端口可同时开 TCP 与 UDP）
+    Endpoint {
         #[command(subcommand)]
-        action: CarrierAction,
+        action: EndpointAction,
     },
     /// 设置项管理
     Setting {
@@ -125,17 +125,32 @@ pub(super) enum ClientAction {
 }
 
 #[derive(Debug, Subcommand)]
-pub(super) enum CarrierAction {
-    /// 列出承载
+pub(super) enum EndpointAction {
+    /// 列出接入点
     List,
-    /// 启用承载，可同时改监听地址
-    Enable {
-        name: String,
+    /// 新增接入点（默认勾选全部加密方式；明文要显式指定）
+    Add {
         #[arg(long)]
-        listen: Option<String>,
+        name: String,
+        /// 监听地址，如 0.0.0.0:443（TCP 与 UDP 共用这个端口号）
+        #[arg(long)]
+        listen: String,
+        /// 允许的接入方式，逗号分隔：tls,wss,httpupgrade,quic,tcp,ws
+        #[arg(long)]
+        methods: Option<String>,
     },
-    /// 禁用承载
-    Disable { name: String },
+    /// 删除接入点
+    Remove { id: i64 },
+    /// 启用接入点
+    Enable { id: i64 },
+    /// 禁用接入点
+    Disable { id: i64 },
+    /// 改接入点监听地址
+    Listen { id: i64, listen: String },
+    /// 改允许的接入方式（逗号分隔，覆盖原集合）
+    Methods { id: i64, methods: String },
+    /// 换一个握手路径（路径被扫到时的应急手段；旧接入码会失效）
+    RotatePath { id: i64 },
 }
 
 #[derive(Debug, Subcommand)]

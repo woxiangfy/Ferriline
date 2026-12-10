@@ -945,13 +945,16 @@ mod tests {
                         tasks.push(tokio::spawn(async move {
                             let mut head = [0u8; 5];
                             stream.read_exact(&mut head).await.expect("读流头失败");
-                            let mut upstream = connect_target(echo_addr).await;
+                            let upstream = connect_target(echo_addr).await;
                             upstream.set_nodelay(true).ok();
-                            tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+                            // 生产同款 relay：比 copy_bidirectional 多「半关闭静默兜底」
+                            // 与「shutdown 后确认 + 重试」。Windows 下 poll_shutdown 偶发
+                            // 返回 Ok 却没发出 FIN，对端永远收不到 EOF——relay 重试把 FIN
+                            // 补回来，配合读侧自唤醒，半关闭链路不再永久挂住
+                            // （见 docs/full-review.md §9.1）。
+                            crate::relay::relay(stream, upstream, crate::relay::HALF_CLOSE_IDLE)
                                 .await
                                 .expect("转发失败");
-                            let _ = stream.shutdown().await;
-                            let _ = upstream.shutdown().await;
                         }));
                     }
                     for task in tasks {

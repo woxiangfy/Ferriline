@@ -13,8 +13,9 @@
 | 吞吐（Windows） | 单核 ≥ 300 Mbps（用户态拷贝，无 splice） |
 | 建连额外延迟 | 同地域 p99 < 10 ms |
 | 接入耗时 | 贴入接入码到映射可用 p95 < 3 s |
-| 承载切换 | 端点失败到新端点 Ready p95 < 5 s |
-| 映射生效时延 | 写库到监听就绪 < 500 ms |
+| 承载切换 | 端点失败到新端点 Ready p95 < 5 s（ADR-014 后改为：主会话断开到新连接落备用 p95 < 5 s） |
+| 映射生效时延 | 写库到监听就绪 < 500 ms（ADR-014 热重建：`PUT /api/endpoints` 返回前已完成 bind） |
+| 死会话回收 | 客户端被强杀到会话从注册表消失 ≤ 30 s（QUIC `max_idle_timeout = 20s` + keep-alive 8s；TCP 靠 FIN/RST 立即） |
 | 断链恢复 | 客户端重连成功 p95 < 3 s |
 | 内存 | 空闲 < 50 MiB；10k 流 < 1 GiB |
 | 二进制体积 | 最小构建（仅 `tls`）≤ 15 MiB；全承载 ≤ 32 MiB |
@@ -43,7 +44,7 @@
 │  │  └─ src/frameio.rs        # 控制帧读写
 │  ├─ server/                  # 二进制 frl（含 src/ui/index.html 内嵌管理页）
 │  └─ client/                  # 二进制 frl-client（session/{control,data,table}.rs）
-├─ migrations/                 # sqlx 迁移（0001~0004，编译期内嵌）
+├─ migrations/                 # sqlx 迁移（0001~0010，编译期内嵌，只增不改）
 ├─ packaging/                  # Dockerfile、systemd unit、windows-service.ps1
 ├─ assets/brand/               # 图标 / 字标（UI 与打包共用）
 ├─ tests/                      # 集成 / e2e / 压测脚本与 out/ 产物
@@ -59,6 +60,8 @@
 - 开发环境：Windows 10/11 为日常开发与首轮验收；Linux 专属行为（splice、ulimit、systemd、fd 上限）通过 WSL2 与容器补验。
 - CI：目标为 `fmt --check`、`clippy -D warnings`、`test`、三平台构建 + Windows 真实 e2e 冒烟；当前只有本地手工门禁，仓库内暂无 CI 配置。
 - 合并门禁：`tests/e2e/` 冒烟（`tls` 全链路 + 任一其他承载）。
-- 端口约定：管理面 8080；承载 8024（tls）/ 8025（tcp）/ 8026（wss）/ 8027（quic）/ 8028（httpupgrade）/ 8029（ws）；e2e 统一用 18xxx 段。
+- 端口约定：管理面 8080；接入点 8024（ADR-015：单端点默认同时勾 TCP 族 tls/wss/httpupgrade 与 quic，同端口号 TCP+UDP 双 socket）；e2e 统一用 18xxx 段。
+  ADR-014 把端口归到接入点，ADR-015 进一步把方式勾选挂到端点上（`carriers` 表删除，8025/8026/8027/8028/8029 成为历史值）。
+  接入点可增删改且**热生效**（`Bridge::reload`）；改端口会断开该接入点上的会话，故运维顺序是「先加新接入点 → 客户端重连上来 → 再停旧的」。
 
 ---

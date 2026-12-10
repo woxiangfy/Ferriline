@@ -93,9 +93,11 @@ pub async fn connect_once(config: &SessionConfig, target: &Target) -> Result<Out
         }
         "wss" => {
             let pin = pin.ok_or_else(|| anyhow!("wss 承载需要接入码中的证书指纹"))?;
-            let stream = tls::dial(&target.addr, &host, pin, CONNECT_TIMEOUT)
-                .await
-                .context("TLS 建连失败")?;
+            // 接入点内 ws 族走 HTTP/1.1 ALPN，裸 tls 走 frl/1（ADR-014）
+            let stream =
+                tls::dial_with_alpn(&target.addr, &host, pin, tls::ALPN_HTTP, CONNECT_TIMEOUT)
+                    .await
+                    .context("TLS 建连失败")?;
             let ws = frl_transport::ws::client(stream, &host, path)
                 .await
                 .context("WebSocket 握手失败")?;
@@ -103,9 +105,10 @@ pub async fn connect_once(config: &SessionConfig, target: &Target) -> Result<Out
         }
         "httpupgrade" => {
             let pin = pin.ok_or_else(|| anyhow!("httpupgrade 承载需要接入码中的证书指纹"))?;
-            let stream = tls::dial(&target.addr, &host, pin, CONNECT_TIMEOUT)
-                .await
-                .context("TLS 建连失败")?;
+            let stream =
+                tls::dial_with_alpn(&target.addr, &host, pin, tls::ALPN_HTTP, CONNECT_TIMEOUT)
+                    .await
+                    .context("TLS 建连失败")?;
             let upgraded = frl_transport::httpupgrade::client(stream, &host, path)
                 .await
                 .context("httpupgrade 握手失败")?;

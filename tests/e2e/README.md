@@ -7,16 +7,20 @@
 | 脚本 | 覆盖 |
 | --- | --- |
 | `tcp-e2e.sh` | 单承载接入（默认 `tls`）→ 单条 TCP 隧道 → `bench` 4 MiB × 4 连接字节校验 → `/healthz`、`/metrics`、`/readyz`、`GET /` 状态码 → 未登录 `/api/overview` 必须 401 |
+| `access-point-e2e.sh` | **一个 TCP 端口**上按连接内容协商 `tls` / `wss` / `httpupgrade`（ADR-014），一个 UDP 端口上 `quic`，四种承载各跑一轮数据面校验；未启用的 `ws` 必须被拒且不建会话；接着用接入码接入验证 **tcp + udp 两条会话并行**（`sessions=2`、`clients=1`）、`data_plane` 非法值 422 与 `round_robin` 热生效；强杀后两条会话都要按空闲超时回收；最后验 **接入点热重建**（改端口 → 旧端口停、新端口起、数据面通、进程 PID 不变） |
 
 ```bash
 cargo build --all                     # 脚本用 debug 构建
 tests/e2e/tcp-e2e.sh                  # 默认 tls，端口 18024/18080/10011/19011
+tests/e2e/access-point-e2e.sh         # 单端口多承载，端口 18443/18447/18480/10021/19021
 CARRIER=wss tests/e2e/tcp-e2e.sh      # 换承载：tls | tcp | ws | wss | httpupgrade | quic
 CARRIER=httpupgrade KEEP=1 tests/e2e/tcp-e2e.sh   # 保留现场（临时库与日志）
 BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 ```
 
-端口默认值：`tls 18024`、`tcp 18025`、`wss 18026`、`quic 18027`、`httpupgrade 18028`、`ws 18029`；管理面 `18080`；隧道 `10011`；echo `19011`。都可用 `PORT_*` 环境变量覆盖，避开本机已占端口。
+端口默认值：`tls 18024`、`tcp 18025`、`wss 18026`、`quic 18027`、`httpupgrade 18028`、`ws 18029`；管理面 `18080`；隧道 `10011`；echo `19011`。接入点为测试端口会把默认的 tcp 与 udp 接入点都挪过去（同端口号 TCP/UDP 可共存）。
+
+> `CARRIER=ws|tcp` 时脚本会自动在 `frl.toml` 打开 `allow_plaintext_token`：明文承载默认拒绝携带 token（ADR-012），不打开就永远验不到它们。都可用 `PORT_*` 环境变量覆盖，避开本机已占端口。
 
 ## 约定
 
@@ -30,3 +34,4 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 - 脚本覆盖 `tcp` 隧道；UDP 需用 `frl udp-bench`（见 `docs/milestone-acceptance/02-m3-m5.md`），尚未脚本化。
 - 管理面只验「未登录 401」，登录 / CSRF / 策略链路仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
+- `access-point-e2e.sh` 里 quic 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以该脚本比 `tcp-e2e.sh` 慢约 1 分钟。

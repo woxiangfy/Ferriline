@@ -37,7 +37,10 @@ EOF
 ```
 
 管理面：<http://127.0.0.1:8080>（默认只监听 loopback，不启用 TLS）。
-默认监听：`tls:8024`、`wss:8026`、`quic:8027`、`httpupgrade:8028`。
+默认两个**接入点**（ADR-014：端口归接入点，不归承载）：
+
+- `0.0.0.0:8024/tcp` — tcp 族，`tls` / `wss` / `httpupgrade` 默认启用（`ws` / `tcp` 需显式开启），同一端口按握手内容协商
+- `0.0.0.0:8027/udp` — udp 族，只有 `quic`
 
 ### 2. 建客户端，拿接入码
 
@@ -80,11 +83,13 @@ export FRL_TOKEN="frl1://…" && ./frl-client
 
 ## 部署
 
-`packaging/` 下提供：
+生产部署（端口清单、systemd、反代、容器、升级回滚、排障）见
+**[部署手册（简化版）](docs/deployment.md)**；Windows 上的服务端与客户端见
+**[Windows 部署](docs/deployment-windows.md)**（服务注册需 NSSM，`sc.exe` 会报 1053）。`packaging/` 下提供：
 
 - `frl.service` / `frl-client.service`：systemd unit（账户 `frl` / `frl-client`）。
 - `Dockerfile`：多阶段构建，运行镜像只含二进制与配置。
-- `windows-service.ps1`：注册为 Windows 服务。
+- `windows-service.ps1`：以 NSSM 包装注册为 Windows 服务（stdout 重定向 + 轮转，停止走 Ctrl-C）。
 
 ```bash
 # Linux

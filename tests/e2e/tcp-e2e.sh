@@ -78,23 +78,33 @@ hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" || echo 000; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
 
 cd "$RUN"
+# 明文承载（ws / tcp）默认拒绝携带 token（ADR-012），本脚本要单独验它们，因此按需打开
+PLAINTEXT_SEC=""
+case "$CARRIER" in
+  ws|tcp) PLAINTEXT_SEC="allow_plaintext_token = true" ;;
+esac
 cat > frl.toml <<EOF
 data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
 
+[security]
+$PLAINTEXT_SEC
+
 [log]
 level = "info"
 EOF
 
-step "准备：只启用 $CARRIER 承载（:$PORT_CARRIER）"
-for c in tls tcp ws wss httpupgrade quic; do
-  "$FRL" --config frl.toml carrier disable "$c" >/dev/null 2>&1 || true
-done
-"$FRL" --config frl.toml carrier enable "$CARRIER" --listen "127.0.0.1:$PORT_CARRIER" >"$LOGS/carrier.log" 2>&1 \
-  || die "启用承载失败：$(cat "$LOGS/carrier.log")"
-ok "carrier=$CARRIER listen=127.0.0.1:$PORT_CARRIER"
+step "准备：接入点 127.0.0.1:$PORT_CARRIER（只勾 $CARRIER 一种接入方式）"
+# ADR-015：方式跟着接入点走。首启只播种一个接入点（0.0.0.0:8024，默认勾全部加密方式），
+# 这里改成只允许 $CARRIER，并挪到测试端口。
+"$FRL" --config frl.toml endpoint methods 1 "$CARRIER" >"$LOGS/endpoint.log" 2>&1 \
+  || die "设置接入方式失败：$(cat "$LOGS/endpoint.log")"
+"$FRL" --config frl.toml endpoint listen 1 "127.0.0.1:$PORT_CARRIER" >>"$LOGS/endpoint.log" 2>&1 \
+  || die "接入点监听设置失败"
+"$FRL" --config frl.toml endpoint list >>"$LOGS/endpoint.log" 2>&1 || die "endpoint list 失败"
+ok "carrier=$CARRIER access-point=127.0.0.1:$PORT_CARRIER"
 
 step "签发接入码与隧道"
 "$FRL" --config frl.toml client add --name e2e-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
@@ -127,12 +137,17 @@ PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
   metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  # 以「会话在线」为准：隧道监听在客户端接入前就已就绪，只看 tunnels_running 会抢跑
   case "$metrics" in
-    *"frl_tunnels_running 1"*) break ;;
+    *"frl_sessions_online 1"*) break ;;
   esac
-  [ "$SECONDS" -lt "$deadline" ] || die "隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/client.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
+case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+  *"frl_tunnels_running 1"*) ;;
+  *) die "隧道未 running" ;;
+esac
 ok "客户端上线、隧道 running"
 
 step "数据面：$BYTES 字节 × $CONNS 连接，按字节校验"

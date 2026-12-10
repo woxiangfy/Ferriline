@@ -46,18 +46,18 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             .into_iter()
             .map(|(key, value)| SettingEntry { key, value })
             .collect();
-    let carriers = sqlx::query_as::<_, CarrierRow>(
-        "SELECT name, enabled, listen, secure, path FROM carriers ORDER BY name",
+    let endpoints = sqlx::query_as::<_, EndpointRow>(
+        "SELECT id, name, listen, path, methods, enabled FROM bridge_endpoints ORDER BY name",
     )
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|row| CarrierExport {
+    .map(|row| EndpointExport {
         name: row.name,
-        enabled: row.enabled,
         listen: row.listen,
-        secure: row.secure,
         path: row.path,
+        methods: row.methods,
+        enabled: row.enabled,
     })
     .collect();
     let clients = sqlx::query_as::<_, ClientRow>(
@@ -136,13 +136,17 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     .collect();
 
     Ok(ConfigBundle {
+        // v3：`carriers` 换成 `endpoints`（方式跟着接入点走，ADR-015）。
+        // 旧文件照样能读：端点字段按 `serde(default)` 缺省，`carriers` 键被忽略——
+        // 用它回滚不会动接入点的监听与方式，只回滚设置/客户端/隧道。
+        //
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
-        // 用它回滚会把 sni 隧道的分流与 ACL 抹掉——这就是升版的原因。
-        version: 2,
+        // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
+        version: 3,
         exported_at: now_ms(),
         settings,
-        carriers,
+        endpoints,
         clients,
         tunnels,
     })
@@ -167,27 +171,32 @@ pub(super) async fn import_config_on(
         report.settings += 1;
     }
 
-    for carrier in &bundle.carriers {
-        let affected = sqlx::query(
-            "INSERT INTO carriers (name, enabled, listen, secure, path)
+    for endpoint in &bundle.endpoints {
+        // 路径只在旧快照缺 `path` 时才生成：有值就照抄，否则回滚会和已发出的接入码错位
+        let path = if endpoint.path.is_empty() {
+            super::endpoints::random_path()
+        } else {
+            endpoint.path.clone()
+        };
+        let result = sqlx::query(
+            "INSERT INTO bridge_endpoints (name, listen, path, methods, enabled)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(name) DO UPDATE SET
-                 enabled = excluded.enabled, listen = excluded.listen, secure = excluded.secure,
-                 path = excluded.path",
+                 listen = excluded.listen, path = excluded.path,
+                 methods = excluded.methods, enabled = excluded.enabled",
         )
-        .bind(&carrier.name)
-        .bind(carrier.enabled)
-        .bind(&carrier.listen)
-        .bind(carrier.secure)
-        .bind(&carrier.path)
+        .bind(&endpoint.name)
+        .bind(&endpoint.listen)
+        .bind(path)
+        .bind(&endpoint.methods)
+        .bind(endpoint.enabled)
         .execute(&mut *conn)
-        .await
-        .map(|done| done.rows_affected())
-        .unwrap_or(0);
-        if affected > 0 {
-            report.carriers += 1;
-        } else {
-            report.skipped.push(format!("carrier:{}", carrier.name));
+        .await;
+        match result {
+            Ok(_) => report.endpoints += 1,
+            Err(err) => report
+                .skipped
+                .push(format!("endpoint:{} ({err})", endpoint.name)),
         }
     }
 

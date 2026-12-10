@@ -17,6 +17,13 @@ use crate::Error;
 /// ALPN 标识，客户端与服务端必须一致
 pub const ALPN: &[u8] = b"frl/1";
 
+/// HTTP 族的 ALPN：`ws`/`wss`/`httpupgrade` 在 TLS 里要先当 HTTP/1.1 用
+///
+/// ADR-014 的接入点把「承载」从端口属性改成连接属性，TCP 接入点上一句 TLS ClientHello
+/// 既可能是裸 `tls` 承载，也可能是包了 HTTP Upgrade 的 `wss`/`httpupgrade`，
+/// 只能靠 ALPN 先分开这两类。
+pub const ALPN_HTTP: &[u8] = b"http/1.1";
+
 /// 安装 rustls 加密后端（进程内只需成功一次）
 ///
 /// 选 ring 而非 aws-lc-rs：Windows 上无需额外构建工具；本项目不追求抗审查/后量子特性。
@@ -52,13 +59,25 @@ pub fn spki_sha256_from_pem(cert_pem: &str) -> Result<[u8; 32], Error> {
 
 /// 用 PEM 证书与私钥构造服务端 TLS 接收器
 pub fn acceptor_from_pem(cert_pem: &str, key_pem: &str) -> Result<TlsAcceptor, Error> {
+    acceptor_from_pem_alpn(cert_pem, key_pem, &[ALPN])
+}
+
+/// 构造服务端 TLS 接收器，并列出允许协商的 ALPN（顺序即优先级）
+///
+/// 接入点需要同时接受 `frl/1`（裸 `tls`）与 `http/1.1`（`wss`/`httpupgrade`），
+/// 握手结束后再按协商结果分流。
+pub fn acceptor_from_pem_alpn(
+    cert_pem: &str,
+    key_pem: &str,
+    alpns: &[&[u8]],
+) -> Result<TlsAcceptor, Error> {
     let certs = certs_from_pem(cert_pem)?;
     let key = key_from_pem(key_pem)?;
 
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = alpns.iter().map(|alpn| alpn.to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -79,6 +98,11 @@ pub fn key_from_pem(key_pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'s
 
 /// 只信任 SPKI pin 的 rustls 客户端配置（QUIC 与 TLS 承载共用同一套校验）
 pub fn client_config_with_pin(expected_pin: [u8; 32]) -> rustls::ClientConfig {
+    client_config_with_pin_alpn(expected_pin, ALPN)
+}
+
+/// 只信任 SPKI pin，并指定要协商的 ALPN（接入点内区分 `tls` 与 HTTP 族）
+pub fn client_config_with_pin_alpn(expected_pin: [u8; 32], alpn: &[u8]) -> rustls::ClientConfig {
     let verifier = Arc::new(PinVerifier {
         expected: expected_pin,
         provider: crypto_provider(),
@@ -87,7 +111,7 @@ pub fn client_config_with_pin(expected_pin: [u8; 32]) -> rustls::ClientConfig {
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     config
 }
 
@@ -158,7 +182,18 @@ pub async fn dial(
     expected_pin: [u8; 32],
     timeout: Duration,
 ) -> Result<TlsStream<TcpStream>, Error> {
-    let config = client_config_with_pin(expected_pin);
+    dial_with_alpn(addr, server_name, expected_pin, ALPN, timeout).await
+}
+
+/// 按指定 ALPN 拨号（接入点内 `wss`/`httpupgrade` 要用 `http/1.1`）
+pub async fn dial_with_alpn(
+    addr: &str,
+    server_name: &str,
+    expected_pin: [u8; 32],
+    alpn: &[u8],
+    timeout: Duration,
+) -> Result<TlsStream<TcpStream>, Error> {
+    let config = client_config_with_pin_alpn(expected_pin, alpn);
 
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|_| Error::TlsHandshake(format!("非法的 SNI 名称: {server_name}")))?;

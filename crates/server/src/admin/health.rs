@@ -8,6 +8,7 @@ pub(super) async fn healthz(State(state): State<AdminState>) -> impl IntoRespons
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "db": if db_ok { "ok" } else { "error" },
         "sessions_online": state.registry.len().await,
+        "clients_online": state.registry.client_count().await,
     });
     let code = if db_ok {
         StatusCode::OK
@@ -35,6 +36,7 @@ pub(super) async fn readyz(State(state): State<AdminState>) -> impl IntoResponse
 pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoResponse {
     let stats = state.tunnels.stats().await;
     let sessions = state.registry.len().await;
+    let clients = state.registry.client_count().await;
     let active: usize = stats.iter().map(|stat| stat.active_streams).sum();
     let bytes_in: u64 = stats.iter().map(|stat| stat.bytes_in).sum();
     let bytes_out: u64 = stats.iter().map(|stat| stat.bytes_out).sum();
@@ -63,8 +65,14 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     gauge(
         &mut out,
         "frl_sessions_online",
-        "在线 客户端会话数",
+        "在线会话数（同一客户端可并行持有多条，如 tcp 族 + udp 族）",
         sessions.to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_clients_online",
+        "在线客户端数（按客户端去重）",
+        clients.to_string(),
     );
     gauge(
         &mut out,

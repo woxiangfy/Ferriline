@@ -14,7 +14,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 PORT_ADMIN=${PORT_ADMIN:-18083}
-PORT_CARRIER=${PORT_CARRIER:-18032}
 WAIT_SECS=${WAIT_SECS:-30}
 
 BIN="$ROOT/target/debug"
@@ -79,12 +78,7 @@ EOF
 step "准备"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置口令失败"
-for c in tls tcp ws wss httpupgrade quic; do
-  "$FRL" --config frl.toml carrier disable "$c" >/dev/null 2>&1 || true
-done
-"$FRL" --config frl.toml carrier enable tls --listen "127.0.0.1:$PORT_CARRIER" >"$LOGS/carrier.log" 2>&1 \
-  || die "启用承载失败"
-
+# ADR-015：接入方式跟着接入点走；本脚本只测管理面，不动接入点。
 [ -f data/admin.path ] || "$FRL" --config frl.toml admin path >/dev/null 2>&1 || true
 P=$(cat data/admin.path)
 [ -n "$P" ] || die "未生成 admin.path"

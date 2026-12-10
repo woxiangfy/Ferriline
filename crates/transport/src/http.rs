@@ -6,7 +6,7 @@
 use std::io;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 握手头上限
 pub(crate) const MAX_HEAD: usize = 8 * 1024;
@@ -54,6 +54,17 @@ where
     })
     .await
     .map_err(|_| HeadError::Timeout)?
+}
+
+/// 按伪装策略写一段回应（`Close` 什么都不写）
+pub(crate) async fn write_decoy<S>(io: &mut S, decoy: crate::Decoy)
+where
+    S: AsyncWrite + Unpin,
+{
+    if let Some(response) = decoy.http_response() {
+        let _ = io.write_all(response.as_bytes()).await;
+        let _ = io.flush().await;
+    }
 }
 
 #[cfg(test)]

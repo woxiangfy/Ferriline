@@ -49,16 +49,29 @@ pub struct ClientRow {
     pub created_at: i64,
 }
 
-/// 承载记录（字段与 schema 对齐，证书路径与扩展字段在 M4 使用）
+/// 接入点记录（ADR-015：一个 `ip:port` + 该端口允许的接入方式）
 #[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct CarrierRow {
+pub struct EndpointRow {
+    pub id: i64,
     pub name: String,
-    pub enabled: i64,
+    /// `ip:port`
     pub listen: String,
-    /// 是否自带加密（决定是否套 TLS、是否允许携带 token）
-    pub secure: i64,
-    pub path: Option<String>,
+    /// 自动生成的握手路径（不对外开放配置：固定路径本身就是指纹）
+    pub path: String,
+    /// 允许的接入方式，JSON 数组如 `["tls","wss","quic"]`
+    ///
+    /// 没有 `transport` 列：方式自带传输族（quic 走 UDP，其余走 TCP），
+    /// 同一个端口因此可以同时开两种（ADR-015）。
+    pub methods: String,
+    pub enabled: i64,
+}
+
+impl EndpointRow {
+    /// 解析方式列表；解析不出来按空处理（该端点不服务任何连接）
+    pub fn method_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.methods).unwrap_or_default()
+    }
 }
 
 /// 隧道记录（字段与 schema 对齐）
@@ -181,7 +194,11 @@ pub struct ConfigBundle {
     pub version: u32,
     pub exported_at: i64,
     pub settings: Vec<SettingEntry>,
-    pub carriers: Vec<CarrierExport>,
+    /// v3 起以接入点取代 `carriers`：方式跟着端点走。
+    /// 旧文件里的 `carriers` 键被忽略（serde 不拒绝未知字段），端点维持现状。
+    #[serde(default)]
+    pub endpoints: Vec<EndpointExport>,
+    #[serde(default)]
     pub clients: Vec<ClientExport>,
     pub tunnels: Vec<TunnelExport>,
 }
@@ -193,12 +210,13 @@ pub struct SettingEntry {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CarrierExport {
+pub struct EndpointExport {
     pub name: String,
-    pub enabled: i64,
     pub listen: String,
-    pub secure: i64,
-    pub path: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    pub methods: String,
+    pub enabled: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -266,7 +284,7 @@ pub struct RestoreReport {
     /// 目标快照的版本号
     pub from: i64,
     pub settings: usize,
-    pub carriers: usize,
+    pub endpoints: usize,
     pub clients: usize,
     pub tunnels: usize,
     /// 因「快照里没有」而被删除的隧道（形如 `client/name`）
@@ -279,7 +297,7 @@ pub struct RestoreReport {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ImportReport {
     pub settings: usize,
-    pub carriers: usize,
+    pub endpoints: usize,
     pub clients: usize,
     pub tunnels: usize,
     /// 因冲突/外键不存在而跳过的条目
@@ -310,34 +328,13 @@ impl Store {
         MIGRATOR.run(&pool).await.context("执行数据库迁移失败")?;
 
         let store = Self { pool };
-        store.seed_carriers().await?;
+        store.seed_bridge_endpoints().await?;
         Ok(store)
     }
 
     /// 健康检查
     pub async fn healthy(&self) -> bool {
         sqlx::query("SELECT 1").fetch_one(&self.pool).await.is_ok()
-    }
-
-    /// 补齐默认承载（幂等）
-    ///
-    /// 用 `INSERT OR IGNORE`：老库升级后自动补齐新承载，且不会覆盖管理员已改过的行。
-    /// `tcp`/`ws` 默认关闭：明文承载需显式启用。
-    async fn seed_carriers(&self) -> Result<()> {
-        for meta in frl_proto::carrier::CARRIERS {
-            sqlx::query(
-                "INSERT OR IGNORE INTO carriers (name, enabled, listen, secure, path)
-                 VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(meta.name)
-            .bind(if meta.enabled { 1 } else { 0 })
-            .bind(meta.listen)
-            .bind(if meta.secure { 1 } else { 0 })
-            .bind(meta.path)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok(())
     }
 }
 
@@ -352,8 +349,8 @@ fn random_token() -> String {
 mod audit;
 pub mod backup;
 mod bundle;
-mod carriers;
 mod clients;
+mod endpoints;
 mod logs;
 mod settings;
 mod snapshots;

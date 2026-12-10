@@ -15,7 +15,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 CARRIER=${CARRIER:-tls}
-PORT_CARRIER=${PORT_CARRIER:-18034}
 PORT_ADMIN=${PORT_ADMIN:-18081}
 PORT_SNI=${PORT_SNI:-18443}
 PORT_ECHO=${PORT_ECHO:-19012}
@@ -71,10 +70,9 @@ bind = "127.0.0.1:$PORT_ADMIN"
 level = "debug"
 EOF
 
-step "启用承载 $CARRIER"
-for c in tls tcp ws wss httpupgrade quic; do "$FRL" --config frl.toml carrier disable "$c" >/dev/null 2>&1 || true; done
-"$FRL" --config frl.toml carrier enable "$CARRIER" --listen "127.0.0.1:$PORT_CARRIER" >"$LOGS/carrier.log" 2>&1 \
-  || die "启用承载失败：$(cat "$LOGS/carrier.log")"
+step "接入点只勾 $CARRIER（ADR-015：方式跟着接入点走）"
+"$FRL" --config frl.toml endpoint methods 1 "$CARRIER" >"$LOGS/endpoint.log" 2>&1 \
+  || die "设置接入方式失败：$(cat "$LOGS/endpoint.log")"
 
 step "签发接入码与隧道"
 "$FRL" --config frl.toml client add --name sni-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"

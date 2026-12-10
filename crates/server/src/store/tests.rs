@@ -20,32 +20,19 @@ async fn temp_store() -> (Store, std::path::PathBuf) {
     (store, dir)
 }
 
+/// ADR-015：`carriers` 表整张删除。方式挂在接入点上，这张表若回来，
+/// 「全局开关」与「端口勾选」就又有两个真相源。
 #[tokio::test]
-async fn seed_and_read_carriers() {
+async fn carriers_table_is_gone() {
     let (store, dir) = temp_store().await;
-    let carriers = store.carriers().await.unwrap();
-    assert_eq!(carriers.len(), 6);
-    let tls = carriers.iter().find(|c| c.name == "tls").unwrap();
-    assert_eq!(tls.enabled, 1);
-    assert_eq!(tls.secure, 1);
-    let tcp = carriers.iter().find(|c| c.name == "tcp").unwrap();
-    assert_eq!(tcp.enabled, 0);
-    assert_eq!(tcp.secure, 0);
-    // 有路径的承载必须带上路径，否则 ws 系列握手会找不到端点
-    let wss = carriers.iter().find(|c| c.name == "wss").unwrap();
-    assert_eq!(wss.path.as_deref(), Some("/__frl/bridge"));
-
+    let err = sqlx::query("SELECT name FROM carriers")
+        .fetch_all(&store.pool)
+        .await
+        .expect_err("carriers 表不应存在");
     assert!(
-        store
-            .set_carrier("tcp", true, Some("0.0.0.0:9025"))
-            .await
-            .unwrap()
+        err.to_string().contains("carriers"),
+        "错误信息应指向缺失的 carriers 表: {err}"
     );
-    let carriers = store.carriers().await.unwrap();
-    let tcp = carriers.iter().find(|c| c.name == "tcp").unwrap();
-    assert_eq!(tcp.enabled, 1);
-    assert_eq!(tcp.listen, "0.0.0.0:9025");
-
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -548,6 +535,64 @@ async fn used_ports_and_connection_logs() {
         2
     );
     assert!(store.recent_connection_logs(10).await.unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn seed_one_endpoint_serving_tcp_and_udp_on_the_same_port() {
+    let (store, dir) = temp_store().await;
+    let endpoints = store.bridge_endpoints().await.unwrap();
+    // 首启只播种一个接入点：一个端口同时服务 TCP 与 UDP（ADR-015）
+    assert_eq!(endpoints.len(), 1);
+    let id = endpoints[0].id;
+    assert_eq!(endpoints[0].listen, "0.0.0.0:8024");
+    assert_eq!(endpoints[0].enabled, 1);
+    let methods = endpoints[0].method_list();
+    assert!(
+        methods.iter().any(|name| frl_proto::carrier::is_udp(name)),
+        "默认应勾上 quic: {methods:?}"
+    );
+    assert!(
+        methods.iter().any(|name| !frl_proto::carrier::is_udp(name)),
+        "默认应勾上 TCP 族方式: {methods:?}"
+    );
+    // 握手路径自动生成：固定路径本身就是指纹
+    assert_ne!(endpoints[0].path, "/__frl/bridge");
+    assert!(endpoints[0].path.starts_with("/ws/"));
+
+    // 管理员改过后再打开库，播种不能再覆盖
+    store.set_endpoint_listen(id, "0.0.0.0:443").await.unwrap();
+    store.set_endpoint_methods(id, r#"["tls"]"#).await.unwrap();
+    drop(store);
+    let store = Store::open(&dir).await.expect("重开测试库");
+    let endpoints = store.bridge_endpoints().await.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].listen, "0.0.0.0:443");
+    assert_eq!(endpoints[0].method_list(), vec!["tls".to_string()]);
+
+    // 可以新增接入点；名称重复要挡住（端口号允许重复出现在不同接入点上）
+    assert!(
+        store
+            .add_endpoint("edge", "0.0.0.0:8443", r#"["wss","quic"]"#)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_endpoint("edge", "0.0.0.0:9443", r#"["tls"]"#)
+            .await
+            .unwrap()
+    );
+    let endpoints = store.bridge_endpoints().await.unwrap();
+    assert_eq!(endpoints.len(), 2);
+
+    // 换握手路径：只影响指定的端点
+    let target = endpoints.iter().find(|row| row.name == "edge").unwrap();
+    let rotated = store.rotate_endpoint_path(target.id).await.unwrap();
+    let rotated = rotated.expect("换路径应返回新值");
+    assert_ne!(rotated, target.path);
+    assert_eq!(store.rotate_endpoint_path(9999).await.unwrap(), None);
 
     let _ = std::fs::remove_dir_all(dir);
 }
