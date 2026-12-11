@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::BridgeCtx;
-use super::auth::authorize;
+use super::auth::{AuthDeps, authorize};
 use crate::store::{ClientRow, now_ms};
 
 /// `Hello` 阶段超时（等待控制流 + 等待首帧）
@@ -59,7 +59,12 @@ pub(super) async fn serve_session(
     }
     let hello: Hello = frameio::parse_msg(&payload)?;
 
-    let (client, policy) = match authorize(&ctx, &hello, &carrier, secure, peer.ip()).await {
+    let auth = AuthDeps {
+        store: &ctx.store,
+        security: &ctx.security,
+        allow_plaintext_token: ctx.allow_plaintext_token,
+    };
+    let (client, policy) = match authorize(auth, &hello, &carrier, secure, peer.ip()).await {
         Ok(ok) => ok,
         Err(reject) => {
             tracing::warn!(
@@ -69,14 +74,17 @@ pub(super) async fn serve_session(
                 "鉴权失败: {}",
                 reject.message
             );
-            // 计数并累计 fail2ban（端口扫描/爆破的直觉反馈）
-            let settings = ctx.security.current().settings.clone();
-            if ctx.security.abuse().record_failure(peer.ip(), &settings) {
-                tracing::warn!(
-                    %peer,
-                    block_secs = settings.block_secs,
-                    "该 IP 失败次数达到阈值（fail2ban），已临时封禁"
-                );
+            // 只有「凭据无效」计入 fail2ban。凭据过期/停用/策略拒绝/协议不兼容都不算：
+            // 否则合法客户端及其 NAT 邻居会被封在 accept 阶段，连 Error 帧都收不到。
+            if reject.count_failure {
+                let settings = ctx.security.current().settings.clone();
+                if ctx.security.abuse().record_failure(peer.ip(), &settings) {
+                    tracing::warn!(
+                        %peer,
+                        block_secs = settings.block_secs,
+                        "该 IP 失败次数达到阈值（fail2ban），已临时封禁"
+                    );
+                }
             }
             let _ = frameio::write_msg(
                 &mut ctrl,

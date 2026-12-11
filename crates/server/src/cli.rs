@@ -69,6 +69,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: StatsAction,
     },
+    /// GeoIP 库（数据面国家黑白名单；本地文件，不联网）
+    Geoip {
+        #[command(subcommand)]
+        action: GeoipAction,
+    },
     /// 内置 echo 服务（端到端测试用，替代 nc）
     Echo {
         /// 监听地址
@@ -240,6 +245,14 @@ pub(super) enum StatsAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub(super) enum GeoipAction {
+    /// 打印库文件路径、行数、库日期与健康状态
+    Status,
+    /// 重新加载并校验库文件（改完文件后执行；服务端也会按 mtime 自动热重载）
+    Reload,
+}
+
+#[derive(Debug, Subcommand)]
 pub(super) enum TunnelAction {
     /// 新增隧道
     Add {
@@ -261,6 +274,12 @@ pub(super) enum TunnelAction {
         /// 来源黑名单（逗号分隔 CIDR，优先于白名单）
         #[arg(long)]
         deny_cidrs: Option<String>,
+        /// 允许的国家（ISO 3166-1 alpha-2，逗号分隔，空 = 不限）
+        #[arg(long)]
+        allow_countries: Option<String>,
+        /// 拒绝的国家（逗号分隔，优先于允许列表）
+        #[arg(long)]
+        deny_countries: Option<String>,
         /// 每方向限速 KB/s（0 = 不限）
         #[arg(long, default_value_t = 0)]
         rate_kbps: i64,

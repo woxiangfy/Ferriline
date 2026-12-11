@@ -29,12 +29,9 @@ pub(super) async fn patch_security(
 
     let patch: security::Patch = serde_json::from_value(body)
         .map_err(|err| ApiError::Unprocessable(format!("策略参数非法: {err}")))?;
-    // 生效预设 = 本次提交的 preset（省略则沿用当前值）；strict 的收紧校验必须
-    // 按生效预设做，否则「只提交单个字段」就能绕过 strict 的限制
+    // 生效预设 = 本次提交的 preset（省略则沿用当前值）
     let current = state.security.current();
     let preset = patch.preset.unwrap_or(current.preset);
-    security::check_strict_tightening(&patch, preset)
-        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
 
     // 与已有覆盖合并后做完整校验，避免「单项合法、组合非法」
     let stored = state.store.setting(security::SECURITY_KEY).await?;
@@ -43,20 +40,13 @@ pub(super) async fn patch_security(
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default();
     // 用新提交的字段覆盖旧字段
-    let incoming: Value =
-        serde_json::to_value(&patch).map_err(|err| ApiError::Internal(err.to_string()))?;
-    let mut merged_value =
-        serde_json::to_value(&merged_patch).map_err(|err| ApiError::Internal(err.to_string()))?;
-    if let (Some(target), Some(source)) = (merged_value.as_object_mut(), incoming.as_object()) {
-        for (key, value) in source {
-            if !value.is_null() {
-                target.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    merged_value["preset"] = json!(preset.as_str());
-    merged_patch = serde_json::from_value(merged_value)
-        .map_err(|err| ApiError::Unprocessable(format!("策略参数非法: {err}")))?;
+    merged_patch.merge_from(&patch);
+    merged_patch.preset = Some(preset);
+
+    // strict 的收紧校验必须针对「合并后的生效值」：只看本次提交的 patch 会让历史上
+    // 显式放宽的字段（如已存的 ip_allowlist_enabled=false）在切换 strict 后继续生效。
+    security::check_strict_tightening(&merged_patch, preset)
+        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
 
     let settings = merged_patch.apply_to(preset.baseline());
     settings

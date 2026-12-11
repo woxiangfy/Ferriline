@@ -584,15 +584,17 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
             target_port: 8443,
             allow_cidrs: "10.0.0.0/8",
             deny_cidrs: "10.9.0.0/16",
+            allow_countries: "cn,hk",
+            deny_countries: "RU",
             rate_kbps: 512,
         })
         .await
         .unwrap();
     let rev = store.record_config("tester", "sni").await.unwrap();
 
-    // 把隧道改回朴素配置，再回滚：sni 分流与 ACL 必须一起回来
+    // 把隧道改回朴素配置，再回滚：sni 分流、ACL 与国家名单必须一起回来
     store
-        .set_tunnel_net_policy(1, Some(""), Some(""), Some(0))
+        .set_tunnel_net_policy(1, Some(""), Some(""), Some(""), Some(""), Some(0))
         .await
         .unwrap();
     store.restore_config(rev, "tester").await.unwrap();
@@ -601,7 +603,50 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
     assert_eq!(row.sni_host, "site.example.com", "大小写要在写入时归一");
     assert_eq!(row.allow_cidrs, "10.0.0.0/8");
     assert_eq!(row.deny_cidrs, "10.9.0.0/16");
+    assert_eq!(row.allow_countries, "CN,HK", "国家名单写库前要归一");
+    assert_eq!(row.deny_countries, "RU");
     assert_eq!(row.rate_kbps, 512);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 回归：两个并发 PATCH 各改一部分字段时不能互相覆盖（丢更新）
+///
+/// 旧实现是「读-改-写 + 无条件 UPDATE」：两个请求都在对方写之前读到旧值，后提交的
+/// 那个把前一个刚改的字段又写回旧值。现在 UPDATE 带旧值做比较并交换，冲突则重读重试。
+#[tokio::test]
+async fn concurrent_net_policy_updates_keep_both_fields() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+    store
+        .add_tunnel_full(TunnelSpec {
+            client_id: client,
+            name: "ssh",
+            kind: "tcp",
+            public_port: 31_011,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port: 22,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+        })
+        .await
+        .unwrap();
+
+    // 一个只改白名单，一个只改国家名单与限速：两者都必须生效
+    let (allow, geo) = tokio::join!(
+        store.set_tunnel_net_policy(1, Some("10.0.0.0/8"), None, None, None, None),
+        store.set_tunnel_net_policy(1, None, None, Some("CN"), None, Some(2048)),
+    );
+    assert!(allow.unwrap(), "白名单更新必须命中");
+    assert!(geo.unwrap(), "国家名单/限速更新必须命中");
+
+    let row = store.tunnel_by_id(1).await.unwrap().unwrap();
+    assert_eq!(row.allow_cidrs, "10.0.0.0/8", "并发更新不能丢掉白名单");
+    assert_eq!(row.allow_countries, "CN", "并发更新不能丢掉国家名单");
+    assert_eq!(row.rate_kbps, 2048, "并发更新不能丢掉限速");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -751,6 +796,8 @@ async fn tunnel_param_validation_is_store_side() {
             target_port: port,
             allow_cidrs: "",
             deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
             rate_kbps: 0,
         }
     }
@@ -766,6 +813,16 @@ async fn tunnel_param_validation_is_store_side() {
             "{why} 应报 TunnelInvalid: {err}"
         );
     }
+
+    // 国家码写错同样要挡在写库前（避免运行期才发现规则永远不生效）
+    let mut bad_country = spec(id, "ok", "127.0.0.1", 22);
+    bad_country.public_port = 20_032;
+    bad_country.allow_countries = "China";
+    let err = store.add_tunnel_full(bad_country).await.unwrap_err();
+    assert!(
+        err.downcast_ref::<TunnelInvalid>().is_some(),
+        "非法国家码应报 TunnelInvalid: {err}"
+    );
 
     // update 走同一套校验，管理面因此不必再重复一遍
     let tunnel = store

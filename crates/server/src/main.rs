@@ -14,6 +14,7 @@ mod config;
 mod confighub;
 mod connlog;
 mod enroll;
+mod geo;
 mod metrics;
 mod policy;
 mod registry;
@@ -109,10 +110,11 @@ async fn main() -> Result<()> {
         Command::Client { action } => client_command(&config, &store, action).await,
         Command::Endpoint { action } => endpoint_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
-        Command::Tunnel { action } => tunnel_command(&store, action).await,
+        Command::Tunnel { action } => tunnel_command(&config, &store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
         Command::Config { action } => config_command(&store, action).await,
         Command::Stats { action } => stats_command(&store, action).await,
+        Command::Geoip { action } => geoip_command(&config, &store, action).await,
         Command::Db { .. } => unreachable!("数据库子命令已在打开数据库前处理"),
     }
 }
@@ -231,12 +233,50 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
         tracing::warn!("管理面尚未设置管理员口令：执行 frl admin set-password 后即可登录 UI");
     }
 
+    // 数据面国家黑白名单：本地库，只在「有隧道配置了名单」时强制可用
+    let geo = Arc::new(geo::GeoStore::new(config.geoip_dir()));
+    let geo_configured = store
+        .tunnels()
+        .await?
+        .iter()
+        .any(|row| !row.allow_countries.is_empty() || !row.deny_countries.is_empty());
+    let geo_load = {
+        let geo = Arc::clone(&geo);
+        tokio::task::spawn_blocking(move || geo.load())
+            .await
+            .context("GeoIP 加载任务失败")?
+    };
+    match geo_load {
+        Ok(status) => tracing::info!(
+            v4_rows = status.v4_rows,
+            v6_rows = status.v6_rows,
+            stale = status.stale,
+            dir = %config.geoip_dir().display(),
+            "GeoIP 库已加载"
+        ),
+        // 已配置 = 库是功能的一部分，缺失就不能带着「永远拒绝一切」的规则启动
+        Err(err) if geo_configured => {
+            return Err(err).context(format!(
+                "GeoIP 库不可用（{}），但已有隧道配置了国家名单，无法启动",
+                config.geoip_dir().display()
+            ));
+        }
+        // 未配置：能力默认关闭，库缺失不影响转发，也不该刷告警
+        Err(err) => tracing::debug!(
+            error = %format!("{err:#}"),
+            dir = %config.geoip_dir().display(),
+            "GeoIP 库未加载（未配置国家名单，不影响转发）"
+        ),
+    }
+    geo.spawn_watch(cancel.clone());
+
     // 先构造，等承载监听起来后再对齐（隧道转发依赖已接入的会话）
     let tunnels = Arc::new(tunnel::Supervisor::new(
         store.clone(),
         registry.clone(),
         connlog,
         Arc::clone(&security),
+        Arc::clone(&geo),
         cancel.clone(),
     ));
 

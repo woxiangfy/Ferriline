@@ -196,6 +196,11 @@ impl Config {
         self.data_dir.join("tls")
     }
 
+    /// GeoIP 库目录（运维放置 `country-v4.csv` / `country-v6.csv`）
+    pub fn geoip_dir(&self) -> PathBuf {
+        self.data_dir.join("geoip")
+    }
+
     /// 供 `--check-config` 打印
     pub fn describe(&self) -> String {
         format!(

@@ -47,6 +47,7 @@ async fn sni_tunnel_change_bumps_config_revision() {
         crate::registry::Registry::new(),
         crate::connlog::ConnLogger::start(store.clone(), cancel.clone()),
         security,
+        std::sync::Arc::new(crate::geo::GeoStore::new(dir.join("geoip"))),
         cancel.clone(),
     );
     supervisor.reconcile().await.expect("首轮对齐");
@@ -68,6 +69,8 @@ async fn sni_tunnel_change_bumps_config_revision() {
             target_port: 9,
             allow_cidrs: "",
             deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
             rate_kbps: 0,
         })
         .await
@@ -77,6 +80,73 @@ async fn sni_tunnel_change_bumps_config_revision() {
     assert!(
         after > before,
         "SNI 隧道新增没有递增配置版本（{before} -> {after}）：快照与下发都会漏掉它"
+    );
+
+    cancel.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 回归：没有引起任何变化的对齐也必须消费掉 actor
+///
+/// 旧实现只在 `changed` 为真时取 actor，于是「PATCH 成与库里相同的值」留下的
+/// 用户名会粘到下一次无关的系统对齐上，让配置快照记错人。
+#[tokio::test]
+async fn idle_reconcile_consumes_pending_actor() {
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("frl-actor-test-{}-{}", std::process::id(), seq));
+    let store = crate::store::Store::open(&dir).await.expect("打开测试库");
+    let security = std::sync::Arc::new(
+        crate::security::Security::load(&store, false, false)
+            .await
+            .expect("加载安全策略"),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let supervisor = crate::tunnel::Supervisor::new(
+        store.clone(),
+        crate::registry::Registry::new(),
+        crate::connlog::ConnLogger::start(store.clone(), cancel.clone()),
+        security,
+        std::sync::Arc::new(crate::geo::GeoStore::new(dir.join("geoip"))),
+        cancel.clone(),
+    );
+    supervisor.reconcile().await.expect("首轮对齐");
+
+    // 管理面「改了但值没变」：actor 留槽，但本轮对齐无任何变化
+    supervisor.notify_as("alice");
+    supervisor.reconcile().await.expect("无变化的对齐");
+
+    // 外部直接改库（不带操作者）：下一轮对齐必须记 system，而不是粘着的 alice
+    let (client_id, _token) = store
+        .add_client("actor-regress", None, None, None)
+        .await
+        .expect("新增客户端");
+    store
+        .add_tunnel_full(crate::store::TunnelSpec {
+            client_id,
+            name: "actor-regress",
+            kind: "tcp",
+            public_port: 0,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port: 9,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+        })
+        .await
+        .expect("新增隧道");
+    supervisor.reconcile().await.expect("有变化的对齐");
+
+    let snapshots = store.config_snapshots(1).await.expect("读快照");
+    let latest = snapshots.first().expect("有变化时必须记录快照");
+    assert_eq!(
+        latest.actor, "system",
+        "无变更的对齐没有消费 actor，用户名粘到了下一次"
     );
 
     cancel.cancel();

@@ -295,6 +295,34 @@ frl config import --in frl-config.json --dry-run
 
 换机器时用它搬配置，比搬 `frl.db` 更安全（不带历史日志与在线状态）。
 
+### 国家黑白名单（GeoIP 库）
+
+隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，
+不联网、不调用外部 API。库文件由运维自己放：
+
+```bash
+# 1. 下载 DB-IP Lite Country CSV（CC BY 4.0，按月更新）
+#    https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.csv.gz
+gzip -d dbip-country-lite-*.csv.gz
+
+# 2. 按地址族拆成两个文件（加载器要求单文件单族；表头行会被自动忽略）
+sudo -u frl mkdir -p /var/lib/frl/geoip
+awk -F, '$1 ~ /:/ {print > "/var/lib/frl/geoip/country-v6.csv"; next}
+         {print > "/var/lib/frl/geoip/country-v4.csv"}' dbip-country-lite-*.csv
+
+# 3. 校验（不需要管理面，不重启服务端）
+frl geoip status
+frl geoip reload
+```
+
+- 服务端按文件 mtime/size 每 60s 检查一次，换库后自动热重载；重载失败会保留旧快照并告警。
+- 已配置国家名单但库缺失/损坏：**服务端拒绝启动**（避免带着「拒绝一切」的规则上线）。
+- 未配置国家名单：能力关闭，热路径完全不查表，也不需要这份库。
+- 库超过 90 天会提示更新（`frl_geo_db_age_seconds`），不阻断。
+- 私网 / 回环等库中无记录的地址在 `allow` 模式下默认放行；未知公网在 `allow` 模式拒绝
+  （这是 fail-closed，需要放行未知来源时改用 `deny` 名单）。
+- 反代 / CDN 后面的来源 IP 会失真，这种拓扑下不要宣传该能力。
+
 ---
 
 ## 7. 排障对照表
@@ -310,6 +338,8 @@ frl config import --in frl-config.json --dry-run
 | 启动报「数据库完整性检查未通过」    | 从 `data_dir/backups/` 挑最近一份 `frl db restore`                                   |
 | 启动报端口占用             | 上一个实例没退干净：`ss -ltnp \| grep 8024`，或 systemd 的 `Restart=always` 在抢跑             |
 | TLS 握手随机失败          | 服务器时间漂移（`timedatectl`）；自签证书不校有效期，但签名与时钟仍相关                                     |
+| 配了国家名单后全被拒         | `frl geoip status` 看库是否加载；`allow` 模式下未知/私网外的来源本就拒绝，改用 `deny` 名单或补库                        |
+| 换库后规则没变           | 文件 mtime 未变（用 `cp` 而不是原地覆盖时注意）；`frl geoip reload` 校验，服务端 60s 内自动重载               |
 
 日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frl-client -f`；  
 需要结构化就用 `[log] format = "json"`。

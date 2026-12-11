@@ -96,6 +96,10 @@ pub struct TunnelRow {
     pub allow_cidrs: String,
     /// 逗号分隔的来源黑名单（优先于白名单）
     pub deny_cidrs: String,
+    /// 逗号分隔的允许国家（ISO 3166-1 alpha-2，空 = 不限）
+    pub allow_countries: String,
+    /// 逗号分隔的拒绝国家（优先于允许列表）
+    pub deny_countries: String,
     /// 每方向限速 KB/s（0 = 不限）
     pub rate_kbps: i64,
 }
@@ -265,6 +269,11 @@ pub struct TunnelExport {
     pub allow_cidrs: String,
     #[serde(default)]
     pub deny_cidrs: String,
+    // v5 新增：数据面国家黑白名单
+    #[serde(default)]
+    pub allow_countries: String,
+    #[serde(default)]
+    pub deny_countries: String,
     #[serde(default)]
     pub rate_kbps: i64,
 }

@@ -95,11 +95,14 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             i64,
             String,
             String,
+            String,
+            String,
             i64,
         ),
     >(
         "SELECT c.name, t.name, t.kind, t.public_port, t.sni_host, t.target_host, t.target_port,
-                t.enabled, t.allow_cidrs, t.deny_cidrs, t.rate_kbps
+                t.enabled, t.allow_cidrs, t.deny_cidrs, t.allow_countries, t.deny_countries,
+                t.rate_kbps
          FROM tunnels t JOIN clients c ON c.id = t.client_id ORDER BY t.id",
     )
     .fetch_all(&mut *conn)
@@ -117,6 +120,8 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             enabled,
             allow_cidrs,
             deny_cidrs,
+            allow_countries,
+            deny_countries,
             rate_kbps,
         )| TunnelExport {
             client,
@@ -129,12 +134,15 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             enabled,
             allow_cidrs,
             deny_cidrs,
+            allow_countries,
+            deny_countries,
             rate_kbps,
         },
     )
     .collect();
 
     Ok(ConfigBundle {
+        // v5：隧道条目补上数据面国家黑白名单（allow_countries / deny_countries）。
         // v4：ADR-016 把握手路径升为 settings.bridge_path，端点不再导出 `path`。
         // 旧文件照样能读：端点里多余的 `path` 键被 serde 忽略，设置里的 bridge_path 随
         // `settings` 一起回滚。
@@ -143,7 +151,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 4,
+        version: 5,
         exported_at: now_ms(),
         settings,
         endpoints,
@@ -245,17 +253,39 @@ pub(super) async fn import_config_on(
             ));
             continue;
         };
+        // 国家码与单条写入同一套归一化：非法就跳过这条，不落一个「永远拒绝一切」的规则
+        let allow_countries = match crate::geo::normalize_list(&tunnel.allow_countries) {
+            Ok(value) => value,
+            Err(err) => {
+                report
+                    .skipped
+                    .push(format!("tunnel:{}@{} ({err})", tunnel.name, tunnel.client));
+                continue;
+            }
+        };
+        let deny_countries = match crate::geo::normalize_list(&tunnel.deny_countries) {
+            Ok(value) => value,
+            Err(err) => {
+                report
+                    .skipped
+                    .push(format!("tunnel:{}@{} ({err})", tunnel.name, tunnel.client));
+                continue;
+            }
+        };
         let result = sqlx::query(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
-                 enabled, state, created_at, allow_cidrs, deny_cidrs, rate_kbps)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                 enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
+                 deny_countries, rate_kbps)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
              ON CONFLICT(client_id, name) DO UPDATE SET
                  kind = excluded.kind, public_port = excluded.public_port,
                  sni_host = excluded.sni_host,
                  target_host = excluded.target_host, target_port = excluded.target_port,
                  enabled = excluded.enabled,
                  allow_cidrs = excluded.allow_cidrs, deny_cidrs = excluded.deny_cidrs,
+                 allow_countries = excluded.allow_countries,
+                 deny_countries = excluded.deny_countries,
                  rate_kbps = excluded.rate_kbps",
         )
         .bind(client_id)
@@ -271,6 +301,8 @@ pub(super) async fn import_config_on(
         .bind(now_ms())
         .bind(tunnel.allow_cidrs.trim())
         .bind(tunnel.deny_cidrs.trim())
+        .bind(allow_countries)
+        .bind(deny_countries)
         .bind(tunnel.rate_kbps.max(0))
         .execute(&mut *conn)
         .await;

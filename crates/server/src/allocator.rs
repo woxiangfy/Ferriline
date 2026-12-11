@@ -130,6 +130,8 @@ pub struct NewTunnel<'a> {
     pub target_port: u16,
     pub allow_cidrs: &'a str,
     pub deny_cidrs: &'a str,
+    pub allow_countries: &'a str,
+    pub deny_countries: &'a str,
     pub rate_kbps: i64,
 }
 
@@ -171,6 +173,8 @@ impl TunnelWriter {
                 target_port: new.target_port,
                 allow_cidrs: new.allow_cidrs,
                 deny_cidrs: new.deny_cidrs,
+                allow_countries: new.allow_countries,
+                deny_countries: new.deny_countries,
                 rate_kbps: new.rate_kbps,
             })
             .await?;

@@ -22,6 +22,13 @@ M8 高并发停滞、SNI 分流、隧道 ACL / 限速 / 健康检查、配置快
   隧道；只读不终结 TLS，证书与密钥始终留在客户端。主机名大小写归一、非法写法建隧道即报错。
 - **隧道级来源 ACL、限速与健康检查**：`allow_cidrs` / `deny_cidrs`（deny 优先）、
   `rate_kbps` 每方向限速、服务端借数据面 `Probe` 流探测目标；SNI 与 UDP 路径同样执行接入决策。
+- **数据面国家黑白名单（Geo，per-tunnel）**：`allow_countries` / `deny_countries`
+  （ISO 3166-1 alpha-2，deny 优先，空 allow 不限），TCP / SNI / UDP 共用同一判定入口；
+  库用本地 DB-IP Lite CSV（`data_dir/geoip/country-v4.csv`、`country-v6.csv`，不联网、不新增依赖），
+  按文件变化 60s 内热重载；已配置国家名单但库缺失/损坏时拒绝启动，库不可用时拒绝写入（`422`）。
+  `frl geoip status|reload`、`frl tunnel add --allow-countries/--deny-countries`；
+  指标 `frl_geo_db_ok` / `frl_geo_db_age_seconds` / `frl_geo_db_rows` / `frl_geo_denied_total`。
+  **客户端接入面不做 Geo**（只限制公网访客访问隧道端口）。
 - **数据库快照 CLI**：`frl db backup|restore|check`（`VACUUM INTO` 一致性快照、恢复前必须停服、
   完整性检查 + schema 版本校验）。
 - **协议兼容窗口与兜底计数器**：`frl_proto_reject_total` / `frl_proto_legacy_total`、

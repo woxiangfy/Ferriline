@@ -159,6 +159,48 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         "以兼容窗口内旧协议版本接入的次数（应逐步趋零）",
         crate::metrics::proto_legacy_total().to_string(),
     );
+    counter(
+        &mut out,
+        "frl_geo_denied_total",
+        "因来源国家被拒绝的连接/包数",
+        crate::metrics::geo_denied_total().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_geo_load_errors_total",
+        "GeoIP 库加载/重载失败次数（失败保留上一份快照）",
+        crate::metrics::geo_load_errors_total().to_string(),
+    );
+    // GeoIP 状态来自进程内快照：库缺失时 `frl_geo_db_ok=0`，但数据面按「未配置即放行」继续
+    let geo = state.tunnels.geo().status();
+    gauge(
+        &mut out,
+        "frl_geo_db_ok",
+        "GeoIP 库是否可用（1=已加载）",
+        u8::from(geo.loaded).to_string(),
+    );
+    gauge(
+        &mut out,
+        "frl_geo_db_age_seconds",
+        "GeoIP 库文件距今秒数（未加载为 0）",
+        geo.built_at
+            .filter(|built_at| *built_at > 0)
+            .map(|built_at| (crate::store::now_ms() / 1000 - built_at).max(0))
+            .unwrap_or(0)
+            .to_string(),
+    );
+    out.push_str(
+        "# HELP frl_geo_db_rows GeoIP 库各地址族的区间行数\n# TYPE frl_geo_db_rows gauge\n",
+    );
+    out.push_str(&format!(
+        "frl_geo_db_rows{{family=\"v4\"}} {}\n",
+        geo.v4_rows
+    ));
+    out.push_str(&format!(
+        "frl_geo_db_rows{{family=\"v6\"}} {}\n",
+        geo.v6_rows
+    ));
+
     out.push_str(
         "# HELP frl_security_preset 生效的安全预设（1 表示当前值）\n# TYPE frl_security_preset gauge\n",
     );
@@ -237,6 +279,7 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
 pub(super) async fn metrics_json(State(state): State<AdminState>) -> impl IntoResponse {
     let tunnels = state.tunnels.stats().await;
     let active_streams: usize = tunnels.iter().map(|tunnel| tunnel.active_streams).sum();
+    let geo = state.tunnels.geo().status();
     let body = json!({
         "sessions_online": state.registry.len().await,
         "active_streams": active_streams,
@@ -246,6 +289,16 @@ pub(super) async fn metrics_json(State(state): State<AdminState>) -> impl IntoRe
             "blocked_ips": state.security.blocked_ips(),
             "blocked_conns": state.security.blocked_conns(),
             "probe_limited": state.security.probe_limited(),
+        },
+        "geoip": {
+            "loaded": geo.loaded,
+            "last_error": geo.last_error,
+            "v4_rows": geo.v4_rows,
+            "v6_rows": geo.v6_rows,
+            "built_at": geo.built_at,
+            "stale": geo.stale,
+            "generation": geo.generation,
+            "denied_total": crate::metrics::geo_denied_total(),
         },
     });
     (StatusCode::OK, Json(body))

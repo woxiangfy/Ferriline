@@ -20,11 +20,13 @@
 | [08-revisions-m0-m4.md](implementation-plan/08-revisions-m0-m4.md) | M0–M4 已实现内容、与正文的偏差 | 查「实际怎么做的」 |
 | [09-revisions-m5-m8.md](implementation-plan/09-revisions-m5-m8.md) | M5–M8 实现补充与 M8 后全面审查结论 | 查现状与遗留问题 |
 | [10-tier2-design.md](implementation-plan/10-tier2-design.md) | 第二梯队（0.2 之后）五项能力的设计：多客户端主备、承载择优、配置回滚、管理面自签 TLS、管理面随机入口路径 | 排 0.2 之后的工作时读（C/D/E 已实现，A/B 待做） |
+| [11-geo-ip-acl.md](implementation-plan/11-geo-ip-acl.md) | 第三梯队：**数据面**来源 IP 国家黑白名单（per-tunnel）、本地库选型、失败语义与验收；接入面 Geo 暂不做 | 排 Geo / 来源治理工作时读（已实施） |
 
 ## 阅读顺序建议
 
 1. 先读 `00` + `01`：知道做什么、为什么这么分层。
 2. 再看与手头任务相关的设计分册（`02`~`05`）。
 3. `08` / `09` 是「实现修订」的历史轨迹（哪一轮改了什么、为什么）；**设计分册已于 2026-12-09 按代码实测回写**（UI 方案、心跳方向、承载重启语义、指标与 API 清单等），两者若仍有出入，以代码为准并顺手修正 `08`/`09` 之外的正文。
+4. `10` / `11` 是梯队设计：`10` 的 C/D/E 已实现、A/B 待做；`11` 的 Geo 能力仍是设计，未写代码。
 
 相关文档：[里程碑验收手册](milestone-acceptance.md)、[全面审查报告](full-review.md)、[M8 压测结果](stress-test-m8.txt)。

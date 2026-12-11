@@ -4,9 +4,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::allocator;
 use crate::cli::TunnelAction;
+use crate::config::Config;
 use crate::store::{ClientRow, Store, TunnelRow};
 
-pub(crate) async fn tunnel_command(store: &Store, action: TunnelAction) -> Result<()> {
+pub(crate) async fn tunnel_command(
+    config: &Config,
+    store: &Store,
+    action: TunnelAction,
+) -> Result<()> {
     match action {
         TunnelAction::Add {
             client,
@@ -17,6 +22,8 @@ pub(crate) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
             sni_host,
             allow_cidrs,
             deny_cidrs,
+            allow_countries,
+            deny_countries,
             rate_kbps,
         } => {
             let Some(owner) = store.client_by_name(&client).await? else {
@@ -26,6 +33,22 @@ pub(crate) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
                 bail!("隧道类型非法: {kind}（可选 tcp/udp/sni）");
             }
             let (host, target_port) = parse_target(&target)?;
+            // 先归一化（小写 / 空格 / 重复项），后面判断「是否为空」与展示都用同一份值
+            let allow_countries =
+                crate::geo::normalize_list(allow_countries.as_deref().unwrap_or(""))?;
+            let deny_countries =
+                crate::geo::normalize_list(deny_countries.as_deref().unwrap_or(""))?;
+            // 库不可用时不落库：否则会建出一条「永远拒绝一切来源」的隧道
+            if !allow_countries.is_empty() || !deny_countries.is_empty() {
+                crate::geo::GeoStore::new(config.geoip_dir())
+                    .load()
+                    .with_context(|| {
+                        format!(
+                            "GeoIP 库不可用（{}），无法配置国家名单",
+                            config.geoip_dir().display()
+                        )
+                    })?;
+            }
             let (id, port) = allocator::TunnelWriter::default()
                 .create(
                     store,
@@ -39,6 +62,8 @@ pub(crate) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
                         target_port,
                         allow_cidrs: allow_cidrs.as_deref().unwrap_or("").trim(),
                         deny_cidrs: deny_cidrs.as_deref().unwrap_or("").trim(),
+                        allow_countries: &allow_countries,
+                        deny_countries: &deny_countries,
                         rate_kbps,
                     },
                 )
@@ -47,6 +72,21 @@ pub(crate) async fn tunnel_command(store: &Store, action: TunnelAction) -> Resul
             println!("  类型  {kind}");
             println!("  对外  0.0.0.0:{port}");
             println!("  目标  {host}:{target_port}");
+            if !allow_countries.is_empty() || !deny_countries.is_empty() {
+                println!(
+                    "  国家  allow={} deny={}",
+                    if allow_countries.is_empty() {
+                        "-"
+                    } else {
+                        allow_countries.as_str()
+                    },
+                    if deny_countries.is_empty() {
+                        "-"
+                    } else {
+                        deny_countries.as_str()
+                    }
+                );
+            }
             println!("服务端 3s 内自动生效（轮询兜底；CLI 与服务端不是同一进程，无法即时通知）");
             Ok(())
         }
@@ -100,6 +140,21 @@ fn print_tunnels(tunnels: &[TunnelRow], clients: &[ClientRow]) {
             tunnel.state,
             tunnel.last_error.clone().unwrap_or_else(|| "-".to_string())
         );
+        if !tunnel.allow_countries.is_empty() || !tunnel.deny_countries.is_empty() {
+            println!(
+                "     来源国家  allow={} deny={}",
+                if tunnel.allow_countries.is_empty() {
+                    "-"
+                } else {
+                    &tunnel.allow_countries
+                },
+                if tunnel.deny_countries.is_empty() {
+                    "-"
+                } else {
+                    &tunnel.deny_countries
+                }
+            );
+        }
     }
 }
 

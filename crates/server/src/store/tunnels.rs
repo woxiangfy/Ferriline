@@ -13,6 +13,8 @@ pub struct TunnelSpec<'a> {
     pub target_port: u16,
     pub allow_cidrs: &'a str,
     pub deny_cidrs: &'a str,
+    pub allow_countries: &'a str,
+    pub deny_countries: &'a str,
     pub rate_kbps: i64,
 }
 
@@ -44,7 +46,8 @@ impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+                    allow_countries, deny_countries, rate_kbps
              FROM tunnels ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -65,7 +68,8 @@ impl Store {
     pub async fn tunnels_for_client(&self, client_id: i64) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+                    allow_countries, deny_countries, rate_kbps
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
         .bind(client_id)
@@ -136,6 +140,10 @@ impl Store {
         // 规则写错要在建隧道时就报错，而不是等到第一条连接被莫名拒绝
         crate::acl::Acl::parse(spec.allow_cidrs, spec.deny_cidrs)
             .map_err(|err| invalid(&err.to_string()))?;
+        let allow_countries = crate::geo::normalize_list(spec.allow_countries)
+            .map_err(|err| invalid(&err.to_string()))?;
+        let deny_countries = crate::geo::normalize_list(spec.deny_countries)
+            .map_err(|err| invalid(&err.to_string()))?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分，这是最容易写错的一处）：
@@ -198,8 +206,9 @@ impl Store {
         let id = sqlx::query(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
-                 enabled, state, created_at, allow_cidrs, deny_cidrs, rate_kbps)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?)",
+                 enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
+                 deny_countries, rate_kbps)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
         .bind(name)
@@ -211,6 +220,8 @@ impl Store {
         .bind(now_ms())
         .bind(spec.allow_cidrs.trim())
         .bind(spec.deny_cidrs.trim())
+        .bind(allow_countries)
+        .bind(deny_countries)
         .bind(spec.rate_kbps.max(0))
         .execute(&self.pool)
         .await
@@ -220,10 +231,10 @@ impl Store {
     }
 
     /// 新增隧道（tcp/udp 的简化入口，主要供测试与内部调用）
-    #[allow(dead_code)]
     ///
     /// 冲突（同端口、同客户端同名）必须先显式检查并给出可辨识的错误：
     /// 交给 SQLite 唯一约束报错的话，调用方只能看到一句 SQL 错误，无法提示占用者。
+    #[allow(dead_code)]
     pub async fn add_tunnel(
         &self,
         client_id: i64,
@@ -243,42 +254,82 @@ impl Store {
             target_port,
             allow_cidrs: "",
             deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
             rate_kbps: 0,
         })
         .await
     }
 
     /// 更新来源规则与限速（与端口/名称校验无关，单独一条 UPDATE）
+    ///
+    /// 语义是「只改传入的字段」：未传的字段沿用库里的当前值。因此必须读-改-写，
+    /// 而两个并发 PATCH（例如一个只改白名单、一个只改国家名单）各自读到的都是
+    /// 对方写之前的旧值，后提交的那个会把前一个的字段覆盖回去（丢更新）。
+    ///
+    /// 这里用**比较并交换**收口：UPDATE 的 WHERE 带上读到的五个旧值，命中 0 行说明
+    /// 期间被别人改过（或已删除），重读后按最新值重新合并再试。不用事务是因为
+    /// `BEGIN DEFERRED` 的「读后升级为写」会撞 `SQLITE_BUSY_SNAPSHOT`，仍要重试，
+    /// 反而多一层状态。
     pub async fn set_tunnel_net_policy(
         &self,
         id: i64,
         allow_cidrs: Option<&str>,
         deny_cidrs: Option<&str>,
+        allow_countries: Option<&str>,
+        deny_countries: Option<&str>,
         rate_kbps: Option<i64>,
     ) -> Result<bool> {
-        let Some(current) = self.tunnel_by_id(id).await? else {
-            return Ok(false);
-        };
-        let allow = allow_cidrs
-            .unwrap_or(&current.allow_cidrs)
-            .trim()
-            .to_string();
-        let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
-        crate::acl::Acl::parse(&allow, &deny).map_err(|err| invalid(&err.to_string()))?;
-        let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
-        if current.kind == "udp" && rate > 0 {
-            return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请设为 0"));
+        // 冲突重试上限：正常并发（两三个 PATCH）一两次就够，超过说明这条隧道正被高频改
+        const MAX_ATTEMPTS: usize = 8;
+        for attempt in 0..MAX_ATTEMPTS {
+            let Some(current) = self.tunnel_by_id(id).await? else {
+                return Ok(false);
+            };
+            let allow = allow_cidrs
+                .unwrap_or(&current.allow_cidrs)
+                .trim()
+                .to_string();
+            let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
+            crate::acl::Acl::parse(&allow, &deny).map_err(|err| invalid(&err.to_string()))?;
+            let allow_countries =
+                crate::geo::normalize_list(allow_countries.unwrap_or(&current.allow_countries))
+                    .map_err(|err| invalid(&err.to_string()))?;
+            let deny_countries =
+                crate::geo::normalize_list(deny_countries.unwrap_or(&current.deny_countries))
+                    .map_err(|err| invalid(&err.to_string()))?;
+            let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
+            if current.kind == "udp" && rate > 0 {
+                return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请设为 0"));
+            }
+            let affected = sqlx::query(
+                "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, allow_countries = ?,
+                        deny_countries = ?, rate_kbps = ?
+                  WHERE id = ? AND allow_cidrs = ? AND deny_cidrs = ? AND allow_countries = ?
+                        AND deny_countries = ? AND rate_kbps = ?",
+            )
+            .bind(allow)
+            .bind(deny)
+            .bind(allow_countries)
+            .bind(deny_countries)
+            .bind(rate)
+            .bind(id)
+            .bind(&current.allow_cidrs)
+            .bind(&current.deny_cidrs)
+            .bind(&current.allow_countries)
+            .bind(&current.deny_countries)
+            .bind(current.rate_kbps)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            if affected > 0 {
+                return Ok(true);
+            }
+            tracing::debug!(id, attempt, "隧道策略在并发修改中冲突，重读最新值后重试");
         }
-        sqlx::query(
-            "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, rate_kbps = ? WHERE id = ?",
-        )
-        .bind(allow)
-        .bind(deny)
-        .bind(rate)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(true)
+        Err(anyhow::anyhow!(
+            "隧道 {id} 的来源策略持续被并发修改，请稍后重试"
+        ))
     }
 
     /// 启用/禁用隧道；返回是否命中
@@ -319,7 +370,8 @@ impl Store {
     pub async fn tunnel_by_id(&self, id: i64) -> Result<Option<TunnelRow>> {
         let row = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs, rate_kbps
+                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+                    allow_countries, deny_countries, rate_kbps
              FROM tunnels WHERE id = ? LIMIT 1",
         )
         .bind(id)

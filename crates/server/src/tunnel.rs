@@ -52,6 +52,8 @@ pub(crate) enum DropReason {
     RateLimit,
     /// 来源白/黑名单不匹配
     Acl,
+    /// 来源国家不在允许范围
+    Geo,
     /// 目标健康检查判定不可用，快速拒绝
     TargetDown,
     /// UDP 会话表已满
@@ -69,11 +71,12 @@ pub(crate) enum DropReason {
 }
 
 impl DropReason {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
 
     const ALL: [Self; Self::COUNT] = [
         Self::RateLimit,
         Self::Acl,
+        Self::Geo,
         Self::TargetDown,
         Self::TableFull,
         Self::QueueFull,
@@ -88,6 +91,7 @@ impl DropReason {
         match self {
             Self::RateLimit => "rate_limit",
             Self::Acl => "acl",
+            Self::Geo => "geo",
             Self::TargetDown => "target_down",
             Self::TableFull => "table_full",
             Self::QueueFull => "queue_full",
@@ -229,15 +233,25 @@ pub struct TunnelStat {
 pub(crate) struct TunnelPolicy {
     acl: StdMutex<Option<crate::acl::Acl>>,
     raw: StdMutex<(String, String)>,
+    countries: StdMutex<crate::geo::CountryRule>,
+    raw_countries: StdMutex<(String, String)>,
     /// 每方向限速（字节/秒），0 = 不限
     rate_bps: AtomicU64,
 }
 
 impl TunnelPolicy {
-    fn new(allow: &str, deny: &str, rate_kbps: i64) -> Self {
+    fn new(
+        allow: &str,
+        deny: &str,
+        allow_countries: &str,
+        deny_countries: &str,
+        rate_kbps: i64,
+    ) -> Self {
         Self {
             acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
             raw: StdMutex::new((allow.to_string(), deny.to_string())),
+            countries: StdMutex::new(parse_countries_or_deny(allow_countries, deny_countries)),
+            raw_countries: StdMutex::new((allow_countries.to_string(), deny_countries.to_string())),
             rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
         }
     }
@@ -261,6 +275,17 @@ impl TunnelPolicy {
         }
     }
 
+    /// 国家黑白名单；两列都空时直接放行，不查 Geo 库
+    ///
+    /// 这里**不克隆规则**：UDP 每个包都会走一遍，克隆两个 `Vec` 等于给高 pps 场景
+    /// 加一份无谓的分配。锁只覆盖纯内存判定，写侧（配置变更）极少，不会成为热点。
+    pub(crate) fn permits_country(&self, ip: IpAddr, geo: &crate::geo::GeoStore) -> bool {
+        self.countries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .permits(ip, geo)
+    }
+
     pub(crate) fn rate_bps(&self) -> Option<u64> {
         match self.rate_bps.load(Ordering::Relaxed) {
             0 => None,
@@ -268,21 +293,49 @@ impl TunnelPolicy {
         }
     }
 
-    /// 热更新；返回规则是否真的变了
-    fn apply(&self, allow: &str, deny: &str, rate_kbps: i64) -> bool {
-        let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
-        if raw.0 == allow && raw.1 == deny {
-            // 规则没变就只动限速，避免不必要的锁竞争
-            self.rate_bps
-                .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
-            return false;
-        }
-        *self.acl.lock().unwrap_or_else(|err| err.into_inner()) =
-            Some(parse_acl_or_deny(allow, deny));
-        *raw = (allow.to_string(), deny.to_string());
-        self.rate_bps
-            .store(rate_bps_of(rate_kbps).unwrap_or(0), Ordering::Relaxed);
-        true
+    /// 热更新；返回策略是否真的变了（来源规则 / 国家名单 / 限速）
+    ///
+    /// 调用方用这个返回值决定要不要落配置快照：只改国家名单或限速同样是配置变更，
+    /// 不回快照的话「回滚到上一版」会悄悄丢掉这些字段。
+    fn apply(
+        &self,
+        allow: &str,
+        deny: &str,
+        allow_countries: &str,
+        deny_countries: &str,
+        rate_kbps: i64,
+    ) -> bool {
+        let new_rate = rate_bps_of(rate_kbps).unwrap_or(0);
+        let rate_changed = self.rate_bps.swap(new_rate, Ordering::Relaxed) != new_rate;
+
+        let acl_changed = {
+            let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
+            if raw.0 == allow && raw.1 == deny {
+                false
+            } else {
+                *self.acl.lock().unwrap_or_else(|err| err.into_inner()) =
+                    Some(parse_acl_or_deny(allow, deny));
+                *raw = (allow.to_string(), deny.to_string());
+                true
+            }
+        };
+
+        let geo_changed = {
+            let mut raw = self
+                .raw_countries
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if raw.0 == allow_countries && raw.1 == deny_countries {
+                false
+            } else {
+                *self.countries.lock().unwrap_or_else(|err| err.into_inner()) =
+                    parse_countries_or_deny(allow_countries, deny_countries);
+                *raw = (allow_countries.to_string(), deny_countries.to_string());
+                true
+            }
+        };
+
+        rate_changed || acl_changed || geo_changed
     }
 }
 
@@ -297,6 +350,22 @@ fn parse_acl_or_deny(allow: &str, deny: &str) -> crate::acl::Acl {
         Err(err) => {
             tracing::error!(allow, deny, %err, "来源规则无法解析，已按「拒绝所有来源」处理");
             crate::acl::Acl::deny_all()
+        }
+    }
+}
+
+/// 国家规则的兜底与 CIDR 一致：解析失败按「拒绝一切」处理
+fn parse_countries_or_deny(allow: &str, deny: &str) -> crate::geo::CountryRule {
+    match crate::geo::CountryRule::parse(allow, deny) {
+        Ok(rule) => rule,
+        Err(err) => {
+            tracing::error!(
+                allow_countries = allow,
+                deny_countries = deny,
+                %err,
+                "来源国家规则无法解析，已按「拒绝所有来源」处理"
+            );
+            crate::geo::CountryRule::deny_all()
         }
     }
 }
@@ -340,6 +409,8 @@ pub struct Supervisor {
     registry: Registry,
     connlog: ConnLogger,
     security: Arc<Security>,
+    /// 数据面国家黑白名单的本地库（全局共享，按文件变化热重载）
+    geo: Arc<crate::geo::GeoStore>,
     /// 隧道变更后的配置下发（与监听器生命周期解耦）
     config: ConfigHub,
     running: Mutex<HashMap<i64, Running>>,
@@ -355,6 +426,7 @@ pub struct Supervisor {
     /// 隧道变更真正落库在管理面/CLI，但快照是在对齐时统一记的；中间隔一个轮询，
     /// 所以把「谁改的」暂存在这里。并发写会互相覆盖（记成最后一个），这对
     /// 「谁改的」够用——精确到人的记录在审计里，那份是逐条的。
+    /// 每轮对齐开始都会取走并复位（即使本轮没有任何变更），不留残值。
     next_actor: StdMutex<String>,
 }
 
@@ -364,6 +436,7 @@ impl Supervisor {
         registry: Registry,
         connlog: ConnLogger,
         security: Arc<Security>,
+        geo: Arc<crate::geo::GeoStore>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
@@ -372,6 +445,7 @@ impl Supervisor {
             registry,
             connlog,
             security,
+            geo,
             running: Mutex::new(HashMap::new()),
             sni: Mutex::new(HashMap::new()),
             sni_ports: Mutex::new(HashMap::new()),
@@ -379,6 +453,22 @@ impl Supervisor {
             notify: Notify::new(),
             next_actor: StdMutex::new(SYSTEM_ACTOR.to_string()),
         }
+    }
+
+    pub fn geo(&self) -> &Arc<crate::geo::GeoStore> {
+        &self.geo
+    }
+
+    /// 写入国家名单前确保库可用；不可用则尝试加载一次，仍失败就返回错误
+    pub async fn ensure_geo_ready(&self) -> anyhow::Result<()> {
+        if self.geo.is_loaded() {
+            return Ok(());
+        }
+        let geo = Arc::clone(&self.geo);
+        tokio::task::spawn_blocking(move || geo.load())
+            .await
+            .context("GeoIP 加载任务失败")??;
+        Ok(())
     }
 
     /// 带操作者的对齐请求：写进配置快照的 actor
@@ -500,6 +590,10 @@ impl Supervisor {
 
     /// 与 DB 对齐：起停监听器、回写状态、必要时广播配置
     pub(crate) async fn reconcile(&self) -> Result<()> {
+        // actor 每轮都必须取走，无论本轮有没有变更：管理面 PATCH 可能只是把字段
+        // 改成与库里相同的值（reconcile 判定「无变化」），名字若留在槽里，就会粘到
+        // 下一次无关的系统对齐上，让快照记错人。
+        let actor = self.take_actor();
         let rows = self.store.tunnels().await?;
         let clients = self.store.clients().await?;
         let names: HashMap<i64, String> = clients
@@ -572,21 +666,25 @@ impl Supervisor {
                             entry.target_port = row.target_port as u16;
                             entry.client_name = client_name;
                         }
-                        // 来源规则/限速就地生效，不重建监听
-                        entry
-                            .policy
-                            .apply(&row.allow_cidrs, &row.deny_cidrs, row.rate_kbps);
-                        Some(target_changed)
+                        // 来源规则/国家名单/限速就地生效，不重建监听；但要落快照
+                        let policy_changed = entry.policy.apply(
+                            &row.allow_cidrs,
+                            &row.deny_cidrs,
+                            &row.allow_countries,
+                            &row.deny_countries,
+                            row.rate_kbps,
+                        );
+                        Some(target_changed || policy_changed)
                     }
                     None => None,
                 }
             };
-            if let Some(target_changed) = running_state {
+            if let Some(config_changed) = running_state {
                 if row.state != "running" {
                     self.store.set_tunnel_state(row.id, "running", None).await?;
                 }
-                // 目标变了要通知 客户端 ，否则它还在往旧地址转发
-                if target_changed {
+                // 目标变了要通知客户端；来源规则/国家名单/限速变了要落快照
+                if config_changed {
                     changed = true;
                 }
                 continue;
@@ -597,6 +695,8 @@ impl Supervisor {
             let policy = Arc::new(TunnelPolicy::new(
                 &row.allow_cidrs,
                 &row.deny_cidrs,
+                &row.allow_countries,
+                &row.deny_countries,
                 row.rate_kbps,
             ));
             let health = Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
@@ -633,6 +733,7 @@ impl Supervisor {
                             idle: Duration::from_secs(idle_secs),
                             security: Arc::clone(&self.security),
                             policy: Arc::clone(&policy),
+                            geo: Arc::clone(&self.geo),
                         });
                         tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
                         Ok(())
@@ -655,6 +756,7 @@ impl Supervisor {
                             rate: Arc::clone(&rate),
                             policy: Arc::clone(&policy),
                             health: Arc::clone(&health),
+                            geo: Arc::clone(&self.geo),
                             kind: row.kind.clone(),
                         });
                         tokio::spawn(accept_loop(ctx, listener, cancel.clone()));
@@ -716,7 +818,6 @@ impl Supervisor {
         let sni_changed = self.reconcile_sni(&rows, &names).await?;
 
         if changed || sni_changed {
-            let actor = self.take_actor();
             self.config.broadcast(&actor).await?;
         }
         Ok(())
@@ -768,10 +869,16 @@ impl Supervisor {
                         }
                         runtime.port = port;
                         runtime.host = host.clone();
-                        runtime
-                            .ctx
-                            .policy
-                            .apply(&row.allow_cidrs, &row.deny_cidrs, row.rate_kbps);
+                        // SNI 隧道的策略变更同样要进快照（返回值只用于触发广播）
+                        if runtime.ctx.policy.apply(
+                            &row.allow_cidrs,
+                            &row.deny_cidrs,
+                            &row.allow_countries,
+                            &row.deny_countries,
+                            row.rate_kbps,
+                        ) {
+                            structural = true;
+                        }
                         runtime
                     }
                     None => {
@@ -779,6 +886,8 @@ impl Supervisor {
                         let policy = Arc::new(TunnelPolicy::new(
                             &row.allow_cidrs,
                             &row.deny_cidrs,
+                            &row.allow_countries,
+                            &row.deny_countries,
                             row.rate_kbps,
                         ));
                         let health =
@@ -800,6 +909,7 @@ impl Supervisor {
                             rate: Arc::new(AcceptRate::new()),
                             policy,
                             health,
+                            geo: Arc::clone(&self.geo),
                             kind: "sni".to_string(),
                         });
                         structural = true;

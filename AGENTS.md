@@ -10,7 +10,7 @@
 - **技术栈**：Rust 2024 edition（`rust-version = 1.85`）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
 - **交付形态**：两个二进制 —— `frl`（服务端）与 `frl-client`（客户端）；`packaging/` 提供 Dockerfile、systemd unit（`frl.service`、`frl-client.service`）、`windows-service.ps1`。
 - **平台**：日常开发与首轮验收在 Windows 10/11；发布目标是 Linux（systemd / Docker）。Linux 专属行为（splice、ulimit、fd 上限）用 WSL2 与容器补验。
-- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端用 `--server host:port1,port2` 给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器用重复 `--token`/`--server` 按序配对。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
+- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地；数据面 per-tunnel 国家黑白名单（第三梯队 Geo，迁移 0013）也已落地——库文件放 `data_dir/geoip/country-v4.csv` / `country-v6.csv`（DB-IP Lite CSV，本地加载、不联网），`frl geoip status|reload` 查看与校验，未配置时能力关闭、热路径不查表。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端用 `--server host:port1,port2` 给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器用重复 `--token`/`--server` 按序配对。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
 
 ## 二、仓库结构
 
@@ -38,16 +38,16 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：176 passed / 6 ignored，四个 crate 分别为 92 / 18 / 41 / 25）
+- **运行测试**：`cargo test --all`（基线：196 passed / 6 ignored，四个 crate 分别为 112 / 18 / 41 / 25）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
-- **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换接入方式，`KEEP=1` 保留现场）；`tests/e2e/access-point-e2e.sh` 验「一个端口上协商多种方式 + 同端口 UDP quic + 多会话 + 接入点热重建」（ADR-014/015，约 1 分钟）
+- **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换接入方式，`KEEP=1` 保留现场）；`tests/e2e/access-point-e2e.sh` 验「一个端口上协商多种方式 + 同端口 UDP quic + 多会话 + 接入点热重建」（ADR-014/015，约 1 分钟）；`tests/e2e/geo-e2e.sh` 验数据面国家黑白名单（判定语义、指标、库缺失/损坏的失败语义）
 - **长稳压测**：`FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture`（真实 socket + 短连接多轮；`FRL_STRESS_TRACE=1` 打开 yamux 轨迹；`FRL_STRESS_RELAY=1` 用生产同款 `relay` 压，用来验证半关闭兜底；`FRL_STRESS_TIMEOUT_SECS` 调停滞判定时长）
 - **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
 - **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
 - **启动客户端**：`cargo run -p frl-client -- --token "frl1://…" --server 1.2.3.4:8024`
-- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--rate-kbps`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge --keep-days N`（日层流量聚合不自动清理，靠它维护；`frl carrier *` 已随 ADR-015 删除）
+- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--allow-countries` / `--deny-countries`、`--rate-kbps`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge --keep-days N`（日层流量聚合不自动清理，靠它维护）、`frl geoip status|reload`（数据面国家库；库放 `data_dir/geoip/`，服务端按文件变化自动热重载；`frl carrier *` 已随 ADR-015 删除）
 - **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（本机无 Docker，镜像未实测）
 - **CI / 发布**：`.github/workflows/ci.yml` 在 push / PR 上跑全量门禁与三平台构建；打 `v*` 标签触发 `release.yml` 出 Linux / Windows / macOS 压缩包；e2e 由 `e2e.yml` 手动触发（可选承载与并发数）
@@ -84,9 +84,9 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 176 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 196 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
-- **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建），步骤参考 `docs/milestone-acceptance.md`。
+- **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单），步骤参考 `docs/milestone-acceptance.md`。
 
 ### 4.4 其他约定
 

@@ -11,6 +11,8 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str) -> Value {
         "sni_host": tunnel.sni_host,
         "allow_cidrs": tunnel.allow_cidrs,
         "deny_cidrs": tunnel.deny_cidrs,
+        "allow_countries": tunnel.allow_countries,
+        "deny_countries": tunnel.deny_countries,
         "rate_kbps": tunnel.rate_kbps,
         "target_host": tunnel.target_host,
         "target_port": tunnel.target_port,
@@ -73,6 +75,11 @@ pub(super) struct CreateTunnel {
     allow_cidrs: Option<String>,
     #[serde(default)]
     deny_cidrs: Option<String>,
+    /// ISO 3166-1 alpha-2，逗号分隔（空 = 不限）
+    #[serde(default)]
+    allow_countries: Option<String>,
+    #[serde(default)]
+    deny_countries: Option<String>,
     #[serde(default)]
     rate_kbps: Option<i64>,
 }
@@ -119,6 +126,17 @@ pub(super) async fn create_tunnel(
     }
 
     let target_host = body.target_host.trim();
+    // 先归一化再判断「是否为空」：`" , "` 这种输入不该触发库加载，也不该落库
+    let allow_countries = crate::geo::normalize_list(body.allow_countries.as_deref().unwrap_or(""))
+        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
+    let deny_countries = crate::geo::normalize_list(body.deny_countries.as_deref().unwrap_or(""))
+        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
+    // 库不可用时拒绝写入国家名单：否则会建出一条「永远拒绝一切来源」的隧道
+    if !allow_countries.is_empty() || !deny_countries.is_empty() {
+        state.tunnels.ensure_geo_ready().await.map_err(|err| {
+            ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
+        })?;
+    }
     let (id, public_port) = state
         .writer
         .create(
@@ -133,6 +151,8 @@ pub(super) async fn create_tunnel(
                 target_port: body.target_port,
                 allow_cidrs: body.allow_cidrs.as_deref().unwrap_or("").trim(),
                 deny_cidrs: body.deny_cidrs.as_deref().unwrap_or("").trim(),
+                allow_countries: &allow_countries,
+                deny_countries: &deny_countries,
                 rate_kbps: body.rate_kbps.unwrap_or(0).max(0),
             },
         )
@@ -150,7 +170,8 @@ pub(super) async fn create_tunnel(
         "tunnel.create",
         Some(format!("tunnel:{id}")),
         Some(format!(
-            "client={} name={name} kind={kind} port={public_port} target={target_host}:{}",
+            "client={} name={name} kind={kind} port={public_port} target={target_host}:{} \
+             allow_countries={allow_countries:?} deny_countries={deny_countries:?}",
             client.name, body.target_port
         )),
     )
@@ -218,11 +239,50 @@ pub(super) async fn update_tunnel(
     // 来源规则与限速单独一条 UPDATE：它们与端口/名称的冲突校验无关
     let allow_cidrs = object.get("allow_cidrs").and_then(Value::as_str);
     let deny_cidrs = object.get("deny_cidrs").and_then(Value::as_str);
+    // 与创建一致：只有请求里带了字段才归一化，没带就保持库里原值
+    let allow_countries = match object.get("allow_countries").and_then(Value::as_str) {
+        Some(text) => Some(
+            crate::geo::normalize_list(text)
+                .map_err(|err| ApiError::Unprocessable(err.to_string()))?,
+        ),
+        None => None,
+    };
+    let deny_countries = match object.get("deny_countries").and_then(Value::as_str) {
+        Some(text) => Some(
+            crate::geo::normalize_list(text)
+                .map_err(|err| ApiError::Unprocessable(err.to_string()))?,
+        ),
+        None => None,
+    };
     let rate_kbps = object.get("rate_kbps").and_then(Value::as_i64);
-    if allow_cidrs.is_some() || deny_cidrs.is_some() || rate_kbps.is_some() {
+    if allow_cidrs.is_some()
+        || deny_cidrs.is_some()
+        || allow_countries.is_some()
+        || deny_countries.is_some()
+        || rate_kbps.is_some()
+    {
+        // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
+        let countries_present = allow_countries
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || deny_countries
+                .as_deref()
+                .is_some_and(|text| !text.is_empty());
+        if countries_present {
+            state.tunnels.ensure_geo_ready().await.map_err(|err| {
+                ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
+            })?;
+        }
         state
             .store
-            .set_tunnel_net_policy(id, allow_cidrs, deny_cidrs, rate_kbps)
+            .set_tunnel_net_policy(
+                id,
+                allow_cidrs,
+                deny_cidrs,
+                allow_countries.as_deref(),
+                deny_countries.as_deref(),
+                rate_kbps,
+            )
             .await?;
     }
     state.tunnels.notify_as(&session.user);
@@ -246,7 +306,7 @@ pub(super) async fn update_tunnel(
         Some(format!("tunnel:{id}")),
         Some(format!(
             "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
-             allow={:?} deny={:?} rate_kbps={:?}",
+             allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?}",
             name,
             enabled,
             target_host,
@@ -254,6 +314,8 @@ pub(super) async fn update_tunnel(
             public_port,
             allow_cidrs,
             deny_cidrs,
+            allow_countries.as_deref(),
+            deny_countries.as_deref(),
             rate_kbps
         )),
     )

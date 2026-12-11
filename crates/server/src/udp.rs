@@ -45,6 +45,8 @@ pub struct UdpCtx {
     pub security: Arc<Security>,
     /// 来源规则：UDP 没有 accept 环节，只能在建会话（收到第一个包）时按来源判断
     pub policy: Arc<crate::tunnel::TunnelPolicy>,
+    /// 数据面国家黑白名单的本地库
+    pub geo: Arc<crate::geo::GeoStore>,
 }
 
 /// 单会话计数
@@ -116,6 +118,16 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
                 tunnel_id = ctx.tunnel_id,
                 %peer,
                 "来源地址不在隧道允许范围，UDP 包已丢弃"
+            );
+            continue;
+        }
+        if !ctx.policy.permits_country(peer.ip(), &ctx.geo) {
+            ctx.counters.drop_inc(DropReason::Geo);
+            crate::metrics::geo_denied_inc();
+            tracing::debug!(
+                tunnel_id = ctx.tunnel_id,
+                %peer,
+                "来源国家不在隧道允许范围，UDP 包已丢弃"
             );
             continue;
         }

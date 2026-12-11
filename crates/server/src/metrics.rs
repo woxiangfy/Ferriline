@@ -12,6 +12,8 @@ static PROTO_LEGACY: AtomicU64 = AtomicU64::new(0);
 static BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static CONNLOG_DROPPED: AtomicU64 = AtomicU64::new(0);
+static GEO_DENIED: AtomicU64 = AtomicU64::new(0);
+static GEO_LOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// 数据面累计流量（进程级，只会递增）
 ///
@@ -56,6 +58,24 @@ pub fn connlog_dropped_inc() {
 
 pub fn connlog_dropped_total() -> u64 {
     CONNLOG_DROPPED.load(Ordering::Relaxed)
+}
+
+/// 数据面因来源国家被拒绝的连接/包数
+pub fn geo_denied_inc() {
+    GEO_DENIED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn geo_denied_total() -> u64 {
+    GEO_DENIED.load(Ordering::Relaxed)
+}
+
+/// GeoIP 库加载/重载失败次数（失败时保留上一份快照，但要能被告警看到）
+pub fn geo_load_error_inc() {
+    GEO_LOAD_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn geo_load_errors_total() -> u64 {
+    GEO_LOAD_ERRORS.load(Ordering::Relaxed)
 }
 
 /// 协议版本不兼容而被拒绝的接入次数

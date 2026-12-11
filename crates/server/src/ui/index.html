@@ -1198,12 +1198,32 @@ function showInvite(invite, name, serverHint) {
 function stateText(s) {
   return ({ running: "运行中", stopped: "已停止", error: "错误", disabled: "已禁用" })[s] || s || "未知";
 }
+// 丢弃原因（与后端 DropReason::as_str 一一对应）
+function dropReasonText(reason) {
+  return ({
+    rate_limit: "触发限速",
+    acl: "来源规则",
+    geo: "国家规则",
+    target_down: "目标不可用",
+    table_full: "会话表满",
+    queue_full: "队列满",
+    offline: "客户端离线",
+    quota: "并发配额",
+    oversize: "包超大",
+    open_stream: "开流失败",
+  })[reason] || reason;
+}
 function stateTag(s) {
   const cls = s === "running" ? "on" : s === "error" ? "err" : "off";
   return `<span class="tag ${cls}">${esc(stateText(s))}</span>`;
 }
 function cidrCount(text) {
   return String(text || "").split(",").map((s) => s.trim()).filter(Boolean).length;
+}
+// 国家名单可能很长（上限 250 项），表格里只展示前几项，避免撑坏列宽
+function briefList(text) {
+  const parts = String(text || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return parts.length > 6 ? `${parts.slice(0, 6).join(",")} 等 ${parts.length} 个` : parts.join(",");
 }
 async function publicHost() {
   if (state.publicHost !== undefined) return state.publicHost;
@@ -1237,8 +1257,11 @@ async function renderTunnels() {
     const policy = [];
     if (cidrCount(t.allow_cidrs)) policy.push(`限 ${cidrCount(t.allow_cidrs)} 个来源网段`);
     if (cidrCount(t.deny_cidrs)) policy.push(`排除 ${cidrCount(t.deny_cidrs)} 个网段`);
+    if (t.allow_countries) policy.push(`允许 ${briefList(t.allow_countries)}`);
+    if (t.deny_countries) policy.push(`拒绝 ${briefList(t.deny_countries)}`);
     if (t.rate_kbps) policy.push(`限速 ${t.rate_kbps} KB/s`);
     const addr = `${host}:${t.public_port}`;
+    const drops = Object.entries(s.dropped_by_reason || {});
     return [
       `<b>${esc(t.name)}</b><div class="sub">${esc(t.client_name)}${t.sni_host ? ` · SNI ${esc(t.sni_host)}` : ""}</div>`,
       `<span class="tag plain">${esc(t.kind.toUpperCase())}</span>`,
@@ -1248,7 +1271,8 @@ async function renderTunnels() {
       `<span class="mono">${esc(t.target)}</span>`,
       `${stateTag(t.state)}${t.enabled ? "" : '<div class="sub">已禁用</div>'}${t.last_error ? `<div class="sub" style="color:var(--err)">${esc(t.last_error)}</div>` : ""}`,
       `<span class="num" title="自该监听建立起累计，禁用、改端口或重启会归零；总累计看概览">${fmtBytes(s.bytes_in)} / ${fmtBytes(s.bytes_out)}</span>
-       <div class="sub">连接 ${s.total_streams ?? 0} · 活动 ${s.active_streams ?? 0}${s.dropped ? ` · 丢弃 ${s.dropped}` : ""}</div>`,
+       <div class="sub">连接 ${s.total_streams ?? 0} · 活动 ${s.active_streams ?? 0}${s.dropped ? ` · 丢弃 ${s.dropped}` : ""}</div>
+       ${drops.length ? `<div class="sub" style="color:var(--warn)" title="按丢弃原因拆分，与 /metrics 的 frl_tunnel_dropped_reason_total 一致">${drops.map(([reason, count]) => `${esc(dropReasonText(reason))} ${count}`).join(" · ")}</div>` : ""}`,
       policy.length ? `<span class="tag warn plain">${esc(policy.join(" · "))}</span>` : `<span class="hint">不限</span>`,
       `<button class="btn ghost sm" data-edit="${t.id}">编辑</button>
        <button class="btn ghost sm" data-toggle="${t.id}">${t.enabled ? "禁用" : "启用"}</button>
@@ -1276,7 +1300,7 @@ async function renderTunnels() {
             <input name="public_port" type="number" min="1" max="65535" placeholder="自动" /></label>
         </div>
         <details style="margin-top:14px">
-          <summary class="hint" style="cursor:pointer">来源限制与限速（可选）</summary>
+          <summary class="hint" style="cursor:pointer">来源限制与限速（可选，对新连接生效）</summary>
           <div class="form-grid" style="margin-top:12px">
             <label class="field" data-sni-only hidden><span class="lbl">SNI 主机名</span>
               <input name="sni_host" placeholder="wiki.example.com" /></label>
@@ -1284,6 +1308,10 @@ async function renderTunnels() {
               <input name="allow_cidrs" placeholder="192.168.1.0/24, 10.0.0.0/8" /></label>
             <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
               <input name="deny_cidrs" placeholder="203.0.113.0/24" /></label>
+            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，逗号分隔</span></span>
+              <input name="allow_countries" placeholder="CN, HK" /></label>
+            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表；留空=不限</span></span>
+              <input name="deny_countries" placeholder="RU, KP" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="0" /></label>
           </div>
@@ -1344,6 +1372,7 @@ async function renderTunnels() {
         sni_host: fd.get("sni_host") || null,
         target_host: String(fd.get("target_host") || "").trim(), target_port: Number(fd.get("target_port")),
         allow_cidrs: fd.get("allow_cidrs") || null, deny_cidrs: fd.get("deny_cidrs") || null,
+        allow_countries: fd.get("allow_countries") || null, deny_countries: fd.get("deny_countries") || null,
         rate_kbps: Number(fd.get("rate_kbps") || 0),
       });
       form.reset(); syncSni();
@@ -1410,6 +1439,10 @@ async function renderTunnels() {
               <input name="allow_cidrs" value="${esc(t.allow_cidrs || "")}" placeholder="留空=不限" /></label>
             <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
               <input name="deny_cidrs" value="${esc(t.deny_cidrs || "")}" placeholder="留空=不排除" /></label>
+            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，留空=不限</span></span>
+              <input name="allow_countries" value="${esc(t.allow_countries || "")}" placeholder="CN, HK" /></label>
+            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表</span></span>
+              <input name="deny_countries" value="${esc(t.deny_countries || "")}" placeholder="留空=不排除" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="${Number(t.rate_kbps || 0)}" /></label>
             <label class="field"><span class="lbl">状态</span>
@@ -1438,6 +1471,8 @@ async function renderTunnels() {
           enabled: fd.get("enabled") === "1",
           allow_cidrs: String(fd.get("allow_cidrs") || "").trim(),
           deny_cidrs: String(fd.get("deny_cidrs") || "").trim(),
+          allow_countries: String(fd.get("allow_countries") || "").trim(),
+          deny_countries: String(fd.get("deny_countries") || "").trim(),
           rate_kbps: Number(fd.get("rate_kbps") || 0),
         });
         closeLayer(); await renderTunnels(); ok("隧道已更新");
@@ -1887,6 +1922,8 @@ function diffBundle(target, current) {
     if ((t.sni_host || "") !== (now.sni_host || "")) fields.push(`SNI ${now.sni_host || "-"} → ${t.sni_host || "-"}`);
     if ((t.allow_cidrs || "") !== (now.allow_cidrs || "")) fields.push(`白名单 ${now.allow_cidrs || "不限"} → ${t.allow_cidrs || "不限"}`);
     if ((t.deny_cidrs || "") !== (now.deny_cidrs || "")) fields.push(`黑名单 ${now.deny_cidrs || "无"} → ${t.deny_cidrs || "无"}`);
+    if ((t.allow_countries || "") !== (now.allow_countries || "")) fields.push(`允许国家 ${now.allow_countries || "不限"} → ${t.allow_countries || "不限"}`);
+    if ((t.deny_countries || "") !== (now.deny_countries || "")) fields.push(`拒绝国家 ${now.deny_countries || "无"} → ${t.deny_countries || "无"}`);
     if (Number(t.rate_kbps || 0) !== Number(now.rate_kbps || 0)) fields.push(`限速 ${now.rate_kbps || 0} → ${t.rate_kbps || 0} KB/s`);
     if (fields.length) out.changed.push({ key, fields });
   }

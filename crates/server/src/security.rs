@@ -268,6 +268,38 @@ impl Patch {
         }
         settings
     }
+
+    /// 合并一份新提交的覆盖：`None` 表示沿用旧值
+    ///
+    /// 鉴权/策略校验必须针对「合并后的生效值」。抽成类型化合并而不是在 handler 里
+    /// 走 JSON Value，是为了让合并结果可以被单测直接钉住。
+    pub fn merge_from(&mut self, incoming: &Patch) {
+        macro_rules! take {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(value) = incoming.$field {
+                    self.$field = Some(value);
+                })+
+            };
+        }
+        take!(
+            preset,
+            max_clients,
+            max_tunnels_per_client,
+            max_streams_per_client,
+            max_conns_global,
+            max_conns_per_ip,
+            accept_rate_per_tunnel,
+            ip_allowlist_enabled,
+            token_ttl_days,
+            token_grace_hours,
+            enroll_ttl_hours,
+            fail_window_secs,
+            fail_threshold,
+            block_secs,
+            decoy_response,
+            probe_rate_per_min,
+        );
+    }
 }
 
 /// 生效配置（含 TOML 项，供 UI 展示「哪些改不了」）
@@ -388,27 +420,31 @@ pub fn check_strict_tightening(
         ));
     }
     if let Some(value) = patch.fail_threshold
-        && value > baseline.fail_threshold
+        && (value == 0 || value > baseline.fail_threshold)
     {
         return Err(FieldError::new(
             "fail_threshold",
-            format!("strict 下不能超过基线 {}", baseline.fail_threshold),
+            format!(
+                "strict 下不能关闭，且不能超过基线 {}",
+                baseline.fail_threshold
+            ),
         ));
     }
+    // 0 表示「不设有效期 / 不设首次接入截止」，在 strict 下比基线更宽松
     if let Some(value) = patch.token_ttl_days
-        && value > baseline.token_ttl_days
+        && (value == 0 || value > baseline.token_ttl_days)
     {
         return Err(FieldError::new(
             "token_ttl_days",
-            format!("strict 下不能超过 {} 天", baseline.token_ttl_days),
+            format!("strict 下必须为 1..={} 天", baseline.token_ttl_days),
         ));
     }
     if let Some(value) = patch.enroll_ttl_hours
-        && value > baseline.enroll_ttl_hours
+        && (value == 0 || value > baseline.enroll_ttl_hours)
     {
         return Err(FieldError::new(
             "enroll_ttl_hours",
-            format!("strict 下不能超过 {} 小时", baseline.enroll_ttl_hours),
+            format!("strict 下必须为 1..={} 小时", baseline.enroll_ttl_hours),
         ));
     }
     if let Some(value) = patch.accept_rate_per_tunnel
@@ -576,6 +612,17 @@ mod tests {
         let patch: Patch =
             serde_json::from_str(r#"{"preset":"strict","max_streams_per_client":512}"#).unwrap();
         assert!(check_strict_tightening(&patch, Preset::Strict).is_ok());
+
+        // 0 表示「不设上限 / 不设有效期」，在 strict 下属于放宽
+        let patch: Patch =
+            serde_json::from_str(r#"{"preset":"strict","fail_threshold":0}"#).unwrap();
+        assert!(check_strict_tightening(&patch, Preset::Strict).is_err());
+        let patch: Patch =
+            serde_json::from_str(r#"{"preset":"strict","token_ttl_days":0}"#).unwrap();
+        assert!(check_strict_tightening(&patch, Preset::Strict).is_err());
+        let patch: Patch =
+            serde_json::from_str(r#"{"preset":"strict","enroll_ttl_hours":0}"#).unwrap();
+        assert!(check_strict_tightening(&patch, Preset::Strict).is_err());
     }
 
     /// 省略 `preset` 时必须按「当前生效预设立 strict」校验，不能借此放宽
@@ -585,6 +632,35 @@ mod tests {
         assert!(check_strict_tightening(&patch, Preset::Strict).is_err());
         // 同一份 patch 在非 strict 下允许
         assert!(check_strict_tightening(&patch, Preset::Balanced).is_ok());
+    }
+
+    /// 回归：strict 校验必须针对「合并后的生效值」。
+    ///
+    /// 早先只校验本次提交的 patch，库里已有的放宽值（如 `ip_allowlist_enabled=false`）
+    /// 在切换 strict 后会继续生效，等于用 `{"preset":"strict"}` 绕过了收紧校验。
+    #[test]
+    fn strict_checks_the_merged_effective_patch() {
+        let stored: Patch =
+            serde_json::from_str(r#"{"max_streams_per_client":8192,"ip_allowlist_enabled":false}"#)
+                .unwrap();
+        let incoming: Patch = serde_json::from_str(r#"{"preset":"strict"}"#).unwrap();
+        let mut merged = stored.clone();
+        merged.merge_from(&incoming);
+        merged.preset = Some(Preset::Strict);
+        assert!(
+            check_strict_tightening(&merged, Preset::Strict).is_err(),
+            "切换 strict 时，历史放宽值必须被拦下"
+        );
+
+        // 在同一次提交里显式收紧后应放行
+        let incoming: Patch = serde_json::from_str(
+            r#"{"preset":"strict","max_streams_per_client":512,"ip_allowlist_enabled":true}"#,
+        )
+        .unwrap();
+        let mut merged = stored;
+        merged.merge_from(&incoming);
+        merged.preset = Some(Preset::Strict);
+        assert!(check_strict_tightening(&merged, Preset::Strict).is_ok());
     }
 
     #[test]
