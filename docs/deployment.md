@@ -323,6 +323,32 @@ frl geoip reload
   （这是 fail-closed，需要放行未知来源时改用 `deny` 名单）。
 - 反代 / CDN 后面的来源 IP 会失真，这种拓扑下不要宣传该能力。
 
+### 让内网服务看到真实访客 IP（PROXY protocol）
+
+端口映射本身是四层透传，内网服务看到的来源 IP 是 **frl-client 的地址**。要让日志里出现真实访客 IP，
+给隧道开 PROXY 注入，并让内网目标监听接受这段前缀：
+
+```bash
+# 隧道级开关：none（默认）/ v1（文本）/ v2（二进制）；仅 tcp、sni 有效
+frl tunnel add --client edge --name web --target 10.0.0.8:8080 --port 10080 --proxy-proto v1
+# 已建隧道只在管理面（隧道编辑里）改这个字段，没有独立 CLI 子命令
+```
+
+```nginx
+server {
+    listen 8080 proxy_protocol;      # 原来的 listen 8080
+    set_real_ip_from 10.0.0.5;       # frl-client 的地址，只信任它
+    real_ip_header proxy_protocol;   # $remote_addr 变成真实 IP（不加则看 $proxy_protocol_addr）
+}
+```
+
+HAProxy 对应 `bind :8080 accept-proxy`。要点：
+
+- 目标监听没开 `proxy_protocol` 时，这段头会被当成请求行 / TLS 记录，表现为立刻 400 或握手失败。
+- 同一内网目标（`target_host:target_port`）的隧道必须使用同一种模式（写库时会拒绝混用），
+  否则必有一条被目标当成脏数据。
+- 与 GeoIP 一样，frl 前面若还有 CDN / 反代，拿到的是那一跳的地址。
+
 ---
 
 ## 7. 排障对照表

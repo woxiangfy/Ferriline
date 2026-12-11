@@ -157,6 +157,16 @@ pub struct TunnelDef {
     pub target_host: String,
     pub target_port: u16,
     pub enabled: bool,
+    /// PROXY protocol 注入模式：`none` / `v1` / `v2`
+    ///
+    /// 客户端在注入前会拿它与流头里的模式比对（最后一道闸，防止服务端被改坏后
+    /// 向内网目标写入伪造来源地址）。
+    #[serde(default = "default_proxy_proto")]
+    pub proxy_proto: String,
+}
+
+fn default_proxy_proto() -> String {
+    "none".to_string()
 }
 
 /// 下发给 客户端的策略视图

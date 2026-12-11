@@ -72,6 +72,7 @@ async fn sni_tunnel_change_bumps_config_revision() {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            proxy_proto: "none",
         })
         .await
         .expect("新增 SNI 隧道");
@@ -137,6 +138,7 @@ async fn idle_reconcile_consumes_pending_actor() {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            proxy_proto: "none",
         })
         .await
         .expect("新增隧道");

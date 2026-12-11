@@ -22,13 +22,49 @@ pub(super) async fn patch_security(
         }
     }
     for key in object.keys() {
+        // `reset` 是「把这几项恢复成继承基线」的指令数组，不是策略字段本身
+        if key == "reset" {
+            continue;
+        }
         if !security::SECURITY_KEYS.contains(&key.as_str()) {
             return Err(ApiError::BadRequest(format!("不支持的策略项: {key}")));
         }
     }
 
-    let patch: security::Patch = serde_json::from_value(body)
+    // 先取出 reset（若有），再把它从请求体里摘掉，剩下的才是策略字段
+    let mut rest = body.clone();
+    let reset_keys: Vec<String> = match rest.as_object_mut().and_then(|map| map.remove("reset")) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(key) => Ok(key),
+                other => Err(ApiError::Unprocessable(format!(
+                    "reset 只接受字段名数组，收到 {other}"
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(ApiError::Unprocessable(format!(
+                "reset 只接受字段名数组，收到 {other}"
+            )));
+        }
+    };
+
+    let patch: security::Patch = serde_json::from_value(rest.clone())
         .map_err(|err| ApiError::Unprocessable(format!("策略参数非法: {err}")))?;
+    // `reset` 里的键必须在白名单内；同一个字段既赋值又要求恢复继承时语义含糊，
+    // 直接拒绝而不是悄悄选一个（那会让 UI 的「保存」结果不可解释）。
+    for key in &reset_keys {
+        if key == "preset" || !security::SECURITY_KEYS.contains(&key.as_str()) {
+            return Err(ApiError::BadRequest(format!("reset 不支持这一项: {key}")));
+        }
+        if rest.get(key).is_some() {
+            return Err(ApiError::Unprocessable(format!(
+                "{key} 不能同时赋值与 reset；二选一"
+            )));
+        }
+    }
     // 生效预设 = 本次提交的 preset（省略则沿用当前值）
     let current = state.security.current();
     let preset = patch.preset.unwrap_or(current.preset);
@@ -42,6 +78,10 @@ pub(super) async fn patch_security(
     // 用新提交的字段覆盖旧字段
     merged_patch.merge_from(&patch);
     merged_patch.preset = Some(preset);
+    // 恢复继承：真的把覆盖项删掉，不能只是把值改成与基线相同
+    for key in &reset_keys {
+        merged_patch.clear(key);
+    }
 
     // strict 的收紧校验必须针对「合并后的生效值」：只看本次提交的 patch 会让历史上
     // 显式放宽的字段（如已存的 ip_allowlist_enabled=false）在切换 strict 后继续生效。
@@ -68,10 +108,15 @@ pub(super) async fn patch_security(
         "security.update",
         Some(format!("preset:{}", preset.as_str())),
         Some(format!(
-            "max_streams_per_client={} fail_threshold={} decoy={}",
+            "max_streams_per_client={} fail_threshold={} decoy={}{}",
             loaded.settings.max_streams_per_client,
             loaded.settings.fail_threshold,
-            loaded.settings.decoy_response.as_str()
+            loaded.settings.decoy_response.as_str(),
+            if reset_keys.is_empty() {
+                String::new()
+            } else {
+                format!(" reset={}", reset_keys.join(","))
+            }
         )),
     )
     .await;

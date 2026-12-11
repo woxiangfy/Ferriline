@@ -37,12 +37,25 @@ pub(super) async fn handle_data_stream(
     mut stream: frl_transport::BoxStream,
     table: &TunnelTable,
 ) -> Result<()> {
-    let mut head = [0u8; STREAM_HEAD_LEN];
-    timeout(HEAD_TIMEOUT, stream.read_exact(&mut head))
+    let mut fixed = [0u8; STREAM_HEAD_LEN];
+    timeout(HEAD_TIMEOUT, stream.read_exact(&mut fixed))
         .await
         .map_err(|_| anyhow!("读取流头超时"))?
         .context("读取流头失败")?;
-    let head = StreamHead::decode(&head)?;
+    // 固定头里带 PROXY 模式与地址族标记，据此算出地址块长度再续读一次
+    let extra = StreamHead::extra_len(&fixed);
+    let mut buf = [0u8; STREAM_HEAD_LEN + STREAM_ADDR_MAX_LEN];
+    buf[..STREAM_HEAD_LEN].copy_from_slice(&fixed);
+    if extra > 0 {
+        timeout(
+            HEAD_TIMEOUT,
+            stream.read_exact(&mut buf[STREAM_HEAD_LEN..STREAM_HEAD_LEN + extra]),
+        )
+        .await
+        .map_err(|_| anyhow!("读取流头地址块超时"))?
+        .context("读取流头地址块失败")?;
+    }
+    let head = StreamHead::decode(&buf[..STREAM_HEAD_LEN + extra])?;
 
     let Some(entry) = table.get(head.tunnel_id).await else {
         bail!("未知隧道 {}（配置可能尚未同步）", head.tunnel_id);
@@ -74,8 +87,14 @@ pub(super) async fn handle_data_stream(
     let _stream_slot = StreamGuard::new(Arc::clone(&entry.counters));
 
     match head.kind {
-        StreamKind::Tcp => handle_tcp_stream(stream, &entry).await,
-        StreamKind::Udp => handle_udp_stream(stream, &entry).await,
+        StreamKind::Tcp => handle_tcp_stream(stream, &entry, &head).await,
+        StreamKind::Udp => {
+            // PROXY protocol 只对连接式协议成立：UDP 流带头会让目标把脏字节当载荷
+            if head.proxy != ProxyMode::None {
+                bail!("隧道 {} 的 UDP 流不允许携带 PROXY 地址", head.tunnel_id);
+            }
+            handle_udp_stream(stream, &entry).await
+        }
         StreamKind::Probe => unreachable!("probe 已在上面提前返回"),
     }
 }
@@ -99,17 +118,37 @@ async fn probe_target(mut stream: frl_transport::BoxStream, entry: &TunnelEntry)
     Ok(())
 }
 
-/// TCP 数据流：连目标后双向透传
+/// TCP 数据流：按流头写入 PROXY 前缀后，连目标双向透传
 pub(super) async fn handle_tcp_stream(
     stream: frl_transport::BoxStream,
     entry: &TunnelEntry,
+    head: &StreamHead,
 ) -> Result<()> {
     let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
-    let upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
+    // 先核对再拨号：模式不一致时不该在内网留下一次「什么都没写就断」的空连接
+    let configured = ProxyMode::parse(&entry.def.proxy_proto).unwrap_or_default();
+    if configured != head.proxy {
+        // 客户端是最后一道闸：本机配置必须与流头声明一致，否则服务端被改坏就能
+        // 向任意内网目标写入伪造来源地址（与 target_allowlist 同一思路）
+        bail!(
+            "隧道 {} 的 PROXY 模式不一致（服务端 {} / 本地配置 {}）",
+            entry.def.id,
+            head.proxy.as_str(),
+            configured.as_str()
+        );
+    }
+    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
         .await
         .map_err(|_| anyhow!("连接目标 {target} 超时"))?
         .with_context(|| format!("连接目标 {target} 失败"))?;
     upstream.set_nodelay(true).ok();
+
+    if let Some(prefix) = head.proxy_prefix() {
+        upstream
+            .write_all(&prefix)
+            .await
+            .context("写入 PROXY 协议头失败")?;
+    }
 
     // `relay(a, b)` 返回 a→b / b→a：a=会话流、b=内网目标。
     // `a_to_b` 是「服务端 → 目标」（用户上传），与字节方向口径保持一致。

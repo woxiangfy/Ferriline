@@ -25,6 +25,7 @@ pub(crate) async fn tunnel_command(
             allow_countries,
             deny_countries,
             rate_kbps,
+            proxy_proto,
         } => {
             let Some(owner) = store.client_by_name(&client).await? else {
                 bail!("客户端不存在: {client}");
@@ -33,6 +34,14 @@ pub(crate) async fn tunnel_command(
                 bail!("隧道类型非法: {kind}（可选 tcp/udp/sni）");
             }
             let (host, target_port) = parse_target(&target)?;
+            // 值域在 CLI 先挡一次，store 还会再校验（REST 与手工改库都走同一套）
+            let proxy = frl_proto::stream::ProxyMode::parse(&proxy_proto).with_context(|| {
+                format!("proxy_proto 非法: {proxy_proto}（可选 none / v1 / v2）")
+            })?;
+            if kind == "udp" && proxy != frl_proto::stream::ProxyMode::None {
+                bail!("UDP 隧道不支持 PROXY protocol，请用 --proxy-proto none");
+            }
+            let proxy_proto = proxy.as_str();
             // 先归一化（小写 / 空格 / 重复项），后面判断「是否为空」与展示都用同一份值
             let allow_countries =
                 crate::geo::normalize_list(allow_countries.as_deref().unwrap_or(""))?;
@@ -65,6 +74,7 @@ pub(crate) async fn tunnel_command(
                         allow_countries: &allow_countries,
                         deny_countries: &deny_countries,
                         rate_kbps,
+                        proxy_proto,
                     },
                 )
                 .await?;
@@ -72,6 +82,12 @@ pub(crate) async fn tunnel_command(
             println!("  类型  {kind}");
             println!("  对外  0.0.0.0:{port}");
             println!("  目标  {host}:{target_port}");
+            if proxy != frl_proto::stream::ProxyMode::None {
+                println!(
+                    "  PROXY {}（目标监听需开启 proxy_protocol 才会生效）",
+                    proxy.as_str()
+                );
+            }
             if !allow_countries.is_empty() || !deny_countries.is_empty() {
                 println!(
                     "  国家  allow={} deny={}",
@@ -154,6 +170,9 @@ fn print_tunnels(tunnels: &[TunnelRow], clients: &[ClientRow]) {
                     &tunnel.deny_countries
                 }
             );
+        }
+        if tunnel.proxy_proto != "none" && !tunnel.proxy_proto.is_empty() {
+            println!("     PROXY protocol  {}", tunnel.proxy_proto);
         }
     }
 }

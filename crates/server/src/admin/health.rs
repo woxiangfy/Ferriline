@@ -159,6 +159,16 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         "以兼容窗口内旧协议版本接入的次数（应逐步趋零）",
         crate::metrics::proto_legacy_total().to_string(),
     );
+    // 同端口协商五种方式时，这是唯一能回答「哪种方式在失败、为什么」的信号
+    out.push_str(
+        "# HELP frl_carrier_handshake_failed_total 接入点握手失败次数（按接入方式与失败原因）\n\
+         # TYPE frl_carrier_handshake_failed_total counter\n",
+    );
+    for (carrier, reason, count) in crate::metrics::handshake_failed_snapshot() {
+        out.push_str(&format!(
+            "frl_carrier_handshake_failed_total{{carrier=\"{carrier}\",reason=\"{reason}\"}} {count}\n"
+        ));
+    }
     counter(
         &mut out,
         "frl_geo_denied_total",

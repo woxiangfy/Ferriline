@@ -102,6 +102,8 @@ pub struct TunnelRow {
     pub deny_countries: String,
     /// 每方向限速 KB/s（0 = 不限）
     pub rate_kbps: i64,
+    /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
+    pub proxy_proto: String,
 }
 
 /// 隧道端口/同名冲突（REST 需据此返回 409）
@@ -276,6 +278,13 @@ pub struct TunnelExport {
     pub deny_countries: String,
     #[serde(default)]
     pub rate_kbps: i64,
+    // v6 新增：隧道级 PROXY protocol 注入模式（旧文件用 none）
+    #[serde(default = "default_none")]
+    pub proxy_proto: String,
+}
+
+fn default_none() -> String {
+    "none".to_string()
 }
 
 /// 配置快照的列表项（不含 bundle 正文，列表接口不该把整库配置一次性吐出来）

@@ -26,7 +26,7 @@
 硬约束（代码强制）：
 
 - `allow_insecure` 只能在 TOML 修改；UI/API 无法开启。开启后启动 WARN + UI 横幅。
-- 明文承载（`tcp`/`ws`/未加密 `httpupgrade`）默认拒绝携带 token；需 `allow_plaintext_token=true`。
+- 明文承载（`tcp`/`ws`/未加密 `httpupgrade`）默认拒绝携带 token；需 `allow_plaintext_token=true`。是否加密以协商出的握手事实为准（TLS 是否真的完成），不按方式名判断——未加密的 HTTP Upgrade 与 `httpupgrade` 同名。
 - `strict` 下单客户端策略只能收紧不能放宽（提交校验，违反返回 `422` 并指出字段）。
 - 策略变更必须写审计（含前后 diff）。
 - 热生效：新建会话立即生效；已有会话 30s 内 `ConfigSync` 覆盖；`enforce_now` 项（停用、IP 白名单变更）立即断会话。

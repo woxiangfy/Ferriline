@@ -587,6 +587,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
             allow_countries: "cn,hk",
             deny_countries: "RU",
             rate_kbps: 512,
+            proxy_proto: "v1",
         })
         .await
         .unwrap();
@@ -606,6 +607,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
     assert_eq!(row.allow_countries, "CN,HK", "国家名单写库前要归一");
     assert_eq!(row.deny_countries, "RU");
     assert_eq!(row.rate_kbps, 512);
+    assert_eq!(row.proxy_proto, "v1", "PROXY 模式要随快照一起回滚");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -631,6 +633,7 @@ async fn concurrent_net_policy_updates_keep_both_fields() {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            proxy_proto: "none",
         })
         .await
         .unwrap();
@@ -799,6 +802,7 @@ async fn tunnel_param_validation_is_store_side() {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            proxy_proto: "none",
         }
     }
 
@@ -834,6 +838,87 @@ async fn tunnel_param_validation_is_store_side() {
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<TunnelInvalid>().is_some());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tunnel_proxy_proto_is_validated_and_target_consistent() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+
+    fn spec(
+        client_id: i64,
+        name: &'static str,
+        kind: &'static str,
+        port: u16,
+        target_port: u16,
+        proxy: &'static str,
+    ) -> TunnelSpec<'static> {
+        TunnelSpec {
+            client_id,
+            name,
+            kind,
+            public_port: port,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+            proxy_proto: proxy,
+        }
+    }
+
+    // 值域：拼错模式名必须挡在写库前，不能静默变成 none
+    let err = store
+        .add_tunnel_full(spec(client, "bad", "tcp", 20_040, 8080, "v3"))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+
+    // UDP 没有 PROXY 语义：必须拒绝，否则目标会把头当成载荷
+    let err = store
+        .add_tunnel_full(spec(client, "dns", "udp", 20_041, 53, "v1"))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+
+    // 同一内网目标不能混用模式：目标监听只能二选一
+    store
+        .add_tunnel_full(spec(client, "web", "tcp", 20_042, 8080, "v1"))
+        .await
+        .unwrap();
+    let err = store
+        .add_tunnel_full(spec(client, "web-b", "tcp", 20_043, 8080, "none"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("不能混用"), "{err}");
+
+    // 运行期修改走同一套校验
+    let id = store
+        .add_tunnel_full(spec(client, "web-c", "tcp", 20_044, 9090, "none"))
+        .await
+        .unwrap();
+    let err = store
+        .set_tunnel_proxy_proto(id, Some("bogus"))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+    assert!(store.set_tunnel_proxy_proto(id, Some("v2")).await.unwrap());
+    assert_eq!(
+        store.tunnel_by_id(id).await.unwrap().unwrap().proxy_proto,
+        "v2"
+    );
+    assert!(
+        !store
+            .set_tunnel_proxy_proto(999_999, Some("v1"))
+            .await
+            .unwrap(),
+        "不存在的隧道返回 false"
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -1,7 +1,7 @@
 //! 隧道数据面：TCP / UDP / SNI 三种隧道。
 //!
 //! 按 DB 中的隧道定义绑定公网端口（SNI 隧道按域名共享端口，见 [`sni`]）；每条公网
-//! 连接在客户端会话上开一条独立流，先写 5 字节流头 `[tunnel_id][kind]`（yamux 惰性
+//! 连接在客户端会话上开一条独立流，先写 6 字节流头 `[tunnel_id][kind][flags]`（yamux 惰性
 //! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay`] 双向转发并结算字节数
 //! （比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见 `relay` 模块文档）。
 //!
@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -237,6 +237,8 @@ pub(crate) struct TunnelPolicy {
     raw_countries: StdMutex<(String, String)>,
     /// 每方向限速（字节/秒），0 = 不限
     rate_bps: AtomicU64,
+    /// PROXY protocol 注入模式（`ProxyMode` 的 u8 值）
+    proxy: AtomicU8,
 }
 
 impl TunnelPolicy {
@@ -246,6 +248,7 @@ impl TunnelPolicy {
         allow_countries: &str,
         deny_countries: &str,
         rate_kbps: i64,
+        proxy_proto: &str,
     ) -> Self {
         Self {
             acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
@@ -253,6 +256,7 @@ impl TunnelPolicy {
             countries: StdMutex::new(parse_countries_or_deny(allow_countries, deny_countries)),
             raw_countries: StdMutex::new((allow_countries.to_string(), deny_countries.to_string())),
             rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
+            proxy: AtomicU8::new(parse_proxy_mode(proxy_proto).as_u8()),
         }
     }
 
@@ -293,7 +297,13 @@ impl TunnelPolicy {
         }
     }
 
-    /// 热更新；返回策略是否真的变了（来源规则 / 国家名单 / 限速）
+    /// 当前 PROXY protocol 注入模式（数据面每次建流读一次，纯原子读）
+    pub(crate) fn proxy_mode(&self) -> frl_proto::stream::ProxyMode {
+        frl_proto::stream::ProxyMode::from_u8(self.proxy.load(Ordering::Relaxed))
+            .unwrap_or_default()
+    }
+
+    /// 热更新；返回策略是否真的变了（来源规则 / 国家名单 / 限速 / PROXY 模式）
     ///
     /// 调用方用这个返回值决定要不要落配置快照：只改国家名单或限速同样是配置变更，
     /// 不回快照的话「回滚到上一版」会悄悄丢掉这些字段。
@@ -304,9 +314,15 @@ impl TunnelPolicy {
         allow_countries: &str,
         deny_countries: &str,
         rate_kbps: i64,
+        proxy_proto: &str,
     ) -> bool {
         let new_rate = rate_bps_of(rate_kbps).unwrap_or(0);
         let rate_changed = self.rate_bps.swap(new_rate, Ordering::Relaxed) != new_rate;
+        // 模式变了必须触发广播：客户端要拿到新的 TunnelDef 才会通过注入前的核对
+        let proxy_changed = self
+            .proxy
+            .swap(parse_proxy_mode(proxy_proto).as_u8(), Ordering::Relaxed)
+            != parse_proxy_mode(proxy_proto).as_u8();
 
         let acl_changed = {
             let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
@@ -335,7 +351,7 @@ impl TunnelPolicy {
             }
         };
 
-        rate_changed || acl_changed || geo_changed
+        rate_changed || acl_changed || geo_changed || proxy_changed
     }
 }
 
@@ -372,6 +388,17 @@ fn parse_countries_or_deny(allow: &str, deny: &str) -> crate::geo::CountryRule {
 
 fn rate_bps_of(rate_kbps: i64) -> Option<u64> {
     frl_transport::kbps_to_bps(rate_kbps)
+}
+
+/// 解析 PROXY 模式；非法值退化为 `none`（写库前已校验，这里防手工改库）
+fn parse_proxy_mode(value: &str) -> frl_proto::stream::ProxyMode {
+    match frl_proto::stream::ProxyMode::parse(value) {
+        Some(mode) => mode,
+        None => {
+            tracing::error!(proxy_proto = value, "PROXY 模式非法，已按「不注入」处理");
+            frl_proto::stream::ProxyMode::None
+        }
+    }
 }
 
 /// 一条正在监听中的隧道
@@ -673,6 +700,7 @@ impl Supervisor {
                             &row.allow_countries,
                             &row.deny_countries,
                             row.rate_kbps,
+                            &row.proxy_proto,
                         );
                         Some(target_changed || policy_changed)
                     }
@@ -698,6 +726,7 @@ impl Supervisor {
                 &row.allow_countries,
                 &row.deny_countries,
                 row.rate_kbps,
+                &row.proxy_proto,
             ));
             let health = Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
             let cancel = self.cancel.child_token();
@@ -876,6 +905,7 @@ impl Supervisor {
                             &row.allow_countries,
                             &row.deny_countries,
                             row.rate_kbps,
+                            &row.proxy_proto,
                         ) {
                             structural = true;
                         }
@@ -889,6 +919,7 @@ impl Supervisor {
                             &row.allow_countries,
                             &row.deny_countries,
                             row.rate_kbps,
+                            &row.proxy_proto,
                         ));
                         let health =
                             Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));

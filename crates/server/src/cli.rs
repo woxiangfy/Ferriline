@@ -253,6 +253,9 @@ pub(super) enum GeoipAction {
 }
 
 #[derive(Debug, Subcommand)]
+// `Add` 有十余个字段，远大于 Enable/Disable；装箱只为一个 clap 参数结构体换来间接层，
+// 不值得，这里直接放行
+#[allow(clippy::large_enum_variant)]
 pub(super) enum TunnelAction {
     /// 新增隧道
     Add {
@@ -283,6 +286,9 @@ pub(super) enum TunnelAction {
         /// 每方向限速 KB/s（0 = 不限）
         #[arg(long, default_value_t = 0)]
         rate_kbps: i64,
+        /// PROXY protocol 注入：none | v1 | v2（仅 tcp/sni；目标需开启 proxy_protocol）
+        #[arg(long, default_value = "none")]
+        proxy_proto: String,
         /// 对外端口；留空则在设置项的端口区间内自动分配
         #[arg(long)]
         port: Option<u16>,

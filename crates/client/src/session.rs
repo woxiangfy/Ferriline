@@ -11,8 +11,8 @@ use frl_proto::msg::{
     Reason, StatsSync, TunnelDef, TunnelStats,
 };
 use frl_proto::stream::{
-    STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN, UDP_MAX_PAYLOAD, decode_udp_len,
-    encode_udp_frame,
+    ProxyMode, STREAM_ADDR_MAX_LEN, STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN,
+    UDP_MAX_PAYLOAD, decode_udp_len, encode_udp_frame,
 };
 use frl_proto::{DEAD_AFTER_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
 use frl_transport::{Mode, YamuxSession, frameio, tls};

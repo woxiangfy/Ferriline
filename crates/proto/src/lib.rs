@@ -14,15 +14,19 @@ pub mod stream;
 
 /// 协议主版本（ADR-008）
 ///
-/// 服务端接受 [`PROTO_VER_MIN`]..=[`PROTO_VER`] 的客户端，兼容窗口为 N-1 一个版本。
-/// 这样「服务端先升、客户端后升」的滚动升级不会造成全量断连。
-pub const PROTO_VER: u16 = 1;
-
-/// 可接受的最低协议版本：滚动升级窗口（N-1，最低到 1）
+/// 服务端接受 [`PROTO_VER_MIN`]..=[`PROTO_VER`] 的客户端。
 ///
-/// 版本 1 时窗口退化为严格相等；升到 2 开始自动兼容 1。要收窄窗口（例如确认
-/// 旧客户端已全部升级）只需把这个表达式改成 `PROTO_VER`。
-pub const PROTO_VER_MIN: u16 = if PROTO_VER > 1 { PROTO_VER - 1 } else { 1 };
+/// 2：流头由 5 字节扩到「6 字节 + 可选 PROXY 地址块」。这是**不兼容**变更——
+/// 旧客户端只会读 5 字节，多出来的字节会被当成业务数据。因此本版窗口收紧为
+/// 严格相等，滚动升级必须两端同次发布（见 AGENTS.md 4.1）。
+pub const PROTO_VER: u16 = 2;
+
+/// 可接受的最低协议版本
+///
+/// 流头长度变了，跨版本互连一定损坏数据面，所以不保留 N-1 窗口。将来若再次
+/// 出现「扩展段可协商」的变更，可以在会话里按 `proto_ver` 决定是否写扩展段，
+/// 那时再把这里改回 `PROTO_VER - 1`。
+pub const PROTO_VER_MIN: u16 = PROTO_VER;
 
 /// 该协议版本能否被当前二进制接受
 pub fn proto_compatible(ver: u16) -> bool {
@@ -69,7 +73,8 @@ mod compat_tests {
     fn deprecation_only_applies_inside_the_window() {
         assert!(!proto_deprecated(PROTO_VER));
         assert!(!proto_deprecated(PROTO_VER + 1));
-        if PROTO_VER > 1 {
+        // 窗口收紧为严格相等时没有「旧版本」可标记，只有留了 N-1 才应命中
+        if PROTO_VER_MIN < PROTO_VER {
             assert!(proto_deprecated(PROTO_VER_MIN));
         }
     }

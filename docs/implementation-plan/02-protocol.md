@@ -12,7 +12,7 @@ Carrier     tls | wss | httpupgrade | quic | ws | tcp
 Mux          yamux（tcp/tls/ws/wss/httpupgrade） | QUIC 原生多流
               ↓ 产出逻辑流
 Framing      控制流：长度前缀帧（JSON）
-             数据流：5 字节流头 + 原始字节（TCP）/ [u16 len] 分帧（UDP）
+             数据流：6 字节流头（+ 可选 PROXY 地址块）+ 原始字节（TCP）/ [u16 len] 分帧（UDP）
 ```
 
 - **控制流**：客户端在通道建立后立即 `open_stream` 并发 `Hello`；服务端把首条入站流固定为控制流。
@@ -69,7 +69,9 @@ Framing      控制流：长度前缀帧（JSON）
 ```
 
 - `payload_len` 上限 1 MiB（`ConfigSync` 上限 4 MiB，超出拒绝并断开）。
-- 数据流流头固定 5 字节：`tunnel_id: u32 BE | kind: u8`（`1=tcp`、`2=udp`、`3=probe`）。`sni` 隧道在线上仍是 `tcp`（分流只发生在服务端监听侧）；`probe` 是健康检查流，不承载用户数据。
+- 数据流流头固定 6 字节：`tunnel_id: u32 BE | kind: u8 | flags: u8`（`kind`：`1=tcp`、`2=udp`、`3=probe`）。`sni` 隧道在线上仍是 `tcp`（分流只发生在服务端监听侧）；`probe` 是健康检查流，不承载用户数据。
+- `flags` 低 2 位是 PROXY protocol 模式（`0=关闭`、`1=v1`、`2=v2`），第 2/3 位标记源/目的地址是否为 IPv6。模式非 0 时流头后紧跟地址块 `[src addr][dst addr][src port: u16][dst port: u16]`（v4 各 4 字节、v6 各 16 字节，共 12~36 字节）。客户端据此在连上内网目标后写入一段标准 PROXY 前缀，见 5.6。
+- **v2 起流头从 5 字节变 6 字节，属于不兼容变更**：`PROTO_VER=2` 且窗口收紧为严格相等，两端必须同次发布（旧客户端会多读到 1 字节并把地址块当成业务数据）。
 
 ### 5.5 控制消息
 
@@ -78,7 +80,7 @@ Framing      控制流：长度前缀帧（JSON）
 | `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突） |
 | `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...]}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2） |
 | `Ping` / `Pong` | client → server / server → client | `{ts}` | **客户端单向发 `Ping`，服务端只回 `Pong`**；两侧均以「90s 未收到任何消息」判死 |
-| `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni` |
+| `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled, proxy_proto}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni`，`proxy_proto` 为 `none` / `v1` / `v2`（缺省 `none`） |
 | `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
 | `StatsSync` | 客户端 → server | `{ts, per_tunnel:{open_streams, bytes_in, bytes_out}}` | 30s 一次，供 UI 展示 |
 | `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
@@ -87,10 +89,16 @@ Framing      控制流：长度前缀帧（JSON）
 ### 5.6 TCP 数据流
 
 1. 服务端为公网连接分配 `stream = session.open_stream()`。
-2. 写流头 `tunnel_id + kind`。
-3. `relay` 双向转发（32 KiB 缓冲，支持每方向限速）：语义同 `copy_bidirectional`，另在一侧半关闭后对静默的另一侧做 60s 兜底收尾。Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
-4. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输；若 60s 内既无新字节也无 FIN，强制结束。
-5. 任一侧错误或超过 `max_stream_lifetime`（默认 0=不限）即关闭流并结算统计。
+2. 写流头 `tunnel_id + kind (+ PROXY 地址块)`。地址块只在隧道 `proxy_proto != none` 时出现：`dst` 取公网 socket 的 `local_addr()`，`src` 取 accept 得到的 `peer`（`::ffff:` 先归一化为 v4）。
+3. 客户端读流头后连内网目标；若模式非 0，先写一段标准 PROXY 前缀再 `relay`：
+   - `v1`：`PROXY TCP4/TCP6 <src> <dst> <sport> <dport>\r\n`
+   - `v2`：12 字节签名 + `[0x21][0x11|0x21][len u16]` + 地址（不带 TLV）
+   客户端会比对流头模式与本机 `ConfigSync` 到的 `proxy_proto`，不一致直接拒绝该流（服务端被改坏也写不进伪造来源）。
+4. `relay` 双向转发（32 KiB 缓冲，支持每方向限速）：语义同 `copy_bidirectional`，另在一侧半关闭后对静默的另一侧做 60s 兜底收尾。Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
+5. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输；若 60s 内既无新字节也无 FIN，强制结束。
+6. 任一侧错误或超过 `max_stream_lifetime`（默认 0=不限）即关闭流并结算统计。
+
+> PROXY 前缀只对连接式协议成立：`udp` 隧道禁止配置该模式（写库即拒绝），`probe` 流恒不携带。目标监听没开 `proxy_protocol` 时，前缀会被当成请求行/TLS 记录，表现为立刻 400 或握手失败——属于配置错误，且是 fail-fast。
 
 ### 5.7 UDP 封装
 

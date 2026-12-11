@@ -147,8 +147,8 @@ pub(super) async fn authorize(
             &format!("承载 {carrier} 未被该客户端允许"),
         ));
     }
-    // 预设层面：strict 只放行加密承载（DB 里误开明文承载也不生效）
-    if !security::carrier_allowed_by_preset(loaded.preset, carrier, secure) {
+    // 预设层面：strict 只放行真正加密的通道（按握手事实，明文 httpupgrade 也不行）
+    if !security::carrier_allowed_by_preset(loaded.preset, secure) {
         return Err(reject(
             ErrorCode::Unauthorized,
             Some(Reason::CarrierDenied),
@@ -233,7 +233,13 @@ mod tests {
     }
 
     fn security() -> Security {
-        Security::new(Preset::Balanced, Preset::Balanced.baseline(), false, false)
+        Security::new(
+            Preset::Balanced,
+            Preset::Balanced.baseline(),
+            Default::default(),
+            false,
+            false,
+        )
     }
 
     fn deps<'a>(store: &'a Store, security: &'a Security) -> AuthDeps<'a> {
@@ -390,6 +396,67 @@ mod tests {
         .expect_err("来源不在白名单必须拒绝");
         assert_eq!(rejected.reason, Some(Reason::IpDenied));
         assert!(!rejected.count_failure, "来源策略拒绝不得计入 fail2ban");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 回归：明文 HTTP Upgrade 与加密 `httpupgrade` 同名。
+    /// 鉴权看的是通道是否真的加密，不能按 `hello.carrier` 的名字放行。
+    #[tokio::test]
+    async fn plaintext_channel_cannot_borrow_an_encrypted_name() {
+        let (store, dir) = temp_store().await;
+        let security = security();
+        let (_, token) = store
+            .add_client("plaintext-httpupgrade", None, None, None)
+            .await
+            .expect("新增客户端");
+
+        let mut h = hello(PROTO_VER);
+        h.token = token;
+        h.carrier = "httpupgrade".to_string();
+        let rejected = authorize(
+            deps(&store, &security),
+            &h,
+            "httpupgrade",
+            false,
+            peer("203.0.113.9"),
+        )
+        .await
+        .expect_err("明文通道即便叫 httpupgrade 也必须拒绝");
+        assert_eq!(rejected.reason, Some(Reason::PlaintextDenied));
+        assert!(!rejected.count_failure, "明文拒绝不得计入 fail2ban");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// strict 预设只认「通道实际加密」：明文 httpupgrade 不能靠方式名绕过
+    #[tokio::test]
+    async fn strict_rejects_plaintext_httpupgrade_by_handshake_fact() {
+        let (store, dir) = temp_store().await;
+        let security = Security::new(
+            Preset::Strict,
+            Preset::Strict.baseline(),
+            Default::default(),
+            false,
+            false,
+        );
+        let (_, token) = store
+            .add_client("strict-plaintext", None, None, None)
+            .await
+            .expect("新增客户端");
+
+        let mut h = hello(PROTO_VER);
+        h.token = token;
+        h.carrier = "httpupgrade".to_string();
+        let rejected = authorize(
+            deps(&store, &security),
+            &h,
+            "httpupgrade",
+            false,
+            peer("203.0.113.9"),
+        )
+        .await
+        .expect_err("strict 下明文通道必须拒绝");
+        assert_eq!(rejected.reason, Some(Reason::CarrierDenied));
+        assert!(!rejected.count_failure);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

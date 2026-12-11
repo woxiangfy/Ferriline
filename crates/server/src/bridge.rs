@@ -109,13 +109,6 @@ impl BridgeCtx {
     fn plan(&self, endpoint: &str) -> Option<EndpointPlan> {
         self.routing_guard().endpoints.get(endpoint).cloned()
     }
-
-    /// 该方式是否自带加密（鉴权时的明文拦截要用）
-    ///
-    /// 直接查代码常量：这是「方式是什么」的事实，不随配置变化，没必要进 `Routing`。
-    fn carrier_secure(&self, carrier: &str) -> bool {
-        frl_proto::carrier::get(carrier).is_some_and(|meta| meta.secure)
-    }
 }
 
 /// 接入点监管器

@@ -200,9 +200,15 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         let mut tunnel = session.open_stream().await.context("会话上开流失败")?;
 
         let tunnel_id = u32::try_from(ctx.tunnel_id).context("隧道 id 超出 u32 范围")?;
+        // 真实来源地址随流头下发：客户端据此在连上内网目标后写一段 PROXY 前缀。
+        // `local_addr` 是访客实际连到的地址（NAT 后也准确），失败时退回监听端口。
+        let local = public
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.public_port)));
+        let head = StreamHead::tcp(tunnel_id, ctx.policy.proxy_mode(), peer, local);
         // 必须在写流头这一步就把首帧发出去：yamux 惰性建流，不写对端永远 accept 不到
         tunnel
-            .write_all(&StreamHead::new(tunnel_id, StreamKind::Tcp).encode())
+            .write_all(&head.encode())
             .await
             .context("写流头失败")?;
         tunnel.flush().await.context("刷新流头失败")?;
@@ -301,7 +307,7 @@ mod tests {
     #[test]
     fn acl_denial_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("10.0.0.0/8", "", "", "", 0);
+        let policy = TunnelPolicy::new("10.0.0.0/8", "", "", "", 0, "none");
         let health = AtomicU8::new(HEALTH_UP);
         let geo = empty_geo();
 
@@ -325,7 +331,7 @@ mod tests {
     #[test]
     fn target_down_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("", "", "", "", 0);
+        let policy = TunnelPolicy::new("", "", "", "", 0, "none");
         let health = AtomicU8::new(HEALTH_DOWN);
         let geo = empty_geo();
 
@@ -356,7 +362,7 @@ mod tests {
         geo.load().expect("加载测试库");
 
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("", "", "", "XK", 0);
+        let policy = TunnelPolicy::new("", "", "", "XK", 0, "none");
         let health = AtomicU8::new(HEALTH_UP);
 
         assert_eq!(
@@ -378,16 +384,35 @@ mod tests {
     /// 热更新要如实上报「策略变了」：调用方据此落配置快照，漏报会让回滚丢字段
     #[test]
     fn policy_apply_reports_every_change() {
-        let policy = TunnelPolicy::new("", "", "", "", 0);
-        assert!(!policy.apply("", "", "", "", 0), "无变化不应上报");
-        assert!(policy.apply("", "", "CN", "", 0), "国家名单变化要上报");
-        assert!(!policy.apply("", "", "CN", "", 0), "同一份名单不重复上报");
-        assert!(policy.apply("", "", "CN", "", 128), "只有限速变化也要上报");
-        assert!(!policy.apply("", "", "CN", "", 128));
-        assert!(policy.apply("", "", "", "", 128), "清空国家名单要上报");
+        let policy = TunnelPolicy::new("", "", "", "", 0, "none");
+        assert!(!policy.apply("", "", "", "", 0, "none"), "无变化不应上报");
         assert!(
-            policy.apply("10.0.0.0/8", "", "", "", 128),
+            policy.apply("", "", "CN", "", 0, "none"),
+            "国家名单变化要上报"
+        );
+        assert!(
+            !policy.apply("", "", "CN", "", 0, "none"),
+            "同一份名单不重复上报"
+        );
+        assert!(
+            policy.apply("", "", "CN", "", 128, "none"),
+            "只有限速变化也要上报"
+        );
+        assert!(!policy.apply("", "", "CN", "", 128, "none"));
+        assert!(
+            policy.apply("", "", "", "", 128, "none"),
+            "清空国家名单要上报"
+        );
+        assert!(
+            policy.apply("10.0.0.0/8", "", "", "", 128, "none"),
             "来源白名单变化要上报"
         );
+        // PROXY 模式变了也必须上报：客户端要拿到新的 TunnelDef 才过得了注入前的核对
+        assert!(
+            policy.apply("10.0.0.0/8", "", "", "", 128, "v1"),
+            "PROXY 模式变化要上报"
+        );
+        assert!(!policy.apply("10.0.0.0/8", "", "", "", 128, "v1"));
+        assert_eq!(policy.proxy_mode(), frl_proto::stream::ProxyMode::V1);
     }
 }

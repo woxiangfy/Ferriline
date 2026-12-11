@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::store::Store;
 
@@ -300,6 +301,39 @@ impl Patch {
             probe_rate_per_min,
         );
     }
+
+    /// 清除单个覆盖项，让它回落到预设基线
+    ///
+    /// 返回 `false` 表示这个键不可清除（未知键或 `preset` 本身）。
+    /// 「恢复继承」必须能真的删掉覆盖值：只把值改成与当前基线相同，
+    /// 会在下次切换预设时继续把旧值钉住，正是管理面最容易误判的地方。
+    pub fn clear(&mut self, key: &str) -> bool {
+        macro_rules! clear {
+            ($($field:ident),+ $(,)?) => {
+                match key {
+                    $(stringify!($field) => { self.$field = None; true })+
+                    _ => false,
+                }
+            };
+        }
+        clear!(
+            max_clients,
+            max_tunnels_per_client,
+            max_streams_per_client,
+            max_conns_global,
+            max_conns_per_ip,
+            accept_rate_per_tunnel,
+            ip_allowlist_enabled,
+            token_ttl_days,
+            token_grace_hours,
+            enroll_ttl_hours,
+            fail_window_secs,
+            fail_threshold,
+            block_secs,
+            decoy_response,
+            probe_rate_per_min,
+        )
+    }
 }
 
 /// 生效配置（含 TOML 项，供 UI 展示「哪些改不了」）
@@ -307,6 +341,8 @@ impl Patch {
 pub struct Loaded {
     pub preset: Preset,
     pub settings: Settings,
+    /// 显式覆盖项（`None` 表示该项继承预设基线）
+    pub overrides: Patch,
     /// 只能在 TOML 改；这里只读
     pub allow_insecure: bool,
     /// 只能在 TOML 改；这里只读
@@ -316,10 +352,23 @@ pub struct Loaded {
 impl Loaded {
     /// `GET /api/security` 的响应体
     pub fn to_json(&self) -> serde_json::Value {
+        // 只回非空覆盖项：16 个字段里通常只有一两个被改过，
+        // 把 null 也发出去会让 UI 分不清「没改」和「显式清空」。
+        let mut overrides = serde_json::to_value(&self.overrides).unwrap_or(Value::Null);
+        if let Some(map) = overrides.as_object_mut() {
+            map.retain(|key, value| key != "preset" && !value.is_null());
+        }
         serde_json::json!({
             "preset": self.preset.as_str(),
             "effective": self.settings,
             "baseline": self.preset.baseline(),
+            // 三档基线全给：管理面要能在切换前预览「切到 strict 后哪些值会变」
+            "presets": {
+                Preset::Strict.as_str(): Preset::Strict.baseline(),
+                Preset::Balanced.as_str(): Preset::Balanced.baseline(),
+                Preset::Compat.as_str(): Preset::Compat.baseline(),
+            },
+            "overrides": overrides,
             "allow_insecure": self.allow_insecure,
             "allow_plaintext_token": self.allow_plaintext_token,
             "secure_carriers_only": self.preset.requires_secure_carrier(),
@@ -464,17 +513,19 @@ pub fn check_strict_tightening(
     Ok(())
 }
 
-/// 合并后的策略是否允许该承载（`strict` 只放行加密承载）
-pub fn carrier_allowed_by_preset(preset: Preset, carrier: &str, secure: bool) -> bool {
-    if !preset.requires_secure_carrier() {
-        return true;
-    }
-    // 以静态元数据为准，其次看 DB 里管理员改过的 `secure` 标记
-    secure || frl_proto::carrier::get(carrier).is_some_and(|meta| meta.secure)
+/// 合并后的策略是否允许该承载（`strict` 只放行真正加密的通道）
+///
+/// `secure` 是这条通道**实际**是否经过 TLS（由承载协商给出），不按方式名推断：
+/// 明文 HTTP Upgrade 与加密 `httpupgrade` 同名，按名字判断会放行明文连接。
+pub fn carrier_allowed_by_preset(preset: Preset, secure: bool) -> bool {
+    !preset.requires_secure_carrier() || secure
 }
 
 /// 从 DB 读取策略（设置项缺失或损坏时回落到 `balanced` 基线）
-pub async fn load_from_db(store: &Store) -> Result<(Preset, Settings)> {
+///
+/// 一并返回**显式覆盖项**（`Patch`）：管理面要用它区分「继承基线」与「显式写死」，
+/// 否则「预设切换后为什么这项没变」只能靠猜。
+pub async fn load_from_db(store: &Store) -> Result<(Preset, Settings, Patch)> {
     let raw = store.setting(SECURITY_KEY).await?;
     let patch: Patch = match raw {
         Some(text) if !text.trim().is_empty() => {
@@ -494,7 +545,7 @@ pub async fn load_from_db(store: &Store) -> Result<(Preset, Settings)> {
     } else {
         settings
     };
-    Ok((preset, settings))
+    Ok((preset, settings, patch))
 }
 
 /// 运行时策略持有者：读多写少，热更新时整体替换
@@ -508,11 +559,18 @@ pub struct Security {
 }
 
 impl Security {
-    pub fn new(preset: Preset, settings: Settings, allow_insecure: bool, plaintext: bool) -> Self {
+    pub fn new(
+        preset: Preset,
+        settings: Settings,
+        overrides: Patch,
+        allow_insecure: bool,
+        plaintext: bool,
+    ) -> Self {
         Self {
             loaded: RwLock::new(Arc::new(Loaded {
                 preset,
                 settings,
+                overrides,
                 allow_insecure,
                 allow_plaintext_token: plaintext,
             })),
@@ -523,8 +581,14 @@ impl Security {
     }
 
     pub async fn load(store: &Store, allow_insecure: bool, plaintext: bool) -> Result<Self> {
-        let (preset, settings) = load_from_db(store).await?;
-        Ok(Self::new(preset, settings, allow_insecure, plaintext))
+        let (preset, settings, overrides) = load_from_db(store).await?;
+        Ok(Self::new(
+            preset,
+            settings,
+            overrides,
+            allow_insecure,
+            plaintext,
+        ))
     }
 
     /// 当前生效配置（克隆 Arc，热路径无锁竞争）
@@ -537,11 +601,12 @@ impl Security {
     /// 同时清空 fail2ban 状态：管理员刚改完策略，旧封禁不应继续拦住合法客户端
     /// （否则「刚修好策略却要等 10 分钟」）。
     pub async fn reload(&self, store: &Store) -> Result<Arc<Loaded>> {
-        let (preset, settings) = load_from_db(store).await?;
+        let (preset, settings, overrides) = load_from_db(store).await?;
         let old = self.current();
         let next = Arc::new(Loaded {
             preset,
             settings,
+            overrides,
             allow_insecure: old.allow_insecure,
             allow_plaintext_token: old.allow_plaintext_token,
         });
@@ -597,6 +662,53 @@ mod tests {
             settings.max_conns_per_ip,
             Preset::Balanced.baseline().max_conns_per_ip
         );
+    }
+
+    #[test]
+    fn clear_drops_override_back_to_baseline() {
+        let mut patch: Patch =
+            serde_json::from_str(r#"{"preset":"balanced","max_clients":12,"fail_threshold":9}"#)
+                .unwrap();
+        assert!(patch.clear("max_clients"));
+        assert_eq!(patch.max_clients, None);
+        // 未清除的项保持原值
+        assert_eq!(patch.fail_threshold, Some(9));
+        // preset 与未知键不可清除
+        assert!(!patch.clear("preset"));
+        assert!(!patch.clear("nope"));
+        // 清空后应用基线：max_clients 回到 balanced 的值
+        let settings = patch.apply_to(Preset::Balanced.baseline());
+        assert_eq!(
+            settings.max_clients,
+            Preset::Balanced.baseline().max_clients
+        );
+    }
+
+    #[test]
+    fn api_payload_exposes_overrides_and_all_presets() {
+        let patch = Patch {
+            max_conns_per_ip: Some(9),
+            ..Patch::default()
+        };
+        let loaded = Loaded {
+            preset: Preset::Compat,
+            settings: patch.apply_to(Preset::Compat.baseline()),
+            overrides: patch,
+            allow_insecure: false,
+            allow_plaintext_token: false,
+        };
+        let json = loaded.to_json();
+        // 覆盖项只带真正改过的那一个字段（不含 null / preset）
+        assert_eq!(json["overrides"]["max_conns_per_ip"], 9);
+        assert!(json["overrides"].get("max_clients").is_none());
+        assert!(json["overrides"].get("preset").is_none());
+        // 三档基线齐备，UI 才能做切换预览
+        for preset in ["strict", "balanced", "compat"] {
+            assert!(
+                json["presets"][preset]["max_streams_per_client"].is_number(),
+                "缺少预设 {preset} 的基线"
+            );
+        }
     }
 
     #[test]
@@ -665,11 +777,10 @@ mod tests {
 
     #[test]
     fn strict_only_allows_secure_carriers() {
-        assert!(!carrier_allowed_by_preset(Preset::Strict, "tcp", false));
-        assert!(!carrier_allowed_by_preset(Preset::Strict, "ws", false));
-        assert!(carrier_allowed_by_preset(Preset::Strict, "tls", true));
-        assert!(carrier_allowed_by_preset(Preset::Strict, "quic", false));
-        assert!(carrier_allowed_by_preset(Preset::Balanced, "tcp", false));
+        // 参数是「通道实际是否加密」，与方式名无关：明文 httpupgrade 与加密同名
+        assert!(!carrier_allowed_by_preset(Preset::Strict, false));
+        assert!(carrier_allowed_by_preset(Preset::Strict, true));
+        assert!(carrier_allowed_by_preset(Preset::Balanced, false));
     }
 
     #[test]

@@ -38,7 +38,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：196 passed / 6 ignored，四个 crate 分别为 112 / 18 / 41 / 25）
+- **运行测试**：`cargo test --all`（基线：211 passed / 6 ignored，四个 crate 分别为 118 / 18 / 46 / 29）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -47,7 +47,7 @@
 - **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
 - **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
 - **启动客户端**：`cargo run -p frl-client -- --token "frl1://…" --server 1.2.3.4:8024`
-- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--allow-countries` / `--deny-countries`、`--rate-kbps`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge --keep-days N`（日层流量聚合不自动清理，靠它维护）、`frl geoip status|reload`（数据面国家库；库放 `data_dir/geoip/`，服务端按文件变化自动热重载；`frl carrier *` 已随 ADR-015 删除）
+- **运维子命令**：`frl client add|list`、`frl tunnel add|list|enable|disable`（`--kind tcp|udp|sni`、`--sni-host`、`--allow-cidrs` / `--deny-cidrs`、`--allow-countries` / `--deny-countries`、`--rate-kbps`、`--proxy-proto none|v1|v2`）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge --keep-days N`（日层流量聚合不自动清理，靠它维护）、`frl geoip status|reload`（数据面国家库；库放 `data_dir/geoip/`，服务端按文件变化自动热重载；`frl carrier *` 已随 ADR-015 删除）
 - **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（本机无 Docker，镜像未实测）
 - **CI / 发布**：`.github/workflows/ci.yml` 在 push / PR 上跑全量门禁与三平台构建；打 `v*` 标签触发 `release.yml` 出 Linux / Windows / macOS 压缩包；e2e 由 `e2e.yml` 手动触发（可选承载与并发数）
@@ -84,7 +84,7 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 196 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 211 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单），步骤参考 `docs/milestone-acceptance.md`。
 
@@ -126,6 +126,7 @@
 | M8 压测结果 | `docs/stress-test-m8.txt` | 压测口径、环境与实测数字 |
 | 部署手册（简化版） | `docs/deployment.md` | 单机自托管部署（Linux）：端口清单、systemd / 容器、管理面接入、备份升级回滚、排障对照表 |
 | 部署手册（Windows） | `docs/deployment-windows.md` | Windows 服务端 / 客户端：绝对路径陷阱、NSSM 服务注册（sc.exe 报 1053 的原因）、防火墙、Windows 专属排障 |
+| 接入方式对比与选型 | `docs/transport-methods.md` | 六种接入方式（wss / tls / httpupgrade / quic / ws / tcp）的特性、横向对比、场景选型与客户端切换行为 |
 | 变更记录目录 | `docs/changes/` | 每日详细变更记录存放目录 |
 
 > **维护规则**：新增全局专项文档时，**必须**同步登记至上表。

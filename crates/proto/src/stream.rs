@@ -1,9 +1,103 @@
-//! 数据流流头：`[tunnel_id: u32 BE][kind: u8]`，固定 5 字节。
+//! 数据流流头：`[tunnel_id: u32 BE][kind: u8][flags: u8]`，固定 6 字节。
 //!
 //! 服务端在每条公网连接对应的流上先写流头，再转发原始字节。
+//!
+//! `flags` 低 2 位是 PROXY protocol 模式（0 关闭 / 1 v1 / 2 v2），第 2、3 位分别
+//! 标记源地址与目的地址是否为 IPv6。模式非 0 时，流头后面紧跟地址块
+//! `[src addr][dst addr][src port: u16][dst port: u16]`，由客户端据此在连上内网
+//! 目标后写入一段标准 PROXY 前缀，让目标拿到真实来源地址。
 
-/// 流头长度
-pub const STREAM_HEAD_LEN: usize = 5;
+use std::net::{IpAddr, SocketAddr};
+
+/// 流头固定部分长度（不含可选地址块）
+pub const STREAM_HEAD_LEN: usize = 6;
+
+/// 地址块最大长度：源与目的都是 IPv6 时 `16 + 16 + 2 + 2`
+pub const STREAM_ADDR_MAX_LEN: usize = 36;
+
+/// PROXY protocol 模式（**线格式**）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ProxyMode {
+    /// 不注入（默认）：流上的首个字节就是业务字节
+    #[default]
+    None = 0,
+    /// 文本格式 `PROXY TCP4/TCP6 …\r\n`
+    V1 = 1,
+    /// 二进制格式（12 字节签名 + 地址）
+    V2 = 2,
+}
+
+impl ProxyMode {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::V1,
+            2 => Self::V2,
+            _ => return None,
+        })
+    }
+
+    /// 与数据库 `tunnels.proxy_proto` 一致的字符串
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+
+    /// 解析配置值；空串视为 `none`（旧数据与旧配置没有这一列）
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => Self::None,
+            "v1" => Self::V1,
+            "v2" => Self::V2,
+            _ => return None,
+        })
+    }
+}
+
+/// 一条流的源/目的地址（PROXY 头里的两个地址）
+///
+/// IPv4-mapped 的 IPv6（`::ffff:1.2.3.4`）会被归一化成 IPv4：否则 v1 只能写成
+/// `TCP6`，而大量网关只接受 `TCP4`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamAddrs {
+    pub src: SocketAddr,
+    pub dst: SocketAddr,
+}
+
+impl StreamAddrs {
+    pub fn new(src: SocketAddr, dst: SocketAddr) -> Self {
+        Self {
+            src: normalize(src),
+            dst: normalize(dst),
+        }
+    }
+}
+
+fn normalize(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// 两端统一成 IPv6（v4 映射成 v4-mapped），用于 v2 的族字段只有一个的场合
+fn promote(addr: SocketAddr) -> std::net::Ipv6Addr {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) => v6,
+    }
+}
 
 /// 数据流类型（**线格式**，与 `tunnels.kind` 不是同一个集合）
 ///
@@ -83,17 +177,75 @@ pub fn stream_kind_of(tunnel_kind: &str) -> Option<StreamKind> {
 pub struct StreamHead {
     pub tunnel_id: u32,
     pub kind: StreamKind,
+    pub proxy: ProxyMode,
+    /// `proxy != None` 时必须存在；`Probe`/`Udp` 流恒为 `None`
+    pub addr: Option<StreamAddrs>,
 }
 
 impl StreamHead {
     pub fn new(tunnel_id: u32, kind: StreamKind) -> Self {
-        Self { tunnel_id, kind }
+        Self {
+            tunnel_id,
+            kind,
+            proxy: ProxyMode::None,
+            addr: None,
+        }
     }
 
-    pub fn encode(self) -> [u8; STREAM_HEAD_LEN] {
-        let mut out = [0u8; STREAM_HEAD_LEN];
-        out[..4].copy_from_slice(&self.tunnel_id.to_be_bytes());
-        out[4] = self.kind.as_u8();
+    /// TCP 流：按隧道配置决定是否携带 PROXY 地址
+    pub fn tcp(tunnel_id: u32, proxy: ProxyMode, src: SocketAddr, dst: SocketAddr) -> Self {
+        Self {
+            tunnel_id,
+            kind: StreamKind::Tcp,
+            proxy,
+            addr: Some(StreamAddrs::new(src, dst)),
+        }
+    }
+
+    /// 固定部分之后还需要读多少字节（客户端据此决定续读长度）
+    pub fn extra_len(fixed: &[u8]) -> usize {
+        if fixed.len() < STREAM_HEAD_LEN {
+            return 0;
+        }
+        let flags = fixed[5];
+        if flags & 0b11 == 0 {
+            return 0;
+        }
+        let src = if flags & 0b100 != 0 { 16 } else { 4 };
+        let dst = if flags & 0b1000 != 0 { 16 } else { 4 };
+        src + dst + 4
+    }
+
+    /// 编码流头（含可选地址块）
+    ///
+    /// 模式非 0 却没有地址时退化为 `None`：宁可少注入一段头，也不能写出一段
+    /// 声称有地址却没有内容的流头（对端会把它当成业务字节）。
+    pub fn encode(self) -> Vec<u8> {
+        let with_addr = self.proxy != ProxyMode::None && self.addr.is_some();
+        let mode = if with_addr {
+            self.proxy
+        } else {
+            ProxyMode::None
+        };
+        let mut flags = mode.as_u8();
+        if let Some(addrs) = self.addr.filter(|_| with_addr) {
+            if addrs.src.is_ipv6() {
+                flags |= 0b100;
+            }
+            if addrs.dst.is_ipv6() {
+                flags |= 0b1000;
+            }
+        }
+        let mut out = Vec::with_capacity(STREAM_HEAD_LEN + STREAM_ADDR_MAX_LEN);
+        out.extend_from_slice(&self.tunnel_id.to_be_bytes());
+        out.push(self.kind.as_u8());
+        out.push(flags);
+        if let Some(addrs) = self.addr.filter(|_| with_addr) {
+            push_addr(&mut out, addrs.src.ip());
+            push_addr(&mut out, addrs.dst.ip());
+            out.extend_from_slice(&addrs.src.port().to_be_bytes());
+            out.extend_from_slice(&addrs.dst.port().to_be_bytes());
+        }
         out
     }
 
@@ -102,11 +254,110 @@ impl StreamHead {
             return Err(StreamHeadError::Short);
         }
         let kind = StreamKind::from_u8(buf[4]).ok_or(StreamHeadError::UnknownKind(buf[4]))?;
-        Ok(Self {
+        let flags = buf[5];
+        let proxy =
+            ProxyMode::from_u8(flags & 0b11).ok_or(StreamHeadError::UnknownProxy(flags & 0b11))?;
+        let mut head = Self {
             tunnel_id: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
             kind,
-        })
+            proxy,
+            addr: None,
+        };
+        if proxy == ProxyMode::None {
+            return Ok(head);
+        }
+        let extra = Self::extra_len(buf);
+        if buf.len() < STREAM_HEAD_LEN + extra {
+            return Err(StreamHeadError::Short);
+        }
+        let mut pos = STREAM_HEAD_LEN;
+        let src = read_addr(buf, &mut pos, flags & 0b100 != 0)?;
+        let dst = read_addr(buf, &mut pos, flags & 0b1000 != 0)?;
+        let sport = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let dport = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+        head.addr = Some(StreamAddrs {
+            src: SocketAddr::new(src, sport),
+            dst: SocketAddr::new(dst, dport),
+        });
+        Ok(head)
     }
+
+    /// 渲染客户端要写给内网目标的 PROXY 前缀；`None` 模式返回 `None`
+    pub fn proxy_prefix(&self) -> Option<Vec<u8>> {
+        let addrs = self.addr?;
+        match self.proxy {
+            ProxyMode::None => None,
+            ProxyMode::V1 => Some(render_v1(addrs)),
+            ProxyMode::V2 => Some(render_v2(addrs)),
+        }
+    }
+}
+
+fn push_addr(out: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+    }
+}
+
+fn read_addr(buf: &[u8], pos: &mut usize, v6: bool) -> Result<IpAddr, StreamHeadError> {
+    let len = if v6 { 16 } else { 4 };
+    let slice = buf.get(*pos..*pos + len).ok_or(StreamHeadError::Short)?;
+    *pos += len;
+    Ok(if v6 {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(slice);
+        IpAddr::V6(bytes.into())
+    } else {
+        IpAddr::V4([slice[0], slice[1], slice[2], slice[3]].into())
+    })
+}
+
+/// v1：文本行 `PROXY TCP4 src dst sport dport\r\n`
+fn render_v1(addrs: StreamAddrs) -> Vec<u8> {
+    if addrs.src.is_ipv4() && addrs.dst.is_ipv4() {
+        return format!(
+            "PROXY TCP4 {} {} {} {}\r\n",
+            addrs.src.ip(),
+            addrs.dst.ip(),
+            addrs.src.port(),
+            addrs.dst.port()
+        )
+        .into_bytes();
+    }
+    // 混族时统一提升为 v6：v1 的协议字段只能二选一，写 TCP4 却塞 IPv6 是非法的
+    format!(
+        "PROXY TCP6 {} {} {} {}\r\n",
+        promote(addrs.src),
+        promote(addrs.dst),
+        addrs.src.port(),
+        addrs.dst.port()
+    )
+    .into_bytes()
+}
+
+/// v2：12 字节签名 + `[ver_cmd][fam][len: u16]` + 地址
+fn render_v2(addrs: StreamAddrs) -> Vec<u8> {
+    const SIG: [u8; 12] = [
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ];
+    let v4 = addrs.src.is_ipv4() && addrs.dst.is_ipv4();
+    let (fam, len) = if v4 { (0x11, 12u16) } else { (0x21, 36u16) };
+    let mut out = Vec::with_capacity(16 + len as usize);
+    out.extend_from_slice(&SIG);
+    out.push(0x21); // version 2 + PROXY
+    out.push(fam); // AF_INET/AF_INET6 + STREAM
+    out.extend_from_slice(&len.to_be_bytes());
+    if v4 {
+        push_addr(&mut out, addrs.src.ip());
+        push_addr(&mut out, addrs.dst.ip());
+    } else {
+        out.extend_from_slice(&promote(addrs.src).octets());
+        out.extend_from_slice(&promote(addrs.dst).octets());
+    }
+    out.extend_from_slice(&addrs.src.port().to_be_bytes());
+    out.extend_from_slice(&addrs.dst.port().to_be_bytes());
+    out
 }
 
 /// 流头解析错误
@@ -116,6 +367,8 @@ pub enum StreamHeadError {
     Short,
     #[error("未知数据流类型 {0}")]
     UnknownKind(u8),
+    #[error("未知 PROXY 模式 {0}")]
+    UnknownProxy(u8),
 }
 
 /// UDP 单包上限（IPv4 数据报最大载荷）
@@ -178,6 +431,92 @@ mod tests {
         }
     }
 
+    /// PROXY 地址块：v4 / v6 / 混族都要能原样往返，且长度可被 `extra_len` 预测
+    #[test]
+    fn proxy_head_roundtrip_covers_all_families() {
+        let cases = [
+            (
+                "1.2.3.4:51234".parse().unwrap(),
+                "5.6.7.8:443".parse().unwrap(),
+            ),
+            (
+                "[2001:db8::1]:51234".parse().unwrap(),
+                "[2001:db8::2]:443".parse().unwrap(),
+            ),
+            (
+                "1.2.3.4:1".parse().unwrap(),
+                "[2001:db8::2]:443".parse().unwrap(),
+            ),
+        ];
+        for (src, dst) in cases {
+            for mode in [ProxyMode::V1, ProxyMode::V2] {
+                let head = StreamHead::tcp(9, mode, src, dst);
+                let bytes = head.encode();
+                assert_eq!(StreamHead::extra_len(&bytes), bytes.len() - STREAM_HEAD_LEN);
+                assert_eq!(StreamHead::decode(&bytes).unwrap(), head);
+            }
+        }
+    }
+
+    /// IPv4-mapped 必须归一化成 v4，否则 v1 前缀只能写成 TCP6
+    #[test]
+    fn mapped_v4_is_normalized() {
+        let head = StreamHead::tcp(
+            1,
+            ProxyMode::V1,
+            "[::ffff:203.0.113.7]:51234".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+        );
+        assert!(head.addr.unwrap().src.is_ipv4());
+        assert_eq!(
+            String::from_utf8(head.proxy_prefix().unwrap()).unwrap(),
+            "PROXY TCP4 203.0.113.7 198.51.100.1 51234 443\r\n"
+        );
+    }
+
+    /// v2 的签名字节与长度字段必须逐字节正确（对端按固定格式解析）
+    #[test]
+    fn proxy_v2_wire_format() {
+        let head = StreamHead::tcp(
+            1,
+            ProxyMode::V2,
+            "203.0.113.7:51234".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+        );
+        let prefix = head.proxy_prefix().unwrap();
+        assert_eq!(
+            &prefix[..12],
+            b"\r\n\r\n\x00\r\nQUIT\n",
+            "v2 签名固定 12 字节"
+        );
+        assert_eq!(&prefix[12..16], &[0x21, 0x11, 0x00, 0x0C]);
+        assert_eq!(&prefix[16..20], &[203, 0, 113, 7]);
+        assert_eq!(&prefix[20..24], &[198, 51, 100, 1]);
+        assert_eq!(&prefix[24..], &[0xC8, 0x22, 0x01, 0xBB]);
+    }
+
+    /// 关闭模式时绝不能产生前缀，否则会把 HTTP 请求行顶掉
+    #[test]
+    fn no_prefix_when_disabled() {
+        let head = StreamHead::tcp(
+            1,
+            ProxyMode::None,
+            "1.2.3.4:1".parse().unwrap(),
+            "5.6.7.8:2".parse().unwrap(),
+        );
+        assert!(head.proxy_prefix().is_none());
+        assert_eq!(head.encode().len(), STREAM_HEAD_LEN);
+    }
+
+    #[test]
+    fn proxy_mode_parsing_matches_config_values() {
+        assert_eq!(ProxyMode::parse(""), Some(ProxyMode::None));
+        assert_eq!(ProxyMode::parse("none"), Some(ProxyMode::None));
+        assert_eq!(ProxyMode::parse("V1"), Some(ProxyMode::V1));
+        assert_eq!(ProxyMode::parse("v2"), Some(ProxyMode::V2));
+        assert_eq!(ProxyMode::parse("v3"), None);
+    }
+
     /// `sni` 是隧道类型，不能当成线格式类型被接受
     #[test]
     fn sni_is_a_tunnel_kind_not_a_stream_kind() {
@@ -194,8 +533,17 @@ mod tests {
             Err(StreamHeadError::Short)
         );
         assert_eq!(
-            StreamHead::decode(&[0, 0, 0, 1, 9]),
+            StreamHead::decode(&[0, 0, 0, 1, 9, 0]),
             Err(StreamHeadError::UnknownKind(9))
+        );
+        assert_eq!(
+            StreamHead::decode(&[0, 0, 0, 1, 1, 3]),
+            Err(StreamHeadError::UnknownProxy(3))
+        );
+        // 声明了 PROXY 模式却缺少地址块：必须报 Short，不能把后续业务字节当地址
+        assert_eq!(
+            StreamHead::decode(&[0, 0, 0, 1, 1, 1, 4, 1, 2, 3]),
+            Err(StreamHeadError::Short)
         );
     }
 

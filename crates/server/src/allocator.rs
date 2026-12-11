@@ -133,6 +133,8 @@ pub struct NewTunnel<'a> {
     pub allow_countries: &'a str,
     pub deny_countries: &'a str,
     pub rate_kbps: i64,
+    /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
+    pub proxy_proto: &'a str,
 }
 
 /// 隧道创建入口：把「分配端口」与「写库」收进同一临界区
@@ -176,6 +178,7 @@ impl TunnelWriter {
                 allow_countries: new.allow_countries,
                 deny_countries: new.deny_countries,
                 rate_kbps: new.rate_kbps,
+                proxy_proto: new.proxy_proto,
             })
             .await?;
         Ok((id, port))

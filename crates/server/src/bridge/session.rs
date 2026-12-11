@@ -36,15 +36,17 @@ const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(150);
 
 /// 会话级流程：控制流 → Hello → 鉴权 → HelloAck/ConfigSync → 会话循环
+///
+/// `secure` 是这条通道**实际**是否经过 TLS（由承载协商给出），不是方式名推出来的：
+/// 明文 HTTP Upgrade 与加密 `httpupgrade` 同名，鉴权必须以此为准。
 pub(super) async fn serve_session(
     ctx: Arc<BridgeCtx>,
     session: Arc<dyn frl_transport::Session>,
     peer: SocketAddr,
     carrier: String,
+    secure: bool,
     promised: Vec<String>,
 ) -> Result<()> {
-    let secure = ctx.carrier_secure(&carrier);
-
     // 首条入站流固定为控制流
     let mut ctrl = timeout(HELLO_TIMEOUT, session.accept_stream())
         .await

@@ -14,6 +14,7 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str) -> Value {
         "allow_countries": tunnel.allow_countries,
         "deny_countries": tunnel.deny_countries,
         "rate_kbps": tunnel.rate_kbps,
+        "proxy_proto": tunnel.proxy_proto,
         "target_host": tunnel.target_host,
         "target_port": tunnel.target_port,
         "target": format!("{}:{}", tunnel.target_host, tunnel.target_port),
@@ -82,6 +83,9 @@ pub(super) struct CreateTunnel {
     deny_countries: Option<String>,
     #[serde(default)]
     rate_kbps: Option<i64>,
+    /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
+    #[serde(default)]
+    proxy_proto: Option<String>,
 }
 
 pub(super) async fn create_tunnel(
@@ -154,6 +158,7 @@ pub(super) async fn create_tunnel(
                 allow_countries: &allow_countries,
                 deny_countries: &deny_countries,
                 rate_kbps: body.rate_kbps.unwrap_or(0).max(0),
+                proxy_proto: body.proxy_proto.as_deref().unwrap_or("none").trim(),
             },
         )
         .await?;
@@ -285,6 +290,10 @@ pub(super) async fn update_tunnel(
             )
             .await?;
     }
+    // PROXY 注入模式单独一条 UPDATE：与端口/名称冲突校验无关，但要校验值域与同目标一致性
+    if let Some(text) = object.get("proxy_proto").and_then(Value::as_str) {
+        state.store.set_tunnel_proxy_proto(id, Some(text)).await?;
+    }
     state.tunnels.notify_as(&session.user);
 
     let tunnel = state
@@ -306,7 +315,8 @@ pub(super) async fn update_tunnel(
         Some(format!("tunnel:{id}")),
         Some(format!(
             "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
-             allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?}",
+             allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?} \
+             proxy_proto={:?}",
             name,
             enabled,
             target_host,
@@ -316,7 +326,8 @@ pub(super) async fn update_tunnel(
             deny_cidrs,
             allow_countries.as_deref(),
             deny_countries.as_deref(),
-            rate_kbps
+            rate_kbps,
+            object.get("proxy_proto").and_then(Value::as_str)
         )),
     )
     .await;

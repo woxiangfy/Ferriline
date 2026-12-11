@@ -4,7 +4,9 @@
 //! 会被 grep 漏掉，也不会进 Prometheus。凡是需要用来报警的量都放这里，
 //! 由 `admin/health.rs` 的 `/metrics` 输出。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 static PROTO_REJECT: AtomicU64 = AtomicU64::new(0);
 static ADMIN_MISS: AtomicU64 = AtomicU64::new(0);
@@ -94,4 +96,61 @@ pub fn proto_legacy_inc() {
 
 pub fn proto_legacy_total() -> u64 {
     PROTO_LEGACY.load(Ordering::Relaxed)
+}
+
+/// 按「接入方式 + 失败原因」的握手失败计数
+///
+/// 一个接入点在同端口上协商五种方式，失败原因此前只进 `debug!` 日志：线上出问题时
+/// 既答不出「哪个方式在失败」，也答不出「是路径不匹配还是 UDP 被挡」。标签基数受控——
+/// `carrier` 取已实现的方式名或 `unknown`，`reason` 取 [`frl_transport::endpoint::FailureReason`]
+/// 的固定分类，都来自代码常量，不会有自由文本。
+static HANDSHAKE_FAILED: LazyLock<Mutex<BTreeMap<(&'static str, &'static str), u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// 记录一次握手失败（`carrier` / `reason` 必须是常量，否则标签基数会失控）
+pub fn handshake_failed_inc(carrier: &'static str, reason: &'static str) {
+    let mut map = HANDSHAKE_FAILED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *map.entry((carrier, reason)).or_insert(0) += 1;
+}
+
+/// 快照：按 `(carrier, reason)` 排序，保证输出稳定可比对
+pub fn handshake_failed_snapshot() -> Vec<(&'static str, &'static str, u64)> {
+    let map = HANDSHAKE_FAILED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.iter()
+        .map(|((carrier, reason), n)| (*carrier, *reason, *n))
+        .collect()
+}
+
+#[cfg(test)]
+pub fn handshake_failed_reset() {
+    HANDSHAKE_FAILED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 标签必须是固定分类、且同一 `(carrier, reason)` 累加而不是各记一条
+    #[test]
+    fn handshake_failures_accumulate_per_label() {
+        handshake_failed_reset();
+        handshake_failed_inc("wss", "rejected");
+        handshake_failed_inc("wss", "rejected");
+        handshake_failed_inc("quic", "timeout");
+
+        let snapshot = handshake_failed_snapshot();
+        assert_eq!(
+            snapshot,
+            vec![("quic", "timeout", 1), ("wss", "rejected", 2)],
+            "同一标签应累加，输出按 (carrier, reason) 排序"
+        );
+        handshake_failed_reset();
+    }
 }

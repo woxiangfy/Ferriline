@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use frl_transport::Mode;
 use frl_transport::endpoint::{Allowed, negotiate};
 use frl_transport::yamux_session::default_config;
@@ -114,16 +114,20 @@ pub(super) async fn quic_accept_loop(
             let conn = match timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(err)) => {
+                    crate::metrics::handshake_failed_inc("quic", "tls");
                     tracing::debug!(%remote, error = %err, "QUIC 握手失败");
                     return;
                 }
                 Err(_) => {
+                    crate::metrics::handshake_failed_inc("quic", "timeout");
                     tracing::debug!(%remote, "QUIC 握手超时");
                     return;
                 }
             };
             let session = Arc::new(frl_transport::quic::QuicSession::new(conn));
-            let result = serve_session(ctx, session, remote, "quic".to_string(), promised).await;
+            // QUIC 握手成功即自带加密，明文拦截与 strict 判定都以这个事实为准
+            let result =
+                serve_session(ctx, session, remote, "quic".to_string(), true, promised).await;
             if let Err(err) = result {
                 tracing::debug!(%remote, carrier = "quic", error = %err, "会话结束");
             }
@@ -234,7 +238,7 @@ async fn serve_endpoint(
     decoy: frl_transport::Decoy,
     _slot: ConnectionGuard,
 ) -> Result<()> {
-    let negotiated = negotiate(
+    let negotiated = match negotiate(
         socket,
         Some(&ctx.acceptor),
         &allowed,
@@ -242,12 +246,24 @@ async fn serve_endpoint(
         CONNECT_TIMEOUT,
     )
     .await
-    .context("接入点承载协商失败")?;
+    {
+        Ok(negotiated) => negotiated,
+        Err(err) => {
+            // 失败也要落到指标：同端口协商五种方式，只看日志答不出「哪个方式在失败」
+            crate::metrics::handshake_failed_inc(
+                err.carrier.unwrap_or("unknown"),
+                err.reason.as_str(),
+            );
+            return Err(anyhow::Error::new(err).context("接入点承载协商失败"));
+        }
+    };
     let carrier = negotiated.carrier;
+    // 是否加密由握手事实决定，不看方式名：明文 HTTP Upgrade 也归在 httpupgrade 名下
+    let secure = negotiated.secure;
     let session: Arc<dyn frl_transport::Session> = Arc::new(frl_transport::YamuxSession::new(
         negotiated.io,
         Mode::Server,
         default_config(),
     ));
-    serve_session(ctx, session, peer, carrier, promised).await
+    serve_session(ctx, session, peer, carrier, secure, promised).await
 }

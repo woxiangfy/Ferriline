@@ -305,6 +305,7 @@ echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
 | S5 客户端侧执行 `max_streams` | 目前只有服务端限流；客户端侧无上限（`data_plane` 无并发控制） |
 | F6 根因 | 见 §9.1：可复现成因已修；不再判定为上游缺陷 |
 | 数据备份 | 已补：每日 `VACUUM INTO` + 启动 `integrity_check`（`store/backup.rs`） |
+| 客户端上游代理（`frl-client --proxy`） | **明确暂不做（2026-12-11）**：它是「客户端经 HTTP / SOCKS5 代理出网再连服务端」的能力，改的是**客户端 CLI 契约**——`--proxy http://…` 还是 `--proxy socks5://…`、是否支持认证、是否允许 `https://` 代理（证书校验走系统根证书还是复用接入码 SPKI pin），属 `AGENTS.md` 4.2 的破坏性对外命令变更；另外 QUIC 走 UDP 过不了 HTTP 代理，「配了代理但接入码只声明 `quic`」的降级语义也得先定。重启该决策时先定参数形状（单一 `--proxy` 按 scheme 区分，还是拆 `--http-proxy` / `--socks5-proxy`）再动手 |
 
 ---
 

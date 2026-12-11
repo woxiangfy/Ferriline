@@ -16,6 +16,8 @@ pub struct TunnelSpec<'a> {
     pub allow_countries: &'a str,
     pub deny_countries: &'a str,
     pub rate_kbps: i64,
+    /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
+    pub proxy_proto: &'a str,
 }
 
 /// 主机名校验：RFC 1123 风格（字母数字与 `-`，段间 `.`），拒绝通配符与端口
@@ -47,7 +49,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps
+                    allow_countries, deny_countries, rate_kbps, proxy_proto
              FROM tunnels ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -69,7 +71,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps
+                    allow_countries, deny_countries, rate_kbps, proxy_proto
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
         .bind(client_id)
@@ -90,6 +92,7 @@ impl Store {
                 target_host: row.target_host,
                 target_port: row.target_port as u16,
                 enabled: row.enabled != 0,
+                proxy_proto: row.proxy_proto,
             })
             .collect())
     }
@@ -136,6 +139,19 @@ impl Store {
         // 静默接受会让人以为「已经限住了」，不如直接拒绝（复审 R3）。
         if spec.kind == "udp" && spec.rate_kbps > 0 {
             return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请留空或设为 0"));
+        }
+        // PROXY protocol：只有 TCP 语义，UDP 上写这段头没有意义（复审 R11）
+        let proxy_mode =
+            frl_proto::stream::ProxyMode::parse(spec.proxy_proto).ok_or_else(|| {
+                invalid(&format!(
+                    "proxy_proto 非法: {}（可选 none / v1 / v2）",
+                    spec.proxy_proto
+                ))
+            })?;
+        if spec.kind == "udp" && proxy_mode != frl_proto::stream::ProxyMode::None {
+            return Err(invalid(
+                "UDP 隧道不支持 PROXY protocol（proxy_proto 只能是 none）",
+            ));
         }
         // 规则写错要在建隧道时就报错，而不是等到第一条连接被莫名拒绝
         crate::acl::Acl::parse(spec.allow_cidrs, spec.deny_cidrs)
@@ -203,12 +219,35 @@ impl Store {
             ))));
         }
 
+        // 同一个内网目标只能有一种 PROXY 注入模式：目标监听要么期望这段头、要么不期望，
+        // 两条隧道写成不同模式必然有一条会被目标当成脏数据（400 / 握手失败）。
+        let proxy = proxy_mode.as_str();
+        if let Some((other, mode)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT name, proxy_proto FROM tunnels
+              WHERE client_id = ? AND target_host = ? AND target_port = ?
+                AND lower(proxy_proto) <> ?
+              LIMIT 1",
+        )
+        .bind(spec.client_id)
+        .bind(spec.target_host)
+        .bind(spec.target_port as i64)
+        .bind(proxy)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Err(invalid(&format!(
+                "目标 {}:{} 已被隧道 {other} 使用（proxy_proto={mode}），\
+                 同一目标不能混用 PROXY 模式",
+                spec.target_host, spec.target_port
+            )));
+        }
+
         let id = sqlx::query(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
-                 deny_countries, rate_kbps)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?)",
+                 deny_countries, rate_kbps, proxy_proto)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
         .bind(name)
@@ -223,6 +262,7 @@ impl Store {
         .bind(allow_countries)
         .bind(deny_countries)
         .bind(spec.rate_kbps.max(0))
+        .bind(proxy)
         .execute(&self.pool)
         .await
         .context("新增隧道失败")?
@@ -257,8 +297,57 @@ impl Store {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            proxy_proto: "none",
         })
         .await
+    }
+
+    /// 更新隧道级 PROXY 注入模式；`None` 表示不变
+    ///
+    /// 与 `set_tunnel_net_policy` 一样单独一条 UPDATE：它不参与端口/名称冲突校验，
+    /// 但需要校验值域、UDP 限制与「同目标不同模式」。
+    pub async fn set_tunnel_proxy_proto(&self, id: i64, proxy_proto: Option<&str>) -> Result<bool> {
+        let Some(mode) = proxy_proto else {
+            return Ok(false);
+        };
+        let Some(current) = self.tunnel_by_id(id).await? else {
+            return Ok(false);
+        };
+        let mode = frl_proto::stream::ProxyMode::parse(mode)
+            .ok_or_else(|| invalid(&format!("proxy_proto 非法: {mode}（可选 none / v1 / v2）")))?;
+        if current.kind == "udp" && mode != frl_proto::stream::ProxyMode::None {
+            return Err(invalid(
+                "UDP 隧道不支持 PROXY protocol（proxy_proto 只能是 none）",
+            ));
+        }
+        let mode = mode.as_str();
+        if let Some((other, other_mode)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT name, proxy_proto FROM tunnels
+              WHERE client_id = ? AND target_host = ? AND target_port = ? AND id <> ?
+                AND lower(proxy_proto) <> ?
+              LIMIT 1",
+        )
+        .bind(current.client_id)
+        .bind(&current.target_host)
+        .bind(current.target_port)
+        .bind(id)
+        .bind(mode)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Err(invalid(&format!(
+                "目标 {}:{} 已被隧道 {other} 使用（proxy_proto={other_mode}），\
+                 同一目标不能混用 PROXY 模式",
+                current.target_host, current.target_port
+            )));
+        }
+        let affected = sqlx::query("UPDATE tunnels SET proxy_proto = ? WHERE id = ?")
+            .bind(mode)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 
     /// 更新来源规则与限速（与端口/名称校验无关，单独一条 UPDATE）
@@ -371,7 +460,7 @@ impl Store {
         let row = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps
+                    allow_countries, deny_countries, rate_kbps, proxy_proto
              FROM tunnels WHERE id = ? LIMIT 1",
         )
         .bind(id)

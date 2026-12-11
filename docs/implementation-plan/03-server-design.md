@@ -198,7 +198,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET | `/api/tunnels/{id}/stats` | 实时流数、字节数（客户端视角跨会话求和） |
 | GET | `/api/logs/connections` | 连接日志查询 |
 | GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样 |
-| GET / PATCH | `/api/security` | 全局策略与预设 |
+| GET / PATCH | `/api/security` | 全局策略与预设。GET 返回 `effective`（三层合并后的生效值）、`baseline`、`presets`（三档预设基线，供 UI 切换前预览）、`overrides`（显式覆盖项，`null` 已剔除）与 TOML 只读项；PATCH 只提交改动字段，另接受 `reset: ["key", ...]` 把指定项恢复为「继承预设基线」（与同名字段的赋值互斥，同时出现返回 422） |
 | GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选；ADR-016：握手路径为服务器级只读设置，列表额外返回 `bridge_path`）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |
 | POST | `/api/endpoints/rotate-path` | 应急轮换**服务器级**握手路径（旧接入码立即失效，需重发） |
@@ -235,7 +235,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ### 6.8 可观测性
 
 - 日志：`tracing` + 可选 JSON，默认 info；连接级 trace 需 `--log-level debug`。输出到非终端时自动关闭 ANSI 颜色码，便于 grep。
-- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total` / `frl_connlog_dropped_total`、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_failed_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}` 与按原因拆分的 `frl_tunnel_dropped_reason_total{tunnel,kind,reason}`（`rate_limit` / `acl` / `target_down` / `table_full` / `queue_full` / `offline` / `quota` / `oversize` / `open_stream`）。无 histogram（延迟分位靠外部计时）。
+- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total` / `frl_connlog_dropped_total`、按接入方式与失败原因的握手失败计数 `frl_carrier_handshake_failed_total{carrier,reason}`（`carrier` 取已实现方式名或 `unknown`，`reason` 取 `timeout` / `tls` / `http` / `ws` / `http_upgrade` / `rejected` / `io`）、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_failed_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}` 与按原因拆分的 `frl_tunnel_dropped_reason_total{tunnel,kind,reason}`（`rate_limit` / `acl` / `target_down` / `table_full` / `queue_full` / `offline` / `quota` / `oversize` / `open_stream`）。无 histogram（延迟分位靠外部计时）。
 - 累计流量的口径：`frl_bytes_in_total` / `frl_bytes_out_total` 与 `/api/overview` 的 `bytes_in` / `bytes_out` 读**进程级**单调计数器；逐隧道 `bytes_in` / `bytes_out` 表示「自该监听建立起」，隧道禁用 / 改端口 / 重建监听会归零，因此不能求和当作累计值。
 - 健康检查：`/healthz`（进程 + DB）、`/readyz`（承载与监听就绪），均免鉴权。
 - 优雅退出：`ready=false` → 取消监听与会话循环（写 `GoAway{retry_after_ms:3000}`）→ 轮询会话数直到 0 或 5s（`SHUTDOWN_GRACE`）→ 留 300ms 给连接日志刷盘 → 退出。Unix 监听 SIGTERM，Windows 只监听 Ctrl-C。

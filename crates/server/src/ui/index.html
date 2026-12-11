@@ -67,7 +67,7 @@
     .topbar h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
     .topbar .sub { margin: 2px 0 0; color: var(--faint); font-size: 12px; }
     .top-actions { display: flex; align-items: center; gap: 8px; flex: none; padding-top: 2px; }
-    main#page { padding: 20px 24px 48px; max-width: 1400px; width: 100%; }
+    main#page { padding: 20px 24px 96px; max-width: 1400px; width: 100%; }
 
     /* ---------- 通用组件 ---------- */
     .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -233,6 +233,103 @@
     .modal .body ul { margin: 8px 0 0; padding-left: 18px; }
     .modal .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 
+    /* ---------- 表单弹窗（新建 / 编辑） ---------- */
+    .modal.sheet { width: min(720px, calc(100vw - 32px)); padding: 0; display: flex; flex-direction: column;
+      max-height: calc(100vh - 40px); overflow: hidden; }
+    .modal.sheet.narrow { width: min(520px, calc(100vw - 32px)); }
+    .modal.sheet .sheet-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 22px 14px;
+      border-bottom: 1px solid var(--line); }
+    .modal.sheet .sheet-head h2 { margin: 0; font-size: 16px; }
+    .modal.sheet .sheet-head p { margin: 3px 0 0; color: var(--faint); font-size: 12px; }
+    .modal.sheet .sheet-body { padding: 18px 22px; overflow-y: auto; flex: 1; min-height: 0; }
+    .modal.sheet .sheet-foot { display: flex; align-items: center; gap: 8px; padding: 13px 22px;
+      border-top: 1px solid var(--line); background: var(--panel-2); }
+    .modal.sheet .sheet-foot .spacer { flex: 1; }
+    .modal.sheet .sheet-error { color: var(--err); font-size: 12.5px; margin: 10px 0 0; min-height: 0; }
+    .modal.sheet .sheet-error:empty { display: none; }
+
+    /* ---------- 页内保存（挂在顶栏，不遮内容） ---------- */
+    .page-actions { display: flex; align-items: center; gap: 8px; }
+    .page-actions:empty { display: none; }
+    .page-actions .dirty { color: var(--warn); font-size: 12px; white-space: nowrap; }
+    .page-actions .bar { width: 1px; height: 18px; background: var(--line-2); }
+    input[type="number"]::-webkit-outer-spin-button,
+    input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+
+    /* ---------- 预设卡片 ---------- */
+    .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .preset-card { text-align: left; font-family: inherit; background: var(--panel-2); border: 1px solid var(--line-2);
+      border-radius: 10px; padding: 13px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 5px;
+      color: var(--text); transition: border-color .12s, background .12s; }
+    .preset-card:hover { border-color: #37455a; }
+    .preset-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+    .preset-card .pc-top { display: flex; align-items: center; gap: 7px; }
+    .preset-card b { font-size: 13.5px; font-weight: 600; letter-spacing: .01em; }
+    .preset-card .pc-desc { color: var(--faint); font-size: 11.5px; line-height: 1.55; }
+    .preset-card .pc-now { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; color: var(--muted);
+      font-size: 11px; font-variant-numeric: tabular-nums; }
+    .preset-card .pc-now i { color: var(--faint); font-style: normal; }
+
+    /* ---------- 策略行 ---------- */
+    .pol-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center;
+      padding: 11px 0; border-bottom: 1px solid var(--line); }
+    .pol-row:last-child { border-bottom: none; }
+    .pol-label { min-width: 0; }
+    .pol-label b { display: block; font-weight: 500; font-size: 13px; }
+    .pol-label .pt { color: var(--faint); font-size: 11.5px; line-height: 1.5; }
+    .pol-ctl { display: flex; align-items: center; gap: 7px; justify-content: flex-end; }
+    .pol-ctl input[type="number"] { width: 104px; text-align: right; }
+    .pol-ctl .unit { color: var(--faint); font-size: 11.5px; width: 42px; flex: none; }
+    .pol-badge { font-size: 11px; }
+    .pol-preview { color: var(--warn); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .pol-row.invalid { background: rgba(248, 81, 73, .05); }
+    .pol-row.invalid .pol-label b { color: var(--err); }
+    .pol-warn { color: var(--err); font-size: 11px; margin-top: 2px; }
+    .pol-reset { opacity: .45; }
+    .pol-reset:hover { opacity: 1; }
+    .pol-group-count { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+    /* ---------- 设置页左右分栏 ---------- */
+    .settings-shell { display: grid; grid-template-columns: 176px minmax(0, 1fr); gap: 20px; align-items: start; }
+    .settings-main .form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .settings-main select { max-width: 340px; }
+    .settings-nav { position: sticky; top: 88px; display: flex; flex-direction: column; gap: 2px;
+      border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 6px; }
+    .settings-nav a { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 7px;
+      color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+    .settings-nav a:hover { background: var(--panel-2); color: var(--text); }
+    .settings-nav a.on { background: var(--accent-soft); color: var(--text); }
+    .settings-nav a svg { width: 14px; height: 14px; opacity: .8; flex: none; }
+    .settings-main { display: flex; flex-direction: column; min-width: 0; }
+    .field-hint { color: var(--faint); font-size: 11.5px; line-height: 1.5; }
+    .unit-wrap { position: relative; }
+    .unit-wrap input { padding-right: 38px; }
+    .unit-wrap .suffix { position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+      color: var(--faint); font-size: 11.5px; pointer-events: none; }
+
+    /* ---------- 图表坐标轴 ---------- */
+    .chart .plot { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 6px; }
+    .chart .y-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end;
+      padding: 2px 0 4px; color: var(--faint); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+    .chart .x-axis { display: flex; justify-content: space-between; padding: 4px 0 0 52px;
+      color: var(--faint); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+    .chart svg { height: 172px; }
+    .chart .plot-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      pointer-events: none; }
+    .chart .plot-note span { background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 999px;
+      padding: 4px 12px; color: var(--muted); font-size: 11.5px; }
+    .chart .plot-wrap { position: relative; }
+    .chart-foot { display: flex; gap: 16px; flex-wrap: wrap; padding: 8px 2px 2px 52px; color: var(--muted); font-size: 11.5px; }
+    .chart-foot i { display: inline-block; width: 10px; height: 2px; margin-right: 5px; vertical-align: middle; }
+
+    .stats.secondary { margin-top: 10px; }
+    .stats.secondary .stat { padding: 10px 14px; background: var(--panel-2); }
+    .stats.secondary .stat .v { font-size: 16px; font-weight: 500; }
+    .stats.secondary .stat .k { font-size: 11.5px; }
+    .stats.secondary .stat .d { display: none; }
+    .stat .v .unit { font-size: 12.5px; color: var(--muted); font-weight: 400; margin-left: 3px; }
+
     .kv { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 9px 14px; font-size: 12.5px; }
     .kv dt { color: var(--faint); }
     .kv dd { margin: 0; word-break: break-word; }
@@ -255,6 +352,7 @@
     /* ---------- 响应式 ---------- */
     @media (max-width: 1100px) {
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .settings-main .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 900px) {
       .shell { grid-template-columns: 1fr; }
@@ -268,7 +366,7 @@
       .side-foot { display: none; }
       .topbar { padding: 12px 16px 10px; flex-wrap: wrap; }
       .topbar h1 { font-size: 16px; }
-      main#page { padding: 16px 16px 40px; }
+      main#page { padding: 16px 16px 96px; }
     }
     @media (max-width: 760px) {
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -303,7 +401,23 @@
       .sec-row { align-items: flex-start; flex-direction: column; gap: 8px; }
       .sec-row > div:last-child { width: 100%; }
       .sec-row input[type="number"], .sec-row select { flex: 1; width: auto !important; }
-    }
+      .preset-grid { grid-template-columns: 1fr; }
+      .pol-row { grid-template-columns: 1fr; gap: 8px; }
+      .pol-ctl { justify-content: flex-start; flex-wrap: wrap; }
+      .pol-ctl input[type="number"] { flex: 1; width: auto; }
+      .settings-shell { grid-template-columns: 1fr; }
+      .settings-main .form-grid { grid-template-columns: 1fr; }
+      .settings-nav { position: static; flex-direction: row; overflow-x: auto; scrollbar-width: none; }
+      .settings-nav a { flex: none; }
+      .settings-nav::-webkit-scrollbar { display: none; }
+      .modal.sheet { width: calc(100vw - 20px); max-height: calc(100vh - 20px); }
+      .modal.sheet .sheet-body { padding: 14px 16px; }
+      .modal.sheet .sheet-head, .modal.sheet .sheet-foot { padding-left: 16px; padding-right: 16px; }
+      .chart-foot { padding-left: 0; }
+      .chart .x-axis { padding-left: 0; }
+      .chart .plot { grid-template-columns: 1fr; }
+      .chart .y-axis { display: none; }
+      .chart .plot-note { left: 0; }    }
   </style>
 </head>
 <body>
@@ -354,6 +468,7 @@
           <p class="sub" id="page-sub"></p>
         </div>
         <div class="top-actions">
+          <span class="page-actions" id="page-actions"></span>
           <button class="btn ghost sm" id="refresh-btn" title="重新加载当前页">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg><span>刷新</span>
           </button>
@@ -395,6 +510,12 @@ const ICONS = {
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5H6a1 1 0 0 0-1 1v9"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  reset: '<path d="M4 5v5h5"/><path d="M4.6 10a8 8 0 1 1 .9 6"/>',
+  check: '<path d="M5 12l5 5 9-10"/>',
+  minus: '<path d="M5 12h14"/>',
+  pipeline: '<path d="M3 12h5l3-6 3 12 3-6h4"/>',
+  key: '<circle cx="8" cy="12" r="3.2"/><path d="M11.2 12H21M18 12v3M15 12v2"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18"/>',
 };
 
 const PAGES = [
@@ -586,6 +707,133 @@ function confirmModal({ title, body, confirmText = "确认", danger = false }) {
   });
 }
 
+/**
+ * 表单弹窗：标题 + 可滚动正文 + 底部按钮。
+ *
+ * `onSave(fd, form, errEl)` 返回 Promise：
+ *  - 正常 resolve → 关闭弹窗（调用方自己负责刷新页面）；
+ *  - resolve(false) → 留在弹窗（例如创建成功后要就地展示一次性接入码）；
+ *  - reject → 错误留在弹窗里就地显示，用户改完再提交，输入不丢。
+ */
+function formModal({ title, sub, body, saveText = "保存", cancelText = "取消",
+  narrow = false, footHint = "", extraFoot = "", onSave }) {
+  const root = openLayer(`<form class="modal sheet${narrow ? " narrow" : ""}">
+    <div class="sheet-head">
+      <div style="flex:1;min-width:0"><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>
+      <button type="button" class="icon-btn" data-close title="关闭 (Esc)">${svg("close")}</button>
+    </div>
+    <div class="sheet-body">${body}<p class="sheet-error" data-err></p></div>
+    <div class="sheet-foot">${extraFoot}<span class="spacer"></span>
+      ${footHint ? `<span class="hint">${footHint}</span>` : ""}
+      <button type="button" class="btn ghost" data-cancel>${esc(cancelText)}</button>
+      <button type="submit" class="btn" data-save>${esc(saveText)}</button>
+    </div>
+  </form>`);
+  const form = root.querySelector(".modal.sheet");
+  const errEl = form.querySelector("[data-err]");
+  form.querySelector("[data-close]").onclick = closeLayer;
+  form.querySelector("[data-cancel]").onclick = closeLayer;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector("[data-save]");
+    if (!btn || btn.disabled) return;
+    errEl.textContent = "";
+    setBusy(btn, true, "处理中");
+    try {
+      const keep = await onSave(new FormData(form), form, errEl);
+      if (keep !== false) closeLayer();
+    } catch (err) {
+      errEl.textContent = errorText(err);
+      const detail = err && err.message;
+      if (detail && detail !== errorText(err)) errEl.textContent += `：${detail}`;
+    } finally {
+      if (form.isConnected) setBusy(btn, false);
+    }
+  };
+  const first = form.querySelector("input:not([type=checkbox]), select, textarea");
+  if (first) setTimeout(() => first.focus(), 30);
+  return form;
+}
+
+function clearPageActions() {
+  const el = document.getElementById("page-actions");
+  if (!el) return;
+  el.innerHTML = "";
+  el._onSave = null;
+  el._onDiscard = null;
+}
+/**
+ * 顶栏的「未保存」动作区：页面把保存/放弃挂到这里，避免浮动条遮住正在编辑的行。
+ *
+ * 按钮节点只创建一次，后续只更新文案与禁用态：如果每次状态变化都重写 innerHTML，
+ * 「输入框聚焦时点保存」会先触发 change（重渲染把按钮换掉），mouseup 落在新节点上，
+ * 浏览器就不再生成 click —— 表现为第一次点击只让输入框失焦，什么都不会发生。
+ */
+function showPageActions({ label, saveText = "保存", onSave, onDiscard, saveDisabled = false }) {
+  const el = document.getElementById("page-actions");
+  if (!el) return;
+  if (!el.querySelector("[data-pa-save]")) {
+    el.innerHTML = `<span class="dirty" data-pa-label></span>
+      <button class="btn sm" data-pa-save>保存</button>
+      <button class="btn ghost sm" data-pa-discard>放弃</button>
+      <span class="bar"></span>`;
+    el.querySelector("[data-pa-save]").onclick = () => { if (el._onSave) el._onSave(); };
+    el.querySelector("[data-pa-discard]").onclick = () => { if (el._onDiscard) el._onDiscard(); };
+  }
+  el._onSave = onSave;
+  el._onDiscard = onDiscard;
+  const labelEl = el.querySelector("[data-pa-label]");
+  labelEl.textContent = label || "";
+  labelEl.hidden = !label;
+  const saveBtn = el.querySelector("[data-pa-save]");
+  saveBtn.textContent = saveText;
+  saveBtn.disabled = saveDisabled;
+}
+function showInviteInModal(form, invite, name, serverHint, { allowAgain = true } = {}) {
+  const target = serverHint || "<服务器IP>:<端口>";
+  const cmd = `frl-client --token "${invite}" --server ${target}`;
+  const body = form.querySelector(".sheet-body");
+  body.innerHTML = `
+    <div class="notice warn" style="margin-bottom:14px">${svg("warn")}<div>
+      <b>${esc(name)} 的接入码（只展示这一次）</b>
+      <div style="margin-top:2px">关闭后就查不到了；下次需要可用「重置接入码」重新生成（旧凭据会立即失效）。</div></div></div>
+    <label class="field"><span class="lbl">接入码</span>
+      <div class="invite"><code>${esc(invite)}</code>
+        <button type="button" class="btn ghost sm" data-copy-invite>复制</button></div></label>
+    <div class="divider"></div>
+    <label class="field"><span class="lbl">在客户端机器上执行</span>
+      <div class="invite"><code>${esc(cmd)}</code>
+        <button type="button" class="btn ghost sm" data-copy-cmd>复制</button></div></label>
+    <p class="hint" style="margin:12px 0 0">接入码不含地址；若服务器有多个入口，用逗号按优先级排列（如
+      <span class="mono">host:8024,8443</span>），并换成客户端实际可达的公网 IP / 端口映射。
+      客户端平时只用第一个，第一个故障或不稳定时才切下一个，切走后不主动切回。</p>
+    <p class="sheet-error" data-err></p>`;
+  body.querySelector("[data-copy-invite]").onclick = () => copyText(invite);
+  body.querySelector("[data-copy-cmd]").onclick = () => copyText(cmd);
+  const foot = form.querySelector(".sheet-foot");
+  foot.innerHTML = `<span class="spacer"></span>
+    ${allowAgain ? '<button type="button" class="btn ghost" data-again>再建一个</button>' : ""}
+    <button type="button" class="btn" data-done>完成</button>`;
+  foot.querySelector("[data-done]").onclick = closeLayer;
+  if (allowAgain) {
+    foot.querySelector("[data-again]").onclick = () => {
+      closeLayer();
+      document.getElementById("client-new")?.click();
+    };
+  }
+  form.onsubmit = (e) => e.preventDefault();
+}
+
+/** 独立展示一份接入码（重置 / 补发场景） */
+function openInviteModal(invite, name, serverHint) {
+  const form = formModal({
+    title: "新的接入码", sub: "只展示这一次，关闭后无法再查看",
+    body: "", saveText: "完成", onSave: async () => true,
+  });
+  showInviteInModal(form, invite, name, serverHint, { allowAgain: false });
+  return form;
+}
+
 // ---------- 剪贴板 ----------
 async function copyText(text) {
   try {
@@ -660,6 +908,7 @@ function autoRefresh(ms, fn) {
 async function route() {
   const page = PAGES.find((p) => p.key === state.page) || PAGES[0];
   clearAutoRefresh();
+  clearPageActions();
   setHeader(page);
   renderTabs();
   const render = {
@@ -772,21 +1021,26 @@ async function renderOverview() {
 
   const allOffline = data.clients_total > 0 && data.clients_online === 0;
   const tunnelIssue = data.tunnels_enabled > data.tunnels_running;
+  // 主指标（要不要现在处理）× 次指标（系统自身的量），分成两排而不是一排八张
   const cards = [
     { k: "在线客户端", v: `${data.clients_online}<small>/ ${data.clients_total}</small>`,
       d: data.clients_total === 0 ? "还没有登记任何客户端" : allOffline ? "全部离线" : `${data.clients_online} 台已接入`, icon: "clients" },
-    { k: "在线会话", v: fmtNum(data.sessions_online), d: data.sessions_online ? "接入会话已建立" : "无活跃会话", icon: "tunnels" },
+    { k: "在线会话", v: fmtNum(data.sessions_online),
+      d: data.sessions_online ? `${data.sessions_online} 条链路在复用` : "无活跃会话", icon: "pipeline" },
     { k: "运行中的隧道", v: `${data.tunnels_running}<small>/ ${data.tunnels_total}</small>`,
       d: tunnelIssue
         ? `${data.tunnels_enabled - data.tunnels_running} 条已启用但未监听`
         : data.tunnels_enabled === data.tunnels_total ? "全部已启用并监听" : `启用 ${data.tunnels_enabled} 条`,
       icon: "tunnels", alert: tunnelIssue },
     { k: "活动连接", v: fmtNum(data.active_streams), d: "正在转发的流", icon: "logs" },
+  ];
+  const minor = [
     { k: "入向流量", v: fmtBytes(data.bytes_in), d: "自本次启动累计", icon: "tunnels" },
     { k: "出向流量", v: fmtBytes(data.bytes_out), d: "自本次启动累计", icon: "tunnels" },
     { k: "配置版本", v: `#${fmtNum(data.config_revision)}`, d: "每次变更递增", icon: "snapshots" },
     { k: "运行时长", v: fmtDuration(data.uptime_secs), d: `启动于 ${fmtTime(Date.now() - data.uptime_secs * 1000)}`, icon: "settings" },
   ];
+
   const endpoints = data.endpoints || [];
   const endpointRows = endpoints.map((e) => [
     `<span class="mono">${esc(e.listen)}</span>`,
@@ -810,12 +1064,19 @@ async function renderOverview() {
           <div class="d">${esc(c.d)}</div>
         </div>`).join("")}
       </div>
+      <div class="stats secondary">${minor.map((c) => `
+        <div class="stat" title="${esc(c.d)}">
+          <div class="k">${svg(c.icon)}${esc(c.k)}</div>
+          <div class="v">${c.v}</div>
+        </div>`).join("")}
+      </div>
     </div>
 
     <div class="section">
       <div class="section-head">
         <h2>近 24 小时流量</h2>
-        <span class="desc">${traffic ? `${tierLabel(traffic.tier)}·每 ${stepLabel(traffic.step)} 聚合` : "聚合数据每分钟采样一次"}</span>
+        <span class="desc">${trafficLabel(traffic)}</span>
+        <span class="spacer"></span><a class="hint" href="#/settings">采样与保留 →</a>
       </div>
       ${trafficChart(traffic)}
     </div>
@@ -857,28 +1118,79 @@ function stepLabel(secs) {
   if (secs < 3600) return `${Math.round(secs / 60)} 分钟`;
   return `${Math.round(secs / 3600)} 小时`;
 }
-function trafficChart(data) {
+function trafficLabel(traffic) {
+  if (!traffic) return "暂时读不到聚合数据";
+  return `${tierLabel(traffic.tier)}桶 · 每 ${stepLabel(traffic.step)} 一个点`;
+}
+/**
+ * 把查询结果补成连续时间序列。
+ *
+ * 采样器只为「这一分钟有流量」的桶落库（行数与隧道数、有流量的分钟数相关），
+ * 所以原始结果天然是稀疏的、也可能整段为空。直接连线会把「没流量」画成斜坡，
+ * 看起来像数据缺失——补零后曲线才与事实一致。
+ */
+function trafficSeries(data) {
   const pts = (data && data.points) || [];
-  if (pts.length < 2) {
-    return `<div class="empty"><b>聚合数据还在积累</b><p>服务端每分钟采样一次，启动约一分钟后出现第一个点。</p></div>`;
+  const from = Number(data && data.from) || 0;
+  const to = Number(data && data.to) || 0;
+  const step = Number(data && data.step) || 0;
+  if (!from || !to || !step || to <= from) return pts;
+  const byTs = new Map(pts.map((p) => [Number(p.ts), p]));
+  const out = [];
+  for (let ts = Math.floor(from / step) * step; ts < to; ts += step) {
+    out.push(byTs.get(ts) || { ts, conns: 0, failed: 0, bytes_in: 0, bytes_out: 0 });
   }
-  const W = 1000, H = 170, P = 10;
-  const max = Math.max(1, ...pts.map((p) => Math.max(p.bytes_in, p.bytes_out)));
+  return out;
+}
+function clockOf(secs) {
+  const d = new Date(Number(secs) * 1000);
+  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function trafficChart(data) {
+  const pts = trafficSeries(data);
+  const sum = (key) => pts.reduce((s, p) => s + Number(p[key] || 0), 0);
+  const totalIn = sum("bytes_in");
+  const totalOut = sum("bytes_out");
+  if (pts.length < 2) {
+    return `<div class="chart"><div class="empty">
+      <b>暂时读不到流量曲线</b>
+      <p>管理面没能连上聚合接口；稍后会自动重试，也可以点右上角「刷新」。</p>
+    </div></div>`;
+  }
+  const peak = pts.reduce((best, p) => (Math.max(p.bytes_in, p.bytes_out) > Math.max(best.bytes_in, best.bytes_out) ? p : best), pts[0]);
+  const max = Math.max(1, ...pts.map((p) => Math.max(Number(p.bytes_in), Number(p.bytes_out))));
+  const W = 1000, H = 168, P = 6;
   const x = (i) => P + (W - 2 * P) * i / (pts.length - 1);
-  const y = (v) => H - P - (H - 2 * P) * v / max;
+  const y = (v) => H - P - (H - 2 * P) * (Number(v) || 0) / max;
   const line = (key) => pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join(" ");
   const area = `${line("bytes_in")} L${x(pts.length - 1).toFixed(1)},${H - P} L${P},${H - P} Z`;
-  const sum = (key) => pts.reduce((s, p) => s + p[key], 0);
+  const from = Number(data.from), to = Number(data.to);
+  const ticks = [0, 1, 2, 3, 4].map((i) => clockOf(from + (to - from) * i / 4));
+  const empty = totalIn === 0 && totalOut === 0;
+  // 没有流量时不画「1 B / 1 B / 0」这种看起来像坏了的刻度，只留 0 基线
+  const yAxis = empty
+    ? `<span></span><span></span><span>0</span>`
+    : `<span>${fmtBytes(max)}</span><span>${fmtBytes(max / 2)}</span><span>0</span>`;
   return `<div class="chart">
-    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="近 24 小时流量">
-      <path d="${area}" fill="var(--accent-soft)"></path>
-      <path d="${line("bytes_in")}" fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke"></path>
-      <path d="${line("bytes_out")}" fill="none" stroke="var(--ok)" stroke-width="1.5" vector-effect="non-scaling-stroke"></path>
-    </svg>
-    <div class="legend">
-      <span><i style="background:var(--accent)"></i>入向 ${fmtBytes(sum("bytes_in"))}</span>
-      <span><i style="background:var(--ok)"></i>出向 ${fmtBytes(sum("bytes_out"))}</span>
-      <span class="hint">单桶峰值 ${fmtBytes(max)}</span>
+    <div class="plot">
+      <div class="y-axis">${yAxis}</div>
+      <div class="plot-wrap">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="近 24 小时流量">
+          <line x1="0" y1="${y(0)}" x2="${W}" y2="${y(0)}" stroke="var(--line-2)" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+          ${empty ? "" : `<line x1="0" y1="${y(max / 2).toFixed(1)}" x2="${W}" y2="${y(max / 2).toFixed(1)}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"></line>`}
+          <path d="${area}" fill="var(--accent-soft)"></path>
+          <path d="${line("bytes_in")}" fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke"></path>
+          <path d="${line("bytes_out")}" fill="none" stroke="var(--ok)" stroke-width="1.5" vector-effect="non-scaling-stroke"></path>
+        </svg>
+        ${empty ? `<div class="plot-note"><span>近 24 小时没有流量：还没有连接经过隧道</span></div>` : ""}
+      </div>
+    </div>
+    <div class="x-axis">${ticks.map((t) => `<span>${esc(t)}</span>`).join("")}</div>
+    <div class="chart-foot">
+      <span><i style="background:var(--accent)"></i>入向 ${fmtBytes(totalIn)}</span>
+      <span><i style="background:var(--ok)"></i>出向 ${fmtBytes(totalOut)}</span>
+      ${empty ? "" : `<span class="hint">峰值 ${fmtBytes(Math.max(peak.bytes_in, peak.bytes_out))} · ${clockOf(peak.ts)}</span>`}
+      <span class="hint" style="margin-left:auto">只有产生流量的分钟才落库，没流量的时段按 0 计</span>
     </div>
   </div>`;
 }
@@ -943,26 +1255,10 @@ async function renderClients() {
 
   document.getElementById("page").innerHTML = `
     <div class="section">
-      <div class="section-head"><h2>新建客户端</h2>
-        <span class="desc">创建后会展示一次性接入码</span></div>
-      <form class="form-card" id="client-form">
-        <div class="form-grid">
-          <label class="field"><span class="lbl">名称</span>
-            <input name="name" required placeholder="例如 laptop-a" autocomplete="off" /></label>
-          <label class="field"><span class="lbl">首次接入时限 <span class="tip">小时，0=不限</span></span>
-            <input name="enroll_ttl_hours" type="number" value="0" min="0" /></label>
-          <label class="field"><span class="lbl">凭据有效期 <span class="tip">天，0=不限</span></span>
-            <input name="token_ttl_days" type="number" value="0" min="0" /></label>
-        </div>
-        <div class="form-actions"><button class="btn" type="submit">${svg("plus")}新建客户端</button>
-          <span class="hint">接入码只展示一次；重置会让旧凭据失效。</span></div>
-      </form>
-      <div id="invite-box" style="margin-top:12px"></div>
-    </div>
-
-    <div class="section">
       <div class="section-head"><h2>客户端</h2>
-        <span class="desc">${onlineCount} 在线 / ${items.length} 总计</span></div>
+        <span class="desc">${onlineCount} 在线 / ${items.length} 总计</span>
+        <span class="spacer"></span>
+        <button class="btn sm" id="client-new">${svg("plus")}新建客户端</button></div>
       <div class="toolbar">
         <div class="search">${svg("search")}<input id="client-q" placeholder="搜索名称、ID、主机" value="${esc(f.q)}" /></div>
         <div class="seg" id="client-status">
@@ -981,23 +1277,32 @@ async function renderClients() {
       })}
     </div>`;
 
-  document.getElementById("client-form").onsubmit = async (event) => {
-    event.preventDefault();
-    const form = new FormData(event.target);
-    const btn = event.target.querySelector('button[type="submit"]');
-    setBusy(btn, true, "创建中");
-    try {
-      const data = await api("POST", "/api/clients", {
-        name: String(form.get("name") || "").trim(),
-        enroll_ttl_hours: Number(form.get("enroll_ttl_hours") || 0),
-        token_ttl_days: Number(form.get("token_ttl_days") || 0),
-      });
-      event.target.reset();
-      ok(`客户端 ${data.client.name} 已创建`);
-      await renderClients();
-      showInvite(data.invite, data.client.name, data.server_hint);
-    } catch (err) { fail("创建失败", err.message); }
-    finally { setBusy(btn, false); }
+  document.getElementById("client-new").onclick = () => {
+    const form = formModal({
+      title: "新建客户端",
+      sub: "创建后立刻展示一次性接入码；接入码只在这一次可见",
+      body: `<div class="form-grid">
+          <label class="field full"><span class="lbl">名称</span>
+            <input name="name" required placeholder="例如 laptop-a" autocomplete="off" spellcheck="false" /></label>
+          <label class="field"><span class="lbl">首次接入时限 <span class="tip">小时，0 = 不限</span></span>
+            <input name="enroll_ttl_hours" type="number" value="0" min="0" /></label>
+          <label class="field"><span class="lbl">凭据有效期 <span class="tip">天，0 = 不限</span></span>
+            <input name="token_ttl_days" type="number" value="0" min="0" /></label>
+        </div>
+        <p class="hint" style="margin:12px 0 0">两个时限留空或填 0 表示不限制；默认值取「安全策略 · 凭据与接入」。
+          重置接入码会让旧凭据立即失效。</p>`,
+      saveText: "创建并生成接入码",
+      onSave: async (fd, el) => {
+        const data = await api("POST", "/api/clients", {
+          name: String(fd.get("name") || "").trim(),
+          enroll_ttl_hours: Number(fd.get("enroll_ttl_hours") || 0),
+          token_ttl_days: Number(fd.get("token_ttl_days") || 0),
+        });
+        await renderClients();
+        showInviteInModal(el, data.invite, data.client.name, data.server_hint);
+        return false;
+      },
+    });
   };
 
   const q = document.getElementById("client-q");
@@ -1025,7 +1330,7 @@ async function renderClients() {
     try {
       const data = await api("POST", `/api/clients/${id}/token`, { kick: true });
       await renderClients();
-      showInvite(data.invite, `客户端 ${client ? client.name : id} 的新接入码`, data.server_hint);
+      openInviteModal(data.invite, `客户端 ${esc(client ? client.name : id)}`, data.server_hint);
       ok("接入码已重置");
     } catch (err) { fail("重置失败", err.message); }
     finally { setBusy(btn, false); }
@@ -1174,27 +1479,6 @@ async function renderClients() {
   }
 }
 
-function showInvite(invite, name, serverHint) {
-  const box = document.getElementById("invite-box");
-  if (!box) return;
-  const target = serverHint || "<服务器IP>:<端口>";
-  box.innerHTML = `
-    <div class="notice warn" style="align-items:flex-start">
-      ${svg("warn")}
-      <div style="flex:1;min-width:0">
-        <b>${esc(name)} 的接入码（只展示这一次）</b>
-        <div class="invite" style="margin-top:8px"><code>${esc(invite)}</code>
-          <button class="btn ghost sm" data-copy-invite>复制</button></div>
-        <div class="hint" style="margin-top:8px">在客户端机器上执行：<span class="mono">frl-client --token "&lt;接入码&gt;" --server ${esc(target)}</span></div>
-        <div class="hint" style="margin-top:4px">接入码不含地址；若服务器有多个入口，用逗号按优先级排列（如 <span class="mono">host:8024,8443</span>）并换成客户端实际可达的公网 IP / 端口映射。客户端平时只用第一个，第一个故障或不稳定时才切下一个，切走后不主动切回。</div>
-      </div>
-      <button class="icon-btn" data-dismiss title="稍后再说">${svg("close")}</button>
-    </div>`;
-  box.querySelector("[data-copy-invite]").onclick = () => copyText(invite);
-  box.querySelector("[data-dismiss]").onclick = () => (box.innerHTML = "");
-  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
-
 function stateText(s) {
   return ({ running: "运行中", stopped: "已停止", error: "错误", disabled: "已禁用" })[s] || s || "未知";
 }
@@ -1260,6 +1544,7 @@ async function renderTunnels() {
     if (t.allow_countries) policy.push(`允许 ${briefList(t.allow_countries)}`);
     if (t.deny_countries) policy.push(`拒绝 ${briefList(t.deny_countries)}`);
     if (t.rate_kbps) policy.push(`限速 ${t.rate_kbps} KB/s`);
+    if (t.proxy_proto && t.proxy_proto !== "none") policy.push(`PROXY ${t.proxy_proto}`);
     const addr = `${host}:${t.public_port}`;
     const drops = Object.entries(s.dropped_by_reason || {});
     return [
@@ -1283,46 +1568,10 @@ async function renderTunnels() {
 
   document.getElementById("page").innerHTML = `
     <div class="section">
-      <div class="section-head"><h2>新建隧道</h2><span class="desc">公网端口留空时，在端口区间内自动分配</span></div>
-      <form class="form-card" id="tunnel-form">
-        <div class="form-grid cols-3">
-          <label class="field"><span class="lbl">客户端</span>
-            <select name="client_id" required>${state.clients.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></label>
-          <label class="field"><span class="lbl">隧道名称</span>
-            <input name="name" required placeholder="例如 ssh" autocomplete="off" /></label>
-          <label class="field"><span class="lbl">协议</span>
-            <select name="kind"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="sni">SNI（按域名分流）</option></select></label>
-          <label class="field"><span class="lbl">内网地址</span>
-            <input name="target_host" required value="127.0.0.1" placeholder="127.0.0.1" /></label>
-          <label class="field"><span class="lbl">内网端口</span>
-            <input name="target_port" type="number" required min="1" max="65535" placeholder="22" /></label>
-          <label class="field"><span class="lbl">公网端口 <span class="tip">留空自动分配</span></span>
-            <input name="public_port" type="number" min="1" max="65535" placeholder="自动" /></label>
-        </div>
-        <details style="margin-top:14px">
-          <summary class="hint" style="cursor:pointer">来源限制与限速（可选，对新连接生效）</summary>
-          <div class="form-grid" style="margin-top:12px">
-            <label class="field" data-sni-only hidden><span class="lbl">SNI 主机名</span>
-              <input name="sni_host" placeholder="wiki.example.com" /></label>
-            <label class="field"><span class="lbl">来源白名单 <span class="tip">CIDR，逗号分隔</span></span>
-              <input name="allow_cidrs" placeholder="192.168.1.0/24, 10.0.0.0/8" /></label>
-            <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
-              <input name="deny_cidrs" placeholder="203.0.113.0/24" /></label>
-            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，逗号分隔</span></span>
-              <input name="allow_countries" placeholder="CN, HK" /></label>
-            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表；留空=不限</span></span>
-              <input name="deny_countries" placeholder="RU, KP" /></label>
-            <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
-              <input name="rate_kbps" type="number" min="0" value="0" /></label>
-          </div>
-        </details>
-        <div class="form-actions"><button class="btn" type="submit">${svg("plus")}新建隧道</button>
-          ${state.clients.length ? "" : '<span class="hint">还没有客户端，请先到「客户端」页创建。</span>'}</div>
-      </form>
-    </div>
-
-    <div class="section">
-      <div class="section-head"><h2>隧道</h2><span class="desc">${state.tunnels.filter((t) => t.state === "running").length} 运行中 / ${state.tunnels.length} 总计</span></div>
+      <div class="section-head"><h2>隧道</h2>
+        <span class="desc">${state.tunnels.filter((t) => t.state === "running").length} 运行中 / ${state.tunnels.length} 总计</span>
+        <span class="spacer"></span>
+        <button class="btn sm" id="tunnel-new" ${state.clients.length ? "" : "disabled title=\"先新建客户端\""}>${svg("plus")}新建隧道</button></div>
       <div class="toolbar">
         <div class="search">${svg("search")}<input id="tunnel-q" placeholder="搜索名称、目标、端口" value="${esc(f.q)}" /></div>
         <div class="seg" id="tunnel-state">
@@ -1348,38 +1597,82 @@ async function renderTunnels() {
       })}
     </div>`;
 
-  const form = document.getElementById("tunnel-form");
-  const kindSel = form.querySelector('[name="kind"]');
-  const sniOnly = form.querySelector("[data-sni-only]");
-  const details = form.querySelector("details");
-  const syncSni = () => {
-    sniOnly.hidden = kindSel.value !== "sni";
-    // 选了 SNI 就把高级区展开：主机名是必填项，藏在折叠区里等于让用户猜
-    if (kindSel.value === "sni") details.open = true;
-  };
-  kindSel.onchange = syncSni; syncSni();
+  document.getElementById("tunnel-new").onclick = () => openTunnelCreator();
 
-  form.onsubmit = async (event) => {
-    event.preventDefault();
-    const fd = new FormData(form);
-    const btn = form.querySelector('button[type="submit"]');
-    setBusy(btn, true, "创建中");
-    const port = fd.get("public_port");
-    try {
-      await api("POST", "/api/tunnels", {
-        client_id: Number(fd.get("client_id")), name: String(fd.get("name") || "").trim(),
-        kind: fd.get("kind"), public_port: port ? Number(port) : null,
-        sni_host: fd.get("sni_host") || null,
-        target_host: String(fd.get("target_host") || "").trim(), target_port: Number(fd.get("target_port")),
-        allow_cidrs: fd.get("allow_cidrs") || null, deny_cidrs: fd.get("deny_cidrs") || null,
-        allow_countries: fd.get("allow_countries") || null, deny_countries: fd.get("deny_countries") || null,
-        rate_kbps: Number(fd.get("rate_kbps") || 0),
-      });
-      form.reset(); syncSni();
-      await renderTunnels(); ok("隧道已创建");
-    } catch (err) { fail("创建失败", err.message); }
-    finally { setBusy(btn, false); }
-  };
+  /** 新建隧道：基础三项 + 目标，其余（SNI / 来源限制 / 限速）在折叠区里 */
+  function openTunnelCreator() {
+    if (!state.clients.length) {
+      fail("先新建客户端", "隧道必须挂在一个客户端下，客户端负责把流量送到内网目标");
+      return;
+    }
+    const form = formModal({
+      title: "新建隧道",
+      sub: "公网端口映射到客户端侧的内网目标；端口留空则在端口区间内自动分配",
+      body: `<div class="form-grid cols-3">
+          <label class="field"><span class="lbl">客户端</span>
+            <select name="client_id" required>${state.clients.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></label>
+          <label class="field"><span class="lbl">隧道名称</span>
+            <input name="name" required placeholder="例如 ssh" autocomplete="off" spellcheck="false" /></label>
+          <label class="field"><span class="lbl">协议</span>
+            <select name="kind"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="sni">SNI（按域名分流）</option></select></label>
+          <label class="field"><span class="lbl">内网地址</span>
+            <input name="target_host" required value="127.0.0.1" placeholder="127.0.0.1" spellcheck="false" /></label>
+          <label class="field"><span class="lbl">内网端口</span>
+            <input name="target_port" type="number" required min="1" max="65535" placeholder="22" /></label>
+          <label class="field"><span class="lbl">公网端口 <span class="tip">留空自动分配</span></span>
+            <input name="public_port" type="number" min="1" max="65535" placeholder="自动" /></label>
+        </div>
+        <details style="margin-top:16px" data-adv>
+          <summary class="hint" style="cursor:pointer">接入限制：SNI 主机名 / 来源网段 / 国家 / 限速</summary>
+          <div class="form-grid" style="margin-top:12px">
+            <label class="field" data-sni hidden><span class="lbl">SNI 主机名 <span class="tip">按域名分流，必填</span></span>
+              <input name="sni_host" placeholder="wiki.example.com" spellcheck="false" /></label>
+            <label class="field"><span class="lbl">来源白名单 <span class="tip">CIDR，逗号分隔</span></span>
+              <input name="allow_cidrs" placeholder="192.168.1.0/24, 10.0.0.0/8" spellcheck="false" /></label>
+            <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
+              <input name="deny_cidrs" placeholder="203.0.113.0/24" spellcheck="false" /></label>
+            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，需先装 GeoIP 库</span></span>
+              <input name="allow_countries" placeholder="CN, HK" spellcheck="false" /></label>
+            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表</span></span>
+              <input name="deny_countries" placeholder="RU, KP" spellcheck="false" /></label>
+            <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0 = 不限</span></span>
+              <input name="rate_kbps" type="number" min="0" value="0" /></label>
+            <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
+              <select name="proxy_proto"><option value="none">不注入</option><option value="v1">v1（文本）</option><option value="v2">v2（二进制）</option></select></label>
+          </div>
+        </details>`,
+      saveText: "创建隧道",
+      onSave: async (fd) => {
+        const port = fd.get("public_port");
+        const kind = String(fd.get("kind"));
+        if (kind === "sni" && !String(fd.get("sni_host") || "").trim()) {
+          throw apiError("SNI 隧道必须填主机名", "invalid", 422);
+        }
+        await api("POST", "/api/tunnels", {
+          client_id: Number(fd.get("client_id")), name: String(fd.get("name") || "").trim(),
+          kind, public_port: port ? Number(port) : null,
+          sni_host: kind === "sni" ? String(fd.get("sni_host") || "").trim() : null,
+          target_host: String(fd.get("target_host") || "").trim(), target_port: Number(fd.get("target_port")),
+          allow_cidrs: fd.get("allow_cidrs") || null, deny_cidrs: fd.get("deny_cidrs") || null,
+          allow_countries: fd.get("allow_countries") || null, deny_countries: fd.get("deny_countries") || null,
+          rate_kbps: Number(fd.get("rate_kbps") || 0),
+          proxy_proto: String(fd.get("proxy_proto") || "none"),
+        });
+        await renderTunnels();
+        ok("隧道已创建");
+      },
+    });
+    const kindSel = form.querySelector('[name="kind"]');
+    const sniField = form.querySelector("[data-sni]");
+    const adv = form.querySelector("[data-adv]");
+    const syncSni = () => {
+      const sni = kindSel.value === "sni";
+      sniField.hidden = !sni;
+      // SNI 主机名是必填项，藏在折叠区里等于让用户猜
+      if (sni) adv.open = true;
+    };
+    kindSel.onchange = syncSni; syncSni();
+  }
 
   const q = document.getElementById("tunnel-q");
   let qt = 0;
@@ -1445,6 +1738,11 @@ async function renderTunnels() {
               <input name="deny_countries" value="${esc(t.deny_countries || "")}" placeholder="留空=不排除" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="${Number(t.rate_kbps || 0)}" /></label>
+            <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
+              <select name="proxy_proto">
+                ${[["none", "不注入"], ["v1", "v1（文本）"], ["v2", "v2（二进制）"]].map(([v, l]) =>
+                  `<option value="${v}" ${(t.proxy_proto || "none") === v ? "selected" : ""}>${l}</option>`).join("")}
+              </select></label>
             <label class="field"><span class="lbl">状态</span>
               <select name="enabled"><option value="1" ${t.enabled ? "selected" : ""}>启用</option>
                 <option value="0" ${t.enabled ? "" : "selected"}>禁用（保留配置，不监听）</option></select></label>
@@ -1474,6 +1772,7 @@ async function renderTunnels() {
           allow_countries: String(fd.get("allow_countries") || "").trim(),
           deny_countries: String(fd.get("deny_countries") || "").trim(),
           rate_kbps: Number(fd.get("rate_kbps") || 0),
+          proxy_proto: String(fd.get("proxy_proto") || "none"),
         });
         closeLayer(); await renderTunnels(); ok("隧道已更新");
       } catch (err) { fail("保存失败", err.message); }
@@ -1533,32 +1832,19 @@ async function renderEndpoints() {
     <div class="notice warn">${svg("warn")}<div>
       保存后<b>立即重建监听，不需重启</b>；改动监听地址或接入方式会断开该端口上的在线会话
       （客户端会自行重连到其余接入点），所以建议<b>先加新接入点、再停旧的</b>。</div></div>
+    <div class="section-head"><h2>接入点</h2>
+      <span class="desc">一个接入点 = 一个监听端口 + 它允许的接入方式</span>
+      <span class="spacer"></span>
+      <button class="btn ghost sm" type="button" id="endpoint-reload">重载监听</button>
+      <button class="btn sm" id="endpoint-new">${svg("plus")}新增接入点</button></div>
     <form class="form-card" id="endpoint-form">
-      <h3 style="margin:0 0 4px">接入点</h3>
-      <p class="hint" style="margin:0 0 10px">一个接入点 = 一个监听端口 + 它<b>允许的接入方式</b>。
-        勾了 QUIC 就占用这个端口的 UDP，勾其它方式就占用 TCP——端口号相同，两者互不影响。
+      <p class="hint" style="margin:0 0 10px">勾了 QUIC 就占用这个端口的 UDP，勾其它方式就占用 TCP——端口号相同，两者互不影响。
         接入码里写的是服务器支持的方式<b>并集</b>（wss / httpupgrade / quic），所有接入点共用同一条握手路径，
         客户端不必猜。</p>
       <div style="display:grid;gap:2px">${rows || '<div class="hint">还没有接入点，服务端不会接受任何客户端接入</div>'}</div>
       <div class="form-actions">
         <button class="btn" type="submit">保存接入点</button>
-        <button class="btn ghost" type="button" id="endpoint-reload">重载监听</button>
         <span class="hint" id="endpoint-dirty"></span>
-      </div>
-    </form>
-    <form class="form-card" id="endpoint-add">
-      <h3 style="margin:0 0 4px">新增接入点</h3>
-      <p class="hint" style="margin:0 0 10px">端口可以自定义。已被占用的端口会显示「未监听」，
-        换一个端口或先停掉占用它的接入点即可。</p>
-      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
-        <label class="field" style="flex:0 0 150px"><span class="lbl">名称</span>
-          <input name="name" placeholder="edge" spellcheck="false" required></label>
-        <label class="field" style="flex:0 0 180px"><span class="lbl">监听地址</span>
-          <input name="listen" placeholder="0.0.0.0:443" spellcheck="false" required></label>
-        <div class="field" style="flex:1 1 280px"><span class="lbl">接入方式</span>
-          <div style="display:flex;flex-wrap:wrap;gap:2px 14px;padding:7px 0">${methodChecks(defaults, "a-m")}</div>
-        </div>
-        <button class="btn" type="submit">添加</button>
       </div>
     </form>`;
 
@@ -1625,169 +1911,413 @@ async function renderEndpoints() {
     };
   });
 
-  const add = document.getElementById("endpoint-add");
-  add.onsubmit = async (e) => {
-    e.preventDefault();
-    const methods = [...add.querySelectorAll(".a-m:checked")].map((el) => el.value);
-    if (methods.length === 0) {
-      fail("添加失败", "至少勾一个接入方式");
-      return;
-    }
-    const btn = add.querySelector('button[type="submit"]');
-    setBusy(btn, true, "添加");
-    try {
-      const result = await api("POST", "/api/endpoints", {
-        name: add.querySelector('[name="name"]').value.trim(),
-        listen: add.querySelector('[name="listen"]').value.trim(),
-        methods,
-      });
-      reportReload("已新增接入点", result);
-      await renderEndpoints();
-    } catch (err) { fail("添加失败", err.message); }
-    finally { setBusy(btn, false); }
+  document.getElementById("endpoint-new").onclick = () => {
+    const form = formModal({
+      title: "新增接入点",
+      sub: "一个端口 + 它允许的接入方式；保存后立即开始监听",
+      narrow: true,
+      body: `<div class="form-grid" style="grid-template-columns:1fr">
+          <label class="field"><span class="lbl">名称</span>
+            <input name="name" placeholder="edge" spellcheck="false" required /></label>
+          <label class="field"><span class="lbl">监听地址 <span class="tip">ip:port，0.0.0.0 表示所有网卡</span></span>
+            <input name="listen" placeholder="0.0.0.0:443" spellcheck="false" required /></label>
+        </div>
+        <div class="field" style="margin-top:14px"><span class="lbl">接入方式</span>
+          <div style="display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0">${methodChecks(defaults, "a-m")}</div>
+          <span class="field-hint">勾 QUIC 会占用该端口的 UDP，勾其它方式占用 TCP；端口号相同互不影响。</span></div>`,
+      saveText: "添加并监听",
+      onSave: async (fd) => {
+        const methods = [...form.querySelectorAll(".a-m:checked")].map((el) => el.value);
+        if (methods.length === 0) throw apiError("至少勾一个接入方式", "invalid", 422);
+        const result = await api("POST", "/api/endpoints", {
+          name: String(fd.get("name") || "").trim(),
+          listen: String(fd.get("listen") || "").trim(),
+          methods,
+        });
+        await renderEndpoints();
+        reportReload("已新增接入点", result);
+      },
+    });
+    form.querySelector('[name="name"]').focus();
   };
 }
 
 // ---------- 安全策略 ----------
+// 字段元数据只影响排版与文案；key 必须与后端 `SECURITY_KEYS` 一致
 const SECURITY_GROUPS = [
-  { title: "访问控制", desc: "决定谁能接进来、伪装成什么", fields: [
+  { key: "access", title: "访问控制", icon: "security", desc: "谁能接进来、被拒绝时看到什么", fields: [
     { key: "ip_allowlist_enabled", label: "强制 IP 白名单", type: "bool",
-      tip: "开启后，未配置白名单的客户端一律拒绝接入" },
-    { key: "decoy_response", label: "探测伪装", type: "decoy", tip: "对无效探测返回什么" },
+      tip: "开启后，未配置白名单的客户端直接拒绝接入" },
+    { key: "decoy_response", label: "探测伪装", type: "decoy",
+      tip: "未通过鉴权的探测得到什么响应；看起来像普通站点最难被扫出来" },
   ] },
-  { title: "容量上限", desc: "防止单点占满服务端资源", fields: [
-    { key: "max_clients", label: "客户端总数", min: 0 },
-    { key: "max_tunnels_per_client", label: "单客户端隧道数", min: 0 },
-    { key: "max_streams_per_client", label: "单客户端并发流", min: 0 },
-    { key: "max_conns_global", label: "接入连接总数", min: 0 },
-    { key: "max_conns_per_ip", label: "单 IP 接入连接", min: 0 },
+  { key: "capacity", title: "容量上限", icon: "clients", desc: "防止单点占满服务端资源", fields: [
+    { key: "max_clients", label: "客户端总数", min: 1, unit: "个" },
+    { key: "max_tunnels_per_client", label: "单客户端隧道数", min: 1, unit: "条" },
+    { key: "max_streams_per_client", label: "单客户端并发流", min: 1, unit: "条" },
+    { key: "max_conns_global", label: "接入连接总数", min: 1, unit: "条",
+      tip: "所有客户端加起来的握手连接上限" },
+    { key: "max_conns_per_ip", label: "单 IP 接入连接", min: 1, unit: "条" },
   ] },
-  { title: "限流与封禁", desc: "失败尝试与探测的处置", fields: [
-    { key: "accept_rate_per_tunnel", label: "每隧道 accept 速率", unit: "次/秒", min: 0, tip: "0 = 不限" },
-    { key: "probe_rate_per_min", label: "单 IP 探测限流", unit: "次/分", min: 0, tip: "0 = 关闭" },
-    { key: "fail_window_secs", label: "失败统计窗口", unit: "秒", min: 1 },
-    { key: "fail_threshold", label: "失败阈值", unit: "次", min: 0, tip: "0 = 关闭 fail2ban" },
-    { key: "block_secs", label: "封禁时长", unit: "秒", min: 0 },
+  { key: "limit", title: "限流与封禁", icon: "tunnels", desc: "失败尝试与探测的处置", fields: [
+    { key: "accept_rate_per_tunnel", label: "每隧道 accept 速率", min: 0, unit: "次/秒", tip: "0 = 不限" },
+    { key: "probe_rate_per_min", label: "单 IP 探测限流", min: 0, unit: "次/分", tip: "0 = 关闭" },
+    { key: "fail_window_secs", label: "失败统计窗口", min: 1, unit: "秒" },
+    { key: "fail_threshold", label: "失败阈值", min: 0, unit: "次", tip: "0 = 关闭 fail2ban" },
+    { key: "block_secs", label: "封禁时长", min: 0, unit: "秒" },
   ] },
-  { title: "凭据与接入", desc: "新建客户端的默认时效", fields: [
-    { key: "token_ttl_days", label: "凭据有效期", unit: "天", min: 0, tip: "0 = 不限" },
-    { key: "token_grace_hours", label: "轮换宽限期", unit: "小时", min: 0 },
-    { key: "enroll_ttl_hours", label: "首次接入时限", unit: "小时", min: 0, tip: "0 = 不限" },
+  { key: "cred", title: "凭据与接入", icon: "key", desc: "新建客户端的默认时效", fields: [
+    { key: "token_ttl_days", label: "凭据有效期", min: 0, unit: "天", tip: "0 = 不限" },
+    { key: "token_grace_hours", label: "轮换宽限期", min: 0, unit: "小时",
+      tip: "重置接入码后旧凭据还能用多久" },
+    { key: "enroll_ttl_hours", label: "首次接入时限", min: 0, unit: "小时", tip: "0 = 不限" },
   ] },
 ];
+
+const PRESETS = [
+  { key: "strict", label: "strict", desc: "只放行加密接入，白名单强制，失败 3 次封禁。暴露在公网时选它。" },
+  { key: "balanced", label: "balanced", desc: "加密与明文都可用，凭据默认不过期。内网或受控环境推荐。" },
+  { key: "compat", label: "compat", desc: "放宽并发与限流，关闭探测限流。只在迁移旧客户端时临时用。" },
+];
+const DECOY_LABELS = {
+  nginx404: "nginx 404（像普通站点）",
+  unauthorized: "401 未授权",
+  close: "直接断开连接",
+};
+
 async function renderSecurity() {
   const data = await api("GET", "/api/security");
-  const eff = data.effective || {};
-  const base = data.baseline || {};
-  state.security = { data, eff };
-  const field = (f) => {
-    const overridden = base[f.key] !== undefined && String(base[f.key]) !== String(eff[f.key]);
+  const presets = data.presets || { [data.preset]: data.baseline || {} };
+  const saved = {
+    preset: data.preset,
+    effective: data.effective || {},
+    overrides: data.overrides || {},
+  };
+  const fields = SECURITY_GROUPS.flatMap((g) => g.fields);
+  const savedOverrideKeys = Object.keys(saved.overrides);
+  const baselineOf = (preset, key) => (presets[preset] || {})[key];
+
+  // 草稿模型：inherits=true 表示「跟随当前所选预设的基线」，value 只在覆盖时有效
+  const draft = {};
+  fields.forEach((f) => {
+    draft[f.key] = { value: saved.effective[f.key], inherits: !savedOverrideKeys.includes(f.key) };
+  });
+  let sel = saved.preset;
+
+  const displayValue = (f) => (draft[f.key].inherits ? baselineOf(sel, f.key) : draft[f.key].value);
+  const fmtVal = (key, v) => {
+    const f = fields.find((x) => x.key === key);
+    if (!f) return String(v);
+    if (f.type === "bool") return v ? "开启" : "关闭";
+    if (f.type === "decoy") return DECOY_LABELS[v] || String(v);
+    return `${v}${f.unit ? " " + f.unit : ""}`;
+  };
+
+  // strict 的「只能收紧」规则（与后端 check_strict_tightening 一一对应）
+  function strictConflict(f, value) {
+    if (sel !== "strict") return "";
+    const b = presets.strict || {};
+    if (f.type === "bool") return f.key === "ip_allowlist_enabled" && value === false ? "strict 下不能关闭 IP 白名单" : "";
+    if (f.type === "decoy") return "";
+    const v = Number(value);
+    switch (f.key) {
+      case "max_streams_per_client":
+        return v > b.max_streams_per_client ? `strict 下不能超过基线 ${b.max_streams_per_client}` : "";
+      case "fail_threshold":
+        return v === 0 || v > b.fail_threshold ? `strict 下必须在 1..=${b.fail_threshold}，不能关闭` : "";
+      case "token_ttl_days":
+        return v === 0 || v > b.token_ttl_days ? `strict 下必须在 1..=${b.token_ttl_days} 天` : "";
+      case "enroll_ttl_hours":
+        return v === 0 || v > b.enroll_ttl_hours ? `strict 下必须在 1..=${b.enroll_ttl_hours} 小时` : "";
+      case "accept_rate_per_tunnel":
+        return v === 0 ? "strict 下不能关闭 accept 速率限制" : "";
+      case "probe_rate_per_min":
+        return v === 0 ? "strict 下不能关闭探测限流" : "";
+      default:
+        return "";
+    }
+  }
+
+  const control = (f) => {
+    const value = displayValue(f);
     if (f.type === "bool") {
-      return `<div class="sec-row"><div class="sec-label"><b>${f.label}</b><span>${f.tip || ""}</span></div>
-        <label class="switch"><input type="checkbox" name="${f.key}" ${eff[f.key] ? "checked" : ""} /><span></span></label></div>`;
+      return `<label class="switch"><input type="checkbox" name="${f.key}" ${value ? "checked" : ""} /><span></span></label>`;
     }
     if (f.type === "decoy") {
-      return `<div class="sec-row"><div class="sec-label"><b>${f.label}</b><span>${f.tip || ""}</span></div>
-        <select name="${f.key}" style="width:180px">
-          ${["nginx404", "unauthorized", "close"].map((p) => `<option value="${p}" ${eff[f.key] === p ? "selected" : ""}>${p}</option>`).join("")}
-        </select></div>`;
+      return `<select name="${f.key}" style="width:200px">${Object.entries(DECOY_LABELS)
+        .map(([v, l]) => `<option value="${v}" ${value === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
     }
-    return `<div class="sec-row"><div class="sec-label"><b>${f.label}</b><span>${f.tip || ""}</span></div>
-      <div style="display:flex;align-items:center;gap:8px">
-        ${overridden ? '<span class="tag info plain">已覆盖</span>' : ""}
-        <input name="${f.key}" type="number" min="${f.min ?? 0}" value="${esc(eff[f.key] ?? "")}" style="width:120px;text-align:right" />
-        <span class="hint" style="width:44px">${f.unit || ""}</span>
-      </div></div>`;
+    return `<input name="${f.key}" type="number" min="${f.min ?? 0}" value="${esc(value ?? "")}" />
+      <span class="unit">${f.unit || ""}</span>`;
+  };
+
+  const row = (f) => `<div class="pol-row" data-row="${f.key}">
+      <div class="pol-label"><b>${esc(f.label)}</b>${f.tip ? `<div class="pt">${esc(f.tip)}</div>` : ""}
+        <div class="pol-warn" data-warn></div></div>
+      <div class="pol-ctl">
+        <span class="pol-preview" data-prev></span>
+        <span class="tag plain pol-badge" data-badge>基线</span>
+        ${control(f)}
+        <button type="button" class="icon-btn pol-reset" data-reset="${f.key}" title="恢复继承基线">${svg("reset")}</button>
+      </div>
+    </div>`;
+
+  const presetCard = (p) => {
+    const b = presets[p.key] || {};
+    return `<button type="button" class="preset-card" data-preset="${p.key}" aria-pressed="${p.key === saved.preset}">
+        <div class="pc-top"><b>${p.label}</b>${p.key === saved.preset ? '<span class="tag on plain">当前</span>' : ""}</div>
+        <div class="pc-desc">${esc(p.desc)}</div>
+        <div class="pc-now"><i>并发流</i>${b.max_streams_per_client} <i>失败阈值</i>${b.fail_threshold}
+          <i>白名单</i>${b.ip_allowlist_enabled ? "强制" : "不强制"}</div>
+      </button>`;
   };
 
   document.getElementById("page").innerHTML = `
-    ${data.preset === "strict" ? `<div class="notice warn">${svg("warn")}<div>
-      <b>strict 预设下只能收紧。</b>任何放宽项都会被拒绝（422）。保存成功后 fail2ban 状态会清空。</div></div>` : ""}
     <div class="notice info">${svg("info")}<div>
-      三层合并：预设基线 → 本页全局参数 → 单客户端策略。当前预设 <b>${esc(data.preset)}</b>${data.secure_carriers_only ? "，只放行加密方式" : ""}。
-      <code>allow_plaintext_token</code>=${data.allow_plaintext_token}、<code>allow_insecure</code>=${data.allow_insecure}
-      只能在 TOML 修改。</div></div>
+      <b>三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。</b>本页每一项都可以「继承基线」或「写死覆盖」；
+      切换预设时继承项自动跟着变，覆盖项保持你的值——保存前下方的差异预览会逐条列出。
+      保存会清空 fail2ban 封禁状态，新策略立即生效；<code>allow_insecure</code>=${data.allow_insecure}、<code>allow_plaintext_token</code>=${data.allow_plaintext_token} 只能在 TOML 修改。
+      单客户端策略在「客户端 → ⋯ → 编辑策略」里，只能比这里更严。</div></div>
     <form id="security-form">
       <div class="section">
-        <div class="form-card">
-          <div class="sec-group-head"><b>预设</b>
-            <select name="preset" style="width:160px">
-              ${["strict", "balanced", "compat"].map((p) => `<option value="${p}" ${data.preset === p ? "selected" : ""}>${p}</option>`).join("")}
-            </select>
-            <span class="hint">从基线开始，再叠加下面的覆盖值</span></div>
-        </div>
+        <div class="section-head"><h2>预设</h2>
+          <span class="desc">切换预设只改继承项；已覆盖的项不受影响</span>
+          <span class="spacer"></span>
+          <span class="pol-group-count" data-preset-now></span>
+          ${savedOverrideKeys.length ? '<button type="button" class="btn ghost sm" data-clear-inline>清除全部覆盖</button>' : ""}</div>
+        <div class="preset-grid">${PRESETS.map(presetCard).join("")}</div>
+        <div id="preset-preview" style="margin-top:12px"></div>
       </div>
       ${SECURITY_GROUPS.map((g) => `
         <div class="section">
-          <div class="section-head"><h2>${g.title}</h2><span class="desc">${g.desc}</span></div>
-          <div class="form-card">${g.fields.map(field).join("")}</div>
+          <div class="section-head"><h2>${esc(g.title)}</h2><span class="desc">${esc(g.desc)}</span>
+            <span class="spacer"></span><span class="pol-group-count" data-count="${g.key}"></span></div>
+          <div class="form-card">${g.fields.map(row).join("")}</div>
         </div>`).join("")}
-      <div class="form-actions">
-        <button class="btn" type="submit">保存策略</button>
-        <span class="hint" id="security-dirty"></span>
-      </div>
     </form>`;
 
   const form = document.getElementById("security-form");
-  const collect = () => {
-    const body = { preset: form.querySelector('[name="preset"]').value };
-    SECURITY_GROUPS.flatMap((g) => g.fields).forEach((f) => {
-      const el = form.querySelector(`[name="${f.key}"]`);
-      if (!el) return;
-      if (f.type === "bool") body[f.key] = el.checked;
-      else if (f.type === "decoy") body[f.key] = el.value;
-      else body[f.key] = Number(el.value);
-    });
-    return body;
+  const setControl = (f, value) => {
+    const el = form.querySelector(`[name="${f.key}"]`);
+    if (!el) return;
+    if (f.type === "bool") el.checked = Boolean(value);
+    else el.value = value ?? "";
   };
-  const initial = JSON.stringify(collect());
-  const dirty = () => { document.getElementById("security-dirty").textContent = JSON.stringify(collect()) === initial ? "" : "有未保存的改动"; };
-  form.addEventListener("input", dirty);
-  form.addEventListener("change", dirty);
+  const readControl = (f) => {
+    const el = form.querySelector(`[name="${f.key}"]`);
+    if (f.type === "bool") return el.checked;
+    if (f.type === "decoy") return el.value;
+    return Number(el.value === "" ? 0 : el.value);
+  };
+
+  /** 重新计算徽标 / 预览 / 校验 / 差异面板 —— 不重建 DOM，输入焦点不丢 */
+  function sync() {
+    const invalid = [];
+    const resets = [];
+    const patch = {};
+
+    fields.forEach((f) => {
+      const rowEl = form.querySelector(`[data-row="${f.key}"]`);
+      const value = displayValue(f);
+      const badge = rowEl.querySelector("[data-badge]");
+      const prev = rowEl.querySelector("[data-prev]");
+      const warn = rowEl.querySelector("[data-warn]");
+      const resetBtn = rowEl.querySelector("[data-reset]");
+      const overridden = !draft[f.key].inherits;
+      const wasOverride = savedOverrideKeys.includes(f.key);
+
+      badge.textContent = overridden ? "覆盖" : "";
+      badge.className = `tag ${overridden ? "info" : "plain"} pol-badge`;
+
+      // 继承项在切换预设后「会变成什么」只在真的变了时提示，避免满屏噪声
+      if (!overridden && String(baselineOf(saved.preset, f.key)) !== String(value)) {
+        prev.textContent = `${fmtVal(f.key, baselineOf(saved.preset, f.key))} → ${fmtVal(f.key, value)}`;
+      } else {
+        prev.textContent = "";
+      }
+
+      const conflict = strictConflict(f, value);
+      rowEl.classList.toggle("invalid", Boolean(conflict));
+      warn.textContent = conflict;
+      if (conflict) invalid.push(f.label);
+
+      resetBtn.style.display = overridden || wasOverride ? "" : "none";
+      resetBtn.disabled = !overridden;
+
+      if (overridden) {
+        // 与当前生效值相同就不必发；否则写进 patch
+        if (String(value) !== String(saved.effective[f.key])) patch[f.key] = value;
+      } else if (wasOverride) {
+        resets.push(f.key);
+      }
+    });
+
+    SECURITY_GROUPS.forEach((g) => {
+      const el = form.querySelector(`[data-count="${g.key}"]`);
+      const n = g.fields.filter((f) => !draft[f.key].inherits).length;
+      el.textContent = n ? `${n} 项覆盖` : "";
+    });
+    form.querySelector("[data-preset-now]").textContent =
+      `当前生效 ${saved.preset} · 覆盖 ${savedOverrideKeys.length} 项`;
+
+    // 预设切换的影响预览：继承项会变什么、覆盖项会挡住什么
+    const box = document.getElementById("preset-preview");
+    if (sel === saved.preset) {
+      box.innerHTML = `<div class="hint">当前使用 <b>${esc(sel)}</b> 预设${
+        savedOverrideKeys.length ? `，其中 ${savedOverrideKeys.length} 项被显式覆盖（点行尾 ↺ 可恢复继承）` : "，所有项都继承基线"
+      }。</div>`;
+    } else {
+      const changed = fields.filter((f) => draft[f.key].inherits
+        && String(baselineOf(saved.preset, f.key)) !== String(baselineOf(sel, f.key)));
+      const pinned = fields.filter((f) => !draft[f.key].inherits
+        && String(draft[f.key].value) !== String(baselineOf(sel, f.key)));
+      box.innerHTML = `<div class="notice info" style="margin:0">${svg("info")}<div style="flex:1;min-width:0">
+        <b>切到 ${esc(sel)} 后：${changed.length} 项继承值将变化${pinned.length ? `，${pinned.length} 项被你的覆盖值固定` : ""}。</b>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+          ${changed.map((f) => `<span class="tag warn plain">${esc(f.label)} ${esc(fmtVal(f.key, baselineOf(saved.preset, f.key)))} → ${esc(fmtVal(f.key, baselineOf(sel, f.key)))}</span>`).join("")}
+          ${pinned.map((f) => `<span class="tag info plain" title="这项是你的显式覆盖，切换预设不会改变它">${esc(f.label)} 固定为 ${esc(fmtVal(f.key, draft[f.key].value))}</span>`).join("")}
+          ${changed.length + pinned.length ? "" : '<span class="hint">没有任何参数变化。</span>'}
+        </div></div></div>`;
+    }
+
+    const pending = Object.keys(patch).length + resets.length;
+    const changedPreset = sel !== saved.preset;
+    // 改了就浮到顶栏：不挡内容，也不会滚出视野后找不到保存
+    if (changedPreset || pending > 0) {
+      showPageActions({
+        label: invalid.length ? `${invalid.length} 项与 strict 冲突` : (pending > 0 ? `${pending} 项待保存` : "预设已切换"),
+        saveText: "保存策略",
+        saveDisabled: invalid.length > 0,
+        onSave: () => form.requestSubmit(),
+        onDiscard: () => renderSecurity(),
+      });
+    } else {
+      clearPageActions();
+    }
+    return { patch, resets, invalid, preset: sel };
+  }
+
+  const applyPreset = (next) => {
+    if (next === sel) return;
+    sel = next;
+    form.querySelectorAll("[data-preset]").forEach((c) => {
+      c.setAttribute("aria-pressed", String(c.dataset.preset === sel));
+      const now = c.dataset.preset === saved.preset;
+      const tag = c.querySelector(".pc-top .tag");
+      if (now && !tag) c.querySelector(".pc-top").insertAdjacentHTML("beforeend", '<span class="tag on plain">当前</span>');
+      if (!now && tag) tag.remove();
+    });
+    // 继承项跟着新基线走；覆盖项保持原值
+    fields.forEach((f) => {
+      if (draft[f.key].inherits) setControl(f, baselineOf(sel, f.key));
+    });
+    sync();
+  };
+
+  form.querySelectorAll("[data-preset]").forEach((card) => {
+    card.onclick = () => applyPreset(card.dataset.preset);
+  });
+
+  form.addEventListener("input", (e) => {
+    const el = e.target;
+    const key = el.name;
+    const f = fields.find((x) => x.key === key);
+    if (!f) return;
+    const value = readControl(f);
+    // 改回与基线相同的值时回到「继承」，避免产生一个没意义的覆盖
+    if (String(value) === String(baselineOf(sel, key))) {
+      draft[key] = { value, inherits: true };
+    } else {
+      draft[key] = { value, inherits: false };
+    }
+    sync();
+  });
+  form.addEventListener("change", () => sync());
+
+  form.querySelectorAll("[data-reset]").forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.reset;
+      const f = fields.find((x) => x.key === key);
+      draft[key] = { value: baselineOf(sel, key), inherits: true };
+      setControl(f, baselineOf(sel, key));
+      sync();
+    };
+  });
+
+  const clearBtn = form.querySelector("[data-clear-inline]");
+  if (clearBtn) clearBtn.onclick = async (e) => {
+    if (!savedOverrideKeys.length) return;
+    const go = await confirmModal({
+      title: "清除全部覆盖？",
+      body: `这 <b>${savedOverrideKeys.length}</b> 项会回到 <b>${esc(saved.preset)}</b> 预设的基线值，
+        本页所有参数随后完全由预设决定。`,
+      confirmText: "清除覆盖",
+    });
+    if (!go) return;
+    const btn = e.currentTarget;
+    setBusy(btn, true, "清除");
+    try {
+      const next = await api("PATCH", "/api/security", { preset: sel, reset: savedOverrideKeys });
+      ok("已回到预设基线", `当前预设 ${next.preset}`);
+      await renderSecurity();
+    } catch (err) { fail("清除失败", err.message); }
+    finally { setBusy(btn, false); }
+  };
+
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const btn = form.querySelector('button[type="submit"]');
-    const body = collect();
-    // 只提交真正改过的字段：避免「把没碰过的项写一遍」放大误改范围
-    const before = JSON.parse(initial);
-    const patch = {};
-    for (const [k, v] of Object.entries(body)) if (JSON.stringify(v) !== JSON.stringify(before[k])) patch[k] = v;
-    if (!Object.keys(patch).length) { ok("没有改动"); return; }
+    const { patch, resets, invalid } = sync();
+    if (invalid.length) { fail("保存失败", `与 strict 冲突：${invalid.join("、")}`); return; }
+    const body = { preset: sel, ...patch };
+    if (resets.length) body.reset = resets;
+    if (!Object.keys(patch).length && !resets.length && sel === saved.preset) { ok("没有改动"); return; }
+    const btn = document.querySelector("#page-actions [data-pa-save]");
     setBusy(btn, true, "保存");
     try {
-      const next = await api("PATCH", "/api/security", patch);
+      const next = await api("PATCH", "/api/security", body);
       ok(`策略已保存（预设 ${next.preset}）`, "已清空 fail2ban 状态，新策略立即生效");
       await renderSecurity();
     } catch (err) { fail("保存失败", err.message); }
     finally { setBusy(btn, false); }
   };
+
+  sync();
 }
 
 // ---------- 设置 ----------
+// 分组只影响排版；key 必须与后端 SETTING_KEYS 一致。留空 = 恢复默认值。
 const SETTING_GROUPS = [
-  { title: "公网与端口", desc: "接入码和自动分配的端口区间", fields: [
-    { key: "public_host", label: "公网主机名", tip: "生成客户端启动命令时的地址提示（不再写进接入码）", placeholder: "tunnel.example.com" },
-    { key: "port_range_start", label: "端口区间起点", type: "number", placeholder: "10000", from: "start" },
-    { key: "port_range_end", label: "端口区间终点", type: "number", placeholder: "20000", from: "end" },
-    { key: "port_range_reserved", label: "保留端口", tip: "逗号分隔，不会自动分配", placeholder: "10022, 10443" },
+  { key: "net", title: "公网与端口", icon: "globe", desc: "接入码里的地址提示与自动分配的端口区间", fields: [
+    { key: "public_host", label: "公网主机名", placeholder: "tunnel.example.com",
+      tip: "生成客户端启动命令时的地址提示；接入码本身不含地址" },
+    { key: "port_range_start", label: "端口区间起点", type: "number", placeholder: "默认 10000", from: "start" },
+    { key: "port_range_end", label: "端口区间终点", type: "number", placeholder: "默认 20000", from: "end" },
+    { key: "port_range_reserved", label: "保留端口", placeholder: "10022, 10443",
+      tip: "逗号分隔，自动分配时会跳过这些端口" },
   ] },
-  { title: "日志与 UDP", desc: "连接记录的存储边界与 UDP 会话回收", fields: [
-    { key: "log_retention_days", label: "连接日志保留", unit: "天", type: "number", tip: "体积由连接速率决定，高频部署建议 1–3 天", placeholder: "3" },
-    { key: "log_max_rows", label: "连接日志行数上限", unit: "行", type: "number", tip: "0 表示不限制；超出后按最旧优先删除，用于兜住磁盘与备份体积", placeholder: "2000000" },
-    { key: "traffic_minute_days", label: "分钟级流量保留", unit: "天", type: "number", tip: "每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量", placeholder: "3" },
-    { key: "traffic_hour_days", label: "小时级流量保留", unit: "天", type: "number", tip: "日层不自动清理，由 `frl stats purge` 手动维护", placeholder: "60" },
-    { key: "udp_session_idle_secs", label: "UDP 会话空闲回收", unit: "秒", type: "number", placeholder: "60" },
-    { key: "max_udp_sessions_per_tunnel", label: "每隧道 UDP 会话上限", type: "number", placeholder: "8192" },
+  { key: "logs", title: "日志与 UDP", icon: "logs", desc: "连接记录的存储边界与 UDP 会话回收", fields: [
+    { key: "log_retention_days", label: "连接日志保留", unit: "天", type: "number", placeholder: "默认 3",
+      tip: "体积由连接速率决定，高频部署建议 1–3 天" },
+    { key: "log_max_rows", label: "连接日志行数上限", unit: "行", type: "number", placeholder: "默认 2000000",
+      tip: "0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积" },
+    { key: "traffic_minute_days", label: "分钟级流量保留", unit: "天", type: "number", placeholder: "默认 3",
+      tip: "每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量" },
+    { key: "traffic_hour_days", label: "小时级流量保留", unit: "天", type: "number", placeholder: "默认 60",
+      tip: "天级不自动清理，由 frl stats purge 手动维护" },
+    { key: "udp_session_idle_secs", label: "UDP 会话空闲回收", unit: "秒", type: "number", placeholder: "默认 60" },
+    { key: "max_udp_sessions_per_tunnel", label: "每隧道 UDP 会话上限", type: "number", placeholder: "默认 8192" },
   ] },
-  { title: "数据面", desc: "同一客户端有多个接入点时，数据流走哪一条会话", fields: [
-    { key: "data_plane", label: "选路策略", type: "select",
+  { key: "plane", title: "数据面", icon: "pipeline", desc: "同一客户端有多个接入点时，数据流走哪一条会话", fields: [
+    { key: "data_plane", label: "选路策略", type: "select", full: true,
       tip: "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条，多条会话一起用",
       options: [["primary_backup", "主备（默认）"], ["round_robin", "轮转"]] },
   ] },
-  { title: "管理面", desc: "登录名与口令", fields: [
-    { key: "admin_username", label: "管理员用户名", tip: "改完请用新用户名重新登录", placeholder: "admin" },
+  { key: "admin", title: "管理面", icon: "key", desc: "登录名与口令", fields: [
+    { key: "admin_username", label: "管理员用户名", placeholder: "admin",
+      tip: "改完请用新用户名重新登录；当前已登录的会话仍然有效" },
   ] },
 ];
+
 async function renderSettings() {
   const data = await api("GET", "/api/settings");
   const items = data.items || {};
@@ -1797,50 +2327,74 @@ async function renderSettings() {
   const fieldHtml = (f) => {
     const fallback = f.from === "start" ? range.start : f.from === "end" ? range.end : "";
     const value = items[f.key] !== undefined ? items[f.key] : (fallback ?? "");
-    const placeholder = f.placeholder || "使用默认";
+    const placeholder = f.placeholder || "留空使用默认";
     if (f.type === "select") {
       const cur = items[f.key] !== undefined ? items[f.key] : f.options[0][0];
-      return `<label class="field"><span class="lbl">${f.label}</span>
+      return `<label class="field${f.full ? " full" : ""}"><span class="lbl">${esc(f.label)}</span>
         <select name="${f.key}">${f.options
           .map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`)
           .join("")}</select>
-        ${f.tip ? `<span class="tip">${f.tip}</span>` : ""}</label>`;
+        ${f.tip ? `<span class="field-hint">${esc(f.tip)}</span>` : ""}</label>`;
     }
-    return `<label class="field"><span class="lbl">${f.label}${f.unit ? ` <span class="tip">${f.unit}</span>` : ""}</span>
-      <input name="${f.key}" ${f.type === "number" ? 'type="number" min="0"' : ""} value="${esc(value)}"
-        placeholder="${esc(placeholder)}" spellcheck="false" />
-      ${f.tip ? `<span class="tip">${f.tip}</span>` : ""}</label>`;
+    const input = `<input name="${f.key}" ${f.type === "number" ? 'type="number" min="0"' : ""}
+        value="${esc(value)}" placeholder="${esc(placeholder)}" spellcheck="false" />`;
+    return `<label class="field${f.full ? " full" : ""}">
+      <span class="lbl">${esc(f.label)}</span>
+      ${f.unit ? `<span class="unit-wrap">${input}<span class="suffix">${esc(f.unit)}</span></span>` : input}
+      ${f.tip ? `<span class="field-hint">${esc(f.tip)}</span>` : ""}</label>`;
   };
 
-  document.getElementById("page").innerHTML = `
-    <div class="notice info">${svg("info")}<div>
-      输入框显示的是<b>当前生效值</b>；只有改动过的项才会提交。清空某项表示恢复默认，端口区间与日志保留有取值范围校验。</div></div>
-    <form id="settings-form">
-      ${SETTING_GROUPS.map((g) => `
-        <div class="section">
-          <div class="section-head"><h2>${g.title}</h2><span class="desc">${g.desc}</span></div>
-          <div class="form-card"><div class="form-grid">${g.fields.map(fieldHtml).join("")}</div></div>
-        </div>`).join("")}
-      <div class="form-actions"><button class="btn" type="submit">保存设置</button>
-        <span class="hint" id="settings-dirty"></span></div>
-    </form>
+  const navItem = (key, label, icon, first) =>
+    `<a href="javascript:void(0)" data-jump="${key}" class="${first ? "on" : ""}">${svg(icon)}<span>${esc(label)}</span></a>`;
 
-    <div class="section" style="margin-top:26px">
-      <div class="section-head"><h2>修改口令</h2><span class="desc">${data.password_set ? "已设置口令" : "尚未设置口令"}</span></div>
-      <form class="form-card" id="password-form">
-        <div class="form-grid">
-          <label class="field"><span class="lbl">当前口令</span>
-            <input name="current" type="password" required autocomplete="current-password" /></label>
-          <label class="field"><span class="lbl">新口令 <span class="tip">至少 8 位</span></span>
-            <input name="new_password" type="password" required minlength="8" autocomplete="new-password" /></label>
-          <label class="field"><span class="lbl">确认新口令</span>
-            <input name="confirm" type="password" required minlength="8" autocomplete="new-password" /></label>
+  document.getElementById("page").innerHTML = `
+    <div class="settings-shell">
+      <nav class="settings-nav" id="settings-nav">
+        ${navItem("net", "公网与端口", "globe", true)}
+        ${navItem("logs", "日志与 UDP", "logs")}
+        ${navItem("plane", "数据面", "pipeline")}
+        ${navItem("admin", "管理面", "key")}
+        ${navItem("password", "修改口令", "security")}
+      </nav>
+      <div class="settings-main">
+        <div class="notice info">${svg("info")}<div>
+          输入框显示的是<b>当前生效值</b>；只有改动过的项才会提交，留空表示恢复默认。端口区间与日志保留有取值范围校验。</div></div>
+        <form id="settings-form">
+          ${SETTING_GROUPS.map((g) => `
+            <div class="section" id="set-${g.key}">
+              <div class="section-head"><h2>${esc(g.title)}</h2><span class="desc">${esc(g.desc)}</span></div>
+              <div class="form-card"><div class="form-grid">${g.fields.map(fieldHtml).join("")}</div></div>
+            </div>`).join("")}
+        </form>
+
+        <div class="section" id="set-password" style="margin-top:24px">
+          <div class="section-head"><h2>修改口令</h2>
+            <span class="desc">${data.password_set ? "已设置口令" : "尚未设置口令，可用 frl admin set-password 设置"}</span></div>
+          <form class="form-card" id="password-form">
+            <div class="form-grid">
+              <label class="field"><span class="lbl">当前口令</span>
+                <input name="current" type="password" required autocomplete="current-password" /></label>
+              <label class="field"><span class="lbl">新口令 <span class="tip">至少 8 位</span></span>
+                <input name="new_password" type="password" required minlength="8" autocomplete="new-password" /></label>
+              <label class="field"><span class="lbl">确认新口令</span>
+                <input name="confirm" type="password" required minlength="8" autocomplete="new-password" /></label>
+            </div>
+            <p class="form-error" id="password-hint"></p>
+            <div class="form-actions"><button class="btn" type="submit">修改口令</button>
+              <span class="hint">已登录的其他会话不会立即失效；需要强制下线请重启服务端。</span></div>
+          </form>
         </div>
-        <p class="form-error" id="password-hint"></p>
-        <div class="form-actions"><button class="btn" type="submit">修改口令</button>
-          <span class="hint">已登录的其他会话不会立即失效；需要强制下线请重启服务端。</span></div>
-      </form>
+      </div>
     </div>`;
+
+  // 侧栏导航：点击滚动到分组，滚动时高亮当前分组
+  const nav = document.getElementById("settings-nav");
+  const jump = (key) => {
+    const target = document.getElementById(`set-${key}`);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    nav.querySelectorAll("[data-jump]").forEach((a) => a.classList.toggle("on", a.dataset.jump === key));
+  };
+  nav.querySelectorAll("[data-jump]").forEach((a) => { a.onclick = () => jump(a.dataset.jump); });
 
   const form = document.getElementById("settings-form");
   const collect = () => {
@@ -1851,12 +2405,28 @@ async function renderSettings() {
     return out;
   };
   const initial = JSON.stringify(collect());
-  form.addEventListener("input", () => {
-    document.getElementById("settings-dirty").textContent = JSON.stringify(collect()) === initial ? "" : "有未保存的改动";
-  });
+  const dirtyText = () => {
+    const now = collect();
+    const before = JSON.parse(initial);
+    const changed = Object.keys(now).filter((k) => now[k] !== before[k]);
+    if (changed.length) {
+      showPageActions({
+        label: `${changed.length} 项未保存`,
+        saveText: "保存设置",
+        onSave: () => form.requestSubmit(),
+        onDiscard: () => renderSettings(),
+      });
+    } else {
+      clearPageActions();
+    }
+    return changed;
+  };
+  form.addEventListener("input", dirtyText);
+  form.addEventListener("change", dirtyText);
+
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const btn = form.querySelector('button[type="submit"]');
+    const btn = document.querySelector("#page-actions [data-pa-save]");
     const now = collect();
     const before = JSON.parse(initial);
     const patch = {};
@@ -1876,6 +2446,7 @@ async function renderSettings() {
     finally { setBusy(btn, false); }
   };
 
+  dirtyText();
   const pf = document.getElementById("password-form");
   pf.onsubmit = async (e) => {
     e.preventDefault();
@@ -1925,6 +2496,7 @@ function diffBundle(target, current) {
     if ((t.allow_countries || "") !== (now.allow_countries || "")) fields.push(`允许国家 ${now.allow_countries || "不限"} → ${t.allow_countries || "不限"}`);
     if ((t.deny_countries || "") !== (now.deny_countries || "")) fields.push(`拒绝国家 ${now.deny_countries || "无"} → ${t.deny_countries || "无"}`);
     if (Number(t.rate_kbps || 0) !== Number(now.rate_kbps || 0)) fields.push(`限速 ${now.rate_kbps || 0} → ${t.rate_kbps || 0} KB/s`);
+    if ((t.proxy_proto || "none") !== (now.proxy_proto || "none")) fields.push(`PROXY ${now.proxy_proto || "none"} → ${t.proxy_proto || "none"}`);
     if (fields.length) out.changed.push({ key, fields });
   }
   for (const [key, t] of b.tunnels) {
