@@ -12,8 +12,14 @@
 //!
 //! 两条泵用 [`tokio::try_join!`] 并发推进，任一侧出错立刻中止另一侧，不会因为
 //! 一方失败而让另一方多挂一个超时周期。
+//!
+//! 3. **出错也带回已传字节**。`try_join!` 中止另一侧时返回值里带不上计数，而 RST、
+//!    会话中断、目标拒绝这些错误连接往往已经搬运了大量数据；失败即归零会让流量
+//!    统计与连接日志系统性偏低。`Err` 因此是 [`RelayError`]（内含失败前的
+//!    [`RelayReport`]），调用方照常结算即可。
 
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -70,10 +76,59 @@ pub struct RelayReport {
     pub stalled: bool,
 }
 
+/// 转发失败：错误路径同样要结算字节
+///
+/// 出错方向返回前、被中止方向被 drop 时，两条泵都会把「已经搬运的字节」写回共享
+/// 计数（见 [`Progress`]），所以这里能给出准确的失败前流量，而不是 0。
+#[derive(Debug)]
+pub struct RelayError {
+    /// 失败前已结算的字节（按 `a`/`b` 方向）
+    pub report: RelayReport,
+    /// 真正的 IO 错误
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for RelayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// 进度旁路：泵结束（正常返回、出错、被 `try_join!` 中止后 drop）时把已传字节写回共享计数
+///
+/// 只在生命周期结束时写一次原子变量，热路径上没有任何额外原子操作；正因如此，
+/// 即使是「另一侧刚出错就被中止」的泵，也能把中止前已完成的字节带出来。
+struct Progress {
+    bytes: u64,
+    shared: Arc<AtomicU64>,
+}
+
+impl Progress {
+    fn new(shared: Arc<AtomicU64>) -> Self {
+        Self { bytes: 0, shared }
+    }
+
+    fn add(&mut self, n: u64) {
+        self.bytes += n;
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.shared.store(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// 双向转发 `a` ↔ `b`，语义与 `copy_bidirectional` 一致，另加半关闭静默超时
 ///
 /// `idle` 传 [`HALF_CLOSE_IDLE`] 即可；单独参数化是为了用例能把它压到毫秒级。
-pub async fn relay<A, B>(a: A, b: B, idle: Duration) -> io::Result<RelayReport>
+pub async fn relay<A, B>(a: A, b: B, idle: Duration) -> Result<RelayReport, RelayError>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -99,7 +154,7 @@ pub async fn relay_limited<A, B>(
     b: B,
     idle: Duration,
     rate_bps: Option<u64>,
-) -> io::Result<RelayReport>
+) -> Result<RelayReport, RelayError>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -111,6 +166,9 @@ where
     let (a_done_tx, a_done_rx) = watch::channel(false);
     let (b_done_tx, b_done_rx) = watch::channel(false);
 
+    let a_to_b_progress = Arc::new(AtomicU64::new(0));
+    let b_to_a_progress = Arc::new(AtomicU64::new(0));
+
     let up = pump(
         ar,
         bw,
@@ -118,6 +176,7 @@ where
         b_done_tx,
         idle,
         rate_bps.map(Bucket::new),
+        Progress::new(Arc::clone(&a_to_b_progress)),
     );
     let down = pump(
         br,
@@ -126,14 +185,28 @@ where
         a_done_tx,
         idle,
         rate_bps.map(Bucket::new),
+        Progress::new(Arc::clone(&b_to_a_progress)),
     );
 
-    let ((a_to_b, stalled_up), (b_to_a, stalled_down)) = tokio::try_join!(up, down)?;
-    Ok(RelayReport {
-        a_to_b,
-        b_to_a,
-        stalled: stalled_up || stalled_down,
-    })
+    // 先绑定结果再匹配：`try_join!` 的临时 future 在语句结束时才被 drop，
+    // 进度旁路要等它 drop 完才会把被中止方向的字节写回共享计数。
+    let joined = tokio::try_join!(up, down);
+    match joined {
+        Ok(((a_to_b, stalled_up), (b_to_a, stalled_down))) => Ok(RelayReport {
+            a_to_b,
+            b_to_a,
+            stalled: stalled_up || stalled_down,
+        }),
+        Err(source) => Err(RelayError {
+            report: RelayReport {
+                a_to_b: a_to_b_progress.load(Ordering::Relaxed),
+                b_to_a: b_to_a_progress.load(Ordering::Relaxed),
+                // 静默兜底是正常收尾（返回 `Ok`），不会走到错误分支
+                stalled: false,
+            },
+            source,
+        }),
+    }
 }
 
 /// 令牌桶：容量为 1 秒的量，允许突发，长期平均不超过 `rate`
@@ -198,6 +271,7 @@ async fn pump<R, W>(
     mine_done: watch::Sender<bool>,
     idle: Duration,
     mut bucket: Option<Bucket>,
+    mut progress: Progress,
 ) -> io::Result<(u64, bool)>
 where
     R: AsyncRead + Unpin,
@@ -207,7 +281,6 @@ where
     let _notify = DoneGuard(mine_done);
 
     let mut buf = vec![0u8; 16 * 1024];
-    let mut total = 0u64;
     // 对端已 EOF 之后才启用；每读到新字节就顺延
     let mut deadline: Option<Instant> = None;
 
@@ -227,14 +300,14 @@ where
                     STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         idle_secs = idle.as_secs(),
-                        bytes = total,
+                        bytes = progress.bytes,
                         "半关闭后对端静默超时，强制收尾"
                     );
                     // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
                     // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
                     // 对端至少拿到干净的 EOF（复审 R7）。
                     let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
-                    return Ok((total, true));
+                    return Ok((progress.bytes, true));
                 }
             },
             None => tokio::select! {
@@ -257,8 +330,21 @@ where
         if let Some(bucket) = bucket.as_mut() {
             bucket.take(n as u64).await;
         }
-        writer.write_all(&buf[..n]).await?;
-        total += n as u64;
+        // 逐次结算而不是 `write_all`：部分写成功后紧接着失败（对端 RST）时，
+        // 已经写出去的字节必须计入，否则失败连接的流量会被系统性低估。
+        let mut written = 0usize;
+        while written < n {
+            match writer.write(&buf[written..n]).await {
+                Ok(0) => {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "写入返回 0 字节"));
+                }
+                Ok(n) => {
+                    written += n;
+                    progress.add(n as u64);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         if deadline.is_some() {
             deadline = Some(Instant::now() + idle);
         }
@@ -267,7 +353,7 @@ where
     // 读到 EOF：把 FIN 转给对方，并等对端确认。Windows 下这次 shutdown 可能没
     // 真发出 FIN，对端就永远收不到 EOF——确认不到就重试几次补回来。
     confirm_shutdown(&mut writer, &done_tx, &mut peer_done).await;
-    Ok((total, false))
+    Ok((progress.bytes, false))
 }
 
 /// 调用 shutdown 并等待对端泵也收尾（= 对端读到了我方转过去的 EOF）；
@@ -304,6 +390,11 @@ async fn peer_finished(peer_done: &mut watch::Receiver<bool>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
     use super::*;
 
     /// 正常半关闭：一侧写完就半关闭，另一侧必须读到全部数据 + EOF
@@ -400,5 +491,89 @@ mod tests {
         writer.await.unwrap();
         let report = relay_task.await.unwrap().unwrap();
         assert_eq!(report.a_to_b, PAYLOAD as u64);
+    }
+
+    /// 写端在指定字节数之后失败：模拟对端 RST / 会话中断
+    struct FailAfterWrite {
+        budget: usize,
+    }
+
+    impl AsyncWrite for FailAfterWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.budget == 0 {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "对端已断开")));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// b 侧：读立刻 EOF，写最多成功 `budget` 字节
+    struct HalfBroken {
+        writer: FailAfterWrite,
+    }
+
+    impl AsyncRead for HalfBroken {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for HalfBroken {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.writer).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.writer).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.writer).poll_shutdown(cx)
+        }
+    }
+
+    /// 回归：中途出错也必须带回已传字节
+    ///
+    /// 原先 `try_join!` 出错时两个方向的计数全部丢失，失败连接的流量与连接日志都记 0；
+    /// 被 RST 打断的大流量连接因此从账面上「消失」。
+    #[tokio::test]
+    async fn error_reports_bytes_relayed_before_failure() {
+        let (mut a_client, a_server) = tokio::io::duplex(64 * 1024);
+        let b = HalfBroken {
+            writer: FailAfterWrite { budget: 100 },
+        };
+        let relay_task = tokio::spawn(relay(a_server, b, HALF_CLOSE_IDLE));
+
+        // 写 4 KiB：转发先成功写出 100 字节，随后在 write 上失败
+        a_client.write_all(&[5u8; 4096]).await.unwrap();
+
+        let failure = relay_task.await.unwrap().unwrap_err();
+        assert_eq!(
+            failure.report.a_to_b, 100,
+            "出错前已写出去的字节必须结算，而不是归零"
+        );
+        assert_eq!(failure.report.b_to_a, 0);
     }
 }

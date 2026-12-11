@@ -154,12 +154,16 @@ pub fn cookie_path(prefix: &str) -> String {
 const FAVICON_ICO: &[u8] = include_bytes!("ui/favicon.ico");
 
 /// 设置项白名单（UI 可改，且都能热生效或只需重启承载）
-const SETTING_KEYS: [&str; 9] = [
+const SETTING_KEYS: [&str; 12] = [
     "public_host",
     "port_range_start",
     "port_range_end",
     "port_range_reserved",
     "log_retention_days",
+    // 0 表示不限制；与保留期一起构成存储硬边界
+    "log_max_rows",
+    "traffic_minute_days",
+    "traffic_hour_days",
     "udp_session_idle_secs",
     "max_udp_sessions_per_tunnel",
     "admin_username",
@@ -268,6 +272,7 @@ pub async fn serve(
         .route("/api/config/rollback", post(rollback))
         .route("/api/audit", get(list_audit))
         .route("/api/metrics", get(metrics_json))
+        .route("/api/stats/traffic", get(traffic_series))
         .route("/api/logs/connections", get(connection_logs))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -472,6 +477,7 @@ mod overview;
 mod policy_api;
 mod settings;
 mod snapshots;
+mod traffic;
 mod tunnels;
 
 use self::audit::*;
@@ -485,4 +491,5 @@ use self::overview::*;
 use self::policy_api::*;
 use self::settings::*;
 use self::snapshots::*;
+use self::traffic::*;
 use self::tunnels::*;

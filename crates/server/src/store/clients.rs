@@ -50,6 +50,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// 客户端总数
+    ///
+    /// 首页只需要数字，没必要拉全表（那会把所有 token 哈希读进内存）。
+    pub async fn client_count(&self) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
     /// 按 token 哈希查找（`grace_ms` 内还接受轮换前的旧哈希；0 表示不给宽限）
     pub async fn find_client_by_token_hash(
         &self,

@@ -1,16 +1,18 @@
 use super::*;
 
 pub(super) async fn overview(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
-    let clients = state.store.clients().await?;
-    let tunnels = state.store.tunnels().await?;
+    // 首页只要计数：`clients()` 会把 token 哈希与全部列读进内存，纯属浪费
+    let clients_total = state.store.client_count().await?;
+    let (tunnels_total, tunnels_enabled) = state.store.tunnel_counts().await?;
     let endpoints = state.store.bridge_endpoints().await?;
     let live_endpoints = state.bridge.running().await;
     let server_stats = state.tunnels.stats().await;
     let active_streams: usize = server_stats.iter().map(|stat| stat.active_streams).sum();
-    let bytes_in: u64 = server_stats.iter().map(|stat| stat.bytes_in).sum();
-    let bytes_out: u64 = server_stats.iter().map(|stat| stat.bytes_out).sum();
+    // 「自本次启动累计」必须读进程级计数：逐隧道计数随监听重建销毁，
+    // 对它求和会在隧道禁用 / 改端口时**回落**，与文案和指标类型（counter）矛盾。
+    let bytes_in = crate::metrics::bytes_in_total();
+    let bytes_out = crate::metrics::bytes_out_total();
 
-    let clients_total = clients.len();
     // 在线数一律以内存注册表为准：DB 的 online 在进程崩溃后会残留，不能作为真相源
     let clients_online = state.registry.client_count().await;
 
@@ -20,8 +22,8 @@ pub(super) async fn overview(State(state): State<AdminState>) -> Result<Json<Val
         "sessions_online": state.registry.len().await,
         "clients_total": clients_total,
         "clients_online": clients_online,
-        "tunnels_total": tunnels.len(),
-        "tunnels_enabled": tunnels.iter().filter(|tunnel| tunnel.enabled != 0).count(),
+        "tunnels_total": tunnels_total,
+        "tunnels_enabled": tunnels_enabled,
         "tunnels_running": server_stats.len(),
         "active_streams": active_streams,
         "bytes_in": bytes_in,

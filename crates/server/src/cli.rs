@@ -64,6 +64,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: DbAction,
     },
+    /// 流量聚合数据维护（日层不自动清理，靠这里手动清）
+    Stats {
+        #[command(subcommand)]
+        action: StatsAction,
+    },
     /// 内置 echo 服务（端到端测试用，替代 nc）
     Echo {
         /// 监听地址
@@ -221,6 +226,16 @@ pub(super) enum DbAction {
     Check {
         /// 目标文件（默认当前 data_dir/frl.db）
         path: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum StatsAction {
+    /// 删除 N 天之前的日层聚合（0 = 全部删除；分钟/小时层由服务自动清理）
+    Purge {
+        /// 保留最近多少天
+        #[arg(long, default_value_t = 365)]
+        keep_days: i64,
     },
 }
 

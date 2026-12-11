@@ -52,6 +52,15 @@ impl Store {
         Ok(rows)
     }
 
+    /// 隧道总数与启用数（首页计数用；不必拉全表再 `len()`）
+    pub async fn tunnel_counts(&self) -> Result<(i64, i64)> {
+        let (total, enabled): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(enabled), 0) FROM tunnels")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok((total, enabled))
+    }
+
     /// 某客户端的隧道
     pub async fn tunnels_for_client(&self, client_id: i64) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(

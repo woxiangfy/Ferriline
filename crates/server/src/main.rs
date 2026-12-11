@@ -22,6 +22,7 @@ mod stats;
 mod store;
 mod timefmt;
 mod tools;
+mod traffic;
 mod tunnel;
 mod udp;
 
@@ -111,6 +112,7 @@ async fn main() -> Result<()> {
         Command::Tunnel { action } => tunnel_command(&store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
         Command::Config { action } => config_command(&store, action).await,
+        Command::Stats { action } => stats_command(&store, action).await,
         Command::Db { .. } => unreachable!("数据库子命令已在打开数据库前处理"),
     }
 }
@@ -342,6 +344,8 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
     }
 
     tunnels.start().await?;
+    // 流量聚合：每分钟采样一次计数器，写分钟 / 小时 / 天三档
+    traffic::start(store.clone(), Arc::clone(&tunnels), cancel.clone());
     ready.store(true, Ordering::SeqCst);
 
     wait_for_shutdown().await?;

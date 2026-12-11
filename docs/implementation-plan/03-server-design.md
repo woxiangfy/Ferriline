@@ -35,12 +35,13 @@ crates/server/src/
 ├─ auth.rs            # 管理面登录、会话、口令
 ├─ cert.rs            # 自签证书与 SPKI 指纹
 ├─ connlog.rs         # 连接日志批量落盘 + 保留期清理
+├─ traffic.rs         # 流量聚合采样器（计数器差值 → 分钟/小时/天）
 ├─ stats.rs           # 客户端上报统计的聚合
 ├─ metrics.rs         # 进程级兜底计数器（探测丢弃、协议拒绝等）
 ├─ ui/index.html      # 内嵌单页管理面（include_str!，零构建）
 ├─ store.rs           # 仓储根：类型、打开/迁移、种子
-│  └─ clients / tunnels / endpoints / settings / logs / audit / bundle
-│     / snapshots / backup / tests
+│  └─ clients / tunnels / endpoints / settings / logs / traffic / audit
+│     / bundle / snapshots / backup / tests
 └─ admin.rs           # 路由装配、鉴权中间件
    ├─ error.rs        # 领域错误 → HTTP 状态码（冲突 409 / 参数非法 422 统一登记）
    └─ login / overview / clients / tunnels / endpoints / settings / policy_api
@@ -137,7 +138,13 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 管理面会话保存在进程内内存（重启即失效），不落库；0003 迁移已删除预留的 sessions 表
 ```
 
-写入策略：连接日志**批量异步写**（环形队列 + 每 500ms/200 条刷盘），保留期默认 7 天；审计日志同步写（量小且必须可靠）。
+写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁），删完执行 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。
+
+### 6.2.1 流量聚合（分钟 / 小时 / 天）
+
+三层表 `traffic_minute` / `traffic_hour` / `traffic_day`（迁移 0012），主键 `(bucket_start, tunnel_id, client_id)`，`WITHOUT ROWID` 另加 `(tunnel_id, bucket_start)` 索引。**数据来源是每分钟采样隧道计数器的差值，不是逐连接累加**：字节与连接数都是单调计数器，差值累加即精确总量；采样不碰数据面热路径，也不受连接日志队列丢弃影响。计数器回退（隧道重建 / 进程重启）按「本期值即当前值」处理，与 Prometheus 的 counter reset 口径一致。桶按采样时刻回退一分钟对齐整分，每个差值正好对应刚走完的一分钟；三档在同一事务里 UPSERT，层间天然一致，重启最多丢一个采样周期。
+
+保留期是两道独立配置：`traffic_minute_days`（默认 3）与 `traffic_hour_days`（默认 60），分钟 / 小时层按桶分批删除后 checkpoint；**日层不自动清理**，由 `frl stats purge --keep-days N` 显式删除并写审计。查询走 `GET /api/stats/traffic`：按起点自动选最细的可覆盖档位，并限制返回点数，超出部分由服务端 `GROUP BY` 再聚合。
 
 ### 6.3 端口分配器
 
@@ -160,11 +167,12 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
-- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；实时活动流计数入指标。
+- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
 
 ### 6.5.1 多会话注册表口径（ADR-014）
 
-- 结构：`HashMap<client_id, Vec<SessionSlot>>`，插入顺序即建立顺序；`SessionGuard` 只摘自己那一条，摘空才算客户端离线（`set_online(false)` 与统计清理只在此时发生）。
+- 结构：`HashMap<client_id, Vec<SessionSlot>>`，插入顺序即建立顺序；`SessionGuard` 只摘自己那一条，摘空才算客户端离线（`set_online(false)` 只在此时发生）。
+- **客户端上报统计按会话归集**：`StatsHub` 以 `(client_id, session_id)` 为键保存快照，会话结束即移除自己那份，查询某隧道时跨会话求和。以 `client_id` 整表覆盖会让 tcp 族与 quic 族的快照每 30s 互相顶掉，重连归零的那条还会覆盖另一条的健康累计值。
 - **同承载顶替**：同一客户端在同一承载上只保留最新会话。客户端进程被强杀时旧会话可能还挂着（QUIC 要等空闲超时），留着它会让主备选路指向对端已死的会话，新连接全被吞——新会话接入即顶掉旧会话并取消其控制面。
 - 按客户端聚合的量：配置推送（每条会话各发一份，备线接管不能拿旧配置）、`kick`（取消全部会话）、`max_streams`（配额按客户端共享，否则并行接入等于把上限翻倍）、在线数（`sessions_online` 是会话数，`frl_clients_online` / `/api/overview` 的 `clients_online` 才是客户端数）。
 - `/api/clients` 的每行带 `carriers`（该客户端当前各条会话的承载名），UI 承载列据此显示「wss + quic」这类多路状态。
@@ -185,10 +193,11 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | POST | `/api/clients/{id}/token` | 轮换 token（含宽限期、是否立即踢出） |
 | POST | `/api/clients/{id}/kick` | `GoAway` 踢下线 |
 | GET / PUT | `/api/clients/{id}/policy` | 单客户端策略 |
-| GET / POST | `/api/tunnels` | 列表 / 新建（`public_port` 可空 = 自动分配） |
+| GET / POST | `/api/tunnels` | 列表 / 新建（`public_port` 可空 = 自动分配）；列表一次性取服务端与客户端统计快照（`StatsHub::snapshot_all`），避免逐行加锁与 O(T²) 查找 |
 | PATCH / DELETE | `/api/tunnels/{id}` | 改目标/启停/改端口 |
-| GET | `/api/tunnels/{id}/stats` | 实时流数、字节数 |
+| GET | `/api/tunnels/{id}/stats` | 实时流数、字节数（客户端视角跨会话求和） |
 | GET | `/api/logs/connections` | 连接日志查询 |
+| GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样 |
 | GET / PATCH | `/api/security` | 全局策略与预设 |
 | GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选；ADR-016：握手路径为服务器级只读设置，列表额外返回 `bridge_path`）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |
@@ -198,7 +207,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET | `/api/config/current` | 与快照同构的当前配置（回滚差异预览） |
 | POST | `/api/config/rollback` | 回滚到指定 revision（产生新 revision；口令与版本号不回滚） |
 | GET | `/api/audit` | 审计日志 |
-| GET / PATCH | `/api/settings` | 9 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`；数值项越界 422、枚举值非法 422，未知键 400 |
+| GET / PATCH | `/api/settings` | 12 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`traffic_minute_days`、`traffic_hour_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`；数值项越界 422、枚举值非法 422，未知键 400 |
 | GET | `/metrics` | Prometheus 文本，管理面同端口，**免鉴权** |
 | GET | `/api/metrics` | 同一批指标的 JSON 版，走会话鉴权 |
 
@@ -226,7 +235,8 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ### 6.8 可观测性
 
 - 日志：`tracing` + 可选 JSON，默认 info；连接级 trace 需 `--log-level debug`。输出到非终端时自动关闭 ANSI 颜色码，便于 grep。
-- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total`、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}`。无 histogram（延迟分位靠外部计时）。
+- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total` / `frl_connlog_dropped_total`、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_failed_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}` 与按原因拆分的 `frl_tunnel_dropped_reason_total{tunnel,kind,reason}`（`rate_limit` / `acl` / `target_down` / `table_full` / `queue_full` / `offline` / `quota` / `oversize` / `open_stream`）。无 histogram（延迟分位靠外部计时）。
+- 累计流量的口径：`frl_bytes_in_total` / `frl_bytes_out_total` 与 `/api/overview` 的 `bytes_in` / `bytes_out` 读**进程级**单调计数器；逐隧道 `bytes_in` / `bytes_out` 表示「自该监听建立起」，隧道禁用 / 改端口 / 重建监听会归零，因此不能求和当作累计值。
 - 健康检查：`/healthz`（进程 + DB）、`/readyz`（承载与监听就绪），均免鉴权。
 - 优雅退出：`ready=false` → 取消监听与会话循环（写 `GoAway{retry_after_ms:3000}`）→ 轮询会话数直到 0 或 5s（`SHUTDOWN_GRACE`）→ 留 300ms 给连接日志刷盘 → 退出。Unix 监听 SIGTERM，Windows 只监听 Ctrl-C。
 

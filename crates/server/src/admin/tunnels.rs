@@ -30,14 +30,21 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
         .iter()
         .map(|client| (client.id, client.name.as_str()))
         .collect();
+    // 先建索引再逐行拼装：逐行 `iter().find()` / `for_tunnel().await` 会退化成
+    // O(T²) 且每行取一次锁，隧道上千时列表页明显变慢
+    let server_by_tunnel: std::collections::HashMap<i64, &crate::tunnel::TunnelStat> = server_stats
+        .iter()
+        .map(|stat| (stat.tunnel_id, stat))
+        .collect();
+    let client_by_tunnel = state.stats.snapshot_all().await;
 
     let mut items = Vec::with_capacity(tunnels.len());
     for tunnel in &tunnels {
         let mut value = tunnel_json(tunnel, names.get(&tunnel.client_id).copied().unwrap_or("-"));
-        if let Some(stat) = server_stats.iter().find(|stat| stat.tunnel_id == tunnel.id) {
+        if let Some(stat) = server_by_tunnel.get(&tunnel.id) {
             value["stats"] = json!(stat);
         }
-        if let Some(stat) = state.stats.for_tunnel(tunnel.client_id, tunnel.id).await {
+        if let Some(stat) = client_by_tunnel.get(&(tunnel.client_id, tunnel.id)) {
             value["client_stats"] = json!(stat);
         }
         items.push(value);

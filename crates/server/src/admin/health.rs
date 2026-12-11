@@ -38,8 +38,9 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     let sessions = state.registry.len().await;
     let clients = state.registry.client_count().await;
     let active: usize = stats.iter().map(|stat| stat.active_streams).sum();
-    let bytes_in: u64 = stats.iter().map(|stat| stat.bytes_in).sum();
-    let bytes_out: u64 = stats.iter().map(|stat| stat.bytes_out).sum();
+    // 累计流量走进程级计数（单调）；逐隧道的 `bytes_*` 只表示「自监听起」
+    let bytes_in = crate::metrics::bytes_in_total();
+    let bytes_out = crate::metrics::bytes_out_total();
     let security = state.security.current();
     let revision = state.store.config_revision().await.unwrap_or(0);
 
@@ -97,6 +98,12 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         "frl_bytes_out_total",
         "目标 → 用户/公网 的累计字节",
         bytes_out.to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_connlog_dropped_total",
+        "连接日志因写入队列满而丢弃的条数（大于 0 表示审计有缺口）",
+        crate::metrics::connlog_dropped_total().to_string(),
     );
     gauge(
         &mut out,
@@ -181,6 +188,15 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         ));
     }
     out.push_str(
+        "# HELP frl_tunnel_failed_total 该隧道未正常完成的连接/会话数\n# TYPE frl_tunnel_failed_total counter\n",
+    );
+    for stat in &stats {
+        out.push_str(&format!(
+            "frl_tunnel_failed_total{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
+            stat.tunnel_id, stat.kind, stat.failed
+        ));
+    }
+    out.push_str(
         "# HELP frl_tunnel_healthy 该隧道目标是否可用（1=up，0=down；unknown 不计入）\n# TYPE frl_tunnel_healthy gauge\n",
     );
     for stat in &stats {
@@ -193,12 +209,21 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
             ));
         }
     }
-    out.push_str("# HELP frl_tunnel_dropped_total 该隧道因限速/表满丢弃的连接或包数\n# TYPE frl_tunnel_dropped_total counter\n");
+    out.push_str("# HELP frl_tunnel_dropped_total 该隧道丢弃的连接或包数（各原因之和）\n# TYPE frl_tunnel_dropped_total counter\n");
     for stat in &stats {
         out.push_str(&format!(
             "frl_tunnel_dropped_total{{tunnel=\"{}\",kind=\"{}\"}} {}\n",
             stat.tunnel_id, stat.kind, stat.dropped
         ));
+    }
+    out.push_str("# HELP frl_tunnel_dropped_reason_total 该隧道按原因拆分的丢弃数\n# TYPE frl_tunnel_dropped_reason_total counter\n");
+    for stat in &stats {
+        for (reason, count) in &stat.dropped_by_reason {
+            out.push_str(&format!(
+                "frl_tunnel_dropped_reason_total{{tunnel=\"{}\",kind=\"{}\",reason=\"{}\"}} {}\n",
+                stat.tunnel_id, stat.kind, reason, count
+            ));
+        }
     }
 
     (

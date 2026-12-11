@@ -110,7 +110,7 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     // 每隧道 accept 限速：超限直接断开并计数（挡扫描与放大）
     let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
     if !ctx.rate.allow(per_sec) {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::RateLimit);
         tracing::warn!(
             tunnel_id = ctx.tunnel_id,
             %peer,
@@ -122,7 +122,7 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     // 来源白/黑名单：不匹配就直接断开。放在 accept 限速之后，是因为
     // 限速挡的是「量」，这里挡的是「谁」，两者的计数都进 dropped。
     if !ctx.policy.permits(peer.ip()) {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::Acl);
         tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
@@ -133,7 +133,7 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     }
     // 目标已被判死：握手照收再立刻断开，用户侧表现为「秒失败」而不是等到超时
     if ctx.health.load(Ordering::Relaxed) == super::health::HEALTH_DOWN {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::TargetDown);
         tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
@@ -146,7 +146,6 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
 
 /// 一条公网连接：开流 → 写流头 → 双向转发 → 结算统计与连接日志
 pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr) -> Result<()> {
-    let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
     let started = Instant::now();
     let started_at = now_ms();
     let mut bytes_in = 0u64;
@@ -175,6 +174,11 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
             .context("写流头失败")?;
         tunnel.flush().await.context("刷新流头失败")?;
 
+        // 到这里才算「真的开了一条流」：`active`/`total` 从这一刻开始计。
+        // 放在函数开头会把「客户端离线、配额用尽、开流失败」也当成连接，
+        // 让「累计连接数」变成「尝试数」。
+        let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
+
         // 双向转发交给 `relay`：语义与 `copy_bidirectional` 一致，另加「一侧
         // 半关闭后另一侧静默超时」的兜底。对端迟迟不回 FIN 时由我们主动收尾，
         // 否则连接会永久占着 active_streams（F6 现场）。
@@ -187,18 +191,26 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
             ctx.policy.rate_bps(),
         )
         .await;
-        if let Ok(report) = &copied {
-            bytes_in = report.b_to_a;
-            bytes_out = report.a_to_b;
-            if report.stalled {
-                tracing::warn!(
-                    tunnel_id = ctx.tunnel_id,
-                    %peer,
-                    bytes_in,
-                    bytes_out,
-                    idle_secs = frl_transport::HALF_CLOSE_IDLE.as_secs(),
-                    "半关闭后对端静默超时，连接已强制收尾"
-                );
+        // 失败也要结算：`RelayError` 里带着出错前已搬运的字节。RST / 会话中断
+        // 打断的长连接往往已经传了几百 MB，按 0 记账等于让这部分流量凭空消失。
+        match &copied {
+            Ok(report) => {
+                bytes_in = report.b_to_a;
+                bytes_out = report.a_to_b;
+                if report.stalled {
+                    tracing::warn!(
+                        tunnel_id = ctx.tunnel_id,
+                        %peer,
+                        bytes_in,
+                        bytes_out,
+                        idle_secs = frl_transport::HALF_CLOSE_IDLE.as_secs(),
+                        "半关闭后对端静默超时，连接已强制收尾"
+                    );
+                }
+            }
+            Err(failure) => {
+                bytes_in = failure.report.b_to_a;
+                bytes_out = failure.report.a_to_b;
             }
         }
         copied.context("双向转发失败")?;
@@ -206,10 +218,12 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
     }
     .await;
 
-    ctx.counters.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
-    ctx.counters
-        .bytes_out
-        .fetch_add(bytes_out, Ordering::Relaxed);
+    ctx.counters.add_in(bytes_in);
+    ctx.counters.add_out(bytes_out);
+    if result.is_err() {
+        // 失败连接不抬高 total，但要单独计数：流量聚合的成功率曲线靠它
+        ctx.counters.fail_inc();
+    }
     ctx.connlog.record(ConnLogEntry {
         tunnel_id: ctx.tunnel_id,
         client_id: ctx.client_id,

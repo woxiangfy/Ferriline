@@ -9,7 +9,7 @@
 //! [`Supervisor::notify`]，变更在毫秒级生效；轮询只是兜底（外部直接改库、漏通知），
 //! 收敛慢几秒无妨，高频扫描反而白烧 CPU 与 DB 连接。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -40,16 +40,129 @@ const DEFAULT_UDP_IDLE_SECS: i64 = 60;
 /// UDP 每隧道会话上限默认值
 const DEFAULT_UDP_MAX_SESSIONS: i64 = 8192;
 
+/// 丢弃原因
+///
+/// 早先所有丢弃共用一个 `dropped` 计数，于是「被扫描」「被 ACL 拒」「目标挂了」
+/// 「会话表满」「发送队列满」在指标上长得一模一样：既没法据此告警，也没法判断
+/// 该调 ACL、调容量还是查目标。按原因拆开后，`dropped`（总数）仍保留，便于旧
+/// 报表继续工作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropReason {
+    /// 每隧道 accept 速率超限
+    RateLimit,
+    /// 来源白/黑名单不匹配
+    Acl,
+    /// 目标健康检查判定不可用，快速拒绝
+    TargetDown,
+    /// UDP 会话表已满
+    TableFull,
+    /// UDP 会话发送队列已满
+    QueueFull,
+    /// 客户端离线 / 没有可用会话
+    Offline,
+    /// 并发流配额用尽
+    Quota,
+    /// UDP 包超过单包上限
+    Oversize,
+    /// 开流或写流头失败
+    OpenStream,
+}
+
+impl DropReason {
+    const COUNT: usize = 9;
+
+    const ALL: [Self; Self::COUNT] = [
+        Self::RateLimit,
+        Self::Acl,
+        Self::TargetDown,
+        Self::TableFull,
+        Self::QueueFull,
+        Self::Offline,
+        Self::Quota,
+        Self::Oversize,
+        Self::OpenStream,
+    ];
+
+    /// 指标标签值（`frl_tunnel_dropped_reason_total{reason=...}`）
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::Acl => "acl",
+            Self::TargetDown => "target_down",
+            Self::TableFull => "table_full",
+            Self::QueueFull => "queue_full",
+            Self::Offline => "offline",
+            Self::Quota => "quota",
+            Self::Oversize => "oversize",
+            Self::OpenStream => "open_stream",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// 单条隧道的并发与字节计数
 #[derive(Debug, Default)]
 pub(crate) struct TunnelCounters {
     /// TCP：在途连接数；UDP：在途会话数
     pub(crate) active: AtomicUsize,
     pub(crate) total: AtomicU64,
+    /// 未正常完成的连接（开流失败、转发中断等）
+    pub(crate) failed: AtomicU64,
     pub(crate) bytes_in: AtomicU64,
     pub(crate) bytes_out: AtomicU64,
-    /// 因表满/队列满/超限/限速而丢弃的包或连接数
-    pub(crate) dropped: AtomicU64,
+    /// 按 [`DropReason`] 下标计数
+    dropped: [AtomicU64; DropReason::COUNT],
+}
+
+impl TunnelCounters {
+    /// 结算「公网 → 隧道」字节：同时累加进程级累计（overview / Prometheus 用）
+    pub(crate) fn add_in(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+        crate::metrics::add_bytes(bytes, 0);
+    }
+
+    /// 结算「隧道 → 公网」字节
+    pub(crate) fn add_out(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        crate::metrics::add_bytes(0, bytes);
+    }
+
+    pub(crate) fn drop_inc(&self, reason: DropReason) {
+        self.dropped[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 记一次失败连接（只在错误分支调用）
+    pub(crate) fn fail_inc(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 丢弃总数（等于各原因之和）
+    pub(crate) fn dropped_total(&self) -> u64 {
+        self.dropped
+            .iter()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// 按原因拆分（只带非零项，避免 JSON 与指标里塞满 0）
+    pub(crate) fn dropped_by_reason(&self) -> BTreeMap<&'static str, u64> {
+        DropReason::ALL
+            .iter()
+            .filter_map(|reason| {
+                let count = self.dropped[reason.index()].load(Ordering::Relaxed);
+                (count > 0).then(|| (reason.as_str(), count))
+            })
+            .collect()
+    }
 }
 
 /// 每秒 accept 计数器（简单的固定窗口限速）
@@ -95,12 +208,16 @@ pub struct TunnelStat {
     /// TCP：在途公网连接数；UDP：在途会话数；全部断开后必须归零
     pub active_streams: usize,
     pub total_streams: u64,
+    /// 未正常完成的连接数
+    pub failed: u64,
     /// 公网 → 隧道（用户上传）的字节数
     pub bytes_in: u64,
     /// 隧道 → 公网（回给用户）的字节数
     pub bytes_out: u64,
-    /// UDP 丢包数（表满/队列满/超长）；TCP 恒为 0
+    /// 丢弃总数（`dropped_by_reason` 之和）
     pub dropped: u64,
+    /// 按原因拆分的丢弃数（只含非零项，原因见 `DropReason::as_str`）
+    pub dropped_by_reason: BTreeMap<&'static str, u64>,
     /// 目标健康状态：up / down / unknown（探测未出结果或客户端离线）
     pub health: &'static str,
 }
@@ -344,9 +461,11 @@ impl Supervisor {
                 public_port: entry.public_port,
                 active_streams: entry.counters.active.load(Ordering::Relaxed),
                 total_streams: entry.counters.total.load(Ordering::Relaxed),
+                failed: entry.counters.failed.load(Ordering::Relaxed),
                 bytes_in: entry.counters.bytes_in.load(Ordering::Relaxed),
                 bytes_out: entry.counters.bytes_out.load(Ordering::Relaxed),
-                dropped: entry.counters.dropped.load(Ordering::Relaxed),
+                dropped: entry.counters.dropped_total(),
+                dropped_by_reason: entry.counters.dropped_by_reason(),
                 health: health::health_str(entry.health.load(Ordering::Relaxed)),
             })
             .collect();
@@ -794,9 +913,11 @@ fn stat_of_ctx(tunnel_id: i64, ctx: &TunnelCtx) -> TunnelStat {
         public_port: ctx.public_port,
         active_streams: ctx.counters.active.load(Ordering::Relaxed),
         total_streams: ctx.counters.total.load(Ordering::Relaxed),
+        failed: ctx.counters.failed.load(Ordering::Relaxed),
         bytes_in: ctx.counters.bytes_in.load(Ordering::Relaxed),
         bytes_out: ctx.counters.bytes_out.load(Ordering::Relaxed),
-        dropped: ctx.counters.dropped.load(Ordering::Relaxed),
+        dropped: ctx.counters.dropped_total(),
+        dropped_by_reason: ctx.counters.dropped_by_reason(),
         health: health::health_str(ctx.health.load(Ordering::Relaxed)),
     }
 }
@@ -808,3 +929,38 @@ mod tcp;
 use tcp::{TunnelCtx, accept_loop, bind_listener};
 
 pub(crate) use tcp::ActiveGuard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：字节结算必须同时进「逐隧道」与「进程级累计」
+    ///
+    /// UDP 早先只写会话级计数、从不调用这里，导致 UDP 隧道流量在管理面与指标里
+    /// 恒为 0；本用例锁住这条统一的结算入口。
+    #[test]
+    fn counters_account_bytes_and_drop_reasons() {
+        let counters = TunnelCounters::default();
+        let before_in = crate::metrics::bytes_in_total();
+        let before_out = crate::metrics::bytes_out_total();
+
+        counters.add_in(1024);
+        counters.add_out(2048);
+        assert_eq!(counters.bytes_in.load(Ordering::Relaxed), 1024);
+        assert_eq!(counters.bytes_out.load(Ordering::Relaxed), 2048);
+        assert!(
+            crate::metrics::bytes_in_total() >= before_in + 1024,
+            "进程级累计必须同步增长"
+        );
+        assert!(crate::metrics::bytes_out_total() >= before_out + 2048);
+
+        counters.drop_inc(DropReason::TableFull);
+        counters.drop_inc(DropReason::TableFull);
+        counters.drop_inc(DropReason::Acl);
+        assert_eq!(counters.dropped_total(), 3);
+        let reasons = counters.dropped_by_reason();
+        assert_eq!(reasons.get("table_full"), Some(&2));
+        assert_eq!(reasons.get("acl"), Some(&1));
+        assert!(!reasons.contains_key("queue_full"), "只带非零项");
+    }
+}

@@ -118,7 +118,9 @@ pub(super) async fn handle_tcp_stream(
     let copied = frl_transport::relay(stream, upstream, frl_transport::HALF_CLOSE_IDLE).await;
     let (from_server, to_server) = match &copied {
         Ok(report) => (report.a_to_b, report.b_to_a),
-        Err(_) => (0, 0),
+        // 出错也要结算已传字节：RST / 会话中断前搬运的数据真实发生过，
+        // 记 0 会让客户端视角的流量统计系统性偏低
+        Err(failure) => (failure.report.a_to_b, failure.report.b_to_a),
     };
     entry
         .counters

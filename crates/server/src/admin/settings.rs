@@ -66,6 +66,24 @@ pub(super) async fn patch_settings(
                     ));
                 }
             }
+            "traffic_minute_days" | "traffic_hour_days" => {
+                let days: i64 = text
+                    .parse()
+                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
+                if !(1..=3_650).contains(&days) {
+                    return Err(ApiError::Unprocessable(format!("{key} 必须在 1..=3650 天")));
+                }
+            }
+            "log_max_rows" => {
+                let rows: i64 = text
+                    .parse()
+                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
+                if !(0..=100_000_000).contains(&rows) {
+                    return Err(ApiError::Unprocessable(
+                        "log_max_rows 必须在 0..=100000000（0 表示不限制）".to_string(),
+                    ));
+                }
+            }
             "udp_session_idle_secs" => {
                 let secs: i64 = text
                     .parse()

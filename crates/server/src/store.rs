@@ -368,9 +368,11 @@ mod endpoints;
 mod logs;
 mod settings;
 mod snapshots;
+mod traffic;
 mod tunnels;
 
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
+pub use traffic::{TrafficDelta, TrafficTier, floor_to as traffic_floor};
 pub use tunnels::TunnelSpec;
 
 #[cfg(test)]

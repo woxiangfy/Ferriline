@@ -20,6 +20,239 @@ async fn temp_store() -> (Store, std::path::PathBuf) {
     (store, dir)
 }
 
+/// 回归：过期连接日志必须**分批**删干净，且新数据不受影响
+///
+/// 早先是单条 `DELETE ... WHERE started_at < ?`：几千万行会长时间占住写锁并让
+/// WAL 暴涨。本用例用 batch=2 走完多轮循环，验证循环终止条件与剩余数据正确。
+#[tokio::test]
+async fn prune_connection_logs_deletes_in_batches() {
+    let (store, dir) = temp_store().await;
+    let now = now_ms();
+    let old = now - 10 * 86_400 * 1000;
+    let expired: Vec<ConnLogEntry> = (0..5)
+        .map(|i| ConnLogEntry {
+            tunnel_id: 1,
+            client_id: 1,
+            remote: format!("127.0.0.1:9{i:04}"),
+            started_at: old,
+            ended_at: old,
+            bytes_in: 0,
+            bytes_out: 0,
+            error: None,
+        })
+        .collect();
+    store.insert_connection_logs(&expired).await.unwrap();
+
+    let fresh = ConnLogEntry {
+        tunnel_id: 2,
+        client_id: 1,
+        remote: "127.0.0.1:19999".into(),
+        started_at: now,
+        ended_at: now,
+        bytes_in: 1,
+        bytes_out: 1,
+        error: None,
+    };
+    store
+        .insert_connection_logs(std::slice::from_ref(&fresh))
+        .await
+        .unwrap();
+
+    let removed = store
+        .prune_connection_logs_batched(now - 86_400 * 1000, 2)
+        .await
+        .unwrap();
+    assert_eq!(removed, 5, "所有过期行都应被分批删掉");
+
+    let rows = store.recent_connection_logs(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].tunnel_id, 2, "未过期数据不能被误删");
+
+    // 删除后 checkpoint 不应报错（TRUNCATE 在无读者时才能截断，busy 也只是返回忙）
+    store.wal_checkpoint().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 三档同事务写入：同桶累加、跨桶分开，查询按 step 再聚合
+#[tokio::test]
+async fn traffic_samples_accumulate_across_tiers() {
+    let (store, dir) = temp_store().await;
+    store
+        .add_traffic_sample(
+            3_600,
+            1,
+            10,
+            TrafficDelta {
+                conns: 2,
+                failed: 1,
+                bytes_in: 100,
+                bytes_out: 200,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .add_traffic_sample(
+            3_660,
+            1,
+            10,
+            TrafficDelta {
+                conns: 1,
+                failed: 0,
+                bytes_in: 10,
+                bytes_out: 20,
+            },
+        )
+        .await
+        .unwrap();
+    // 另一条隧道，验证按隧道过滤
+    store
+        .add_traffic_sample(
+            3_660,
+            2,
+            10,
+            TrafficDelta {
+                conns: 9,
+                failed: 0,
+                bytes_in: 900,
+                bytes_out: 900,
+            },
+        )
+        .await
+        .unwrap();
+
+    let minute = store
+        .traffic_series(TrafficTier::Minute, 0, 7_200, 60, Some(1), None)
+        .await
+        .unwrap();
+    assert_eq!(minute.len(), 2);
+    assert_eq!(minute[0].ts, 3_600);
+    assert_eq!(minute[0].bytes_in, 100);
+    assert_eq!(minute[1].ts, 3_660);
+    assert_eq!(minute[1].conns, 1);
+
+    // 小时层与天层直接累加写入，必须与分钟层一致
+    let hour = store
+        .traffic_series(TrafficTier::Hour, 0, 7_200, 3_600, Some(1), None)
+        .await
+        .unwrap();
+    assert_eq!(hour.len(), 1);
+    assert_eq!(hour[0].conns, 3);
+    assert_eq!(hour[0].failed, 1);
+    assert_eq!(hour[0].bytes_in, 110);
+    assert_eq!(hour[0].bytes_out, 220);
+
+    let day = store
+        .traffic_series(TrafficTier::Day, 0, 86_400, 86_400, None, None)
+        .await
+        .unwrap();
+    assert_eq!(day.len(), 1);
+    assert_eq!(day[0].conns, 12, "未按隧道过滤时应求和");
+
+    // 分钟层降采样：step=3600 时两个分钟桶合并成一个点
+    let coarse = store
+        .traffic_series(TrafficTier::Minute, 0, 7_200, 3_600, Some(1), None)
+        .await
+        .unwrap();
+    assert_eq!(coarse.len(), 1);
+    assert_eq!(coarse[0].conns, 3);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 过期清理按档独立；日层只由显式 purge 删除
+#[tokio::test]
+async fn traffic_prune_is_per_tier() {
+    let (store, dir) = temp_store().await;
+    for at in [86_400, 3 * 86_400] {
+        store
+            .add_traffic_sample(
+                at,
+                1,
+                10,
+                TrafficDelta {
+                    conns: 1,
+                    failed: 0,
+                    bytes_in: 1,
+                    bytes_out: 1,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // 分钟层删掉 2 天前的桶：只剩第二天那条
+    let removed = store
+        .prune_traffic_tier(TrafficTier::Minute, 2 * 86_400)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let minute = store
+        .traffic_series(TrafficTier::Minute, 0, 10 * 86_400, 60, None, None)
+        .await
+        .unwrap();
+    assert_eq!(minute.len(), 1);
+    assert_eq!(minute[0].ts, 3 * 86_400);
+
+    // 日层未受影响
+    let day_before = store
+        .traffic_series(TrafficTier::Day, 0, 10 * 86_400, 86_400, None, None)
+        .await
+        .unwrap();
+    assert_eq!(day_before.len(), 2);
+
+    // 管理员显式清理日层
+    let purged = store.purge_traffic_day(2 * 86_400).await.unwrap();
+    assert_eq!(purged, 1);
+    let day_after = store
+        .traffic_series(TrafficTier::Day, 0, 10 * 86_400, 86_400, None, None)
+        .await
+        .unwrap();
+    assert_eq!(day_after.len(), 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 行数上限：只保留最新 N 行，最旧优先删；0 表示不限
+#[tokio::test]
+async fn trim_connection_logs_keeps_newest_rows() {
+    let (store, dir) = temp_store().await;
+    let now = now_ms();
+    let entries: Vec<ConnLogEntry> = (0..5)
+        .map(|i| ConnLogEntry {
+            tunnel_id: 1,
+            client_id: 1,
+            remote: format!("10.0.0.{i}"),
+            started_at: now + i as i64,
+            ended_at: now + i as i64,
+            bytes_in: 0,
+            bytes_out: 0,
+            error: None,
+        })
+        .collect();
+    store.insert_connection_logs(&entries).await.unwrap();
+
+    assert_eq!(
+        store.trim_connection_logs(0).await.unwrap(),
+        0,
+        "0 表示不限制，不能把日志删光"
+    );
+
+    let removed = store.trim_connection_logs(3).await.unwrap();
+    assert_eq!(removed, 2);
+    assert_eq!(store.connection_log_count().await.unwrap(), 3);
+
+    let rows = store.recent_connection_logs(10).await.unwrap();
+    let remotes: Vec<&str> = rows.iter().map(|row| row.remote.as_str()).collect();
+    for newest in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+        assert!(
+            remotes.contains(&newest),
+            "应保留最新行 {newest}: {remotes:?}"
+        );
+    }
+    assert!(!remotes.contains(&"10.0.0.0"), "最旧行应被删掉");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// ADR-015：`carriers` 表整张删除。方式挂在接入点上，这张表若回来，
 /// 「全局开关」与「端口勾选」就又有两个真相源。
 #[tokio::test]
@@ -194,6 +427,9 @@ async fn tunnel_crud_and_conflicts() {
     assert_eq!(rows[0].state, "stopped");
     assert_eq!(rows[0].enabled, 1);
     assert_eq!(rows[0].public_port, 10_000);
+    // 首页计数走聚合查询，必须与真实行数一致
+    assert_eq!(store.tunnel_counts().await.unwrap(), (1, 1));
+    assert_eq!(store.client_count().await.unwrap(), 2);
 
     // 同协议同端口：即使换客户端也必须冲突，且错误信息带占用者
     let err = store

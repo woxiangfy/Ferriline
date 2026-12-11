@@ -417,6 +417,11 @@ pub struct SessionGuard {
 }
 
 impl SessionGuard {
+    /// 会话标识：统计按会话归集（同一客户端可并行持有多条会话）
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
     /// 正常收尾：移除自己的会话记录，返回「该客户端是否已完全没有会话」
     ///
     /// 返回值决定要不要写回离线状态。判断与清除在同一把锁内完成——先 Drop 再回头判断

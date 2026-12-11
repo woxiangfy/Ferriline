@@ -23,7 +23,7 @@ use crate::connlog::ConnLogger;
 use crate::registry::{Registry, StreamSlot};
 use crate::security::Security;
 use crate::store::{ConnLogEntry, now_ms};
-use crate::tunnel::{ActiveGuard, TunnelCounters};
+use crate::tunnel::{ActiveGuard, DropReason, TunnelCounters};
 
 /// 会话空闲检查间隔
 const JANITOR_INTERVAL: Duration = Duration::from_secs(1);
@@ -103,7 +103,7 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
             }
         };
         if len > UDP_MAX_PAYLOAD {
-            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.counters.drop_inc(DropReason::Oversize);
             tracing::warn!(tunnel_id = ctx.tunnel_id, len, "UDP 包超出上限，已丢弃");
             continue;
         }
@@ -111,7 +111,7 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
         // 伪造，会话随着源地址走，按包判定才不会漏。初版完全没接这条规则，导致
         // UDP 隧道的 allow_cidrs/deny_cidrs 配了等于没配（复审 R2）。
         if !ctx.policy.permits(peer.ip()) {
-            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.counters.drop_inc(DropReason::Acl);
             tracing::debug!(
                 tunnel_id = ctx.tunnel_id,
                 %peer,
@@ -126,12 +126,17 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
         else {
             continue;
         };
-        stats.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
         last_active.store(now_ms() as u64, Ordering::Relaxed);
         if tx.try_send(payload.to_vec()).is_err() {
             // 队列满说明该会话下游已经跟不上；丢弃并计数，不能阻塞其它会话
-            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.counters.drop_inc(DropReason::QueueFull);
             tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "UDP 会话发送队列已满，丢包");
+        } else {
+            // 只结算真正进入转发队列的字节，口径与 TCP（写成功才计数）保持一致。
+            // 早先这里只写会话级 `UdpStats`，隧道级 `counters.bytes_*` 从未累加，
+            // 于是 UDP 隧道在管理面/指标里的流量恒为 0。
+            stats.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+            ctx.counters.add_in(len as u64);
         }
     }
 
@@ -163,7 +168,7 @@ async fn session_of(
             map.remove(&peer);
         }
         if map.len() >= ctx.max_sessions {
-            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.counters.drop_inc(DropReason::TableFull);
             return None;
         }
     }
@@ -171,7 +176,7 @@ async fn session_of(
     // 以下建流全部在锁外：单会话建流慢（客户端离目标远、目标不可达）不再拖住
     // 整条隧道的收包与 janitor —— 这是 F4 的修复点。
     let Some(client_session) = ctx.registry.session_of(ctx.client_id).await else {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::Offline);
         tracing::debug!(tunnel_id = ctx.tunnel_id, "客户端不在线，UDP 包已丢弃");
         return None;
     };
@@ -182,7 +187,7 @@ async fn session_of(
         .try_acquire_stream(ctx.client_id, global_max)
         .await
     else {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::Quota);
         tracing::debug!(tunnel_id = ctx.tunnel_id, "并发流已达上限，UDP 会话未建立");
         return None;
     };
@@ -191,7 +196,7 @@ async fn session_of(
         return None;
     };
     let Ok(mut stream) = client_session.open_stream().await else {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::OpenStream);
         return None;
     };
     if stream
@@ -200,7 +205,7 @@ async fn session_of(
         .is_err()
         || stream.flush().await.is_err()
     {
-        ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        ctx.counters.drop_inc(DropReason::OpenStream);
         return None;
     }
 
@@ -225,7 +230,7 @@ async fn session_of(
             map.remove(&peer);
         }
         if map.len() >= ctx.max_sessions {
-            ctx.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.counters.drop_inc(DropReason::TableFull);
             drop(stream);
             return None;
         }
@@ -283,10 +288,12 @@ async fn session_of(
                 if reader.read_exact(&mut payload).await.is_err() {
                     break;
                 }
-                stats.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
                 if socket.send_to(&payload, peer).await.is_err() {
                     break;
                 }
+                // 发送成功才结算：口径与收包侧、TCP 侧一致
+                stats.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                ctx.counters.add_out(len as u64);
             }
             finish_session(&ctx, &sessions, peer, session_epoch).await;
         });

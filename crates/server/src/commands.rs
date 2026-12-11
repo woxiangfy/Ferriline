@@ -13,6 +13,7 @@ mod config;
 mod db;
 mod endpoint;
 mod setting;
+mod stats;
 mod tunnel;
 
 pub(super) use admin::admin_command;
@@ -21,4 +22,5 @@ pub(super) use config::config_command;
 pub(super) use db::db_command;
 pub(super) use endpoint::endpoint_command;
 pub(super) use setting::setting_command;
+pub(super) use stats::stats_command;
 pub(super) use tunnel::tunnel_command;

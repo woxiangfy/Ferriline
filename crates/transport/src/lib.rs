@@ -18,7 +18,9 @@ pub mod yamux_session;
 
 use std::io;
 
-pub use relay::{HALF_CLOSE_IDLE, RelayReport, kbps_to_bps, relay, relay_limited, stalled_total};
+pub use relay::{
+    HALF_CLOSE_IDLE, RelayError, RelayReport, kbps_to_bps, relay, relay_limited, stalled_total,
+};
 pub use session::{AsyncStream, BoxStream, Session};
 pub use tokio_rustls::TlsAcceptor;
 pub use yamux::Mode;

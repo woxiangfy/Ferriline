@@ -9,6 +9,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static PROTO_REJECT: AtomicU64 = AtomicU64::new(0);
 static ADMIN_MISS: AtomicU64 = AtomicU64::new(0);
 static PROTO_LEGACY: AtomicU64 = AtomicU64::new(0);
+static BYTES_IN: AtomicU64 = AtomicU64::new(0);
+static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
+static CONNLOG_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// 数据面累计流量（进程级，只会递增）
+///
+/// 逐隧道计数挂在监听运行态上，隧道禁用 / 改端口 / 重建监听都会连同计数器一起
+/// 销毁，求和结果会**回落**；`frl_bytes_*_total` 声明为 counter、overview 写着
+/// 「自本次启动累计」，都必须单调。因此「累计」只能读这里，逐隧道的数只用于
+/// 「这条隧道自监听起」的展示。
+pub fn add_bytes(bytes_in: u64, bytes_out: u64) {
+    if bytes_in > 0 {
+        BYTES_IN.fetch_add(bytes_in, Ordering::Relaxed);
+    }
+    if bytes_out > 0 {
+        BYTES_OUT.fetch_add(bytes_out, Ordering::Relaxed);
+    }
+}
+
+pub fn bytes_in_total() -> u64 {
+    BYTES_IN.load(Ordering::Relaxed)
+}
+
+pub fn bytes_out_total() -> u64 {
+    BYTES_OUT.load(Ordering::Relaxed)
+}
 
 /// 管理面入口前缀之外的请求数（这是「有人在扫」的唯一信号）
 pub fn admin_miss_inc() {
@@ -17,6 +43,19 @@ pub fn admin_miss_inc() {
 
 pub fn admin_miss_total() -> u64 {
     ADMIN_MISS.load(Ordering::Relaxed)
+}
+
+/// 连接日志因队列满被丢弃的条数
+///
+/// 模块文档一直写着「满了就丢并记数」，但此前只有逐条 `warn!`：既答不出丢了
+/// 多少，又会把日志系统自己淹掉。丢弃意味着这段时间的连接审计有缺口，必须
+/// 能被 Prometheus 看到。
+pub fn connlog_dropped_inc() {
+    CONNLOG_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn connlog_dropped_total() -> u64 {
+    CONNLOG_DROPPED.load(Ordering::Relaxed)
 }
 
 /// 协议版本不兼容而被拒绝的接入次数

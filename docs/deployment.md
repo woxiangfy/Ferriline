@@ -118,7 +118,7 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 | `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
 | `[log] level` / `format`                                 | 日志                                                                  |
 
-其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期、数据面选路）**全在 DB**，  
+其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期与行数上限、流量聚合保留期、数据面选路）**全在 DB**，  
 由 UI / CLI 修改后热生效。这是「DB 是唯一真相」的落地，不是遗漏。
 
 容器化时可以用环境变量覆盖，免去改文件：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、  
@@ -255,6 +255,14 @@ frl db check                                   # 完整性 + schema 版本
 
 服务端每天自动备份一次、保留 7 份，但**异地备份要自己做**（`backups/` 在同一块盘上，  
 盘挂了备份也挂）。
+
+数据库体积由三部分决定：连接日志（`log_retention_days` / `log_max_rows`）、流量聚合的  
+分钟层（`traffic_minute_days`）与小时层（`traffic_hour_days`）。日层按设计**不自动清理**，  
+按需手动维护（操作会写审计）：
+
+```bash
+frl stats purge --keep-days 730                # 只保留最近两年日层（0 = 全部删除）
+```
 
 ### 升级
 

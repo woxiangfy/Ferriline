@@ -163,16 +163,18 @@ pub(super) async fn serve_session(
     // 客户端既然回来了，健康状态就该重新判，而不是让它先吃几秒「快速拒绝」
     ctx.tunnels.reset_health(client.id).await;
 
-    let result = session_loop(&ctx, &client, ctrl, config_rx, kick).await;
+    let session_id = guard.session_id();
+    let result = session_loop(&ctx, &client, ctrl, config_rx, kick, session_id).await;
 
     // 返回 false 表示该客户端还有别的会话在线（ADR-014：tcp 族 + udp 族可以并行），
-    // 这时不能写回离线，也不能清统计——清掉就等于把仍在线的备线当成断线
+    // 这时不能写回离线——但仍要清掉**本会话**的统计子项，否则重连后的零值快照
+    // 会一直挂在那里，和另一条会话的和越算越大
     let offline = guard.finish().await;
+    ctx.stats.remove_session(client.id, session_id).await;
     // 优雅关闭最多等 2s：对端异常时 yamux 可能一直在等流关闭，
     // 超时后直接 drop（YamuxSession::Drop 会 abort driver 并关闭底层连接）
     let _ = timeout(Duration::from_secs(2), session.close()).await;
     if offline {
-        ctx.stats.remove_client(client.id).await;
         ctx.store
             .set_online(client.id, false, None, None, None)
             .await?;
@@ -188,6 +190,7 @@ async fn session_loop(
     ctrl: frl_transport::BoxStream,
     mut config_rx: mpsc::Receiver<ConfigSync>,
     kick: CancellationToken,
+    session_id: u64,
 ) -> Result<()> {
     let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
     let mut last_touch = Instant::now();
@@ -287,7 +290,8 @@ async fn session_loop(
                     }
                     Some(MsgType::StatsSync) => {
                         let stats: StatsSync = frameio::parse_msg(&payload)?;
-                        ctx.stats.report(client.id, stats).await;
+                        // 按会话归集：同一客户端的多条会话各报各的，查询时再求和
+                        ctx.stats.report(client.id, session_id, stats).await;
                     }
                     Some(MsgType::Error) => {
                         let err: ErrorMsg = frameio::parse_msg(&payload)?;
