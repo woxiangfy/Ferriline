@@ -83,6 +83,47 @@ pub fn open_log_file(name: &str) -> Result<std::fs::File> {
         .with_context(|| format!("打开日志文件失败: {}", path.display()))
 }
 
+/// 初始化 tracing（两个二进制共用，避免各写一份后漂移）
+///
+/// `service_mode = true`（Windows 服务）时 stdout 没有接收方（Session 0 没有控制台），
+/// 日志改写到 `<exe 目录>/logs/<service_name>.log`，格式与前台运行保持一致。
+/// 打不开日志文件不算致命：退回 stdout 并告警，免得服务因为日志路径起不来。
+///
+/// `level` 是 `RUST_LOG` 未设置时的默认级别；`json` 决定是否输出 JSON 行。
+pub fn init_tracing(level: &str, json: bool, service_name: &str, service_mode: bool) {
+    use std::io::IsTerminal;
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
+    let (writer, ansi) = if service_mode {
+        match open_log_file(service_name) {
+            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
+            Err(err) => {
+                eprintln!(
+                    "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"
+                );
+                (BoxMakeWriter::new(std::io::stdout), false)
+            }
+        }
+    } else {
+        (
+            BoxMakeWriter::new(std::io::stdout),
+            std::io::stdout().is_terminal(),
+        )
+    };
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(ansi)
+        .with_writer(writer);
+    if json {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

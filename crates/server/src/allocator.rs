@@ -188,22 +188,14 @@ impl TunnelWriter {
     ///
     /// 改 `public_port` 时不进临界区，会和并发的自动分配抢到同一个空闲端口
     /// （`allocate` 先查已占用、再 bind 试探，两步之间没有互斥）。
-    // 参数与 `Store::update_tunnel` 一一对应，拆结构体只会让调用点更啰嗦
-    #[allow(clippy::too_many_arguments)]
     pub async fn update(
         &self,
         store: &Store,
         id: i64,
-        name: Option<&str>,
-        public_port: Option<u16>,
-        target_host: Option<&str>,
-        target_port: Option<u16>,
-        enabled: Option<bool>,
+        patch: crate::store::TunnelPatch<'_>,
     ) -> Result<bool> {
         let _guard = self.lock.lock().await;
-        store
-            .update_tunnel(id, name, public_port, target_host, target_port, enabled)
-            .await
+        store.patch_tunnel(id, patch).await
     }
 }
 

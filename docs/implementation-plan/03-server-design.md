@@ -21,11 +21,11 @@ crates/server/src/
 │  └─ session.rs      # 控制流握手、HelloAck/ConfigSync、会话读循环与收尾
 ├─ registry.rs        # 在线会话注册表（client_id → 会话集合；选路与配额）
 ├─ confighub.rs       # 配置版本 + 快照 + 推送（隧道/策略变更共用）
-├─ tunnel.rs          # 隧道 supervisor：与 DB diff、起停监听、SNI 运行态
+├─ tunnel.rs          # 隧道 supervisor：与 DB diff、起停监听、组装运行期上下文
 │  ├─ counters.rs     # 逐隧道计数（连接/字节/丢弃原因）与 accept 限速
 │  ├─ policy.rs       # 来源策略 `SourcePolicy`（CIDR / 国家 / 限速 / PROXY 注入）
 │  ├─ tcp.rs          # 公网监听、accept 限速、单连接转发
-│  ├─ sni.rs          # SNI 分流：按端口 accept、读 ClientHello、查路由表
+│  ├─ sni.rs          # SNI 分流：端口级监听与路由表（含 `reconcile_sni`）、按端口 accept、读 ClientHello、查路由表
 │  └─ health.rs       # 目标健康状态单元（被动上报：采信 / 过期 / 复位，不做探测）
 ├─ udp.rs             # UDP 会话表与转发
 ├─ acl.rs             # 隧道级来源地址过滤（CIDR，deny 优先）

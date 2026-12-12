@@ -232,25 +232,9 @@ pub(super) async fn update_tunnel(
         None => None,
     };
 
-    if !state
-        .writer
-        .update(
-            &state.store,
-            id,
-            name,
-            public_port,
-            target_host,
-            target_port,
-            enabled,
-        )
-        .await?
-    {
-        return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
-    }
-    // 来源规则与限速单独一条 UPDATE：它们与端口/名称的冲突校验无关
+    // 来源规则与限速：与创建一致，只有请求里带了字段才归一化，没带就保持库里原值
     let allow_cidrs = object.get("allow_cidrs").and_then(Value::as_str);
     let deny_cidrs = object.get("deny_cidrs").and_then(Value::as_str);
-    // 与创建一致：只有请求里带了字段才归一化，没带就保持库里原值
     let allow_countries = match object.get("allow_countries").and_then(Value::as_str) {
         Some(text) => Some(
             crate::geo::normalize_list(text)
@@ -266,41 +250,50 @@ pub(super) async fn update_tunnel(
         None => None,
     };
     let rate_kbps = object.get("rate_kbps").and_then(Value::as_i64);
-    if allow_cidrs.is_some()
-        || deny_cidrs.is_some()
-        || allow_countries.is_some()
-        || deny_countries.is_some()
-        || rate_kbps.is_some()
-    {
-        // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
-        let countries_present = allow_countries
+    let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
+
+    // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
+    let countries_present = allow_countries
+        .as_deref()
+        .is_some_and(|text| !text.is_empty())
+        || deny_countries
             .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || deny_countries
-                .as_deref()
-                .is_some_and(|text| !text.is_empty());
-        if countries_present {
-            state.tunnels.ensure_geo_ready().await.map_err(|err| {
-                ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
-            })?;
-        }
-        state
-            .store
-            .set_tunnel_net_policy(
-                id,
+            .is_some_and(|text| !text.is_empty());
+    if countries_present {
+        state.tunnels.ensure_geo_ready().await.map_err(|err| {
+            ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
+        })?;
+    }
+
+    // 三组字段（端口/名称、来源策略、PROXY 模式）先全量校验、全部通过才写：任何一项
+    // 422 都不留半更新（见 `Store::patch_tunnel`）
+    let updated = state
+        .writer
+        .update(
+            &state.store,
+            id,
+            crate::store::TunnelPatch {
+                name,
+                public_port,
+                target_host,
+                target_port,
+                enabled,
                 allow_cidrs,
                 deny_cidrs,
-                allow_countries.as_deref(),
-                deny_countries.as_deref(),
+                allow_countries: allow_countries.as_deref(),
+                deny_countries: deny_countries.as_deref(),
                 rate_kbps,
-            )
-            .await?;
+                proxy_proto,
+            },
+        )
+        .await;
+    // 写失败时可能已有部分字段落库（并发冲突）：必须照常唤醒对齐，不能等 15s 兜底轮询
+    if !matches!(updated, Ok(false)) {
+        state.tunnels.notify_as(&session.user);
     }
-    // PROXY 注入模式单独一条 UPDATE：与端口/名称冲突校验无关，但要校验值域与同目标一致性
-    if let Some(text) = object.get("proxy_proto").and_then(Value::as_str) {
-        state.store.set_tunnel_proxy_proto(id, Some(text)).await?;
+    if !updated? {
+        return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
     }
-    state.tunnels.notify_as(&session.user);
 
     let tunnel = state
         .store
@@ -333,7 +326,7 @@ pub(super) async fn update_tunnel(
             allow_countries.as_deref(),
             deny_countries.as_deref(),
             rate_kbps,
-            object.get("proxy_proto").and_then(Value::as_str)
+            proxy_proto
         )),
     )
     .await;

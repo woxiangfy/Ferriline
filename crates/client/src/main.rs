@@ -67,7 +67,7 @@ fn run_as_windows_service(cli: cli::Cli) -> Result<()> {
 
 /// 主体逻辑；`service` 为 `Some` 表示当前进程由 Windows 服务控制器拉起
 async fn async_main(cli: cli::Cli, service: Option<frl_service::ServiceContext>) -> Result<()> {
-    cli::init_tracing(&cli, service.is_some())?;
+    cli::init_tracing(&cli, SERVICE.name, service.is_some())?;
     // 显式安装加密后端，不依赖 rustls 的隐式自动安装
     frl_transport::tls::install_crypto_provider();
 

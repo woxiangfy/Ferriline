@@ -229,44 +229,26 @@ async fn session_of(
         return None;
     }
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SESSION_QUEUE);
-    let stats = Arc::new(UdpStats::default());
-    let last_active = Arc::new(AtomicU64::new(now_ms() as u64));
-    let session_epoch = epoch.fetch_add(1, Ordering::Relaxed) + 1;
     let session_id = ctx.tunnel_id;
-
-    // 插入同样是同步区段：并发建流时复用它人会话，超限则放弃本条并归还配额
-    {
-        let mut map = sessions.lock().await;
-        if let Some(existing) = map.get(&peer) {
-            if !existing.tx.is_closed() {
-                drop(stream);
-                return Some((
-                    existing.tx.clone(),
-                    Arc::clone(&existing.stats),
-                    Arc::clone(&existing.last_active),
-                ));
-            }
-            map.remove(&peer);
+    let NewSession {
+        tx,
+        mut rx,
+        stats,
+        last_active,
+        epoch: session_epoch,
+    } = match insert_session(ctx, sessions, epoch, peer, Some(stream_slot)).await {
+        Some(Inserted::New(session)) => session,
+        // 并发建流时别人已经插好一条：复用它，自己这条流直接丢弃（对端会看到 FIN）
+        Some(Inserted::Existing(tx, stats, last_active)) => {
+            drop(stream);
+            return Some((tx, stats, last_active));
         }
-        if map.len() >= ctx.max_sessions {
-            ctx.counters.drop_inc(DropReason::TableFull);
+        // 容量已满（已计入 dropped）：流与配额随作用域归还
+        None => {
             drop(stream);
             return None;
         }
-        map.insert(
-            peer,
-            Session {
-                epoch: session_epoch,
-                tx: tx.clone(),
-                last_active: Arc::clone(&last_active),
-                stats: Arc::clone(&stats),
-                started_at: now_ms(),
-                _guard: ActiveGuard::new(Arc::clone(&ctx.counters)),
-                _stream_slot: Some(stream_slot),
-            },
-        );
-    }
+    };
     tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "已建立 UDP 会话");
 
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -354,41 +336,18 @@ async fn local_session(
         }
     };
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SESSION_QUEUE);
-    let stats = Arc::new(UdpStats::default());
-    let last_active = Arc::new(AtomicU64::new(now_ms() as u64));
-    let session_epoch = epoch.fetch_add(1, Ordering::Relaxed) + 1;
-
-    // 插入同样是同步区段：并发建连时复用它人会话，超限则放弃本条
-    {
-        let mut map = sessions.lock().await;
-        if let Some(existing) = map.get(&peer) {
-            if !existing.tx.is_closed() {
-                return Some((
-                    existing.tx.clone(),
-                    Arc::clone(&existing.stats),
-                    Arc::clone(&existing.last_active),
-                ));
-            }
-            map.remove(&peer);
-        }
-        if map.len() >= ctx.max_sessions {
-            ctx.counters.drop_inc(DropReason::TableFull);
-            return None;
-        }
-        map.insert(
-            peer,
-            Session {
-                epoch: session_epoch,
-                tx: tx.clone(),
-                last_active: Arc::clone(&last_active),
-                stats: Arc::clone(&stats),
-                started_at: now_ms(),
-                _guard: ActiveGuard::new(Arc::clone(&ctx.counters)),
-                _stream_slot: None,
-            },
-        );
-    }
+    let NewSession {
+        tx,
+        mut rx,
+        stats,
+        last_active,
+        epoch: session_epoch,
+    } = match insert_session(ctx, sessions, epoch, peer, None).await {
+        Some(Inserted::New(session)) => session,
+        // 并发建连时别人已经插好一条：复用它，自己这条到目标的连接随作用域丢弃
+        Some(Inserted::Existing(tx, stats, last_active)) => return Some((tx, stats, last_active)),
+        None => return None,
+    };
     tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "已建立本机 UDP 会话");
 
     // 本机归属没有「流被对端关掉」这个信号：目标不回包时 `recv` 会一直挂着，
@@ -439,6 +398,77 @@ async fn local_session(
     }
 
     Some((tx, stats, last_active))
+}
+
+/// 一条刚登记进会话表的新会话：通道与计数交给调用方去接上下游
+struct NewSession {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    stats: Arc<UdpStats>,
+    last_active: Arc<AtomicU64>,
+    epoch: u64,
+}
+
+/// `insert_session` 的两种结果
+enum Inserted {
+    /// 并发建流 / 建连时别人已经插好一条：复用它，调用方把自己刚建的上游丢弃
+    Existing(mpsc::Sender<Vec<u8>>, Arc<UdpStats>, Arc<AtomicU64>),
+    New(NewSession),
+}
+
+/// 把一条新建的会话登记进会话表（远端与本机两条路径共用）
+///
+/// 锁内只有同步操作：查重 → 查容量 → 插入。建流 / 建连都在锁外完成（单会话慢不再
+/// 拖住整条隧道的收包与 janitor，F4 的修复点），因此回到锁内时别人可能已经插好
+/// 同源地址的会话——这时复用它，本条上游作废；容量已满则放弃本条并计入 `dropped`，
+/// 并发流配额随传入的 `stream_slot` 一并归还。
+async fn insert_session(
+    ctx: &Arc<UdpCtx>,
+    sessions: &Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    epoch: &Arc<AtomicU64>,
+    peer: SocketAddr,
+    stream_slot: Option<StreamSlot>,
+) -> Option<Inserted> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(SESSION_QUEUE);
+    let stats = Arc::new(UdpStats::default());
+    let last_active = Arc::new(AtomicU64::new(now_ms() as u64));
+    let session_epoch = epoch.fetch_add(1, Ordering::Relaxed) + 1;
+    {
+        let mut map = sessions.lock().await;
+        if let Some(existing) = map.get(&peer) {
+            if !existing.tx.is_closed() {
+                return Some(Inserted::Existing(
+                    existing.tx.clone(),
+                    Arc::clone(&existing.stats),
+                    Arc::clone(&existing.last_active),
+                ));
+            }
+            map.remove(&peer);
+        }
+        if map.len() >= ctx.max_sessions {
+            ctx.counters.drop_inc(DropReason::TableFull);
+            return None;
+        }
+        map.insert(
+            peer,
+            Session {
+                epoch: session_epoch,
+                tx: tx.clone(),
+                last_active: Arc::clone(&last_active),
+                stats: Arc::clone(&stats),
+                started_at: now_ms(),
+                _guard: ActiveGuard::new(Arc::clone(&ctx.counters)),
+                _stream_slot: stream_slot,
+            },
+        );
+    }
+    Some(Inserted::New(NewSession {
+        tx,
+        rx,
+        stats,
+        last_active,
+        epoch: session_epoch,
+    }))
 }
 
 /// 会话回收定时器：空闲超时或发送端已关闭的条目移除

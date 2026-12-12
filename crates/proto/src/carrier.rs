@@ -9,12 +9,6 @@
 //! 常量即自然对齐。改这里只影响「哪些方式可用、怎么排序」，不会让新老版本的字节流互通性
 //! 发生变化；真正的 wire 变更仍受 `AGENTS.md` 4.1 的双端同步约束。
 
-/// 老版本固定握手路径
-///
-/// 仅作为调试模式（裸 token 且未给 `--path`）的兜底；接入码 v3 总是显式携带
-/// 服务器级路径。固定路径本身是指纹，不再作为默认值。
-pub const LEGACY_PATH: &str = "/__frl/bridge";
-
 /// 一个接入方式的静态描述
 #[derive(Debug, Clone, Copy)]
 pub struct CarrierMeta {

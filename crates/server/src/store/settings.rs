@@ -29,6 +29,70 @@ pub fn is_editable_setting(key: &str) -> bool {
     SETTING_KEYS.contains(&key)
 }
 
+/// 单个设置项的取值校验（管理面与 CLI 共用同一套规则）
+///
+/// 返回 `Err(说明)` 时调用方不得写库。规则只在这里写一遍：早先范围校验只在管理面的
+/// `PATCH /api/settings` 里，`frl setting set` 能把 0 / 越界值原样写进库，运行时再靠
+/// 各读取处自己 clamp 兜底——「写进去的值」与「实际生效的值」不一致最难查。
+///
+/// 跨字段约束（端口区间 `start <= end`）不在这里：它要合并库里的现值，由调用方单独判。
+pub fn validate_setting_value(key: &str, value: &str) -> std::result::Result<(), String> {
+    let int = |key: &str| -> std::result::Result<i64, String> {
+        value
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("{key} 非法: {value}"))
+    };
+    match key {
+        "port_range_start" | "port_range_end" => {
+            let port: u16 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("{key} 非法: {value}"))?;
+            if port == 0 {
+                return Err(format!("{key} 不能为 0"));
+            }
+        }
+        "log_retention_days" => {
+            let days = int(key)?;
+            if !(1..=3650).contains(&days) {
+                return Err("log_retention_days 必须在 1..=3650".to_string());
+            }
+        }
+        "traffic_minute_days" | "traffic_hour_days" => {
+            let days = int(key)?;
+            if !(1..=3_650).contains(&days) {
+                return Err(format!("{key} 必须在 1..=3650 天"));
+            }
+        }
+        "log_max_rows" => {
+            let rows = int(key)?;
+            if !(0..=100_000_000).contains(&rows) {
+                return Err("log_max_rows 必须在 0..=100000000（0 表示不限制）".to_string());
+            }
+        }
+        "udp_session_idle_secs" => {
+            let secs = int(key)?;
+            if !(1..=3600).contains(&secs) {
+                return Err("udp_session_idle_secs 必须在 1..=3600".to_string());
+            }
+        }
+        "max_udp_sessions_per_tunnel" => {
+            let limit = int(key)?;
+            if !(1..=65_535).contains(&limit) {
+                return Err("max_udp_sessions_per_tunnel 必须在 1..=65535".to_string());
+            }
+        }
+        "data_plane" if !matches!(value, "primary_backup" | "round_robin") => {
+            return Err(format!(
+                "data_plane 取值非法: {value}（可选 primary_backup / round_robin）"
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn setting(&self, key: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT value FROM settings WHERE key = ?")

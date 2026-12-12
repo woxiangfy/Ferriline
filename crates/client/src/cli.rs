@@ -269,6 +269,13 @@ fn build_plan(token: &str, servers: Vec<String>, cli: &Cli) -> Result<ServerPlan
     if cli.carrier == "tls" && pin.is_none() {
         bail!("tls 承载必须提供 --pin sha256:...（或用接入码启动）");
     }
+    // ws 族必须显式给握手路径：历史固定路径 `/__frl/bridge` 本身就是指纹，早已不再使用
+    if matches!(cli.carrier.as_str(), "ws" | "wss" | "httpupgrade") && cli.path.is_none() {
+        bail!(
+            "{} 承载必须提供 --path（握手路径随接入码下发；裸 token 调试模式请显式指定）",
+            cli.carrier
+        );
+    }
     let methods = vec![cli.carrier.clone()];
     let addresses = servers
         .into_iter()
@@ -290,46 +297,23 @@ fn build_plan(token: &str, servers: Vec<String>, cli: &Cli) -> Result<ServerPlan
 
 /// 初始化日志：级别与格式都只接受已知取值，写错直接报错而不是静默退回 info
 ///
-/// `service_mode = true`（Windows 服务）时 stdout 没有接收方，日志改写到
-/// `<exe 目录>/logs/frl-client.log`。
-pub(crate) fn init_tracing(cli: &Cli, service_mode: bool) -> Result<()> {
-    use std::io::IsTerminal;
-    use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+/// 真正的初始化在 [`frl_service::init_tracing`]（服务端用同一份），`service_mode = true`
+/// （Windows 服务）时 stdout 没有接收方，日志改写到 `<exe 目录>/logs/<service_name>.log`。
+pub(crate) fn init_tracing(cli: &Cli, service_name: &str, service_mode: bool) -> Result<()> {
     match cli.log_level.as_str() {
         "trace" | "debug" | "info" | "warn" | "error" => {}
         other => bail!("--log-level 取值非法: {other}"),
     }
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level));
-    // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
-    let (writer, ansi) = if service_mode {
-        match frl_service::open_log_file("frl-client") {
-            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
-            Err(err) => {
-                eprintln!(
-                    "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"
-                );
-                (BoxMakeWriter::new(std::io::stdout), false)
-            }
-        }
-    } else {
-        (
-            BoxMakeWriter::new(std::io::stdout),
-            std::io::stdout().is_terminal(),
-        )
-    };
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(ansi)
-        .with_writer(writer);
     match cli.log_format.as_str() {
-        "json" => {
-            builder.json().init();
-        }
-        "text" => builder.init(),
+        "text" | "json" => {}
         other => bail!("--log-format 取值非法: {other}（可选 text/json）"),
     }
+    frl_service::init_tracing(
+        &cli.log_level,
+        cli.log_format == "json",
+        service_name,
+        service_mode,
+    );
     Ok(())
 }
 
@@ -445,6 +429,31 @@ mod tests {
         let mut cli = cli_parts(vec![], vec![]);
         cli.carrier = "tls".into();
         assert!(build_plan("raw-token", vec!["1.2.3.4:8024".into()], &cli).is_err());
+    }
+
+    /// 回归：裸 token + ws 族必须显式给 `--path`
+    ///
+    /// 历史固定路径 `/__frl/bridge` 本身就是指纹，ADR-016 起不再作为兜底；没有路径时
+    /// 必须在启动阶段报错，而不是连上去才被握手拒绝。
+    #[test]
+    fn debug_mode_requires_path_for_http_carriers() {
+        for carrier in ["ws", "wss", "httpupgrade"] {
+            let mut cli = cli_parts(vec![], vec![]);
+            cli.pin = Some(format_pin(&[2u8; 32]));
+            cli.carrier = carrier.into();
+            let err = build_plan("raw-token", vec!["1.2.3.4:8024".into()], &cli).unwrap_err();
+            assert!(err.to_string().contains("--path"), "{carrier}: {err}");
+        }
+        // 不走 HTTP 升级的方式不需要路径
+        for carrier in ["tls", "quic", "tcp"] {
+            let mut cli = cli_parts(vec![], vec![]);
+            cli.pin = Some(format_pin(&[2u8; 32]));
+            cli.carrier = carrier.into();
+            assert!(
+                build_plan("raw-token", vec!["1.2.3.4:8024".into()], &cli).is_ok(),
+                "{carrier} 不该要求 --path"
+            );
+        }
     }
 
     #[test]

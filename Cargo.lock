@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "frl"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -614,12 +614,11 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "frl-client"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -629,12 +628,11 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "frl-proto"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -645,18 +643,20 @@ dependencies = [
 
 [[package]]
 name = "frl-service"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "windows-service",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "frl-transport"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "frl-proto",

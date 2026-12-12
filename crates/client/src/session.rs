@@ -74,66 +74,7 @@ pub async fn connect_once(
     target: &Target,
     on_ready: impl FnOnce(),
 ) -> Result<Outcome> {
-    let yamux_config = frl_transport::yamux_session::default_config;
-    // 调试模式未给 --path 时退回历史固定路径；接入码 v3 总是携带服务器级路径
-    let path = target
-        .path
-        .as_deref()
-        .unwrap_or(frl_proto::carrier::LEGACY_PATH);
-    let host = tls::host_of(&target.addr).to_string();
-    let pin = config.pin;
-
-    let session: Arc<dyn frl_transport::Session> = match target.carrier.as_str() {
-        "tls" => {
-            let pin = pin.ok_or_else(|| anyhow!("tls 承载需要接入码中的证书指纹"))?;
-            let stream = tls::dial(&target.addr, &host, pin, CONNECT_TIMEOUT)
-                .await
-                .context("TLS 建连失败")?;
-            Arc::new(YamuxSession::new(stream, Mode::Client, yamux_config()))
-        }
-        "tcp" => {
-            let stream = dial_tcp(&target.addr).await?;
-            Arc::new(YamuxSession::new(stream, Mode::Client, yamux_config()))
-        }
-        "ws" => {
-            let stream = dial_tcp(&target.addr).await?;
-            let ws = frl_transport::ws::client(stream, &host, path)
-                .await
-                .context("WebSocket 握手失败")?;
-            Arc::new(YamuxSession::new(ws, Mode::Client, yamux_config()))
-        }
-        "wss" => {
-            let pin = pin.ok_or_else(|| anyhow!("wss 承载需要接入码中的证书指纹"))?;
-            // 接入点内 ws 族走 HTTP/1.1 ALPN，裸 tls 走 frl/1（ADR-014）
-            let stream =
-                tls::dial_with_alpn(&target.addr, &host, pin, tls::ALPN_HTTP, CONNECT_TIMEOUT)
-                    .await
-                    .context("TLS 建连失败")?;
-            let ws = frl_transport::ws::client(stream, &host, path)
-                .await
-                .context("WebSocket 握手失败")?;
-            Arc::new(YamuxSession::new(ws, Mode::Client, yamux_config()))
-        }
-        "httpupgrade" => {
-            let pin = pin.ok_or_else(|| anyhow!("httpupgrade 承载需要接入码中的证书指纹"))?;
-            let stream =
-                tls::dial_with_alpn(&target.addr, &host, pin, tls::ALPN_HTTP, CONNECT_TIMEOUT)
-                    .await
-                    .context("TLS 建连失败")?;
-            let upgraded = frl_transport::httpupgrade::client(stream, &host, path)
-                .await
-                .context("httpupgrade 握手失败")?;
-            Arc::new(YamuxSession::new(upgraded, Mode::Client, yamux_config()))
-        }
-        "quic" => {
-            let pin = pin.ok_or_else(|| anyhow!("quic 承载需要接入码中的证书指纹"))?;
-            let session = frl_transport::quic::dial(pin, &target.addr, &host, QUIC_CONNECT_TIMEOUT)
-                .await
-                .context("QUIC 建连失败")?;
-            Arc::new(session)
-        }
-        other => bail!("不支持的承载: {other}"),
-    };
+    let session = dial_session(target, config.pin).await?;
     // 数据面要与会话循环共享同一个会话句柄（`Arc<dyn Session>`）
 
     let hello_timeout = Duration::from_secs(HELLO_TIMEOUT_SECS);
@@ -208,6 +149,85 @@ pub async fn connect_once(
     }
     session.close().await;
     outcome
+}
+
+/// 按接入方式建一条会话
+///
+/// 六个分支只在三处不同：底层怎么拨（裸 TCP / TLS / TLS + HTTP ALPN / QUIC）、要不要
+/// 握手路径、要不要证书指纹。拨完除 QUIC 外一律套 yamux（[`yamux_over`]）。
+async fn dial_session(
+    target: &Target,
+    pin: Option<[u8; 32]>,
+) -> Result<Arc<dyn frl_transport::Session>> {
+    let host = tls::host_of(&target.addr).to_string();
+    let carrier = target.carrier.as_str();
+    // 握手路径：接入码 v3 总是携带服务器级路径；裸 token 调试模式必须显式给 `--path`。
+    // 历史固定路径 `/__frl/bridge` 本身就是指纹，早已不再使用，这里没有兜底。
+    let path = || {
+        target.path.as_deref().ok_or_else(|| {
+            anyhow!("{carrier} 承载需要握手路径（接入码自带；裸 token 调试模式请显式给 --path）")
+        })
+    };
+    let pin = || pin.ok_or_else(|| anyhow!("{carrier} 承载需要接入码中的证书指纹"));
+
+    let session: Arc<dyn frl_transport::Session> = match carrier {
+        "tls" => yamux_over(
+            tls::dial(&target.addr, &host, pin()?, CONNECT_TIMEOUT)
+                .await
+                .context("TLS 建连失败")?,
+        ),
+        "tcp" => yamux_over(dial_tcp(&target.addr).await?),
+        "ws" => {
+            let stream = dial_tcp(&target.addr).await?;
+            yamux_over(
+                frl_transport::ws::client(stream, &host, path()?)
+                    .await
+                    .context("WebSocket 握手失败")?,
+            )
+        }
+        "wss" => {
+            // 接入点内 ws 族走 HTTP/1.1 ALPN，裸 tls 走 frl/1（ADR-014）
+            let stream =
+                tls::dial_with_alpn(&target.addr, &host, pin()?, tls::ALPN_HTTP, CONNECT_TIMEOUT)
+                    .await
+                    .context("TLS 建连失败")?;
+            yamux_over(
+                frl_transport::ws::client(stream, &host, path()?)
+                    .await
+                    .context("WebSocket 握手失败")?,
+            )
+        }
+        "httpupgrade" => {
+            let stream =
+                tls::dial_with_alpn(&target.addr, &host, pin()?, tls::ALPN_HTTP, CONNECT_TIMEOUT)
+                    .await
+                    .context("TLS 建连失败")?;
+            yamux_over(
+                frl_transport::httpupgrade::client(stream, &host, path()?)
+                    .await
+                    .context("httpupgrade 握手失败")?,
+            )
+        }
+        "quic" => Arc::new(
+            frl_transport::quic::dial(pin()?, &target.addr, &host, QUIC_CONNECT_TIMEOUT)
+                .await
+                .context("QUIC 建连失败")?,
+        ),
+        other => bail!("不支持的承载: {other}"),
+    };
+    Ok(session)
+}
+
+/// 在已建立的字节通道上套一层 yamux 会话（客户端模式）
+fn yamux_over<S>(stream: S) -> Arc<dyn frl_transport::Session>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    Arc::new(YamuxSession::new(
+        stream,
+        Mode::Client,
+        frl_transport::yamux_session::default_config(),
+    ))
 }
 
 /// 建立裸 TCP 连接（ws / tcp 承载复用）

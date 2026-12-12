@@ -48,20 +48,31 @@ pub(super) fn reject_local(client: &ClientRow, action: &str) -> Result<(), ApiEr
 pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
     let clients = state.store.clients().await?;
     let tunnels = state.store.tunnels().await?;
-    let online: std::collections::HashSet<i64> =
-        state.registry.client_ids().await.into_iter().collect();
+    // 隧道数按客户端建索引：逐个客户端线性扫全表是 O(客户端数 × 隧道数)
+    let mut tunnel_counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for tunnel in &tunnels {
+        *tunnel_counts.entry(tunnel.client_id).or_default() += 1;
+    }
+    // 会话只取一次快照再按客户端归组（快照按建立先后排序，与逐个查的顺序一致）：
+    // 逐个客户端 `sessions_of` 是 N 次锁等待，客户端一多列表页就明显变慢
+    let mut carriers: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    for session in state.registry.snapshot().await {
+        carriers
+            .entry(session.client_id)
+            .or_default()
+            .push(session.carrier);
+    }
     let mut items = Vec::with_capacity(clients.len());
     for client in &clients {
-        let count = tunnels
-            .iter()
-            .filter(|tunnel| tunnel.client_id == client.id)
-            .count();
-        let carriers = state.registry.sessions_of(client.id).await;
         items.push(client_json(
             client,
-            count,
-            online.contains(&client.id),
-            &carriers,
+            tunnel_counts.get(&client.id).copied().unwrap_or(0),
+            carriers.contains_key(&client.id),
+            carriers
+                .get(&client.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
         ));
     }
     Ok(Json(json!({ "items": items })))

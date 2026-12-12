@@ -448,10 +448,11 @@ mod snapshots;
 mod traffic;
 mod tunnels;
 
-pub use settings::{SETTING_KEYS, is_editable_setting};
+pub use endpoints::validate_methods;
+pub use settings::{SETTING_KEYS, is_editable_setting, validate_setting_value};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficTier, floor_to as traffic_floor};
-pub use tunnels::TunnelSpec;
+pub use tunnels::{TunnelPatch, TunnelSpec};
 
 #[cfg(test)]
 mod tests;

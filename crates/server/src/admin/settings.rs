@@ -46,71 +46,9 @@ pub(super) async fn patch_settings(
                 )));
             }
         };
-        // 数字类设置做取值范围校验，避免把监听或超时改成 0 之类
-        match key.as_str() {
-            "port_range_start" | "port_range_end" => {
-                let port: u16 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if port == 0 {
-                    return Err(ApiError::Unprocessable(format!("{key} 不能为 0")));
-                }
-            }
-            "log_retention_days" => {
-                let days: i64 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if !(1..=3650).contains(&days) {
-                    return Err(ApiError::Unprocessable(
-                        "log_retention_days 必须在 1..=3650".to_string(),
-                    ));
-                }
-            }
-            "traffic_minute_days" | "traffic_hour_days" => {
-                let days: i64 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if !(1..=3_650).contains(&days) {
-                    return Err(ApiError::Unprocessable(format!("{key} 必须在 1..=3650 天")));
-                }
-            }
-            "log_max_rows" => {
-                let rows: i64 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if !(0..=100_000_000).contains(&rows) {
-                    return Err(ApiError::Unprocessable(
-                        "log_max_rows 必须在 0..=100000000（0 表示不限制）".to_string(),
-                    ));
-                }
-            }
-            "udp_session_idle_secs" => {
-                let secs: i64 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if !(1..=3600).contains(&secs) {
-                    return Err(ApiError::Unprocessable(
-                        "udp_session_idle_secs 必须在 1..=3600".to_string(),
-                    ));
-                }
-            }
-            "max_udp_sessions_per_tunnel" => {
-                let limit: i64 = text
-                    .parse()
-                    .map_err(|_| ApiError::Unprocessable(format!("{key} 非法: {text}")))?;
-                if !(1..=65_535).contains(&limit) {
-                    return Err(ApiError::Unprocessable(
-                        "max_udp_sessions_per_tunnel 必须在 1..=65535".to_string(),
-                    ));
-                }
-            }
-            "data_plane" if !matches!(text.as_str(), "primary_backup" | "round_robin") => {
-                return Err(ApiError::Unprocessable(format!(
-                    "data_plane 取值非法: {text}（可选 primary_backup / round_robin）"
-                )));
-            }
-            _ => {}
-        }
+        // 单值校验（范围与枚举）与管理面 CLI 共用同一套规则，放在 store 层：
+        // 两边各写一份就会出现「页面拒绝、CLI 放行」，库里留下永远不生效的值
+        crate::store::validate_setting_value(key, &text).map_err(ApiError::Unprocessable)?;
         items.push((key.clone(), text));
     }
 

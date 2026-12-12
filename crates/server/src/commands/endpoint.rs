@@ -101,30 +101,11 @@ pub(crate) async fn endpoint_command(store: &Store, action: EndpointAction) -> R
 }
 
 /// 解析逗号分隔的方式列表（大小写不敏感，未知项直接报错而不是静默丢掉）
+///
+/// 校验规则与管理面共用同一套（[`crate::store::validate_methods`]）。
 fn parse_methods(text: &str) -> Result<Vec<String>> {
-    let mut list = Vec::new();
-    for raw in text.split(',') {
-        let name = raw.trim().to_ascii_lowercase();
-        if name.is_empty() {
-            continue;
-        }
-        if !frl_proto::carrier::is_known(&name) || !frl_proto::carrier::implemented(&name) {
-            bail!(
-                "未知接入方式: {name}（可选：{}）",
-                frl_proto::carrier::CARRIERS
-                    .iter()
-                    .filter(|meta| meta.implemented)
-                    .map(|meta| meta.name)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-        }
-        list.push(name);
-    }
-    if list.is_empty() {
-        bail!("接入方式不能为空");
-    }
-    Ok(frl_proto::carrier::normalize(&list))
+    let list: Vec<String> = text.split(',').map(str::to_string).collect();
+    crate::store::validate_methods(&list, false)
 }
 
 fn print_endpoints(endpoints: &[EndpointRow]) {

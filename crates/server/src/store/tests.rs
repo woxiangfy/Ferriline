@@ -777,6 +777,110 @@ async fn tunnel_update_and_delete() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 回归：改端口的冲突判定必须与新增完全一致（同一套 `port_conflict` 规则）
+///
+/// 旧实现里新增按「tcp 与 sni 互斥、不同域名的 sni 可共用端口」判定，改端口却只按
+/// 「同类型且同端口」判定：于是「tcp 改到 sni 占着的端口」被放过（运行时 bind 失败才
+/// 变成 error 态），「不同域名的 sni 改到同一端口」又会被误报 409。
+#[tokio::test]
+async fn tunnel_update_port_conflict_matches_create_rules() {
+    let (store, dir) = temp_store().await;
+    let (owner, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let (other, _) = store.add_client("nas", None, None, None).await.unwrap();
+    let sni = |name: &'static str, port: u16, host: &'static str| TunnelSpec {
+        client_id: other,
+        name,
+        kind: "sni",
+        public_port: port,
+        sni_host: host,
+        target_host: "127.0.0.1",
+        target_port: 443,
+        allow_cidrs: "",
+        deny_cidrs: "",
+        allow_countries: "",
+        deny_countries: "",
+        rate_kbps: 0,
+        proxy_proto: "none",
+    };
+    let tcp = store
+        .add_tunnel(owner, "ssh", "tcp", 20_030, "127.0.0.1", 22)
+        .await
+        .unwrap();
+    let site_a = store
+        .add_tunnel_full(sni("site-a", 20_031, "a.example.com"))
+        .await
+        .unwrap();
+    let site_b = store
+        .add_tunnel_full(sni("site-b", 20_032, "b.example.com"))
+        .await
+        .unwrap();
+    let site_a2 = store
+        .add_tunnel_full(sni("site-a2", 20_033, "a.example.com"))
+        .await
+        .unwrap();
+
+    // tcp 与 sni 抢同一个 TCP 端口：改端口必须报冲突（与新增一致）
+    let err = store
+        .update_tunnel(tcp, None, Some(20_031), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<TunnelConflict>().is_some(),
+        "tcp 改到 sni 占着的端口应冲突: {err}"
+    );
+
+    // sni 改到 tcp 占着的端口同样冲突
+    let err = store
+        .update_tunnel(site_a, None, Some(20_030), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<TunnelConflict>().is_some(),
+        "sni 改到 tcp 占着的端口应冲突: {err}"
+    );
+
+    // 同域名的两条 sni 仍然冲突
+    let err = store
+        .update_tunnel(site_a2, None, Some(20_031), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<TunnelConflict>().is_some(),
+        "同域名的 sni 改到同一端口应冲突: {err}"
+    );
+
+    // 不同域名的两条 sni 本来就该共用端口：改端口不能误报冲突
+    assert!(
+        store
+            .update_tunnel(site_b, None, Some(20_031), None, None, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .tunnel_by_id(site_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .public_port,
+        20_031
+    );
+
+    // udp 与 tcp 端口空间独立：udp 改到 tcp 的端口不算冲突
+    let dns = store
+        .add_tunnel(owner, "dns", "udp", 20_034, "127.0.0.1", 53)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_tunnel(dns, None, Some(20_030), None, None, None)
+            .await
+            .unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 参数校验下沉到 store 后，REST 与 CLI 共用同一套规则与同一个错误类型（映射 422）
 #[tokio::test]
 async fn tunnel_param_validation_is_store_side() {
@@ -1030,6 +1134,173 @@ async fn seed_one_endpoint_serving_tcp_and_udp_on_the_same_port() {
     drop(store);
     let store = Store::open(&dir).await.expect("重开测试库");
     assert_eq!(store.bridge_path().await.unwrap(), rotated);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 回归：PATCH 里任何一项不合法，都不能留下「前几组已落库」的半更新
+///
+/// 三组字段（端口/名称、来源策略、PROXY 模式）过去由管理面分三次写：先写端口/名称，
+/// 再校验来源策略与 PROXY 模式——后两步 422 时第一步已经落库，界面报错而配置改了一半。
+/// 现在 `patch_tunnel` 先全量校验，全部通过才写。
+#[tokio::test]
+async fn tunnel_patch_validates_everything_before_writing() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let tunnel = store
+        .add_tunnel_full(TunnelSpec {
+            client_id: client,
+            name: "ssh",
+            kind: "tcp",
+            public_port: 20_060,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port: 22,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+            proxy_proto: "none",
+        })
+        .await
+        .unwrap();
+
+    // 改名 + 改端口都合法，但 PROXY 模式拼错：整条 PATCH 必须失败，且一行都不能改
+    let err = store
+        .patch_tunnel(
+            tunnel,
+            TunnelPatch {
+                name: Some("renamed"),
+                public_port: Some(20_061),
+                proxy_proto: Some("bogus"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+    // 来源规则非法同理：端口/名称这一组不能先落库
+    let err = store
+        .patch_tunnel(
+            tunnel,
+            TunnelPatch {
+                name: Some("renamed"),
+                allow_cidrs: Some("not-a-cidr"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+    let row = store.tunnel_by_id(tunnel).await.unwrap().unwrap();
+    assert_eq!(row.name, "ssh", "校验失败不能留下改名");
+    assert_eq!(row.public_port, 20_060, "校验失败不能留下改端口");
+    assert_eq!(row.allow_cidrs, "");
+    assert_eq!(row.proxy_proto, "none");
+
+    // 三组都合法：一次 PATCH 全部生效
+    assert!(
+        store
+            .patch_tunnel(
+                tunnel,
+                TunnelPatch {
+                    name: Some("renamed"),
+                    public_port: Some(20_061),
+                    allow_cidrs: Some("10.0.0.0/8"),
+                    proxy_proto: Some("v1"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let row = store.tunnel_by_id(tunnel).await.unwrap().unwrap();
+    assert_eq!(row.name, "renamed");
+    assert_eq!(row.public_port, 20_061);
+    assert_eq!(row.allow_cidrs, "10.0.0.0/8");
+    assert_eq!(row.proxy_proto, "v1");
+
+    // 不存在的隧道：false，不写任何东西
+    assert!(
+        !store
+            .patch_tunnel(999_999, TunnelPatch::default())
+            .await
+            .unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 回归：同一条 PATCH 既改目标又改 PROXY 模式时，冲突要按**改完之后**的目标判
+///
+/// 预检若拿旧目标去比「同一目标不能混用模式」，会把「搬到新目标并启用 v1」误拒；
+/// 真正写库时比的是新目标，两处口径必须一致。
+#[tokio::test]
+async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let spec = |name: &'static str, port: u16, target_port: u16, proxy: &'static str| TunnelSpec {
+        client_id: client,
+        name,
+        kind: "tcp",
+        public_port: port,
+        sni_host: "",
+        target_host: "127.0.0.1",
+        target_port,
+        allow_cidrs: "",
+        deny_cidrs: "",
+        allow_countries: "",
+        deny_countries: "",
+        rate_kbps: 0,
+        proxy_proto: proxy,
+    };
+    store
+        .add_tunnel_full(spec("web", 20_070, 8080, "v1"))
+        .await
+        .unwrap();
+    let other = store
+        .add_tunnel_full(spec("api", 20_071, 9090, "none"))
+        .await
+        .unwrap();
+
+    // 搬到 web 的目标且模式不同（none ≠ v1）：必须拒绝，且不能留下「目标已改」
+    //
+    // 预检若拿旧目标（9090，没人共用）去比，这里会放行，然后写阶段才撞上冲突——
+    // 目标已经落库，正是半更新。
+    let err = store
+        .patch_tunnel(
+            other,
+            TunnelPatch {
+                target_port: Some(8080),
+                proxy_proto: Some("none"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("不能混用"), "{err}");
+    let row = store.tunnel_by_id(other).await.unwrap().unwrap();
+    assert_eq!(row.target_port, 9090, "预检失败不能留下改目标");
+    assert_eq!(row.proxy_proto, "none");
+
+    // 搬到没人占用的目标并启用 v1：按新目标判不冲突，必须放行
+    assert!(
+        store
+            .patch_tunnel(
+                other,
+                TunnelPatch {
+                    target_port: Some(7070),
+                    proxy_proto: Some("v1"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let row = store.tunnel_by_id(other).await.unwrap().unwrap();
+    assert_eq!(row.target_port, 7070);
+    assert_eq!(row.proxy_proto, "v1");
 
     let _ = std::fs::remove_dir_all(dir);
 }

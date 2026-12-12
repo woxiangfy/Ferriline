@@ -25,25 +25,56 @@ pub use abuse::AbuseGuard;
 /// `settings` 表中存放策略的键
 pub const SECURITY_KEY: &str = "security";
 
-/// `PATCH /api/security` 可接受的字段（未知字段直接 400）
-pub const SECURITY_KEYS: [&str; 16] = [
-    "preset",
-    "max_clients",
-    "max_tunnels_per_client",
-    "max_streams_per_client",
-    "max_conns_global",
-    "max_conns_per_ip",
-    "accept_rate_per_tunnel",
-    "ip_allowlist_enabled",
-    "token_ttl_days",
-    "token_grace_hours",
-    "enroll_ttl_hours",
-    "fail_window_secs",
-    "fail_threshold",
-    "block_secs",
-    "decoy_response",
-    "probe_rate_per_min",
-];
+/// 策略覆盖字段清单：只列一次，生成 `SECURITY_KEYS` 与 `Patch` 的三个字段级方法
+///
+/// 15 个字段过去在 `SECURITY_KEYS`、`apply_to`、`merge_from`、`clear` 四处平行声明，
+/// 加一个字段要改四处、漏一处就是静默失效（`apply_to` 漏了等于该覆盖永远不生效）。
+/// `Patch` / `Settings` 两个结构体仍手写：它们带 serde 属性与逐字段注释，宏生成更难读；
+/// 数值区间留在 `ranges()`，形状不同（只有数值字段有区间），不塞进这个宏。
+macro_rules! security_overrides {
+    ($($field:ident),+ $(,)?) => {
+        /// `PATCH /api/security` 可接受的字段（未知字段直接 400）
+        pub const SECURITY_KEYS: &[&str] = &["preset", $(stringify!($field)),+];
+
+        impl Patch {
+            /// 应用到基线（字段级覆盖）
+            pub fn apply_to(&self, mut settings: Settings) -> Settings {
+                $(if let Some(value) = self.$field {
+                    settings.$field = value;
+                })+
+                settings
+            }
+
+            /// 合并一份新提交的覆盖：`None` 表示沿用旧值
+            ///
+            /// 鉴权/策略校验必须针对「合并后的生效值」。抽成类型化合并而不是在 handler 里
+            /// 走 JSON Value，是为了让合并结果可以被单测直接钉住。
+            pub fn merge_from(&mut self, incoming: &Patch) {
+                if let Some(value) = incoming.preset {
+                    self.preset = Some(value);
+                }
+                $(if let Some(value) = incoming.$field {
+                    self.$field = Some(value);
+                })+
+            }
+
+            /// 清除单个覆盖项，让它回落到预设基线
+            ///
+            /// 返回 `false` 表示这个键不可清除（未知键或 `preset` 本身）。
+            /// 「恢复继承」必须能真的删掉覆盖值：只把值改成与当前基线相同，
+            /// 会在下次切换预设时继续把旧值钉住，正是管理面最容易误判的地方。
+            pub fn clear(&mut self, key: &str) -> bool {
+                match key {
+                    $(stringify!($field) => {
+                        self.$field = None;
+                        true
+                    })+
+                    _ => false,
+                }
+            }
+        }
+    };
+}
 
 /// 校验失败的字段（管理面据此返回 422 并指出字段）
 #[derive(Debug, Clone)]
@@ -219,122 +250,23 @@ pub struct Patch {
     pub probe_rate_per_min: Option<u32>,
 }
 
-impl Patch {
-    /// 应用到基线（字段级覆盖）
-    pub fn apply_to(&self, mut settings: Settings) -> Settings {
-        if let Some(value) = self.max_clients {
-            settings.max_clients = value;
-        }
-        if let Some(value) = self.max_tunnels_per_client {
-            settings.max_tunnels_per_client = value;
-        }
-        if let Some(value) = self.max_streams_per_client {
-            settings.max_streams_per_client = value;
-        }
-        if let Some(value) = self.max_conns_global {
-            settings.max_conns_global = value;
-        }
-        if let Some(value) = self.max_conns_per_ip {
-            settings.max_conns_per_ip = value;
-        }
-        if let Some(value) = self.accept_rate_per_tunnel {
-            settings.accept_rate_per_tunnel = value;
-        }
-        if let Some(value) = self.ip_allowlist_enabled {
-            settings.ip_allowlist_enabled = value;
-        }
-        if let Some(value) = self.token_ttl_days {
-            settings.token_ttl_days = value;
-        }
-        if let Some(value) = self.token_grace_hours {
-            settings.token_grace_hours = value;
-        }
-        if let Some(value) = self.enroll_ttl_hours {
-            settings.enroll_ttl_hours = value;
-        }
-        if let Some(value) = self.fail_window_secs {
-            settings.fail_window_secs = value;
-        }
-        if let Some(value) = self.fail_threshold {
-            settings.fail_threshold = value;
-        }
-        if let Some(value) = self.block_secs {
-            settings.block_secs = value;
-        }
-        if let Some(value) = self.decoy_response {
-            settings.decoy_response = value;
-        }
-        if let Some(value) = self.probe_rate_per_min {
-            settings.probe_rate_per_min = value;
-        }
-        settings
-    }
-
-    /// 合并一份新提交的覆盖：`None` 表示沿用旧值
-    ///
-    /// 鉴权/策略校验必须针对「合并后的生效值」。抽成类型化合并而不是在 handler 里
-    /// 走 JSON Value，是为了让合并结果可以被单测直接钉住。
-    pub fn merge_from(&mut self, incoming: &Patch) {
-        macro_rules! take {
-            ($($field:ident),+ $(,)?) => {
-                $(if let Some(value) = incoming.$field {
-                    self.$field = Some(value);
-                })+
-            };
-        }
-        take!(
-            preset,
-            max_clients,
-            max_tunnels_per_client,
-            max_streams_per_client,
-            max_conns_global,
-            max_conns_per_ip,
-            accept_rate_per_tunnel,
-            ip_allowlist_enabled,
-            token_ttl_days,
-            token_grace_hours,
-            enroll_ttl_hours,
-            fail_window_secs,
-            fail_threshold,
-            block_secs,
-            decoy_response,
-            probe_rate_per_min,
-        );
-    }
-
-    /// 清除单个覆盖项，让它回落到预设基线
-    ///
-    /// 返回 `false` 表示这个键不可清除（未知键或 `preset` 本身）。
-    /// 「恢复继承」必须能真的删掉覆盖值：只把值改成与当前基线相同，
-    /// 会在下次切换预设时继续把旧值钉住，正是管理面最容易误判的地方。
-    pub fn clear(&mut self, key: &str) -> bool {
-        macro_rules! clear {
-            ($($field:ident),+ $(,)?) => {
-                match key {
-                    $(stringify!($field) => { self.$field = None; true })+
-                    _ => false,
-                }
-            };
-        }
-        clear!(
-            max_clients,
-            max_tunnels_per_client,
-            max_streams_per_client,
-            max_conns_global,
-            max_conns_per_ip,
-            accept_rate_per_tunnel,
-            ip_allowlist_enabled,
-            token_ttl_days,
-            token_grace_hours,
-            enroll_ttl_hours,
-            fail_window_secs,
-            fail_threshold,
-            block_secs,
-            decoy_response,
-            probe_rate_per_min,
-        )
-    }
-}
+security_overrides!(
+    max_clients,
+    max_tunnels_per_client,
+    max_streams_per_client,
+    max_conns_global,
+    max_conns_per_ip,
+    accept_rate_per_tunnel,
+    ip_allowlist_enabled,
+    token_ttl_days,
+    token_grace_hours,
+    enroll_ttl_hours,
+    fail_window_secs,
+    fail_threshold,
+    block_secs,
+    decoy_response,
+    probe_rate_per_min,
+);
 
 /// 生效配置（含 TOML 项，供 UI 展示「哪些改不了」）
 #[derive(Debug, Clone)]
@@ -791,5 +723,37 @@ mod tests {
         settings.max_conns_per_ip = 64;
         settings.max_conns_global = 32;
         assert!(settings.validate().is_err());
+    }
+
+    /// 回归：字段清单必须与 `Patch` / `Settings` 的实际字段对得上
+    ///
+    /// 清单由 `security_overrides!` 生成，两个结构体却是手写的：加字段时忘了补进清单，
+    /// 后果是静默的——管理面 PATCH 会 400（白名单不含它），`apply_to` 漏掉则等于该覆盖
+    /// 永远不生效。`Patch` 没有 `skip_serializing_if`，默认值的 JSON 键就是全部字段名。
+    #[test]
+    fn security_keys_cover_every_patch_and_settings_field() {
+        let json = serde_json::to_value(Patch::default()).unwrap();
+        let mut fields: Vec<&str> = json
+            .as_object()
+            .expect("Patch 序列化成对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        let mut declared: Vec<&str> = SECURITY_KEYS.to_vec();
+        declared.sort_unstable();
+        assert_eq!(
+            fields, declared,
+            "SECURITY_KEYS 必须与 Patch 的字段一一对应"
+        );
+
+        // `Settings` 的每个字段都必须能被覆盖，否则「显式覆盖」与「继承基线」无从谈起
+        let settings = serde_json::to_value(Preset::Balanced.baseline()).unwrap();
+        for key in settings.as_object().expect("Settings 序列化成对象").keys() {
+            assert!(
+                SECURITY_KEYS.contains(&key.as_str()),
+                "Settings 字段 {key} 不在覆盖清单里"
+            );
+        }
     }
 }

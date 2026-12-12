@@ -24,6 +24,47 @@ pub fn random_path() -> String {
     format!("/ws/{hex}")
 }
 
+/// 校验并规范化接入方式列表（管理面与 CLI 共用同一套规则）
+///
+/// 未知或未实现的方式**直接报错**：早先管理面用 `carrier::normalize` 静默丢掉未知项，
+/// 变成「保存成功但客户端连不上」，排查时还得先猜是不是拼错了。`allow_empty` 只给
+/// 「停用的接入点」用——那样的端点绑上了也没人能连，留空等价于关掉。
+pub fn validate_methods(methods: &[String], allow_empty: bool) -> Result<Vec<String>> {
+    let mut list: Vec<String> = Vec::with_capacity(methods.len());
+    for raw in methods {
+        let name = raw.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if !frl_proto::carrier::is_known(&name) || !frl_proto::carrier::implemented(&name) {
+            anyhow::bail!(
+                "未知接入方式: {raw}（可选：{}）",
+                frl_proto::carrier::CARRIERS
+                    .iter()
+                    .filter(|meta| meta.implemented)
+                    .map(|meta| meta.name)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        if !list.contains(&name) {
+            list.push(name);
+        }
+    }
+    if list.is_empty() && !allow_empty {
+        anyhow::bail!(
+            "至少要勾一个接入方式（可选：{}）",
+            frl_proto::carrier::CARRIERS
+                .iter()
+                .map(|meta| meta.name)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
+    }
+    list.sort_by_key(|name| frl_proto::carrier::rank(name));
+    Ok(list)
+}
+
 impl Store {
     /// 全部接入点（按监听地址排序，保证启动日志与 UI 稳定）
     pub async fn bridge_endpoints(&self) -> Result<Vec<EndpointRow>> {

@@ -342,3 +342,28 @@ R1 / R2 算「高」是因为它们静默放行：运维以为限制住了来源
 | --- | --- |
 | 限速 e2e | 只有 `relay` 单测覆盖令牌桶（64 KiB @ 32 KiB/s 下界 500 ms）；跑满一个限速场景要几十秒，留到 Linux 环境一并验 |
 | R12 IPv6 | 公网监听统一 `0.0.0.0`，与 ACL 的 `::ffff:` 归一化配合时能工作，但纯 IPv6 部署不可用；属既有限制，需要单独一轮 |
+
+---
+
+## 12. 架构与组织结构复查（2026-12-12）
+
+范围：五个 crate 的模块划分、职责边界、依赖方向、复用与过度设计。已动手的 7 项都是
+「同一规则两处实现 / 依赖版本漂移 / 列表页 O(N×M)」这类小问题，见
+`docs/changes/2026-12-12.md` §22。登记的 A1–A7 已按建议逐项处理完毕（§23）；下表只留
+「问题 → 处理 → 验证与遗留」，供回归时对照。
+
+| 编号 | 问题 | 本轮处理 | 验证 / 遗留 |
+| --- | --- | --- | --- |
+| A1 | `TunnelCtx` 构造在 `reconcile` 与 `reconcile_sni` 各写一遍；SNI 运行态（`reconcile_sni`、`SniRuntime` / `SniPort`）与 `tunnel/sni.rs` 的 accept loop 分在两个文件 | `reconcile_sni` 与两个结构体搬进 `tunnel/sni.rs`（字段 `pub(super)`）；构造收敛为 `Supervisor::tunnel_ctx(CtxParts)`，14 个字段收进一个参数结构体 | 纯移动、零行为改动；reconcile 仍无单测，靠 `access-point-e2e.sh` / `sni-e2e.sh` 兜底 |
+| A2 | 远端会话与本地会话的会话表插入逻辑各写一遍（约 60 行） | 抽 `insert_session(ctx, sessions, epoch, peer, stream_slot) -> Option<Inserted>`，两条路径共用「查重 → 查容量 → 插入」；上游丢弃仍由调用方负责（远端显式 `drop(stream)`，配额随 `stream_slot` 归还） | 无单测；靠 `local-e2e.sh` 与 `tcp-e2e.sh` 的 UDP 段 |
+| A3 | `PATCH /api/tunnels/{id}` 分三次写（端口/名称、来源策略、PROXY 模式）：后两步 422 时前一步已落库，且未触发 reconcile | 新增 `Store::patch_tunnel(id, TunnelPatch)`：先按**改完之后**的值全量校验三组字段，全部通过才依次写；`update_tunnel` / `set_tunnel_net_policy` / `set_tunnel_proxy_proto` 各自复用抽出的 `check_update` / `merge_net_policy` / `check_proxy_proto`；管理面改为写失败也唤醒对齐 | 补 2 条回归用例（半更新、PROXY 模式按新目标判）；未合并单事务——`set_tunnel_net_policy` 靠比较并交换重试，套进事务只会多一层 `SQLITE_BUSY_SNAPSHOT` |
+| A4 | 安全策略 16 个字段在 `SECURITY_KEYS` / `ranges()` / `Patch` / `Settings` / `apply_to` 五处平行声明 | `security_overrides!` 宏一次列出 15 个覆盖字段，生成 `SECURITY_KEYS`（`&[&str]`）与 `Patch::apply_to` / `merge_from` / `clear`；`Patch` / `Settings` 仍手写（serde 属性与逐字段注释），数值区间留在 `ranges()` | 补守卫用例 `security_keys_cover_every_patch_and_settings_field`：清单与两个结构体的字段必须对得上 |
+| A5 | 客户端调试模式仍把历史固定路径 `/__frl/bridge` 当兜底，与 AGENTS.md 4.4「不再使用」冲突 | 删除 `frl_proto::carrier::LEGACY_PATH`；裸 token + `ws` / `wss` / `httpupgrade` 未给 `--path` 时在 `build_plan` 直接报错（启动即失败，而不是连上去被握手拒绝） | 补用例 `debug_mode_requires_path_for_http_carriers`；会打断仍指向旧固定路径的调试用法（有意为之） |
+| A6 | `yamux_session.rs` 固有方法 `open_stream` / `accept_stream` / `close` 与 `Session` trait 重复且只被自身测试使用 | 三个方法降为 `pub(crate)`，对外只留 trait 一套入口；`inbound_depth` / `poll_count` 没有 trait 对应物，保持 `pub` | 压测用例未移动（仍在 crate 内，`--ignored` 口径不变）；观测方法若也收窄，非测试构建会报 dead_code（字段只在 `poll_count` 里被读） |
+| A7 | 客户端 `connect_once` 六个承载分支各自拼装会话 | 抽 `dial_session(target, pin)` + `yamux_over(stream)`：分支只保留「怎么拨 / 要不要路径 / 要不要 pin」三处差异，yamux 包装与两条报错文案各一份 | 纯重构、零行为改动 |
+
+另有两处**看过后决定不动**，避免把「可以更优雅」当成缺陷：管理面 `AdminState` 持有
+`Registry` / `Supervisor` / `Bridge` 的引用（规则禁止的是「进入转发路径、持有会话数据」，
+这里只调用踢下线、热重载、reconcile 等控制动作，是最低延迟的唯一通道）；`main.rs` 与
+`admin.rs` 偏长但都是装配与路由注册，属 composition root。
+

@@ -12,6 +12,24 @@ rust-version = "1.88"
 frl-proto = { path = "crates/proto" }
 frl-service = { path = "crates/service" }
 frl-transport = { path = "crates/transport" }
+# 第三方依赖统一在这里定版本：多个 crate 各写一遍版本号，升级时漏改一个就会让
+# 同一条依赖链上出现两个版本，行为差异很难第一时间联想到「版本漂移」。
+# 特性（features）仍由各 crate 按需追加——workspace 只负责版本与默认特性面。
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+rcgen = "0.14.12"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "ring", "logging"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
 
 [profile.release]
 lto = "thin"

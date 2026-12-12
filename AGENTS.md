@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | `crates/proto/` | 库 crate | 帧编解码、消息与错误码、流头、接入码（`frl1://`）编解码。**不依赖 tokio/IO**，纯数据层 |
 | `crates/transport/` | 库 crate | 承载适配（`tcp`/`tls`/`ws`/`httpupgrade`/`quic`）+ `yamux` / QUIC 原生多流会话；`Carrier` / `Session` trait 的唯一实现处 |
-| `crates/service/` | 库 crate | 服务注册与管理：Windows SCM（注册/启停/状态 + 进程内 service dispatcher）与 Linux systemd（unit 生成 + systemctl）。两个二进制共用，业务逻辑不在这里 |
+| `crates/service/` | 库 crate | 服务注册与管理：Windows SCM（注册/启停/状态 + 进程内 service dispatcher）与 Linux systemd（unit 生成 + systemctl）；服务模式日志初始化（`init_tracing`，落 `<exe 目录>/logs/<服务名>.log`）。两个二进制共用，业务逻辑不在这里 |
 | `crates/server/` | 二进制 `frl` | 服务端：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、`client_policy`/`security`/`auth`（安全）、`admin/`（REST + UI）、`store/`（sqlx 仓储） |
 | `crates/client/` | 二进制 `frl-client` | 客户端：接入码解析、端点回退、重连退避、`session/`（控制流 / 数据流 / 本地表） |
 | `migrations/` | sqlx 迁移 | **编译期内嵌**（`sqlx::migrate!`）；未发版前只有单一 `0001_init.sql`，发版后只增不改，见 4.2 |
@@ -39,7 +39,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：261 passed / 6 ignored；按 crate 为 server 146、client 24、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
+- **运行测试**：`cargo test --all`（基线：266 passed / 6 ignored；按 crate 为 server 150、client 25、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -89,14 +89,14 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 261 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 266 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单）、`tests/e2e/local-e2e.sh`（本机归属隧道），步骤参考 `docs/milestone-acceptance.md`。
 
 ### 4.4 其他约定
 
 - **短名规范**：服务端二进制 `frl`、客户端 `frl-client`（后者 10 字符，规避 Linux `comm` 15 字符截断）；库 `frl.db`、配置 `frl.toml`、systemd 账户 `frl` / `frl-client`。新增命名一律用 `frl`，不要回退到 `ferriline-*`。品牌名 `Ferriline` / `ferriline` 只出现在用户可见文案与图标里。
-- **已冻结的协议标识**（改动即断兼容，需双端同步 + 变更记录）：接入码 scheme `frl1://`、ALPN `frl/1`（QUIC 与调试用裸 `tls`）与 `http/1.1`（TCP 接入面的 `wss`/`httpupgrade`）、HTTP 桥探测路径 `/__frl/probe`、会话 cookie `frl_sid`、Prometheus 指标前缀 `frl_`。注：ADR-016 后握手路径是服务器级设置 `bridge_path`（`/ws/<hex>`，随接入码下发），固定路径 `/__frl/bridge` 不再使用；探测路径 `/__frl/probe` 仍未实现。
+- **已冻结的协议标识**（改动即断兼容，需双端同步 + 变更记录）：接入码 scheme `frl1://`、ALPN `frl/1`（QUIC 与调试用裸 `tls`）与 `http/1.1`（TCP 接入面的 `wss`/`httpupgrade`）、HTTP 桥探测路径 `/__frl/probe`、会话 cookie `frl_sid`、Prometheus 指标前缀 `frl_`。注：ADR-016 后握手路径是服务器级设置 `bridge_path`（`/ws/<hex>`，随接入码下发），固定路径 `/__frl/bridge` 不再使用（客户端已无兜底：裸 token 调试模式下 `ws` / `wss` / `httpupgrade` 必须显式给 `--path`）；探测路径 `/__frl/probe` 仍未实现。
 - **敏感信息**：token 库里只存 SHA-256；接入码等同凭据，日志、文档、截图一律脱敏（示例统一用 `frl1://…` 省略形式，域名用 `ferriline.example.com`）。`frl config export` 产物含 token 哈希，按密钥保管，不入库。
 - **依赖引入**：新增 workspace 依赖先确认无 CGO、无 OpenSSL 系统库、`default-features` 收敛；Windows 与 Linux 双平台编译通过才算引入成功。
 - **文档与注释**：正文中文，命令与标识符英文小写；命令示例不要写在反引号里再加大写（历史踩坑）。

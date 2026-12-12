@@ -20,6 +20,36 @@ pub struct TunnelSpec<'a> {
     pub proxy_proto: &'a str,
 }
 
+/// 隧道更新请求：只改传入的字段，`None` 表示不变
+///
+/// 三组字段各有各的校验（端口/名称冲突、来源策略与限速、PROXY 模式），由
+/// [`Store::patch_tunnel`] 先整体校验、全部通过才依次写。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TunnelPatch<'a> {
+    pub name: Option<&'a str>,
+    pub public_port: Option<u16>,
+    pub target_host: Option<&'a str>,
+    pub target_port: Option<u16>,
+    pub enabled: Option<bool>,
+    pub allow_cidrs: Option<&'a str>,
+    pub deny_cidrs: Option<&'a str>,
+    pub allow_countries: Option<&'a str>,
+    pub deny_countries: Option<&'a str>,
+    pub rate_kbps: Option<i64>,
+    pub proxy_proto: Option<&'a str>,
+}
+
+impl TunnelPatch<'_> {
+    /// 是否带了来源策略 / 限速字段（都没带就不必多一条 UPDATE）
+    fn touches_net_policy(&self) -> bool {
+        self.allow_cidrs.is_some()
+            || self.deny_cidrs.is_some()
+            || self.allow_countries.is_some()
+            || self.deny_countries.is_some()
+            || self.rate_kbps.is_some()
+    }
+}
+
 /// 主机名校验：RFC 1123 风格（字母数字与 `-`，段间 `.`），拒绝通配符与端口
 ///
 /// 不做「尽力猜测」是有意的：`*.example.com`、`a.example.com:443` 这类写法在路由
@@ -42,6 +72,52 @@ fn is_hostname(host: &str) -> bool {
 /// 参数非法（管理面映射为 422）
 fn invalid(message: &str) -> anyhow::Error {
     anyhow::Error::new(TunnelInvalid(message.to_string()))
+}
+
+/// 合并「只改传入字段」后的来源策略与限速
+struct NetPolicy {
+    allow_cidrs: String,
+    deny_cidrs: String,
+    allow_countries: String,
+    deny_countries: String,
+    rate_kbps: i64,
+}
+
+/// 按「未传的字段沿用当前值」合并出最终策略并校验（纯函数，不写库）
+///
+/// 校验与写库共用这一份：管理面 PATCH 先用它做全量预检，`set_tunnel_net_policy`
+/// 在比较并交换的重试循环里再用它算最终值——两处各写一遍必然漂移。
+fn merge_net_policy(
+    current: &TunnelRow,
+    allow_cidrs: Option<&str>,
+    deny_cidrs: Option<&str>,
+    allow_countries: Option<&str>,
+    deny_countries: Option<&str>,
+    rate_kbps: Option<i64>,
+) -> Result<NetPolicy> {
+    let allow = allow_cidrs
+        .unwrap_or(&current.allow_cidrs)
+        .trim()
+        .to_string();
+    let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
+    crate::acl::Acl::parse(&allow, &deny).map_err(|err| invalid(&err.to_string()))?;
+    let allow_countries =
+        crate::geo::normalize_list(allow_countries.unwrap_or(&current.allow_countries))
+            .map_err(|err| invalid(&err.to_string()))?;
+    let deny_countries =
+        crate::geo::normalize_list(deny_countries.unwrap_or(&current.deny_countries))
+            .map_err(|err| invalid(&err.to_string()))?;
+    let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
+    if current.kind == "udp" && rate > 0 {
+        return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请设为 0"));
+    }
+    Ok(NetPolicy {
+        allow_cidrs: allow,
+        deny_cidrs: deny,
+        allow_countries,
+        deny_countries,
+        rate_kbps: rate,
+    })
 }
 
 impl Store {
@@ -95,6 +171,67 @@ impl Store {
                 proxy_proto: row.proxy_proto,
             })
             .collect())
+    }
+
+    /// 公网端口冲突判定（新增与改端口共用同一套规则）
+    ///
+    /// 按四层协议区分，这是最容易写错的一处：
+    /// - tcp 与 udp 可以共用同一个端口号：不同协议，互不影响；
+    /// - tcp 与 sni 不能共用：两者都要 bind 同一个 TCP 端口；
+    /// - 两条 sni 只有在同一主机名上才冲突，不同域名本来就该共用 443。
+    ///
+    /// `exclude` 是改端口时排除自身；`kind` / `sni_host` 取该隧道**改完之后**的值。
+    /// 规则只在这里写一遍：早先新增与改端口各写一套，改端口漏了「tcp 与 sni 互斥」、
+    /// 又把「不同域名的两条 sni 共用端口」误判成冲突，于是「建得出来、改不过去」。
+    async fn port_conflict(
+        &self,
+        kind: &str,
+        public_port: u16,
+        sni_host: &str,
+        exclude: Option<i64>,
+    ) -> Result<Option<(String, String, String)>> {
+        // 没有可排除的行时用一个不存在的 id：隧道 id 从 1 开始
+        let exclude = exclude.unwrap_or(-1);
+        let port = public_port as i64;
+        let row = match kind {
+            "udp" => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ? AND t.kind = 'udp' AND t.id <> ? LIMIT 1",
+                )
+                .bind(port)
+                .bind(exclude)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            "sni" => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ? AND t.id <> ?
+                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND lower(t.sni_host) = ?))
+                      LIMIT 1",
+                )
+                .bind(port)
+                .bind(exclude)
+                .bind(sni_host)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            _ => {
+                sqlx::query_as(
+                    "SELECT t.kind, t.name, c.name
+                       FROM tunnels t JOIN clients c ON c.id = t.client_id
+                      WHERE t.public_port = ? AND t.id <> ? AND t.kind IN ('tcp','sni') LIMIT 1",
+                )
+                .bind(port)
+                .bind(exclude)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        Ok(row)
     }
 
     /// 新增隧道的完整定义（`add_tunnel` 是它的简化外壳）
@@ -162,45 +299,10 @@ impl Store {
             .map_err(|err| invalid(&err.to_string()))?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
-        // 冲突判定（按四层协议区分，这是最容易写错的一处）：
-        // - tcp 与 udp 可以共用同一个端口号：不同协议，互不影响；
-        // - tcp 与 sni 不能共用：两者都要 bind 同一个 TCP 端口；
-        // - 两条 sni 只有在同一主机名上才冲突，不同域名本来就该共用 443。
-        let conflict: Option<(String, String, String)> = match spec.kind {
-            "udp" => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ? AND t.kind = 'udp' LIMIT 1",
-                )
-                .bind(spec.public_port as i64)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            "sni" => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ?
-                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND lower(t.sni_host) = ?))
-                      LIMIT 1",
-                )
-                .bind(spec.public_port as i64)
-                .bind(&sni_host)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            _ => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ? AND t.kind IN ('tcp','sni') LIMIT 1",
-                )
-                .bind(spec.public_port as i64)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
+        // 冲突判定（按四层协议区分）见 `port_conflict`
+        let conflict = self
+            .port_conflict(spec.kind, spec.public_port, &sni_host, None)
+            .await?;
         if let Some((kind, tunnel, client)) = conflict {
             return Err(anyhow::Error::new(TunnelConflict(format!(
                 "对外端口 {}:{} 已被隧道 {}（类型 {}，客户端 {}）占用",
@@ -270,11 +372,12 @@ impl Store {
         Ok(id)
     }
 
-    /// 新增隧道（tcp/udp 的简化入口，主要供测试与内部调用）
+    /// 新增隧道（tcp/udp 的简化外壳，**只在测试里用**）
     ///
     /// 冲突（同端口、同客户端同名）必须先显式检查并给出可辨识的错误：
     /// 交给 SQLite 唯一约束报错的话，调用方只能看到一句 SQL 错误，无法提示占用者。
-    #[allow(dead_code)]
+    /// 生产路径一律走 [`Store::add_tunnel_full`]（策略闸门、审计都在管理面）。
+    #[cfg(test)]
     pub async fn add_tunnel(
         &self,
         client_id: i64,
@@ -305,7 +408,7 @@ impl Store {
     /// 更新隧道级 PROXY 注入模式；`None` 表示不变
     ///
     /// 与 `set_tunnel_net_policy` 一样单独一条 UPDATE：它不参与端口/名称冲突校验，
-    /// 但需要校验值域、UDP 限制与「同目标不同模式」。
+    /// 但需要校验值域、UDP 限制与「同目标不同模式」（见 [`Store::check_proxy_proto`]）。
     pub async fn set_tunnel_proxy_proto(&self, id: i64, proxy_proto: Option<&str>) -> Result<bool> {
         let Some(mode) = proxy_proto else {
             return Ok(false);
@@ -313,9 +416,41 @@ impl Store {
         let Some(current) = self.tunnel_by_id(id).await? else {
             return Ok(false);
         };
+        let mode = self
+            .check_proxy_proto(
+                id,
+                current.client_id,
+                &current.kind,
+                &current.target_host,
+                current.target_port,
+                mode,
+            )
+            .await?;
+        let affected = sqlx::query("UPDATE tunnels SET proxy_proto = ? WHERE id = ?")
+            .bind(mode)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 校验 PROXY 注入模式：值域、UDP 限制与「同一目标只能有一种模式」；返回归一化后的值
+    ///
+    /// 目标按**改完之后**的值判：同一个 PATCH 里既改目标又改模式时，必须拿新目标去比，
+    /// 否则会拿旧目标判出「冲突」而误拒（真正写库时比的是新目标）。
+    async fn check_proxy_proto(
+        &self,
+        id: i64,
+        client_id: i64,
+        kind: &str,
+        target_host: &str,
+        target_port: i64,
+        mode: &str,
+    ) -> Result<&'static str> {
         let mode = frl_proto::stream::ProxyMode::parse(mode)
             .ok_or_else(|| invalid(&format!("proxy_proto 非法: {mode}（可选 none / v1 / v2）")))?;
-        if current.kind == "udp" && mode != frl_proto::stream::ProxyMode::None {
+        if kind == "udp" && mode != frl_proto::stream::ProxyMode::None {
             return Err(invalid(
                 "UDP 隧道不支持 PROXY protocol（proxy_proto 只能是 none）",
             ));
@@ -327,9 +462,9 @@ impl Store {
                 AND lower(proxy_proto) <> ?
               LIMIT 1",
         )
-        .bind(current.client_id)
-        .bind(&current.target_host)
-        .bind(current.target_port)
+        .bind(client_id)
+        .bind(target_host)
+        .bind(target_port)
         .bind(id)
         .bind(mode)
         .fetch_optional(&self.pool)
@@ -338,16 +473,10 @@ impl Store {
             return Err(invalid(&format!(
                 "目标 {}:{} 已被隧道 {other} 使用（proxy_proto={other_mode}），\
                  同一目标不能混用 PROXY 模式",
-                current.target_host, current.target_port
+                target_host, target_port
             )));
         }
-        let affected = sqlx::query("UPDATE tunnels SET proxy_proto = ? WHERE id = ?")
-            .bind(mode)
-            .bind(id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(affected > 0)
+        Ok(mode)
     }
 
     /// 更新来源规则与限速（与端口/名称校验无关，单独一条 UPDATE）
@@ -375,33 +504,25 @@ impl Store {
             let Some(current) = self.tunnel_by_id(id).await? else {
                 return Ok(false);
             };
-            let allow = allow_cidrs
-                .unwrap_or(&current.allow_cidrs)
-                .trim()
-                .to_string();
-            let deny = deny_cidrs.unwrap_or(&current.deny_cidrs).trim().to_string();
-            crate::acl::Acl::parse(&allow, &deny).map_err(|err| invalid(&err.to_string()))?;
-            let allow_countries =
-                crate::geo::normalize_list(allow_countries.unwrap_or(&current.allow_countries))
-                    .map_err(|err| invalid(&err.to_string()))?;
-            let deny_countries =
-                crate::geo::normalize_list(deny_countries.unwrap_or(&current.deny_countries))
-                    .map_err(|err| invalid(&err.to_string()))?;
-            let rate = rate_kbps.unwrap_or(current.rate_kbps).max(0);
-            if current.kind == "udp" && rate > 0 {
-                return Err(invalid("UDP 隧道暂不支持限速（rate_kbps），请设为 0"));
-            }
+            let policy = merge_net_policy(
+                &current,
+                allow_cidrs,
+                deny_cidrs,
+                allow_countries,
+                deny_countries,
+                rate_kbps,
+            )?;
             let affected = sqlx::query(
                 "UPDATE tunnels SET allow_cidrs = ?, deny_cidrs = ?, allow_countries = ?,
                         deny_countries = ?, rate_kbps = ?
                   WHERE id = ? AND allow_cidrs = ? AND deny_cidrs = ? AND allow_countries = ?
                         AND deny_countries = ? AND rate_kbps = ?",
             )
-            .bind(allow)
-            .bind(deny)
-            .bind(allow_countries)
-            .bind(deny_countries)
-            .bind(rate)
+            .bind(&policy.allow_cidrs)
+            .bind(&policy.deny_cidrs)
+            .bind(&policy.allow_countries)
+            .bind(&policy.deny_countries)
+            .bind(policy.rate_kbps)
             .bind(id)
             .bind(&current.allow_cidrs)
             .bind(&current.deny_cidrs)
@@ -485,7 +606,39 @@ impl Store {
         let Some(current) = self.tunnel_by_id(id).await? else {
             return Ok(false);
         };
+        self.check_update(&current, name, public_port, target_host, target_port)
+            .await?;
 
+        sqlx::query(
+            "UPDATE tunnels SET
+                 name        = COALESCE(?, name),
+                 public_port = COALESCE(?, public_port),
+                 target_host = COALESCE(?, target_host),
+                 target_port = COALESCE(?, target_port),
+                 enabled     = COALESCE(?, enabled)
+             WHERE id = ?",
+        )
+        .bind(name.map(str::trim))
+        .bind(public_port.map(|port| port as i64))
+        .bind(target_host.map(str::trim))
+        .bind(target_port.map(|port| port as i64))
+        .bind(enabled.map(|flag| if flag { 1 } else { 0 }))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(true)
+    }
+
+    /// 校验「改名 / 改端口 / 改目标」的合法性与冲突（不写库）
+    async fn check_update(
+        &self,
+        current: &TunnelRow,
+        name: Option<&str>,
+        public_port: Option<u16>,
+        target_host: Option<&str>,
+        target_port: Option<u16>,
+    ) -> Result<()> {
         if let Some(name) = name
             && name.trim().is_empty()
         {
@@ -507,7 +660,7 @@ impl Store {
             )
             .bind(current.client_id)
             .bind(name)
-            .bind(id)
+            .bind(current.id)
             .fetch_one(&self.pool)
             .await?;
             if duplicated > 0 {
@@ -518,40 +671,100 @@ impl Store {
         }
 
         if let Some(port) = public_port
-            && let Some(owner) = sqlx::query_as::<_, (String, String)>(
-                "SELECT c.name, t.name FROM tunnels t JOIN clients c ON c.id = t.client_id
-                 WHERE t.kind = ? AND t.public_port = ? AND t.id <> ? LIMIT 1",
-            )
-            .bind(&current.kind)
-            .bind(port as i64)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
+            && let Some((kind, tunnel, client)) = self
+                .port_conflict(&current.kind, port, &current.sni_host, Some(current.id))
+                .await?
         {
             return Err(anyhow::Error::new(TunnelConflict(format!(
-                "对外端口 {}:{} 已被隧道 {}（客户端 {}）占用",
-                current.kind, port, owner.1, owner.0
+                "对外端口 {}:{} 已被隧道 {}（类型 {}，客户端 {}）占用",
+                current.kind, port, tunnel, kind, client
             ))));
         }
+        Ok(())
+    }
 
-        sqlx::query(
-            "UPDATE tunnels SET
-                 name        = COALESCE(?, name),
-                 public_port = COALESCE(?, public_port),
-                 target_host = COALESCE(?, target_host),
-                 target_port = COALESCE(?, target_port),
-                 enabled     = COALESCE(?, enabled)
-             WHERE id = ?",
+    /// 管理面 PATCH 的写入口：先全量校验，再依次写三组字段
+    ///
+    /// 三组字段（端口/名称/目标、来源策略与限速、PROXY 模式）各有各的校验。边写边校验
+    /// 时，后两组 422 会留下「前一组已落库」的半更新；这里先把三组都按**改完之后**的值
+    /// 校验一遍，全部通过才写。
+    ///
+    /// 仍不合并成单事务：`set_tunnel_net_policy` 靠「读-改-写 + 比较并交换」重试，套进
+    /// 事务只会多一层 `SQLITE_BUSY_SNAPSHOT` 重试状态。写阶段因此仍可能失败（并发改同
+    /// 一条隧道、端口被并发的自动分配抢走），那时已落库的部分是有效配置，调用方必须
+    /// 照常唤醒隧道对齐，不能等 15s 兜底轮询。
+    pub async fn patch_tunnel(&self, id: i64, patch: TunnelPatch<'_>) -> Result<bool> {
+        let Some(current) = self.tunnel_by_id(id).await? else {
+            return Ok(false);
+        };
+        self.check_update(
+            &current,
+            patch.name,
+            patch.public_port,
+            patch.target_host,
+            patch.target_port,
         )
-        .bind(name.map(str::trim))
-        .bind(public_port.map(|port| port as i64))
-        .bind(target_host.map(str::trim))
-        .bind(target_port.map(|port| port as i64))
-        .bind(enabled.map(|flag| if flag { 1 } else { 0 }))
-        .bind(id)
-        .execute(&self.pool)
         .await?;
+        if patch.touches_net_policy() {
+            merge_net_policy(
+                &current,
+                patch.allow_cidrs,
+                patch.deny_cidrs,
+                patch.allow_countries,
+                patch.deny_countries,
+                patch.rate_kbps,
+            )?;
+        }
+        if let Some(mode) = patch.proxy_proto {
+            self.check_proxy_proto(
+                id,
+                current.client_id,
+                &current.kind,
+                patch
+                    .target_host
+                    .map(str::trim)
+                    .unwrap_or(&current.target_host),
+                patch
+                    .target_port
+                    .map(i64::from)
+                    .unwrap_or(current.target_port),
+                mode,
+            )
+            .await?;
+        }
 
+        if !self
+            .update_tunnel(
+                id,
+                patch.name,
+                patch.public_port,
+                patch.target_host,
+                patch.target_port,
+                patch.enabled,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        if patch.touches_net_policy()
+            && !self
+                .set_tunnel_net_policy(
+                    id,
+                    patch.allow_cidrs,
+                    patch.deny_cidrs,
+                    patch.allow_countries,
+                    patch.deny_countries,
+                    patch.rate_kbps,
+                )
+                .await?
+        {
+            return Ok(false);
+        }
+        if let Some(mode) = patch.proxy_proto
+            && !self.set_tunnel_proxy_proto(id, Some(mode)).await?
+        {
+            return Ok(false);
+        }
         Ok(true)
     }
 

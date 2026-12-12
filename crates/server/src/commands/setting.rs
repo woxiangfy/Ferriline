@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::cli::SettingAction;
 use crate::registry::Selection;
-use crate::store::{SETTING_KEYS, Store, is_editable_setting};
+use crate::store::{SETTING_KEYS, Store, is_editable_setting, validate_setting_value};
 
 pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Result<()> {
     match action {
@@ -28,11 +28,9 @@ pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Res
             if !is_editable_setting(&key) {
                 bail!("不支持的设置项: {key}（可用：{}）", SETTING_KEYS.join(", "));
             }
-            // 选路策略是枚举值：写错一个词不报错、静默退回主备，比直接拒绝更难查
-            if key == Selection::KEY && !matches!(value.as_str(), "primary_backup" | "round_robin")
-            {
-                bail!("data_plane 取值非法: {value}（可选 primary_backup / round_robin）");
-            }
+            // 取值范围与枚举校验与管理面共用同一套（store 层）：CLI 只写库，写错一个词
+            // 不报错的话，库里会留下永远不生效的值
+            validate_setting_value(&key, &value).map_err(anyhow::Error::msg)?;
             store.set_setting(&key, &value).await?;
             if key == Selection::KEY {
                 // 运行中的服务端把它缓存在内存里；CLI 只写库，热生效走管理面

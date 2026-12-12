@@ -29,6 +29,220 @@ const PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 /// 一个端口的路由表（host → 隧道上下文）
 pub(super) type Routes = Arc<StdRwLock<HashMap<String, Arc<TunnelCtx>>>>;
 
+/// 一条 SNI 隧道的运行态（没有独立 listener，只有一个路由条目）
+pub(super) struct SniRuntime {
+    pub(super) port: u16,
+    pub(super) host: String,
+    pub(super) ctx: Arc<TunnelCtx>,
+    pub(super) cancel: CancellationToken,
+}
+
+/// 一个 SNI 端口的路由表与监听
+pub(super) struct SniPort {
+    pub(super) cancel: CancellationToken,
+    pub(super) routes: Routes,
+    pub(super) unmatched: Arc<AtomicU64>,
+}
+
+impl Supervisor {
+    /// SNI 分流：维护「一条隧道一个路由条目」与「一个端口一个 listener」
+    ///
+    /// 监听生命周期与运行态都归本模块：端口归路由表所有，多条隧道共享同一个
+    /// listener，所以这里既没有 per-tunnel 的 accept 循环，也没有 per-tunnel 的
+    /// 监听器可停——隧道增删改的是路由表，端口增删才动 listener。
+    pub(super) async fn reconcile_sni(
+        &self,
+        rows: &[TunnelRow],
+        names: &std::collections::HashMap<i64, ClientMeta>,
+    ) -> Result<bool> {
+        // SNI 隧道不走单条 listener，所以 `reconcile` 里那个 `changed` 标记覆盖不到它们。
+        // 不单独返回一个标记，新建/删除 SNI 隧道就不会递增 revision、不会记快照、
+        // 也不会推配置给在线客户端——客户端要等到重连才知道有新隧道。
+        let mut structural = false;
+        let sni_rows: Vec<&TunnelRow> = rows
+            .iter()
+            .filter(|row| row.enabled != 0 && row.kind == "sni")
+            .collect();
+
+        let mut wanted: HashMap<u16, HashMap<String, Arc<TunnelCtx>>> = HashMap::new();
+        {
+            let mut current = self.sni.lock().await;
+            let alive: std::collections::HashSet<i64> = sni_rows.iter().map(|row| row.id).collect();
+            let dropped: Vec<i64> = current
+                .keys()
+                .copied()
+                .filter(|id| !alive.contains(id))
+                .collect();
+            for id in dropped {
+                if let Some(runtime) = current.remove(&id) {
+                    runtime.cancel.cancel();
+                    structural = true;
+                }
+            }
+
+            for row in &sni_rows {
+                let port = row.public_port as u16;
+                let host = row.sni_host.trim().to_ascii_lowercase();
+                if host.is_empty() {
+                    // 建隧道时已拦住，这里只防手工改库
+                    continue;
+                }
+                let runtime = match current.get_mut(&row.id) {
+                    Some(runtime) => {
+                        if runtime.port != port || runtime.host != host {
+                            structural = true;
+                        }
+                        runtime.port = port;
+                        runtime.host = host.clone();
+                        // SNI 隧道的策略变更同样要进快照（返回值只用于触发广播）
+                        if runtime.ctx.policy.apply(
+                            &row.allow_cidrs,
+                            &row.deny_cidrs,
+                            &row.allow_countries,
+                            &row.deny_countries,
+                            row.rate_kbps,
+                            &row.proxy_proto,
+                        ) {
+                            structural = true;
+                        }
+                        // 本机 SNI 隧道：目标由服务端自己连，改目标必须就地换掉，
+                        // 否则会一直往旧地址转发（普通隧道由客户端拿新配置解决）
+                        if runtime.ctx.local {
+                            let next = (row.target_host.clone(), row.target_port as u16);
+                            let moved = {
+                                let mut guard = runtime
+                                    .ctx
+                                    .target
+                                    .write()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                if *guard == next {
+                                    false
+                                } else {
+                                    *guard = next;
+                                    true
+                                }
+                            };
+                            if moved {
+                                runtime.ctx.health.reset();
+                                structural = true;
+                            }
+                        }
+                        runtime
+                    }
+                    None => {
+                        let policy = Arc::new(SourcePolicy::new(
+                            &row.allow_cidrs,
+                            &row.deny_cidrs,
+                            &row.allow_countries,
+                            &row.deny_countries,
+                            row.rate_kbps,
+                            &row.proxy_proto,
+                        ));
+                        let cancel = self.cancel.child_token();
+                        let meta = meta_of(names, row.client_id);
+                        let ctx = Arc::new(self.tunnel_ctx(CtxParts {
+                            row,
+                            client_name: meta.name,
+                            local: meta.local,
+                            counters: Arc::new(TunnelCounters::default()),
+                            rate: Arc::new(AcceptRate::new()),
+                            policy,
+                            health: Arc::new(health::HealthCell::default()),
+                            target: Arc::new(StdRwLock::new((
+                                row.target_host.clone(),
+                                row.target_port as u16,
+                            ))),
+                        }));
+                        structural = true;
+                        current.entry(row.id).or_insert(SniRuntime {
+                            port,
+                            host: host.clone(),
+                            ctx,
+                            cancel,
+                        })
+                    }
+                };
+                wanted
+                    .entry(port)
+                    .or_default()
+                    .insert(host.clone(), Arc::clone(&runtime.ctx));
+            }
+        }
+
+        let mut ports = self.sni_ports.lock().await;
+        let keep: std::collections::HashSet<u16> = wanted.keys().copied().collect();
+        let stale: Vec<u16> = ports
+            .keys()
+            .copied()
+            .filter(|port| !keep.contains(port))
+            .collect();
+        for port in stale {
+            if let Some(entry) = ports.remove(&port) {
+                entry.cancel.cancel();
+                structural = true;
+                tracing::info!(port, "SNI 端口已停止监听（该端口已无隧道）");
+            }
+        }
+        for (port, table) in wanted {
+            match ports.get_mut(&port) {
+                Some(entry) => {
+                    *entry.routes.write().unwrap_or_else(|err| err.into_inner()) = table;
+                }
+                None => {
+                    let bind = format!("0.0.0.0:{port}");
+                    match bind_listener(&bind) {
+                        Ok(listener) => {
+                            let routes: Routes = Arc::new(StdRwLock::new(table));
+                            let unmatched = Arc::new(AtomicU64::new(0));
+                            let cancel = self.cancel.child_token();
+                            tokio::spawn(accept_loop(
+                                port,
+                                Arc::clone(&routes),
+                                Arc::clone(&unmatched),
+                                listener,
+                                cancel.clone(),
+                            ));
+                            ports.insert(
+                                port,
+                                SniPort {
+                                    cancel,
+                                    routes,
+                                    unmatched,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let message = format!("绑定 {bind} 失败: {err}");
+                            for row in sni_rows.iter().filter(|row| row.public_port as u16 == port)
+                            {
+                                if row.state != "error"
+                                    || row.last_error.as_deref() != Some(message.as_str())
+                                {
+                                    self.store
+                                        .set_tunnel_state(row.id, "error", Some(&message))
+                                        .await?;
+                                    tracing::warn!(
+                                        tunnel_id = row.id,
+                                        tunnel = %row.name,
+                                        "SNI 端口不可用: {message}"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            for row in sni_rows.iter().filter(|row| row.public_port as u16 == port) {
+                if row.state != "running" {
+                    self.store.set_tunnel_state(row.id, "running", None).await?;
+                }
+            }
+        }
+        Ok(structural)
+    }
+}
+
 pub(super) async fn accept_loop(
     port: u16,
     routes: Routes,

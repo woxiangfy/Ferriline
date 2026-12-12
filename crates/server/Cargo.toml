@@ -9,11 +9,11 @@ name = "frl"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow.workspace = true
 argon2 = "0.6.0"
 axum = "0.8.9"
-base64 = "0.23.1"
-clap = { version = "4.6.10", features = ["derive"] }
+base64.workspace = true
+clap.workspace = true
 frl-proto.workspace = true
 frl-service.workspace = true
 frl-transport.workspace = true
@@ -22,26 +22,25 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # 管理面可选 TLS：只做「HTTP/1.1 over TLS」，不需要 h2；与数据面共用 ring 后端
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["server", "http1", "tokio", "service"] }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "ring", "logging"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
 rand = "0.10.5"
-rcgen = "0.14.12"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
-sha2 = "0.11.3"
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 # 只用 bundled：不要 `sqlite` feature，它会顺带打开 load-extension 与 deserialize
 # `macros` 只为 `sqlx::migrate!`（版本化迁移在编译期内嵌）
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "derive", "macros", "migrate"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
-tokio-util = "0.7.20"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio-util.workspace = true
 # 管理面要在 hyper 的 service 层拦截「前缀之外的请求」（直接断连而不是回 404），
 # 需要直接驱动 axum Router（tower::Service）；`util` 只为 `ServiceExt::oneshot`
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 toml = "1.2.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+tracing.workspace = true
 
 [dev-dependencies]
 # 只给单元测试实现 `frl_transport::Session` 的假会话用（该 trait 是 async_trait）；
 # 与 frl-transport 同一个 crate 版本，不进产物
-async-trait = "0.1.92"
+async-trait.workspace = true

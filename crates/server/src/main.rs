@@ -112,7 +112,12 @@ async fn async_main(cli: Cli, service: Option<frl_service::ServiceContext>) -> R
         return Ok(());
     }
 
-    init_tracing(&config, service.is_some());
+    frl_service::init_tracing(
+        &config.log.level,
+        config.log.format == "json",
+        "frl",
+        service.is_some(),
+    );
     // 配置文件可能不在当前目录（默认在 exe 目录），开机第一条日志就把来源钉死
     tracing::info!(path = %config_path.display(), "配置已加载");
 
@@ -502,45 +507,6 @@ async fn wait_os_signal() -> Result<()> {
     {
         tokio::signal::ctrl_c().await.context("监听 Ctrl-C 失败")?;
         Ok(())
-    }
-}
-
-/// 初始化日志
-///
-/// `service_mode = true`（Windows 服务）时 stdout 没有接收方（Session 0 没有控制台），
-/// 日志改写到 `<exe 目录>/logs/frl.log`，与前台运行的日志格式保持一致。
-fn init_tracing(config: &Config, service_mode: bool) {
-    use std::io::IsTerminal;
-    use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::fmt::writer::BoxMakeWriter;
-
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.log.level.clone()));
-    // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
-    let (writer, ansi) = if service_mode {
-        match frl_service::open_log_file("frl") {
-            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
-            Err(err) => {
-                eprintln!(
-                    "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"
-                );
-                (BoxMakeWriter::new(std::io::stdout), false)
-            }
-        }
-    } else {
-        (
-            BoxMakeWriter::new(std::io::stdout),
-            std::io::stdout().is_terminal(),
-        )
-    };
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(ansi)
-        .with_writer(writer);
-    if config.log.format == "json" {
-        builder.json().init();
-    } else {
-        builder.init();
     }
 }
 

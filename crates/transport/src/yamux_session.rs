@@ -351,7 +351,11 @@ impl YamuxSession {
     /// 注意 yamux 的**惰性建流**语义：`open_stream` 只在本地登记，SYN 帧随第一条数据一起发出。
     /// 因此调用方拿到流后必须立刻写入（本项目的协议是写 `StreamHead`），
     /// 否则对端永远不会 `accept_stream` 到它。
-    pub async fn open_stream(&self) -> Result<Stream, Error> {
+    ///
+    /// 开流 / 收流 / 关闭三个固有方法只给 crate 内的 trait 实现与测试用：对外一律走
+    /// [`crate::Session`]，免得同一条会话既有固有方法又有 trait 方法两套入口。下面的
+    /// 观测计数没有 trait 对应物，保持公开。
+    pub(crate) async fn open_stream(&self) -> Result<Stream, Error> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(Command::Open(reply_tx))
@@ -361,7 +365,7 @@ impl YamuxSession {
     }
 
     /// 接收对端新开的流
-    pub async fn accept_stream(&self) -> Result<Stream, Error> {
+    pub(crate) async fn accept_stream(&self) -> Result<Stream, Error> {
         let mut inbound = self.inbound.lock().await;
         inbound
             .recv()
@@ -384,7 +388,7 @@ impl YamuxSession {
     }
 
     /// 主动关闭会话（发送 FIN，等待 driver 收尾）
-    pub async fn close(&self) {
+    pub(crate) async fn close(&self) {
         let _ = self.commands.send(Command::Close).await;
     }
 }
