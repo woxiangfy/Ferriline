@@ -49,8 +49,11 @@ chown frl:frl /etc/frl/frl.toml
 
 sudo -u frl frl --config /etc/frl/frl.toml --check-config       # 自检，不启动
 sudo -u frl frl --config /etc/frl/frl.toml admin set-password   # 必须先设，否则管理面无法登录
-cp packaging/frl.service /etc/systemd/system/
-systemctl enable --now frl
+# 注册为系统服务：首次安装默认 auto（写 unit + daemon-reload + enable）；
+# 重复安装不写 --start-type 时保持当前 enable 状态
+frl --config /etc/frl/frl.toml service install
+systemctl start frl
+frl service status                                 # 状态 + 启动类型
 
 # 开放接入点（同一个端口号的 TCP 与 UDP 都要放）
 ufw allow 8024/tcp && ufw allow 8024/udp
@@ -59,6 +62,14 @@ ufw allow 10000:20000/tcp                          # 隧道端口段，按需收
 # 取管理面入口路径（默认随机前缀；下面用它登录）
 sudo -u frl frl --config /etc/frl/frl.toml admin path
 ```
+
+> `frl service install` 生成的 unit 与 `packaging/frl.service` 等价（`Type=simple`、
+> `Restart=always`、`KillSignal=SIGTERM`、`WorkingDirectory` 指向 exe 所在目录），
+> 但不含 `User=frl` / `StateDirectory`：它按**当前用户**（一般用 root 执行）注册，
+> 需要专用账户时改 `/etc/systemd/system/frl.service` 后 `systemctl daemon-reload`。
+>
+> 这里必须显式写 `--config`：省略时默认读**可执行文件所在目录**的 `frl.toml`
+> （即 `/usr/local/bin/frl.toml`），而配置放在 `/etc/frl/frl.toml`。
 
 然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射
 （内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
@@ -76,11 +87,15 @@ useradd --system --home /nonexistent --shell /usr/sbin/nologin frl-client 2>/dev
 install -d -o frl-client -g frl-client -m 750 /etc/frl-client
 install -m 600 -o frl-client -g frl-client /dev/null /etc/frl-client/client.token
 echo 'frl1://…' > /etc/frl-client/client.token      # 粘贴上面拿到的接入码，属主不变
-cp packaging/frl-client.service /etc/systemd/system/
-# 编辑 unit，把 ExecStart 里的 --server 改成客户端实际可达的地址（NAT 后写公网 IP:端口）
-$EDITOR /etc/systemd/system/frl-client.service
-systemctl enable --now frl-client
+# 注册为系统服务（接入码只写文件路径，不进命令行）
+frl-client service install --token-file /etc/frl-client/client.token --server 203.0.113.5:8024
+systemctl start frl-client
+frl-client service status
 ```
+
+> `--server` 写客户端实际可达的地址（NAT 后写公网 IP:端口），可逗号分隔多个候选。
+> 需要专用账户时改用 `packaging/frl-client.service` 手工装（它带 `User=frl-client`），
+> 并 `systemctl daemon-reload` 后启用。
 
 > **token 文件的属主必须是 `frl-client` 本身**（`-o frl-client -g frl-client` + `600`）。  
 > 用 root 建一个 600 的文件，service 以 `frl-client` 身份运行时读不到，日志报  
@@ -204,15 +219,18 @@ frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
 完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。
 这里只提示三条最容易踩的：
 
-- **不能用 `sc.exe create` 挂服务**——`frl` 是控制台程序，没有 SCM 的 service dispatcher，
-  `Start-Service` 会报 1053 并杀掉进程。用 `packaging/windows-service.ps1`（NSSM 包装，
-  重定向 stdout 到文件并轮转）。
+- **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用内置的
+  `frl service install` / `frl-client service install`（进程内 service dispatcher）；
+  只有需要外部 stdout 轮转或旧版本二进制没有 `--run-as-service` 时，才用
+  `packaging/windows-service.ps1`（NSSM 兜底）。
 - **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，
   相对路径会在那儿建库，不报错但找不回来。
 - **防火墙要手工放行**——SYSTEM 身份运行没有「是否允许访问网络」弹窗，`8024/tcp`、`8024/udp`、
   隧道端口段全部要建入站规则。
 
 ```powershell
+.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+# NSSM 兜底（可选）：
 .\packaging\windows-service.ps1 -Action install -Name frl-client `
   -Exe 'C:\frl-client\frl-client.exe' -Args '--token-file C:\frl-client\client.token'
 ```
@@ -220,6 +238,18 @@ frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
 token 文件只授管理员与 `SYSTEM`（`icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。
 
 ---
+
+### 4.4 不装客户端：把服务端本机的服务映射出去
+
+管理面「隧道 → 新建」的客户端下拉里有「**服务端自身（本机转发）**」。选它之后目标由
+**服务端进程自己连**（`127.0.0.1`、本机网段或服务端能到的任何地址都行），不经过任何
+`frl-client`——所以这类隧道在**没有任何客户端在线**时也能跑。
+
+- 适用：服务端机器上还跑着 nginx / 数据库 / 别的内网服务，只想开一个公网端口给它。
+- 只有服务端侧策略生效：来源 ACL、国家黑白名单、限速、accept 速率照常；
+  **客户端策略里的 `target_allowlist` 对它不适用**——它能连的地址就是服务端进程能连的地址。
+- 目标填 `127.0.0.1:<管理面端口>` 等于把默认只听回环的管理面直接放到公网；这类隧道只让可信管理员建。
+- 这条内置归属不能删、不能轮换接入码、也不计入「客户端」数量；要停就停它名下的隧道。
 
 ## 5. 容器
 

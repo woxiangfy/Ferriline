@@ -5,9 +5,9 @@
 //! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay()`] 双向转发并结算字节数
 //! （比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见 `relay` 模块文档）。
 //!
-//! supervisor 以「事件通知 + 3s 兜底轮询」对齐 DB：管理面写完库后调用
+//! supervisor 以「事件通知 + 15s 兜底轮询」对齐 DB：管理面写完库后调用
 //! [`Supervisor::notify`]，变更在毫秒级生效；轮询只是兜底（外部直接改库、漏通知），
-//! 收敛慢几秒无妨，高频扫描反而白烧 CPU 与 DB 连接。
+//! 收敛慢十几秒无妨——每轮要读全表隧道与客户端，高频扫描反而白烧 CPU 与 DB 连接。
 //!
 //! 子模块：`counters`（逐隧道计数与 accept 限速）、`policy`（来源策略
 //! [`SourcePolicy`]）、`tcp`（公网监听与单连接转发）、`sni`（按域名共享端口）、
@@ -34,7 +34,10 @@ use crate::store::{Store, TunnelRow};
 const SYSTEM_ACTOR: &str = "system";
 
 /// supervisor 兜底轮询间隔（事件通知是主路径）
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
+///
+/// 每轮都会全量读 `tunnels` + `clients` 两张表，千级隧道时是一笔实打实的 CPU 与 DB
+/// 开销；只有「外部直接改库 / 漏通知」才需要它兜底，因此放在 15s 量级。
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 /// UDP 会话空闲回收默认值（秒）
 const DEFAULT_UDP_IDLE_SECS: i64 = 60;
 /// UDP 每隧道会话上限默认值
@@ -50,8 +53,23 @@ struct Running {
     client_name: String,
     kind: String,
     public_port: u16,
-    target_host: String,
-    target_port: u16,
+    /// 当前目标；本地隧道的数据面直接读它（改目标不必重建监听）
+    target: Arc<StdRwLock<(String, u16)>>,
+}
+
+/// 隧道的归属客户端（名称 + 是否本机）
+#[derive(Clone)]
+struct ClientMeta {
+    name: String,
+    local: bool,
+}
+
+/// 取归属信息；库里查不到时用 `#id` 兜底（外键正常情况下不会缺）
+fn meta_of(clients: &HashMap<i64, ClientMeta>, client_id: i64) -> ClientMeta {
+    clients.get(&client_id).cloned().unwrap_or(ClientMeta {
+        name: format!("#{client_id}"),
+        local: false,
+    })
 }
 
 /// 一条 SNI 隧道的运行态（没有独立 listener，只有一个路由条目）
@@ -309,26 +327,36 @@ impl Supervisor {
         let actor = self.take_actor();
         let rows = self.store.tunnels().await?;
         let clients = self.store.clients().await?;
-        let names: HashMap<i64, String> = clients
+        let names: HashMap<i64, ClientMeta> = clients
             .into_iter()
-            .map(|client| (client.id, client.name))
+            .map(|client| {
+                let local = client.is_local();
+                (
+                    client.id,
+                    ClientMeta {
+                        name: client.name,
+                        local,
+                    },
+                )
+            })
             .collect();
 
         let mut changed = false;
 
         // 1) 停掉已删除 / 已禁用 / 端口或归属变化的监听
         //    （端口变化必须重建监听；仅目标变化不需要）
+        //    先建一次索引再比对：原来对每条运行中隧道线性扫全部行，是 O(运行中 × 行数)
+        let serving: HashMap<i64, (u16, i64)> = rows
+            .iter()
+            .filter(|row| row.enabled != 0)
+            .map(|row| (row.id, (row.public_port as u16, row.client_id)))
+            .collect();
         let stale: Vec<i64> = {
             let running = self.running.lock().await;
             running
                 .iter()
                 .filter(|(tunnel_id, entry)| {
-                    !rows.iter().any(|row| {
-                        row.id == **tunnel_id
-                            && row.enabled != 0
-                            && row.public_port as u16 == entry.public_port
-                            && row.client_id == entry.client_id
-                    })
+                    serving.get(tunnel_id) != Some(&(entry.public_port, entry.client_id))
                 })
                 .map(|(tunnel_id, _)| *tunnel_id)
                 .collect()
@@ -367,17 +395,20 @@ impl Supervisor {
                 let mut running = self.running.lock().await;
                 match running.get_mut(&row.id) {
                     Some(entry) => {
-                        let client_name = names
-                            .get(&row.client_id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("#{}", row.client_id));
-                        let target_moved = entry.target_host != row.target_host
-                            || entry.target_port != row.target_port as u16;
-                        let renamed = entry.client_name != client_name;
+                        let meta = meta_of(&names, row.client_id);
+                        let (target_host, target_port) = {
+                            let guard = entry.target.read().unwrap_or_else(|err| err.into_inner());
+                            (guard.0.clone(), guard.1)
+                        };
+                        let target_moved =
+                            target_host != row.target_host || target_port != row.target_port as u16;
+                        let renamed = entry.client_name != meta.name;
                         if target_moved || renamed {
-                            entry.target_host = row.target_host.clone();
-                            entry.target_port = row.target_port as u16;
-                            entry.client_name = client_name;
+                            if target_moved {
+                                *entry.target.write().unwrap_or_else(|err| err.into_inner()) =
+                                    (row.target_host.clone(), row.target_port as u16);
+                            }
+                            entry.client_name = meta.name;
                         }
                         // 目标换了，旧目标的健康结论对新目标无效：退回 unknown 等真实连接重判。
                         // 不复位的话，「旧目标已死（down）+ 新目标可用」会卡在快速拒绝里，
@@ -427,10 +458,13 @@ impl Supervisor {
             ));
             let health = Arc::new(health::HealthCell::default());
             let cancel = self.cancel.child_token();
-            let client_name = names
-                .get(&row.client_id)
-                .cloned()
-                .unwrap_or_else(|| format!("#{}", row.client_id));
+            let meta = meta_of(&names, row.client_id);
+            let client_name = meta.name;
+            // 目标用共享单元：本地隧道的数据面直接读它，改目标不必重建监听
+            let target = Arc::new(StdRwLock::new((
+                row.target_host.clone(),
+                row.target_port as u16,
+            )));
 
             let bound = if row.kind == "udp" {
                 let bind = format!("0.0.0.0:{}", row.public_port);
@@ -459,6 +493,8 @@ impl Supervisor {
                             security: Arc::clone(&self.security),
                             policy: Arc::clone(&policy),
                             geo: Arc::clone(&self.geo),
+                            local: meta.local,
+                            target: Arc::clone(&target),
                         });
                         tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
                         Ok(())
@@ -483,6 +519,9 @@ impl Supervisor {
                             health: Arc::clone(&health),
                             geo: Arc::clone(&self.geo),
                             kind: row.kind.clone(),
+                            local: meta.local,
+                            target: Arc::clone(&target),
+                            local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                         });
                         tokio::spawn(accept_loop(ctx, listener, cancel.clone()));
                         Ok(())
@@ -504,8 +543,7 @@ impl Supervisor {
                             client_name,
                             kind: row.kind.clone(),
                             public_port: row.public_port as u16,
-                            target_host: row.target_host.clone(),
-                            target_port: row.target_port as u16,
+                            target,
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
@@ -541,7 +579,7 @@ impl Supervisor {
     async fn reconcile_sni(
         &self,
         rows: &[TunnelRow],
-        names: &std::collections::HashMap<i64, String>,
+        names: &std::collections::HashMap<i64, ClientMeta>,
     ) -> Result<bool> {
         // SNI 隧道不走单条 listener，所以 `reconcile` 里那个 `changed` 标记覆盖不到它们。
         // 不单独返回一个标记，新建/删除 SNI 隧道就不会递增 revision、不会记快照、
@@ -593,6 +631,28 @@ impl Supervisor {
                         ) {
                             structural = true;
                         }
+                        // 本机 SNI 隧道：目标由服务端自己连，改目标必须就地换掉，
+                        // 否则会一直往旧地址转发（普通隧道由客户端拿新配置解决）
+                        if runtime.ctx.local {
+                            let next = (row.target_host.clone(), row.target_port as u16);
+                            let moved = {
+                                let mut guard = runtime
+                                    .ctx
+                                    .target
+                                    .write()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                if *guard == next {
+                                    false
+                                } else {
+                                    *guard = next;
+                                    true
+                                }
+                            };
+                            if moved {
+                                runtime.ctx.health.reset();
+                                structural = true;
+                            }
+                        }
                         runtime
                     }
                     None => {
@@ -607,14 +667,11 @@ impl Supervisor {
                         ));
                         let health = Arc::new(health::HealthCell::default());
                         let cancel = self.cancel.child_token();
-                        let client_name = names
-                            .get(&row.client_id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("#{}", row.client_id));
+                        let meta = meta_of(names, row.client_id);
                         let ctx = Arc::new(TunnelCtx {
                             tunnel_id: row.id,
                             client_id: row.client_id,
-                            client_name,
+                            client_name: meta.name,
                             public_port: port,
                             registry: self.registry.clone(),
                             connlog: self.connlog.clone(),
@@ -625,6 +682,12 @@ impl Supervisor {
                             health,
                             geo: Arc::clone(&self.geo),
                             kind: "sni".to_string(),
+                            local: meta.local,
+                            target: Arc::new(StdRwLock::new((
+                                row.target_host.clone(),
+                                row.target_port as u16,
+                            ))),
+                            local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                         });
                         structural = true;
                         current.entry(row.id).or_insert(SniRuntime {
@@ -736,7 +799,8 @@ fn stat_of_ctx(tunnel_id: i64, ctx: &TunnelCtx) -> TunnelStat {
 }
 
 mod counters;
-mod health;
+pub(crate) mod health;
+pub(crate) mod local;
 mod policy;
 mod sni;
 mod tcp;

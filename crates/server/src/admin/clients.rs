@@ -10,11 +10,16 @@ pub(super) fn client_json(
     online: bool,
     carriers: &[String],
 ) -> Value {
+    // 「服务端自身」没有接入码、也不会有会话：它始终可用，按在线展示，
+    // 前端据 `kind` 隐藏凭据/踢下线等无意义操作（见 UI 的 openClientActions）。
+    let local = client.is_local();
     json!({
         "id": client.id,
         "name": client.name,
+        "kind": client.kind,
+        "local": local,
         "enabled": client.enabled != 0,
-        "online": online,
+        "online": online || local,
         "carriers": carriers,
         "remark": client.remark,
         "client_version": client.client_version,
@@ -28,6 +33,16 @@ pub(super) fn client_json(
         "created_at": client.created_at,
         "tunnels": tunnel_count,
     })
+}
+
+/// 内置「服务端自身」不接受客户端管理操作（停用/改名/删 token 都没有意义）
+pub(super) fn reject_local(client: &ClientRow, action: &str) -> Result<(), ApiError> {
+    if client.is_local() {
+        return Err(ApiError::Unprocessable(format!(
+            "「服务端自身」是内置归属，不支持{action}：请直接启停/删除它名下的隧道"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
@@ -175,6 +190,12 @@ pub(super) async fn update_client(
     let object = body
         .as_object()
         .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let existing = state
+        .store
+        .client_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
+    reject_local(&existing, "改名 / 启停 / 改备注")?;
     let name = object.get("name").and_then(Value::as_str);
     let remark = object.get("remark").and_then(Value::as_str);
     let enabled = object.get("enabled").and_then(Value::as_bool);
@@ -232,11 +253,13 @@ pub(super) async fn delete_client(
     axum::Extension(session): axum::Extension<SessionInfo>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Result<Json<Value>, ApiError> {
-    let name = state
+    let existing = state
         .store
         .client_by_id(id)
         .await?
-        .map(|client| client.name);
+        .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
+    reject_local(&existing, "删除")?;
+    let name = Some(existing.name);
     if !state.store.delete_client(id).await? {
         return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
     }
@@ -294,6 +317,7 @@ pub(super) async fn rotate_invite(
     let Some(client) = state.store.client_by_id(id).await? else {
         return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
     };
+    reject_local(&client, "重置接入码")?;
     // 轮换会立刻作废旧 token：先确认新码发得出去，避免「旧码废了、新码没有」
     ensure_enrollable(state).await?;
     let grace_hours = state.security.current().settings.token_grace_hours;
@@ -338,9 +362,10 @@ pub(super) async fn kick_client(
     axum::Extension(session): axum::Extension<SessionInfo>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.store.client_by_id(id).await?.is_none() {
+    let Some(client) = state.store.client_by_id(id).await? else {
         return Err(ApiError::NotFound(format!("客户端不存在: {id}")));
-    }
+    };
+    reject_local(&client, "踢下线")?;
     let kicked = state.registry.kick(id).await;
     audit_op(
         &state,

@@ -1,6 +1,6 @@
-# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~014）
+# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~016）
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
 ## 3. 总体架构
 
@@ -142,7 +142,7 @@ TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` 
 补充（2026-12-10，第二梯队 D）：提供**可选**自签 TLS——`[admin] tls = true` 后只监听 HTTPS，证书落 `data_dir/admin_tls/`；默认行为不变。
 
 **ADR-012 认证用 Bearer token over TLS，不做 HMAC 挑战应答**
-服务端只存 token 的 SHA-256，无法对挑战做验签（验签需要持有明文密钥）；若为此把 token 加密存库，就多了一套密钥管理，收益却不如直接上 mTLS。因此：token 随 `Hello` 在 TLS 通道内传输，服务端常量时间比对，配合限速与 fail2ban。
+服务端只存 token 的 SHA-256，无法对挑战做验签（验签需要持有明文密钥）；若为此把 token 加密存库，就多了一套密钥管理，收益却不如直接上 mTLS。因此：token 随 `Hello` 在 TLS 通道内传输，服务端按 `SHA-256(token)` 查库比对，配合限速与 fail2ban。
 补充：明文承载（`tcp`、`ws`、明文 `httpupgrade`）默认拒绝携带 token（`allow_plaintext_token=false`），避免 token 明文过网。
 
 **ADR-013 证书：MVP 用自签自动生成 + 接入码内 SPKI pin**

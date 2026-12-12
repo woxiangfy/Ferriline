@@ -49,15 +49,32 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const INCOMPATIBLE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// 启动所有服务器的监督任务
-pub(crate) async fn run(plans: Vec<ServerPlan>) -> Result<()> {
+///
+/// `service` 为 `Some` 时表示由 Windows 服务控制器拉起：退出信号来自 SCM，
+/// 其余情况下等 Ctrl-C / SIGTERM。
+pub(crate) async fn run(
+    plans: Vec<ServerPlan>,
+    mut service: Option<frl_service::ServiceContext>,
+) -> Result<()> {
+    // 客户端的「就绪」= 监督循环已启动，而不是「第一个会话已建立」：连接失败本来就要
+    // 无限重试，若把 SCM 的启动窗口耗在等首连上，30s 后会被判「启动失败」直接杀掉。
+    if let Some(ctx) = &service {
+        ctx.report_ready()?;
+    }
+
     let mut set = tokio::task::JoinSet::new();
     for plan in plans {
         set.spawn(run_server(plan));
     }
 
+    // 退出信号只注册一次：每轮 select 重建会在「丢弃旧 future → 注册新 future」的间隙
+    // 丢信号（SIGTERM 丢失后 systemd 只能等超时再 SIGKILL，优雅退出就没了）
+    let shutdown = shutdown_signal(service.take());
+    tokio::pin!(shutdown);
+
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 tracing::info!("收到退出信号，停止重连");
                 set.abort_all();
                 return Ok(());
@@ -70,6 +87,26 @@ pub(crate) async fn run(plans: Vec<ServerPlan>) -> Result<()> {
             },
         }
     }
+}
+
+/// 退出信号：服务模式等 SCM，前台运行等 Ctrl-C / SIGTERM（systemd stop 发的是 SIGTERM）
+async fn shutdown_signal(service: Option<frl_service::ServiceContext>) {
+    if let Some(ctx) = service {
+        ctx.wait_shutdown().await;
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// 一台服务器的地址监督器：按顺序使用地址，故障才切下一个

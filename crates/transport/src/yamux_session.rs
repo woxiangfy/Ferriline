@@ -932,7 +932,7 @@ mod tests {
         const ROUNDS: usize = 40;
         const CONNS: usize = 32;
         const PAYLOAD: usize = 512;
-        // 全量测试会同时跑四个 crate 的用例（含 QUIC 与 netstat 子进程），机器饱和时
+        // 全量测试会同时跑各 crate 的用例（含 QUIC 与 netstat 子进程），机器饱和时
         // 5s 曾在 `cargo test --all` 里被打穿、单独跑 8/8 却全过。判据是「会不会永久挂住」
         // ——真挂住多久都不会完成，放宽到 15s 不损失检出力，只去掉负载噪声。
         const EOF_TIMEOUT_SECS: u64 = 15;

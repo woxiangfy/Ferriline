@@ -12,7 +12,7 @@ use frl_proto::msg::{
 };
 use frl_proto::stream::{
     ProxyMode, STREAM_ADDR_MAX_LEN, STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN,
-    UDP_MAX_PAYLOAD, decode_udp_len, encode_udp_frame,
+    UDP_MAX_PAYLOAD, decode_udp_len, encode_udp_frame_into,
 };
 use frl_proto::{DEAD_AFTER_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
 use frl_transport::{Mode, YamuxSession, frameio, tls};
@@ -75,7 +75,7 @@ pub async fn connect_once(
     on_ready: impl FnOnce(),
 ) -> Result<Outcome> {
     let yamux_config = frl_transport::yamux_session::default_config;
-    // 旧接入码不带路径时退回历史固定路径；常量统一定义在协议层，避免两处字面量漂移
+    // 调试模式未给 --path 时退回历史固定路径；接入码 v3 总是携带服务器级路径
     let path = target
         .path
         .as_deref()

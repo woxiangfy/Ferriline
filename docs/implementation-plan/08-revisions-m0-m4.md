@@ -1,6 +1,6 @@
 # 方案与实施计划 · 实现修订（M0–M4）
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 >
 > 注（2026-12-12）：文中出现的 `tunnel add` / `client add` 已于该日从 CLI 移除，
 > 建客户端与建隧道只经管理面；以下保留当时的实现记录与命令名，不再回改。
@@ -32,7 +32,7 @@
 ### 15.2 与正文的偏差（实现为准）
 
 - **yamux 惰性建流**：`open_stream()` 只在本地登记，SYN 帧随第一条数据发出；调用方拿到流后必须立刻写（本项目的 `StreamHead`），否则对端不会 `accept_stream` 到它。
-- **`ConstantTimeEq` 未用于 token 比较**：token 查找是「SHA-256 后按哈希查库」，不涉及逐字节比较，`subtle` 因此移除。
+- **`ConstantTimeEq` 未用于 token 比较**：token 查找是「SHA-256 后按哈希查库」，不涉及逐字节比较，`subtle` 因此移除（后续仅为 `transport` 的 SPKI pin 比对重新引入，与 token 无关）。
 - **心跳方向**：客户端单向发 `Ping`，服务端只回 `Pong`；服务端侧用「90s 无消息」判死，客户端侧同样以「90s 未收到任何消息」判死。
 - **`frl_proto::VERSION` 同时充当 server/客户端版本**，M0 阶段二者同版本发布；拆分版本号属 P2。
 - **`max_streams` 只下发不执行**：`HelloAck.max_streams` 目前是策略值，客户端未据此限制并发流，属 P2（服务端侧已强制执行，见 `Registry::try_acquire_stream`）。
@@ -79,7 +79,7 @@ Windows 端到端验收（本机实测）：
 | `allocator.rs`（新） | 端口区间与保留端口从设置项读取（`port_range_start`/`port_range_end`/`port_range_reserved`，默认 10000–20000）；显式端口校验区间与保留；自动分配按「DB 已占用 + 保留 + bind 试探」扫描 |
 | `connlog.rs`（新） | 连接日志批量落盘：有界通道（8192）+ 每 200 条或 500ms 刷盘，满了丢弃并告警；退出前 drain；每 10min 按 `log_retention_days`（默认 7 天）清理 |
 | `stats.rs`（新） | `StatsHub`：内存保存每个客户端最近一次 `StatsSync` 全量快照，会话结束即清除；供 `/api/tunnels/{id}/stats` 展示 客户端视角 |
-| `tunnel.rs` | supervisor 改为「`Notify` 事件 + 500ms 兜底轮询」（现行 3s，见 `docs/changes/2026-12-10.md` §15：事件是主路径，轮询只为兜住外部直接改库）；diff 覆盖目标/归属变化（只更新内存路由并推送配置，不重建监听）与端口变化（重建监听）；每条连接结束写一条连接日志；修正 `bytes_in/bytes_out` 方向（此前把两者写反：`copy_bidirectional` 的返回值顺序是 a→b、b→a） |
+| `tunnel.rs` | supervisor 改为「`Notify` 事件 + 兜底轮询」（现行 15s，见 `docs/changes/2026-12-12.md` §14：事件是主路径，轮询只为兜住外部直接改库，每轮要全量读两张表）；diff 覆盖目标/归属变化（只更新内存路由并推送配置，不重建监听）与端口变化（重建监听）；每条连接结束写一条连接日志；修正 `bytes_in/bytes_out` 方向（此前把两者写反：`copy_bidirectional` 的返回值顺序是 a→b、b→a） |
 | `bridge.rs` | 处理 `StatsSync`；`ConfigAck.failed` 逐条 WARN（含 tunnel_id 与 code）；`Registry::kick` 改为取消会话级 `CancellationToken`——**不能**用 `session.close()`，yamux 优雅关闭会等所有流关闭，而控制流正被会话循环持有，互等会让会话变僵尸（仍在注册表计数、却不再响应）；会话结束时清除该客户端的统计，`close()` 加 2s 超时兜底 |
 | `admin.rs` | REST：`/api/overview`、`/api/clients`（GET/POST）、`/api/clients/{id}`（PATCH/DELETE）、`/api/clients/{id}/enroll`、`/api/tunnels`（GET/POST）、`/api/tunnels/{id}`（PATCH/DELETE）、`/api/tunnels/{id}/stats`、`/api/logs/connections`；统一错误体 `{code, message}`；`/api/*` 暂只允许 loopback 来源（M5 才有登录态） |
 | `client/src/session.rs` | 隧道表改为「定义 + 计数」，`ConfigSync` 替换时按 id 保留计数句柄；数据面统计开流数与双向字节；每 30s 上报一次 `StatsSync` |

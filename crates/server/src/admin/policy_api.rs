@@ -157,6 +157,9 @@ pub(super) async fn put_client_policy(
         .client_by_id(id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("客户端不存在: {id}")))?;
+    // 本机归属不经过客户端，策略里的 target_allowlist / allowed_kinds / 并发上限
+    // 一项都不会生效；写入只会让管理员以为生效了，所以直接拒绝
+    super::clients::reject_local(&client, "设置客户端策略")?;
     let policy: ClientPolicy = serde_json::from_value(body)
         .map_err(|err| ApiError::Unprocessable(format!("策略 JSON 非法: {err}")))?;
     policy

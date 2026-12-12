@@ -1,6 +1,6 @@
 # 里程碑验收手册 · 通用门禁与端到端环境
 
-> 本文件是 [里程碑验收手册](../milestone-acceptance.md) 的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [里程碑验收手册](../milestone-acceptance.md) 的分册；正文按章节拆出，并随 CLI / REST 变更同步更新。
 
 # Ferriline 里程碑验收手册
 
@@ -21,8 +21,8 @@ cargo test --all                    # 单元 + 集成
 cargo build --all                   # 产物：target/debug/frl.exe、frl-client.exe
 ```
 
-当前测试基线：proto 42、transport 24（6 个 `#[ignore]` 压测 / 排查用例）、server 81，
-合计 147 通过 / 6 ignored；另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
+当前测试基线：server 138、client 24、proto 51、service 9、transport 30（另有 6 个 `#[ignore]`
+压测 / 排查用例），合计 252 通过 / 6 ignored；另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
 
 ### 0.1 端到端环境模板
 

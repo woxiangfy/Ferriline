@@ -6,7 +6,7 @@
 
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
-| e2e 脚本 | `tests/e2e/` | `tcp-e2e.sh`（单接入方式 + 单隧道 + 字节校验 + 鉴权边界）、`access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建），用法见该目录 README |
+| e2e 脚本 | `tests/e2e/` | `tcp-e2e.sh`（单方式 + 单隧道 + 字节校验 + 鉴权边界）、`access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`geo-e2e.sh`（国家黑白名单）、`config-e2e.sh`（快照与回滚）、`admin-path-e2e.sh` / `admin-tls-e2e.sh`（管理面入口与 TLS），用法见该目录 README |
 | 压测脚本 | `tests/bench/` | 调用 `frl bench` / `frl udp-bench` 的封装（待补） |
 | 运行产物 | `tests/**/out/`、`tests/**/.tmp/` | 临时库、日志、下载文件；**不入库**（已 gitignore） |
 

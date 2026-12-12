@@ -11,8 +11,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// 默认配置文件路径
-pub const DEFAULT_CONFIG_PATH: &str = "frl.toml";
+/// 配置文件名（默认与可执行文件放在同一目录）
+pub const DEFAULT_CONFIG_FILE: &str = "frl.toml";
+
+/// 默认配置文件路径：**可执行文件所在目录**下的 `frl.toml`
+///
+/// 取 exe 目录而不是当前工作目录：Windows 服务的工作目录是 System32、systemd 的
+/// 工作目录也不一定是安装目录，只有 exe 目录是确定的。这样把 `frl.exe` 与
+/// `frl.toml` 放在一起就能直接运行 / 注册服务，不必每次都写 `--config`。
+/// 取不到 exe 路径时退回相对路径 `frl.toml`（与旧行为一致）。
+pub fn default_config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(DEFAULT_CONFIG_FILE)))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]

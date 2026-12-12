@@ -7,10 +7,10 @@
 
 - **项目名称**：Ferriline（中文「渡线」，内部缩写 `frl`）。仓库目录仍为 `D:/npt`（历史路径，改名会破坏脚本与 cwd，暂不调整）。
 - **核心定位**：Rust 实现的反向代理 / 端口映射系统，架构对标 nps。客户端主动出网连服务端，一条长连接多流复用；服务端集中定义「公网端口 → 客户端 → 内网目标」映射，对外统一提供服务。MVP 只做 **TCP / UDP 端口映射**，不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
-- **技术栈**：Rust 2024 edition（`rust-version = 1.85`）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
-- **交付形态**：两个二进制 —— `frl`（服务端）与 `frl-client`（客户端）；`packaging/` 提供 Dockerfile、systemd unit（`frl.service`、`frl-client.service`）、`windows-service.ps1`。
+- **技术栈**：Rust 2024 edition（`rust-version = 1.88`，下限由 let-chain 的稳定版本决定）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令；Windows 服务注册用 `windows-service`（只挂在 `crates/service` 的 Windows 目标上）。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
+- **交付形态**：两个二进制 —— `frl`（服务端）与 `frl-client`（客户端）；两者都能把**自己**注册成系统服务（Windows SCM / Linux systemd，`frl service install`），`packaging/` 另提供 Dockerfile、systemd unit 模板（`frl.service`、`frl-client.service`）、NSSM 兜底脚本（`windows-service.ps1`）。
 - **平台**：日常开发与首轮验收在 Windows 10/11；发布目标是 Linux（systemd / Docker）。Linux 专属行为（splice、ulimit、fd 上限）用 WSL2 与容器补验。
-- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查（客户端被动上报，随 `StatsSync`）、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地；数据面 per-tunnel 国家黑白名单（第三梯队 Geo，迁移 0013）也已落地——库文件放 `data_dir/geoip/country-v4.csv(.gz)` / `country-v6.csv(.gz)`（DB-IP Lite CSV，本地加载、不联网；`.gz` 用纯 Rust flate2 解压，优先未压缩 `.csv`），`frl geoip status|reload` 查看与校验，未配置时能力关闭、热路径不查表。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端用 `--server host:port1,port2` 给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器用重复 `--token`/`--server` 按序配对。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。
+- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查（客户端被动上报，随 `StatsSync`）、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地；数据面 per-tunnel 国家黑白名单（第三梯队 Geo，迁移 0013）也已落地——库文件放 `data_dir/geoip/country-v4.csv(.gz)` / `country-v6.csv(.gz)`（DB-IP Lite CSV，本地加载、不联网；`.gz` 用纯 Rust flate2 解压，优先未压缩 `.csv`），`frl geoip status|reload` 查看与校验，未配置时能力关闭、热路径不查表。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端用 `--server host:port1,port2` 给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器用重复 `--token`/`--server` 按序配对。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。两个二进制也能把**自己**注册成系统服务（Windows SCM / Linux systemd，`frl service install`）：Windows 侧内置 service dispatcher，`Start-Service` 不再报 1053，`packaging/windows-service.ps1`（NSSM）降级为兜底方案。
 
 ## 二、仓库结构
 
@@ -18,7 +18,8 @@
 | --- | --- | --- |
 | `crates/proto/` | 库 crate | 帧编解码、消息与错误码、流头、接入码（`frl1://`）编解码。**不依赖 tokio/IO**，纯数据层 |
 | `crates/transport/` | 库 crate | 承载适配（`tcp`/`tls`/`ws`/`httpupgrade`/`quic`）+ `yamux` / QUIC 原生多流会话；`Carrier` / `Session` trait 的唯一实现处 |
-| `crates/server/` | 二进制 `frl` | 服务端：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、`policy`/`security`/`auth`（安全）、`admin/`（REST + UI）、`store/`（sqlx 仓储） |
+| `crates/service/` | 库 crate | 服务注册与管理：Windows SCM（注册/启停/状态 + 进程内 service dispatcher）与 Linux systemd（unit 生成 + systemctl）。两个二进制共用，业务逻辑不在这里 |
+| `crates/server/` | 二进制 `frl` | 服务端：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、`client_policy`/`security`/`auth`（安全）、`admin/`（REST + UI）、`store/`（sqlx 仓储） |
 | `crates/client/` | 二进制 `frl-client` | 客户端：接入码解析、端点回退、重连退避、`session/`（控制流 / 数据流 / 本地表） |
 | `migrations/` | sqlx 迁移 | **编译期内嵌**（`sqlx::migrate!`）；未发版前只有单一 `0001_init.sql`，发版后只增不改，见 4.2 |
 | `packaging/` | 交付封装 | Dockerfile、systemd unit、Windows 服务脚本 |
@@ -38,17 +39,19 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：237 passed / 6 ignored，四个 crate 分别为 135 / 23 / 50 / 29）
+- **运行测试**：`cargo test --all`（基线：258 passed / 6 ignored；按 crate 为 server 143、client 24、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
-- **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换接入方式，`KEEP=1` 保留现场）；`tests/e2e/access-point-e2e.sh` 验「一个端口上协商多种方式 + 同端口 UDP quic + 多会话 + 接入点热重建」（ADR-014/015，约 1 分钟）；`tests/e2e/geo-e2e.sh` 验数据面国家黑白名单（判定语义、指标、库缺失/损坏的失败语义）
+- **端到端冒烟**：`tests/e2e/tcp-e2e.sh`（需先 `cargo build --all`；`CARRIER=wss` 换接入方式，`KEEP=1` 保留现场）；`tests/e2e/access-point-e2e.sh` 验「一个端口上协商多种方式 + 同端口 UDP quic + 多会话 + 接入点热重建」（ADR-014/015，约 1 分钟）；`tests/e2e/geo-e2e.sh` 验数据面国家黑白名单（判定语义、指标、库缺失/损坏的失败语义）；`tests/e2e/local-e2e.sh` 验本机归属隧道（「服务端自身」：不开客户端即可转发 TCP/UDP、内置行拒删、不可达按客户端同阈值判 `down`）
 - **长稳压测**：`FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture`（真实 socket + 短连接多轮；`FRL_STRESS_TRACE=1` 打开 yamux 轨迹；`FRL_STRESS_RELAY=1` 用生产同款 `relay` 压，用来验证半关闭兜底；`FRL_STRESS_TIMEOUT_SECS` 调停滞判定时长）
 - **配置模板**：`cp frl.toml.example frl.toml`（模板列出 `frl.toml` 的全部可用键与默认值）
+- **配置路径**：`--config` 省略时读**可执行文件所在目录**的 `frl.toml`（Windows 服务 / systemd 的工作目录都不是安装目录，只有 exe 目录确定）。开发时 exe 在 `target/debug`，所以下面的命令仍显式写 `--config`
 - **启动服务端**：`cargo run -p frl -- --config frl.toml server`（省略子命令即 `server`）
-- **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`
+- **配置自检**：`cargo run -p frl -- --config frl.toml --check-config`（第一行会打印实际读取的配置文件路径）
 - **启动客户端**：`cargo run -p frl-client -- --token "frl1://…" --server 1.2.3.4:8024`
 - **运维子命令**：`frl client list`、`frl tunnel list|enable|disable`（建客户端与建隧道**只在管理面**，CLI 不提供 `client add` / `tunnel add`：策略闸门与审计只有一条路径）、`frl endpoint list|add|remove|enable|disable|listen|methods|rotate-path`（`rotate-path` 轮换服务器级握手路径）、`frl setting list|set`、`frl admin set-password|clear-password|path`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge --keep-days N`（日层流量聚合不自动清理，靠它维护）、`frl geoip status|reload`（数据面国家库；库放 `data_dir/geoip/`，服务端按文件变化自动热重载；`frl carrier *` 已随 ADR-015 删除）
+- **注册为系统服务**：`frl service install [--start-type auto|manual|disabled]`（Windows 写 SCM、Linux 写 `/etc/systemd/system/frl.service`；已存在时原地更新启动参数，`--start-type` 不写则保持当前启动类型）、`frl service uninstall|start|stop|restart|status`；客户端同名命令，安装时带 `--token-file <绝对路径> --server host:port`（接入码不进服务参数）。Windows 服务日志落 `<exe 目录>/logs/<服务名>.log`
 - **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（本机无 Docker，镜像未实测）
 - **CI / 发布**：`.github/workflows/ci.yml` 在 push / PR 上跑全量门禁与三平台构建；打 `v*` 标签触发 `release.yml` 出 Linux / Windows / macOS 压缩包；e2e 由 `e2e.yml` 手动触发（可选承载与并发数）
@@ -66,9 +69,10 @@
 - **承载与协议解耦**：新增承载只实现「拨号 / 监听 + 双向字节通道」（`Carrier` / `Session`），帧、鉴权、配置同步、流语义不得感知承载。适配层保持薄（目标 ≤ 300 行），优先用现成 crate，不手写协议栈。
 - **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format`；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖（见 `config.rs`）。判断标准：**「决定如何到达系统」的键属于 bootstrap 层（`bind`、`tls`、`path`），只能在 TOML；其余一律进 DB**。`data_dir/admin.path` 是 `path = "auto"`（默认值，随机入口前缀）生成的状态文件（像证书、DB 文件），不是第二个配置源。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期一律进 DB（UI / CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
 - **客户端最小输入**：任何需要改客户端配置文件才能生效的设计都视为回归；客户端只接受「一条接入码 + 一组**有序** `--server` 地址」（+ `--log-level`）。地址按优先级作为故障切换候选，平时只用第一个；地址不进接入码（公网 IP / NAT 端口映射只有运维知道），多台独立服务器各持一条码。
+- **本机归属隧道**：`clients` 里有一条 `kind='local'` 的内置行（名称 `server-self`，开库时幂等补齐，部分唯一索引保证只有一行）。隧道挂到它名下即表示目标在**服务端本机/本网段**：数据面直连目标（`crates/server/src/tunnel/local.rs`），不经过任何客户端、也没有接入码。这类隧道**不受**客户端侧 `target_allowlist` / `allowed_kinds` 约束（没有客户端配置可依），只受服务端侧策略；内置行拒绝改名/启停/删除/重置接入码/踢下线，`client_count` 与 `config export` 也把它排除在外。
 - **协议兼容**：wire 变更（消息字段、错误码、`frl1://` scheme、ALPN `frl/1` 与 `http/1.1`、`/__frl/*` 路径、指标前缀）必须**两端同次修改**，并在变更记录里显式标注。协议未发布也无法豁免此约束——两端版本不一致时排障成本极高。
 - **安全默认值只收紧不放宽**：弱化安全的开关只能经 TOML（`allow_insecure`）；`strict` 预设下单客户端策略只能收紧不能放宽（这是 F1 修复过的回归点，勿再破坏）。
-- **硬性红线**：四个 crate 均 `#![forbid(unsafe_code)]`；不自研加密 / 混淆协议（ADR-009，加密只用 TLS / QUIC 的 AEAD）；SQLite 只用 `sqlite-bundled`，禁止引入 CGO 或系统库依赖。
+- **硬性红线**：业务四个 crate 均 `#![forbid(unsafe_code)]`；`crates/service` 为 `#![deny(unsafe_code)]`，**只允许** Windows 服务入口（`define_windows_service!` 宏展开）一处 `#[allow(unsafe_code)]`，SCM 注册与管理一律走 `windows-service` 的安全封装；不自研加密 / 混淆协议（ADR-009，加密只用 TLS / QUIC 的 AEAD）；SQLite 只用 `sqlite-bundled`，禁止引入 CGO 或系统库依赖。
 - **重构与修复并重**：发现技术债导致 Bug 频发，优先内聚性修复；超出范围则登记到 `docs/full-review.md` 的遗留问题清单，不要隐式绕过。
 
 ### 4.2 工作流与决策机制
@@ -85,9 +89,9 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 237 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 258 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
-- **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单），步骤参考 `docs/milestone-acceptance.md`。
+- **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单）、`tests/e2e/local-e2e.sh`（本机归属隧道），步骤参考 `docs/milestone-acceptance.md`。
 
 ### 4.4 其他约定
 
@@ -113,7 +117,7 @@
 - **精简原则**：内容高密度、易读；发现过期或冗余信息主动清理，不保留「历史版本说明」式的僵尸段落。
 - **体积红线（触发即拆分）**：单份 Markdown **不得超过 30KB** 且**总行数不得超过 500 行**（`docs/changes/` 例外）。
 - **拆分方式**：触及红线时建同名目录存子文档，原文件降级为导航索引（含分册表格与阅读顺序）。
-  - *现状*：`docs/implementation-plan.md` + `docs/implementation-plan/`（10 册）、`docs/milestone-acceptance.md` + `docs/milestone-acceptance/`（6 册）均按此方式拆分；新增内容优先追加到对应分册，不要再把大段内容塞回索引文件。
+  - *现状*：`docs/implementation-plan.md` + `docs/implementation-plan/`（12 册）、`docs/milestone-acceptance.md` + `docs/milestone-acceptance/`（6 册）均按此方式拆分；新增内容优先追加到对应分册，不要再把大段内容塞回索引文件。
 
 ## 六、文档索引
 
@@ -126,7 +130,7 @@
 | 全面审查报告 | `docs/full-review.md` | 架构一致性、错误路径、竞态、泄漏审查与遗留问题清单（F1–F14） |
 | M8 压测结果 | `docs/stress-test-m8.txt` | 压测口径、环境与实测数字 |
 | 部署手册（简化版） | `docs/deployment.md` | 单机自托管部署（Linux）：端口清单、systemd / 容器、管理面接入、备份升级回滚、排障对照表 |
-| 部署手册（Windows） | `docs/deployment-windows.md` | Windows 服务端 / 客户端：绝对路径陷阱、NSSM 服务注册（sc.exe 报 1053 的原因）、防火墙、Windows 专属排障 |
+| 部署手册（Windows） | `docs/deployment-windows.md` | Windows 服务端 / 客户端：绝对路径陷阱、内置服务注册（`frl service install`，sc.exe 报 1053 的原因）、NSSM 兜底、防火墙、Windows 专属排障 |
 | 接入方式对比与选型 | `docs/transport-methods.md` | 六种接入方式（wss / tls / httpupgrade / quic / ws / tcp）的特性、横向对比、场景选型与客户端切换行为 |
 | 变更记录目录 | `docs/changes/` | 每日详细变更记录存放目录 |
 

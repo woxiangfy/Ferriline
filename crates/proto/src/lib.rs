@@ -11,6 +11,7 @@ pub mod msg;
 pub mod rule;
 pub mod sni;
 pub mod stream;
+pub mod target;
 
 /// 协议主版本（ADR-008）
 ///
@@ -57,6 +58,13 @@ pub const STATS_INTERVAL_SECS: u64 = 30;
 /// 会话回收（QUIC 最长 20s）期间上报会断流，一周期不够；超过两周期还收不到，
 /// 只能承认「没有证据」，退回 `unknown` 而不是沿用离线前的 `up` / `down`。
 pub const HEALTH_REPORT_STALE_MS: i64 = STATS_INTERVAL_SECS as i64 * 2 * 1000;
+
+/// 连续多少次连接失败才把目标判成 `down`
+///
+/// 一次失败可能只是目标正在重启；连续两次才当作稳定结论。客户端（连内网目标）与
+/// 服务端本机转发（连本机目标）共用这个阈值，否则同一套展示在不同部署形态下
+/// 会给出不同的健康结论。
+pub const HEALTH_FAIL_THRESHOLD: u32 = 2;
 
 /// 会话判死时间（秒）：超过该时间未收到任何帧即断开
 pub const DEAD_AFTER_SECS: u64 = 90;

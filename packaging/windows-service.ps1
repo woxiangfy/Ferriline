@@ -1,11 +1,14 @@
-# 以 Windows 服务方式运行 ferriline（服务端或客户端）—— NSSM 包装版
+# 以 Windows 服务方式运行 ferriline（服务端或客户端）—— NSSM 兜底版
 #
-# 为什么不用 sc.exe：
-#   frl / frl-client 是普通控制台程序，没有实现 SCM 的 service dispatcher。
-#   sc.exe create 能建出服务项，但 Start-Service 会报 1053（服务没有及时响应启动或
-#   控制请求）并杀掉进程，且 stdout 无处可去、没有任何日志。
-#   所以这里统一用 NSSM 包一层：它负责向 SCM 报到、把 stdout/stderr 重定向到文件、
-#   按大小轮转，并把停止请求转成 Ctrl-C（ferriline 靠 Ctrl-C 做优雅退出）。
+# 首选方式已变成内置注册（不需要任何外部工具）：
+#   frl --config C:\frl\frl.toml service install
+#   frl-client service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+# 二进制内置 service dispatcher，Start-Service 不再报 1053，日志写 <exe 目录>\logs\。
+#
+# 本脚本保留给这些场景：
+#   - 需要外部包装器把 stdout/stderr 落文件并按大小轮转；
+#   - 旧版本二进制（没有 --run-as-service）仍在运行；
+#   - 想把停止请求统一翻译成 Ctrl-C 而不是走 SCM 的 STOP 控制。
 #
 # 前置：nssm.exe（https://nssm.cc/download，win64 目录）放在 PATH 或本脚本同目录。
 #

@@ -3,6 +3,47 @@
 use super::*;
 
 impl Store {
+    /// 确保「服务端自身」这条内置记录存在（幂等）
+    ///
+    /// 它是一条真实 `clients` 行（`kind='local'`），这样隧道的 `client_id` 外键、
+    /// 唯一键与全部现有查询都不用改；区别只在数据面：这类隧道不找会话，直接连目标。
+    /// 部分唯一索引保证只会有一行；被删掉（外部改库、误操作）时下次启动自动补回。
+    pub async fn ensure_local_client(&self) -> Result<i64> {
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM clients WHERE kind = ? LIMIT 1")
+                .bind(LOCAL_CLIENT_KIND)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        // token_hash 是 NOT NULL：本机归属没有凭据，用空串占位，任何哈希都不会等于它
+        sqlx::query(
+            "INSERT OR IGNORE INTO clients (name, kind, token_hash, enabled, remark, created_at)
+             VALUES (?, ?, '', 1, '服务端自身：隧道目标在服务端本机/本网段，不经过客户端', ?)",
+        )
+        .bind(LOCAL_CLIENT_NAME)
+        .bind(LOCAL_CLIENT_KIND)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("初始化内置客户端失败: {LOCAL_CLIENT_NAME}"))?;
+        let id: i64 = sqlx::query_scalar("SELECT id FROM clients WHERE kind = ? LIMIT 1")
+            .bind(LOCAL_CLIENT_KIND)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                // `INSERT OR IGNORE` 只会因为名称唯一键冲突而什么都没插入。此时库里
+                // 有一条同名的普通客户端，内置归属就永远建不出来——不点明原因的话，
+                // 启动只会在这一步报一句「no rows」，运维根本无从下手。
+                anyhow::anyhow!(
+                    "无法初始化内置客户端「服务端自身」：名称 {LOCAL_CLIENT_NAME} 已被其它客户端占用，\
+                     请先改名或删除该客户端再启动"
+                )
+            })?;
+        Ok(id)
+    }
+
     /// 启动时把 DB 里的在线标记清零（内存注册表才是在线状态的真相源）
     pub async fn reset_online_all(&self) -> Result<()> {
         sqlx::query("UPDATE clients SET online = 0")
@@ -21,10 +62,11 @@ impl Store {
         let token = random_token();
         let token_hash = frl_proto::invite::token_hash_hex(&token);
         let id = sqlx::query(
-            "INSERT INTO clients (name, token_hash, enroll_expires_at, token_expires_at, remark, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO clients (name, kind, token_hash, enroll_expires_at, token_expires_at, remark, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
+        .bind(REMOTE_CLIENT_KIND)
         .bind(&token_hash)
         .bind(enroll_expires_at)
         .bind(token_expires_at)
@@ -40,7 +82,7 @@ impl Store {
     /// 全部客户端
     pub async fn clients(&self) -> Result<Vec<ClientRow>> {
         let rows = sqlx::query_as::<_, ClientRow>(
-            "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+            "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
                     client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients ORDER BY id",
@@ -50,11 +92,13 @@ impl Store {
         Ok(rows)
     }
 
-    /// 客户端总数
+    /// 客户端总数（**不含**内置的「服务端自身」）
     ///
     /// 首页只需要数字，没必要拉全表（那会把所有 token 哈希读进内存）。
+    /// 内置归属不是运维登记的对象：把它算进去会让「客户端总数 / 上限」虚高一位。
     pub async fn client_count(&self) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE kind = ?")
+            .bind(REMOTE_CLIENT_KIND)
             .fetch_one(&self.pool)
             .await?;
         Ok(count)
@@ -68,7 +112,7 @@ impl Store {
     ) -> Result<Option<ClientRow>> {
         let deadline = now_ms() - grace_ms;
         let row = sqlx::query_as::<_, ClientRow>(
-            "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+            "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
                     client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients
@@ -139,7 +183,7 @@ impl Store {
 
     pub async fn client_by_name(&self, name: &str) -> Result<Option<ClientRow>> {
         let row = sqlx::query_as::<_, ClientRow>(
-            "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+            "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
                     client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients WHERE name = ? LIMIT 1",
@@ -153,7 +197,7 @@ impl Store {
     /// 按 id 找客户端
     pub async fn client_by_id(&self, id: i64) -> Result<Option<ClientRow>> {
         let row = sqlx::query_as::<_, ClientRow>(
-            "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+            "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
                     client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients WHERE id = ? LIMIT 1",
@@ -293,10 +337,14 @@ impl Store {
         Ok(changed)
     }
 
+    /// 客户端总数（不含内置「服务端自身」，口径与 [`Store::client_count`] 一致）
     pub async fn count_clients(&self) -> Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM clients")
-            .fetch_one(&self.pool)
-            .await?)
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE kind = ?")
+                .bind(REMOTE_CLIENT_KIND)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     /// 某客户端的隧道数（用于 `max_tunnels_per_client` 限额）

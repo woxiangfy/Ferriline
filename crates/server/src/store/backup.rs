@@ -271,8 +271,16 @@ mod tests {
     async fn temp_store() -> (Store, std::path::PathBuf) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("frl-backup-test-{}-{seq}", std::process::id()));
+        // 目录名带时间戳：只用 pid + 序号时，Windows 复用 pid 会让上一轮（甚至上一版
+        // 二进制）留下的库被当成新库打开，旧 schema 直接让整组用例失败
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "frl-backup-test-{}-{seq}-{stamp}",
+            std::process::id()
+        ));
         let store = Store::open(&dir).await.expect("打开测试库");
         (store, dir)
     }

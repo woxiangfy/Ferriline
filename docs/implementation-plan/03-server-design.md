@@ -1,6 +1,6 @@
 # 方案与实施计划 · 服务端设计
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
 ## 6. 服务端设计
 
@@ -63,7 +63,9 @@ crates/server/src/
 CREATE TABLE clients (
   id               INTEGER PRIMARY KEY,
   name             TEXT    NOT NULL UNIQUE,
-  token_hash       TEXT    NOT NULL,            -- SHA-256(token)，hex
+  kind             TEXT    NOT NULL DEFAULT 'remote'
+                   CHECK (kind IN ('remote','local')), -- 'local' = 服务端自身（本机转发）
+  token_hash       TEXT    NOT NULL,            -- SHA-256(token)，hex；local 行用空串占位
   token_prev_hash  TEXT,                        -- 轮换宽限期
   enroll_expires_at INTEGER,                    -- 首次接入截止（NULL=不限）
   enrolled_at       INTEGER,                    -- 首次成功接入时间
@@ -80,6 +82,8 @@ CREATE TABLE clients (
 );
 CREATE INDEX idx_clients_token ON clients(token_hash);
 CREATE INDEX idx_clients_prev_token ON clients(token_prev_hash);
+-- 「服务端自身」只能有一行
+CREATE UNIQUE INDEX idx_clients_local ON clients(kind) WHERE kind = 'local';
 
 CREATE TABLE tunnels (
   id           INTEGER PRIMARY KEY,
@@ -181,6 +185,15 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - **`routed` 计数**：每条会话记录被 `session_of` 选中的次数，`/api/sessions` 带出。它是「这条线到底有没有在干活」的唯一直接证据——主备下备线应长期为 0，轮转下两条都该 > 0；若「在线但 `routed` 恒为 0」，说明对端已死而空闲超时还没到。
 - **健康复位**：客户端重新接入时（`serve_session` 拿到会话后）调 `Supervisor::reset_health`，把该客户端名下所有 `down` 的隧道退回 `unknown`。`down` 只对「客户端在线时目标到底通不通」成立；掉线期间客户端不再产生真实连接，也就没有新证据，不复位的话它刚回来就会吃「隧道不可用、快速拒绝」，而它的新连接正是重新判定的唯一途径。
 - **健康完全被动**：服务端不再为健康开任何流（v3 删除了 `Probe` 流）。客户端的真实 TCP 数据流在连目标那一步就顺手判定——成功一次即 `up`，连续 2 次「拒绝 / 不可达 / 超时」即 `down`（成功一次清零），从未连接保持 `unknown`，`down` 后 90s 无新证据退回 `unknown`。结论随 `StatsSync` 上报（`TunnelStats.health`），状态变化时客户端额外补发一次（200ms 去抖、最少间隔 5s）。服务端以 `HealthCell` 存「值 + 最近证据时间」：超过两个上报周期（60s）没有更新即视为 `unknown`；客户端离线（会话被移除、不再上报）自然过期。**`unknown` 不采信**：它是「这条会话没有证据」而不是结论——主备选路下备用会话永远分不到流、每 30s 恒报 `unknown`，照单全收会周期性抹掉主会话刚报的 `down` / `up`，快速拒绝就时灵时不灵；`down` 的退场由 60s 过期完成，不需要客户端显式报 `unknown`。`StatsHub` 的跨会话合并同口径（`unknown` 不参与「最新一份」竞争）。`accept` 闸门的 `target_down` 快速拒绝读的就是这个聚合值，零流量隧道不会被判死。
+
+### 6.5.2 本机归属隧道（「服务端自身」）
+
+- **建模**：`clients` 里保留一条 `kind='local'` 的内置行（名称 `server-self`，启动时幂等补齐，部分唯一索引保证只有一行）。隧道的 `client_id` 照常指向它——外键、唯一键、`tunnel_defs`、connlog 与日聚合全都不用改。
+- **数据面**：`TunnelCtx.local` 为真时 `forward` 不走 `registry`，直接 `TcpStream::connect(target)` → 可选 PROXY 前缀 → `relay_limited`；UDP 会话的上游换成本地 connected `UdpSocket`（不再向客户端开流、不分帧）。目标存在 `Arc<RwLock<(host, port)>>` 里，改目标不必重建监听，后续连接立刻走新地址。
+- **同口径的三件事**：健康判定（成功一次 `up`、连续 2 次网络层失败 `down`，阈值与客户端共用 `frl_proto::HEALTH_FAIL_THRESHOLD`，判据共用 `frl_proto::target`）、PROXY 前缀（复用 `StreamHead::proxy_prefix`）、计数（`active`/`total` 仍从「目标连上」开始记）。**UDP 不产生健康证据**：客户端侧对 UDP 也不判定（UDP 没有「连上」这一步，`connect` 只解析地址），本机侧若判定就会出现「本机恒 `up`、远端恒 `unknown`」的分裂，因此 UDP 隧道的健康一律 `unknown`、不做快速拒绝。
+- **不适用**：客户端侧的 `allowed_kinds` 与 `target_allowlist`——本机归属没有客户端配置可依，这类隧道只受服务端侧策略（来源 ACL / 国家名单 / 限速 / accept 速率）约束。创建页与文档必须写明这一点，避免误以为目标白名单也管本机隧道。
+- **管理面约束**：`kind='local'` 的行拒绝改名 / 启停 / 删除 / 重置接入码 / 踢下线 / 写入客户端策略（422）——最后一项尤其重要：策略里的 `target_allowlist` / `allowed_kinds` 对它一条都不生效，允许写入只会让人误以为已生效。要停就停它名下的隧道；`client_count` 与新客户端上限不计入这条行（`WHERE kind='remote'`），`config export` 也不导出它（导入端开库时会自动补一条）。
+- **并发**：远端隧道的配额按客户端会话结算（`registry::try_acquire_stream`），本机归属没有会话，于是复用同一个设置值 `max_streams_per_client`，只把计数维度换成「这条隧道」（`tunnel/local.rs` 的 `Inflight`，先加后判、超限回滚并发 `drop{reason="quota"}`）。取值来自安全策略快照（`Security::current()`，`PATCH /api/security` 后经 `reload` 生效），不新增设置项，也不让本机形态成为唯一不受并发约束的形态。UDP 会话仍受 `max_udp_sessions_per_tunnel` 约束。
 
 ### 6.6 管理 REST API
 

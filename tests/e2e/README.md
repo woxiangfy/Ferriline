@@ -10,11 +10,21 @@
 | --- | --- |
 | `tcp-e2e.sh` | 单承载接入（默认 `tls`）→ 单条 TCP 隧道 → `bench` 4 MiB × 4 连接字节校验 → `/healthz`、`/metrics`、`/readyz`、`GET /` 状态码 → 未登录 `/api/overview` 必须 401 |
 | `access-point-e2e.sh` | **一个 TCP 端口**上按连接内容协商 `tls` / `wss` / `httpupgrade`（ADR-014），一个 UDP 端口上 `quic`，四种承载各跑一轮数据面校验；未启用的 `ws` 必须被拒且不建会话；接着用接入码接入验证 **tcp + udp 两条会话并行**（`sessions=2`、`clients=1`）、`data_plane` 非法值 422 与 `round_robin` 热生效；强杀后两条会话都要按空闲超时回收；最后验 **接入点热重建**（改端口 → 旧端口停、新端口起、数据面通、进程 PID 不变） |
+| `geo-e2e.sh` | 数据面国家黑白名单：allow / deny 判定、UDP 逐包判定、指标、库缺失与损坏的失败语义 |
+| `config-e2e.sh` | 配置快照与回滚：变更即落快照、重复对齐不落、回滚精确恢复、管理员口令不参与回滚 |
+| `admin-tls-e2e.sh` | 管理面自签 TLS：只监听 HTTPS、Cookie 带 `Secure`、启动日志指纹与证书一致 |
+| `admin-path-e2e.sh` | 随机入口路径：前缀外全部 404 且响应体一致、前缀内语义不变、Cookie `Path` 收窄、重启后前缀稳定 |
+| `local-e2e.sh` | 本机归属隧道（「服务端自身」）：内置 `kind='local'` 行自动补齐且拒绝删除；TCP / UDP / 不可达三条隧道**不启动任何 `frl-client`** 即 `running`；`bench` 4 MiB × 2 与 `udp-bench` 2×40 校验；目标不可达连续两次后 `health=down` 并快速拒绝 |
 
 ```bash
 cargo build --all                     # 脚本用 debug 构建
 tests/e2e/tcp-e2e.sh                  # 默认 tls，端口 18024/18080/10011/19011
 tests/e2e/access-point-e2e.sh         # 单端口多承载，端口 18443/18447/18480/10021/19021
+tests/e2e/geo-e2e.sh                  # 国家黑白名单
+tests/e2e/config-e2e.sh               # 配置快照与回滚
+tests/e2e/admin-tls-e2e.sh            # 管理面自签 TLS
+tests/e2e/admin-path-e2e.sh           # 管理面随机入口路径
+tests/e2e/local-e2e.sh                # 本机归属隧道（服务端自身，无客户端），端口 18481/10022-10024/19022-19023
 CARRIER=wss tests/e2e/tcp-e2e.sh      # 换承载：tls | tcp | ws | wss | httpupgrade | quic
 CARRIER=httpupgrade KEEP=1 tests/e2e/tcp-e2e.sh   # 保留现场（临时库与日志）
 BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
@@ -33,7 +43,7 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 
 ## 已知边界
 
-- 脚本覆盖 `tcp` 隧道；UDP 需用 `frl udp-bench`（见 `docs/milestone-acceptance/02-m3-m5.md`），尚未脚本化。
+- 脚本覆盖 `tcp` 隧道；UDP 映射的专项吞吐仍用 `frl udp-bench` 手工测（见 `docs/milestone-acceptance/02-m3-m5.md`），`quic` 数据面已由 `access-point-e2e.sh` 覆盖。
 - 登录 / CSRF 链路已由 `lib/admin.sh` 覆盖（未登录 401 由 `tcp-e2e.sh` 断言）；策略闸门的组合仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
 - `access-point-e2e.sh` 里 quic 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以该脚本比 `tcp-e2e.sh` 慢约 1 分钟。

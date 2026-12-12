@@ -16,6 +16,7 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 
 ```bash
 # 完整的配置模板：列出 frl.toml 的全部可用键与默认值（其余配置全在 DB 里）
+# 默认读「可执行文件所在目录」的 frl.toml，下面的显式 --config 只是把路径写死
 cp frl.toml.example frl.toml
 
 # 设置管理面口令（首次必须执行，否则无法登录 UI）
@@ -78,17 +79,18 @@ export FRL_TOKEN="frl1://…" && ./frl-client --server 1.2.3.4:8024
 
 生产部署（端口清单、systemd、反代、容器、升级回滚、排障）见
 **[部署手册（简化版）](docs/deployment.md)**；Windows 上的服务端与客户端见
-**[Windows 部署](docs/deployment-windows.md)**（服务注册需 NSSM，`sc.exe` 会报 1053）。`packaging/` 下提供：
+**[Windows 部署](docs/deployment-windows.md)**。两个二进制都能把自己注册成系统服务
+（Windows SCM / Linux systemd，`frl service install`），Windows 不再必须依赖 NSSM。`packaging/` 下提供：
 
-- `frl.service` / `frl-client.service`：systemd unit（账户 `frl` / `frl-client`）。
+- `frl.service` / `frl-client.service`：systemd unit 模板（账户 `frl` / `frl-client`）。
 - `Dockerfile`：多阶段构建，运行镜像只含二进制与配置。
-- `windows-service.ps1`：以 NSSM 包装注册为 Windows 服务（stdout 重定向 + 轮转，停止走 Ctrl-C）。
+- `windows-service.ps1`：NSSM 兜底方案（内置注册不适用时用，stdout 重定向 + 轮转，停止走 Ctrl-C）。
 
 ```bash
 # Linux
 sudo install -m755 frl /usr/local/bin/frl
-sudo cp packaging/frl.service /etc/systemd/system/
-sudo systemctl enable --now frl
+sudo frl --config /etc/frl/frl.toml service install   # 写 unit + daemon-reload + enable
+sudo systemctl start frl
 
 # 容器
 docker build -f packaging/Dockerfile -t frl:0.1.0 .
@@ -113,10 +115,11 @@ CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
 | --- | --- |
 | `crates/proto` | 帧编解码、消息与错误码、流头、接入码（不依赖 tokio） |
 | `crates/transport` | 六种承载 + yamux / QUIC 多流会话 |
+| `crates/service` | 服务注册与管理（Windows SCM / Linux systemd），两个二进制共用 |
 | `crates/server` | 服务端 `frl`：控制面、数据面、管理面、存储 |
 | `crates/client` | 客户端 `frl-client` |
 | `migrations/` | sqlx 迁移，编译期内嵌；未发版前只有单一 `0001_init.sql` |
-| `packaging/` | systemd / Dockerfile / Windows 服务脚本 |
+| `packaging/` | systemd unit 模板 / Dockerfile / NSSM 兜底脚本 |
 | `docs/` | 设计、验收、审查与变更记录 |
 | `tests/` | 集成 / e2e / 压测脚本 |
 

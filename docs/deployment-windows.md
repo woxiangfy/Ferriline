@@ -4,7 +4,7 @@
 
 全流程约 15 分钟。只想要命令看第 1 节。
 
-先讲清一个前提，后面所有麻烦都从它来：**`frl` 与 `frl-client` 都是普通控制台程序**——只往 stdout 写日志、靠 Ctrl-C 触发优雅退出、没有 Windows 服务入口。所以「装成服务」必须靠一层包装器（NSSM），不能直接 `sc.exe create`。原因见 §3.1。
+先讲清一个前提：**`frl` 与 `frl-client` 内置了 Windows 服务入口**——`frl service install` 会把可执行文件注册进 SCM，由 SCM 拉起后进程自己向 SCM 报到，`Start-Service` 不会再报 1053。旧版本没有这个入口，只能用 NSSM 包一层；NSSM 现在只是兜底方案（§3.3）。
 
 ---
 
@@ -17,7 +17,6 @@ $V = '0.1.0'
 tar -xzf "frl-$V-x86_64-pc-windows-msvc.tar.gz"
 New-Item -ItemType Directory -Force C:\frl\data, C:\frl\logs | Out-Null
 Copy-Item "frl-$V-x86_64-pc-windows-msvc\frl.exe" C:\frl\
-Copy-Item "frl-$V-x86_64-pc-windows-msvc\packaging\windows-service.ps1" C:\frl\
 
 # 配置：路径一律绝对，反斜杠放单引号字面量里（双引号里 \f 会被当转义）
 @'
@@ -49,8 +48,10 @@ New-NetFirewallRule -DisplayName 'frl 隧道端口'   -Direction Inbound -Protoc
 # 取管理面入口路径；客户端与映射都在管理面建（frl-client 只认接入码）
 .\frl.exe --config C:\frl\frl.toml admin path
 
-# 注册为服务（需要 nssm.exe，见 §3.2）
-.\windows-service.ps1 -Action install -Exe C:\frl\frl.exe -Args '--config C:\frl\frl.toml server'
+# 注册为服务并启动（服务名 frl；已存在时原地更新启动参数，不删除服务）
+.\frl.exe --config C:\frl\frl.toml service install
+Start-Service frl
+.\frl.exe service status
 ```
 
 客户端机器（同样管理员 PowerShell，先把同一个压缩包解开）：
@@ -60,7 +61,6 @@ $V = '0.1.0'
 tar -xzf "frl-$V-x86_64-pc-windows-msvc.tar.gz"
 New-Item -ItemType Directory -Force C:\frl-client | Out-Null
 Copy-Item "frl-$V-x86_64-pc-windows-msvc\frl-client.exe" C:\frl-client\
-Copy-Item "frl-$V-x86_64-pc-windows-msvc\packaging\windows-service.ps1" C:\frl-client\
 
 # 接入码写文件：不要用 Set-Content -Encoding utf8（PowerShell 5.1 会写 UTF-8 BOM，
 # 客户端只 trim 不剥 BOM，会把接入码误判成裸 token，转而报「必须提供 --pin」）
@@ -69,8 +69,9 @@ Copy-Item "frl-$V-x86_64-pc-windows-msvc\packaging\windows-service.ps1" C:\frl-c
 icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
 
 cd C:\frl-client
-.\windows-service.ps1 -Action install -Name frl-client -Exe C:\frl-client\frl-client.exe `
-  -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
+# 服务名 frl-client；接入码走 --token-file，不写进服务参数（sc qc 能看到）
+.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+Start-Service frl-client
 ```
 
 隧道从 `stopped` 变 `running` 后，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
@@ -79,32 +80,30 @@ cd C:\frl-client
 
 ## 2. 三个 Windows 特有的坑
 
-### 2.1 相对路径会落到 `C:\Windows\System32`
+### 2.1 配置与相对路径
 
-Windows 服务的当前目录是 `C:\Windows\System32`。而 `--config` 的默认值是相对路径 `frl.toml`，`data_dir` 的默认值是 `./data`。两者叠加的后果：
+`--config` 可以省略：默认读**可执行文件所在目录**的 `frl.toml`（不是当前工作目录）。把 `frl.exe` 与 `frl.toml` 放在同一目录，`.\frl.exe`、`Start-Service frl` 都能直接找到配置。
 
-- 服务在 `System32` 下找配置 → 找不到就退回默认配置；
-- 在 `System32\data\` 建库、生成证书 → **LocalSystem 有写权限，所以不报错**，只是数据藏在你根本想不起来的地方，备份、迁移、卸载全部漏掉。
+Windows 服务的当前目录默认是 `C:\Windows\System32`。内置服务入口做了两件事把坑堵住：
 
-两条规矩，缺一不可：
+1. `service install` 会把生效的配置文件路径解析成**绝对路径**写进服务命令行（显式相对路径按执行安装时的当前目录解析，安装输出里会打印最终路径）；
+2. 服务启动时进程会把工作目录切到 **exe 所在目录**，所以 TOML 里的相对 `data_dir`（默认 `./data`）落在 exe 旁边，不会藏进 System32。
 
-1. `--config` 永远传绝对路径（`packaging/windows-service.ps1` 只是把你的原样参数写进服务，不做补全）；
-2. `data_dir` 在 TOML 里写成绝对路径。
-
-`--check-config` 会打印最终解析出的 `db` 与 `tls_dir`，**部署时先看这两行**，是唯一能在启动前发现路径跑偏的手段：
+即便如此，仍建议显式写 `--config` 与 `data_dir` 的绝对路径：迁移、备份、排查时不必反推工作目录。`--check-config` 第一行打印实际读取的配置文件路径，最后几行打印解析出的 `db` 与 `tls_dir`，**部署时先看这几行**：
 
 ```
+配置文件: C:\frl\frl.toml
 db = C:\frl\data\frl.db
 tls_dir = C:\frl\data\tls
 ```
 
 顺带一个 TOML 语法陷阱：`data_dir = "C:\frl\data"` 里的 `\f` 是**换页符转义**，路径会变成 `C:<FF>rl\data` 且不报错。写 Windows 路径用单引号字面量 `data_dir = 'C:\frl\data'`（已验证可用），或者用正斜杠 `"C:/frl/data"`。
 
-### 2.2 没有 journald，stdout 就是日志
+### 2.2 日志：服务模式下写文件
 
-进程只写 stdout（`[log] format = "json"` 可换结构化），轮转交给外部——Linux 上是 journald / docker，Windows 上**没有任何收集器**。
+以服务身份运行时 stdout 没有控制台可写：进程照样跑，但日志全丢，出问题零线索。所以**服务模式下 tracing 直接写文件**：`<exe 目录>\logs\frl.log`（客户端是 `frl-client.log`），与前台运行同样的格式、自动追加；启动早期就失败的情况也会往同一文件追加一行 `[service] …`。
 
-以服务身份运行时 stdout 没有控制台可写：进程照样跑，但日志全丢，出问题零线索。必须让 NSSM 把 stdout/stderr 重定向到文件，并按大小轮转（§3.2 已配好）。
+进程自己不做切割：需要轮转就用外部工具（或定期归档），NSSM 兜底方案里由 NSSM 按 10 MB 轮转。
 
 ### 2.3 防火墙不会弹窗
 
@@ -116,17 +115,40 @@ tls_dir = C:\frl\data\tls
 
 ## 3. 装成服务
 
-### 3.1 为什么不能用 `sc.exe`
+### 3.1 内置服务入口
 
-`sc.exe create frl binPath= "C:\frl\frl.exe --config C:\frl\frl.toml server"` 能成功建出服务项，但 `Start-Service` 会失败并报 **1053：服务没有及时响应启动或控制请求**。
+两个二进制都能自己注册成 SCM 服务（`service install` 写服务项，SCM 拉起时进程内跑 service dispatcher）。握手之后的状态流转与 Linux 一致：
 
-原因：SCM 要求被拉起的进程在启动后调用 `StartServiceCtrlDispatcher` 向它报到，`frl` 是普通控制台程序，没有这个入口（这是刻意的——保持单二进制、无 Windows 专属代码）。SCM 等约 30 秒后杀掉进程，服务管理器里显示「已停止」，没有任何日志。
+- 启动阶段先报 `StartPending`（checkpoint 1→2），配置、数据库、证书、监听全部就绪后才报 `Running`；
+- 停止时收到 SCM 的 STOP/SHUTDOWN，期间每 2 秒报一次 `StopPending`（checkpoint 递增）给会话收尾续期，收完再报 `Stopped`；
+- 注册时写入服务描述、失败恢复动作（连续失败按 5s / 10s / 30s 重启）与延迟自动启动。
 
-> 早期版本的 `packaging/windows-service.ps1` 就是用 `sc.exe` 的，已改为 NSSM；用旧版装过服务的先执行 `-Action uninstall` 清掉。
+**别手工 `sc.exe create` 一个普通命令行**（会报 1053）：服务命令行里必须带 `--run-as-service`，这是唯一的服务入口开关，`service install` 会自动加上。
 
-包装器是 Windows 的通行做法，选 NSSM（单 exe、无需安装、能重定向 stdout 并轮转）或 WinSW（同样单 exe，走 XML 配置）。下面按 NSSM 写。
+### 3.2 内置注册（推荐）
 
-### 3.2 NSSM 安装步骤
+```powershell
+cd C:\frl
+.\frl.exe --config C:\frl\frl.toml service install     # 默认 auto（开机自启）
+.\frl.exe service start
+.\frl.exe service status                                # 状态 + 启动类型
+.\frl.exe service restart
+.\frl.exe service stop                                  # 优雅退出：GoAway + 会话收尾
+.\frl.exe service uninstall                             # 先停止再删除
+```
+
+`--start-type auto|manual|disabled` 可控制启动类型：首次安装不写默认 `auto`，**服务已存在时不写则保持当前启动类型**。`--config` 同样可以省略（默认就是 exe 目录的 `frl.toml`，`service install` 会把生效路径写成绝对路径）。服务已存在时 `install` 走**原地更新**（停 → 改命令行/启动类型 → 恢复启动），不会丢失描述、依赖与失败恢复配置。
+
+客户端把 `frl` 换成 `frl-client`、安装时多给 `--token-file` / `--server`：
+
+```powershell
+cd C:\frl-client
+.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+```
+
+### 3.3 NSSM 兜底（旧方案）
+
+需要外部包装器时（例如要求 stdout 落文件并自动按大小轮转、或旧版本二进制没有 `--run-as-service`），仍可用 `packaging/windows-service.ps1`。它的行为与内置注册等价：NSSM 负责向 SCM 报到、重定向 stdout、把停止请求转成 Ctrl-C。
 
 从 <https://nssm.cc/download> 取 `nssm.exe`（64 位在 `win64/` 下），放到 `C:\frl\` 或任意 PATH 目录。
 
@@ -167,18 +189,16 @@ Get-Service frl
 
 脚本做的就是上面的 `nssm` 序列（外加建日志目录、校验 exe 存在、服务重名检查）。客户端把 `-Name` 换成 `frl-client`、`-Args` 换成 `--token-file …` 即可。
 
-### 3.3 停止与优雅退出
+### 3.4 停止与优雅退出
 
-`Stop-Service frl` → NSSM 先给控制台发 Ctrl-C → 服务端走完整流程：置 not-ready → 向每个会话发 GoAway → 等会话收尾（上限 5 秒）→ 刷盘退出。
-
-**这里有一个默认值陷阱**：NSSM 给控制台的停止等待默认是 **1500ms**，短于服务端的 5 秒收尾预算。不调的话，会话还没收完就被 `TerminateProcess` 杀掉——看起来「能停」，但最后一批日志和 GoAway 都丢了。所以安装时必须 `nssm set frl AppStopMethodConsole 6000`（脚本已包含；手工装的补上，`nssm get frl AppStopMethodConsole` 可核对）。
+`Stop-Service frl`（或 `frl service stop`）→ 服务端走完整流程：置 not-ready → 向每个会话发 GoAway → 等会话收尾（上限 5 秒）→ 刷盘退出。内置注册路径下 SCM 的停止等待由进程自己续期（每 2 秒一次 StopPending），不会像包装器那样有「只等一次」的默认值陷阱。
 
 **别用 `Stop-Service frl -Force`**，它直接 TerminateProcess，跳过上面整段。实在卡住才用；强杀后如果下次启动报完整性检查失败，按 §6 排障表恢复备份。
 
 日志：
 
 ```powershell
-Get-Content C:\frl\logs\frl.log -Wait -Tail 50
+Get-Content C:\frl\logs\frl.log -Wait -Tail 50     # 服务模式的日志文件
 ```
 
 WinSW 备选：把 `WinSW-x64.exe` 改名为 `frl-service.exe`，同目录放 `frl-service.xml`（`<executable>` / `<arguments>` / `<workingdirectory>` / `<log mode="roll-by-size">`），然后 `.\frl-service.exe install`。语义与 NSSM 等价，坑也一样。
@@ -191,13 +211,13 @@ WinSW 备选：把 `WinSW-x64.exe` 改名为 `frl-service.exe`，同目录放 `f
 
 ### 4.1 接入码放文件，不放进命令行
 
-`--token` 会留在服务参数里（`nssm get frl-client AppParameters`、`sc qc`、事件日志都能看到），等同于把凭据明文贴在机器上。用 `--token-file`，并把文件 ACL 收紧。地址不进接入码，`--server` 仍需在参数里给出（它不是凭据）：
+`--token` 会留在服务参数里（`sc qc frl-client`、事件日志都能看到），等同于把凭据明文贴在机器上。用 `--token-file`，并把文件 ACL 收紧。地址不进接入码，`--server` 仍需在参数里给出（它不是凭据）：
 
 ```powershell
 icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
 ```
 
-也支持环境变量 `FRL_TOKEN`（`nssm set frl-client AppEnvironmentExtra FRL_TOKEN=frl1://…`），但同样会进服务配置，不如文件。
+也支持环境变量 `FRL_TOKEN`，但同样会进服务配置，不如文件。
 
 **写文件时避开 BOM**：客户端读文件只做 `trim()`，不剥 UTF-8 BOM。PowerShell 5.1 的 `Set-Content -Encoding utf8` 默认写 BOM，结果文件首字节变成 `EF BB BF`，`frl1://` 不再匹配 scheme、被当成裸 token，转而报「tls 承载必须提供 --pin」——完全指错方向（已实测）。用 `[IO.File]::WriteAllText`（.NET 默认无 BOM）、`Set-Content -Encoding ascii`（接入码是纯 ASCII）或 PowerShell 7 的 `utf8NoBOM`。
 
@@ -206,15 +226,15 @@ icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administ
 ### 4.2 装服务 / 前台排障
 
 ```powershell
-# 服务方式
-.\windows-service.ps1 -Action install -Name frl-client -Exe C:\frl-client\frl-client.exe `
-  -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
+# 服务方式（服务名 frl-client，详见 §3.2）
+.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+Start-Service frl-client
 
 # 前台跑（排障时用，Ctrl-C 退出，日志直接打屏幕）
 .\frl-client.exe --token-file C:\frl-client\client.token --server 1.2.3.4:8024 --log-level debug
 ```
 
-客户端日志默认写 `C:\frl-client\logs\frl-client.log`（脚本按 exe 所在目录取 `logs\`）。
+服务模式下客户端日志写 `C:\frl-client\logs\frl-client.log`；前台运行只写 stdout。
 
 ---
 
@@ -222,7 +242,8 @@ icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administ
 
 ```powershell
 Get-Service frl, frl-client                                  # 状态
-Restart-Service frl                                          # 重启（内部走 Ctrl-C，不是强杀）
+.\frl.exe service status                                     # 状态 + 启动类型（只读）
+Restart-Service frl                                          # 重启（走 SCM 停止 → 优雅退出 → 启动）
 Get-Content C:\frl\logs\frl.log -Wait -Tail 50               # 跟日志
 ```
 
@@ -280,10 +301,10 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 
 | 现象 | 先查什么 |
 | --- | --- |
-| `Start-Service` 报 1053 | 走了 `sc.exe create`。改 NSSM（§3.1）。`Get-WinEvent -LogName System -MaxEvents 20` 里能看到 SCM 的 7000/7009 |
-| 服务起来了但日志文件是空的 / 不存在 | NSSM 的 `AppStdout` 目录不会自动创建 → 先 `New-Item -ItemType Directory C:\frl\logs`；再确认 `nssm get frl AppStdout` |
-| 服务启动即退出，无任何日志 | `--config` 不是绝对路径，服务在 `System32` 下找不到文件；`Get-Content C:\frl\logs\frl.log` 空则改用前台跑复现 |
-| 库出现在 `C:\Windows\System32\data` | `data_dir` 用了相对路径。停服务、改绝对路径、把库搬过去（`db backup` → `db restore` 更稳） |
+| `Start-Service` 报 1053 | 服务命令行里没有 `--run-as-service`（多半是手工 `sc.exe create`）。用 `frl service install` 重新注册。`Get-WinEvent -LogName System -MaxEvents 20` 里能看到 SCM 的 7000/7009 |
+| 服务起来了但日志文件是空的 / 不存在 | 确认是服务模式：`C:\frl\logs\frl.log` 由进程自己写（exe 目录下）；目录不可写时会退回 stdout（等于丢日志），日志里的一行 `[WARNING] 打开服务日志文件失败` 会出现在 stderr（服务下看不到）→ 用 `frl.exe --config … service status` 先确认服务项存在 |
+| 服务启动即退出，无任何日志 | 先看 `C:\frl\logs\frl.log` 里的 `[service] 服务运行失败: …`（启动早期失败也会追加一行）；再用前台跑同一条命令行复现 |
+| 库出现在 `C:\Windows\System32\data` | 旧版包装器/手工 `sc.exe create` 装的（内置入口会切到 exe 目录）。停服务、改绝对路径、把库搬过去（`db backup` → `db restore` 更稳），再用 `frl service install` 重装 |
 | 启动报「数据库完整性检查未通过」 | 上次强杀或断电。停服务，从 `C:\frl\data\backups\` 挑最近一份 `db restore --in … --force`（§5 回滚） |
 | 启动报 `os error 10013` | 端口落在系统保留段：`netsh int ipv4 show excludedportrange protocol=tcp`。Hyper-V / WSL2 会占掉大段端口，换接入点端口或调整保留段 |
 | 启动报端口占用 | `netstat -ano \| findstr :8024` 拿 PID → `Get-Process -Id <pid>` |
@@ -293,16 +314,16 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 | 客户端报「tls 承载必须提供 --pin」 | token 文件带 UTF-8 BOM（`Set-Content -Encoding utf8` 的产物）→ 用 `[IO.File]::WriteAllText` 重写，或 `Set-Content -Encoding ascii` |
 | TLS 握手随机失败 | 时钟漂移：`w32tm /resync` |
 | 配置检查报未知键 / 路径乱码 | 双引号里的 `\f`、`\t` 被当转义 → 改单引号字面量或正斜杠 |
-| 中文路径 / 带空格路径 | 可以用，但命令里必须加引号；服务参数改完用 `nssm get frl AppParameters` 核对 |
+| 中文路径 / 带空格路径 | 可以用（`service install` 会按 Windows 命令行规则加引号）；改完服务参数用 `sc qc frl` 核对 |
 
 ---
 
 ## 7. 不要做的事
 
-- **别用 `sc.exe create` 直接挂**——1053，且没有任何日志（§3.1）。
+- **别手工 `sc.exe create` 挂服务**——1053，且没有任何日志；用 `frl service install`（§3.2）。
 - **别用 `Stop-Service -Force`** 做日常重启——跳过 GoAway 与会话收尾。
 - **别把 `data_dir` 放 OneDrive / 网络盘 / 共享目录**——SQLite 的 WAL 在 SMB 上不可靠。
 - **别在服务运行时覆盖 `frl.exe`**——文件被锁，先 `Stop-Service`。
-- **别把接入码写进服务参数或脚本**——`nssm get`、事件日志都看得见；用 `--token-file` + `icacls`。
+- **别把接入码写进服务参数或脚本**——`sc qc`、事件日志都看得见；用 `--token-file` + `icacls`。
 - **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
 - **别手改 `migrations/0001_init.sql`**——发版前它是唯一迁移，改完必须删旧开发库重建；sqlx 校验 checksum，动过之后旧库直接起不来。

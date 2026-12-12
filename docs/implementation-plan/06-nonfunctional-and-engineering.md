@@ -1,6 +1,6 @@
 # 方案与实施计划 · 非功能指标与工程结构
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
 ## 9. 非功能指标
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 单机在线客户端 | ≥ 500 |
 | 单机隧道数 | ≥ 2000 |
-| 单机并发转发流 | ≥ 10 000（窗口 64 KiB 时 RSS < 1 GiB） |
+| 单机并发转发流 | ≥ 10 000（每方向 8 KiB 转发缓冲时 RSS < 1 GiB） |
 | 吞吐（Linux） | 单核 ≥ 500 Mbps；整机 ≥ 2 Gbps（splice） |
 | 吞吐（Windows） | 单核 ≥ 300 Mbps（用户态拷贝，无 splice） |
 | 建连额外延迟 | 同地域 p99 < 10 ms |
@@ -20,7 +20,7 @@
 | 内存 | 空闲 < 50 MiB；10k 流 < 1 GiB |
 | 二进制体积 | 最小构建（仅 `tls`）≤ 15 MiB；全承载 ≤ 32 MiB |
 
-容量要点：流控窗口是内存主项（窗口 × 2 方向 × 流数），默认 64 KiB 并按场景可调；连接日志必须批量落盘。
+容量要点：内存主项按量级排列——① 转发缓冲（`relay` 每方向 8 KiB，一条数据流两条泵，服务端与客户端各一份）；② 多路复用窗口（yamux 每流 256 KiB 起、按 BDP 自动上调，会话级上限 4 GiB；QUIC 显式 256 KiB/流 + 8 MiB/连接 + 2 MiB 发送窗口，不再沿用 quinn 默认的 1.19 MiB/流与不设限的连接级窗口）；③ 连接日志必须批量落盘。CPU 上不要给空闲连接挂周期性定时器：`relay` 的读侧自唤醒只在 Windows 编译，且静默 2s 才启动、退避到 30s。
 
 ---
 
@@ -42,6 +42,7 @@
 │  │  ├─ src/session.rs        # AsyncStream / BoxStream
 │  │  ├─ src/yamux_session.rs  # yamux 驱动（惰性建流）
 │  │  └─ src/frameio.rs        # 控制帧读写
+│  ├─ service/                 # 服务注册与管理（Windows SCM / Linux systemd，两个二进制共用）
 │  ├─ server/                  # 二进制 frl（含 src/ui/index.html 内嵌管理页）
 │  └─ client/                  # 二进制 frl-client（session/{control,data,table}.rs）
 ├─ migrations/                 # sqlx 迁移（单一 0001_init.sql，编译期内嵌；发版后才改为只增不改）
@@ -53,12 +54,13 @@
 
 主要依赖（以各 `Cargo.toml` 为准）：`tokio`、`tokio-util`、`yamux`、`tokio-rustls` + `rustls` + `rustls-pemfile`、`tokio-tungstenite`、`quinn`、`x509-parser`、`axum` 0.8、`sqlx`（`runtime-tokio` + `sqlite-bundled` + `derive` + `macros` + `migrate`）、`serde`/`serde_json`、`tracing`/`tracing-subscriber`、`clap` 4、`argon2`、`sha2`、`rand`、`base64`、`rcgen`、`toml`、`thiserror`/`anyhow`、`async-trait`、`futures-io`/`futures-util`、`subtle`（仅 transport 内部用于 pin 比对）。
 
-**承载不按 feature 裁剪**：`transport` 没有 feature 开关，6 种承载全部编译进二进制（release 单二进制 12.6 MiB，`lto = "thin"` + `strip`）。原计划的 `carrier-*` feature 未落地——多套 feature 组合会放大构建与测试矩阵，收益不足。
+**承载不按 feature 裁剪**：`transport` 没有 feature 开关，6 种承载全部编译进二进制（release 单二进制约 16 MiB，`lto = "thin"` + `strip`）。原计划的 `carrier-*` feature 未落地——多套 feature 组合会放大构建与测试矩阵，收益不足。
 
 工程约束：
-- `#![forbid(unsafe_code)]`（四个 crate 全开）。
+- `#![forbid(unsafe_code)]`（业务四个 crate 全开）；`crates/service` 为 `#![deny(unsafe_code)]`，仅 Windows 服务入口（`define_windows_service!` 宏展开）一处 `#[allow(unsafe_code)]`。
+- 服务注册：两个二进制都用 `frl service install` 注册自己（Windows 内置 SCM dispatcher，不再依赖 NSSM；Linux 生成 systemd unit 并调 systemctl）。
 - 开发环境：Windows 10/11 为日常开发与首轮验收；Linux 专属行为（splice、ulimit、systemd、fd 上限）通过 WSL2 与容器补验。
-- CI：目标为 `fmt --check`、`clippy -D warnings`、`test`、三平台构建 + Windows 真实 e2e 冒烟；当前只有本地手工门禁，仓库内暂无 CI 配置。
+- CI：`.github/workflows/ci.yml` 在 push / PR 上跑 `fmt --check`、`clippy -D warnings`、`test` 与三平台构建；`e2e.yml` 手动触发端到端冒烟，`release.yml` 在 `v*` 标签出包。
 - 合并门禁：`tests/e2e/` 冒烟（`tls` 全链路 + 任一其他承载）。
 - 端口约定：管理面 8080；接入点 8024（ADR-015：单端点默认同时勾 TCP 族 tls/wss/httpupgrade 与 quic，同端口号 TCP+UDP 双 socket）；e2e 统一用 18xxx 段。
   ADR-014 把端口归到接入点，ADR-015 进一步把方式勾选挂到端点上（`carriers` 表删除，8025/8026/8027/8028/8029 成为历史值）。

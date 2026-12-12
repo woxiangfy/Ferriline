@@ -100,17 +100,10 @@ pub(super) async fn handle_data_stream(
 
 /// 连接失败是否算「目标不可达」的证据
 ///
-/// 只认网络层证据：拒绝 / 主机不可达 / 网络不可达 / 超时。本地资源错误（fd 耗尽、
-/// 地址不可用）与转发阶段的 RST/EOF 都不算——前者与被测目标无关，后者发生在连接
-/// 建立之后，拿来判断「目标能不能连上」只会制造假告警。
+/// 判定口径在协议层（`frl_proto::target`）：服务端本机转发用的是同一份规则，
+/// 两种部署形态的健康结论必须一致。
 fn counts_as_target_down(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::HostUnreachable
-            | std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::TimedOut
-    )
+    frl_proto::target::counts_as_unreachable(err)
 }
 
 /// TCP 数据流：按流头写入 PROXY 前缀后，连目标双向透传
@@ -227,6 +220,8 @@ pub(super) async fn handle_udp_stream(
         let socket = Arc::clone(&socket);
         let counters = Arc::clone(&counters);
         async move {
+            // 按需增长一次后整条会话复用；逐包 `vec![0u8; len]` 在高 pps 下是纯浪费
+            let mut payload = Vec::new();
             loop {
                 let mut len_buf = [0u8; UDP_FRAME_LEN];
                 if reader.read_exact(&mut len_buf).await.is_err() {
@@ -236,12 +231,14 @@ pub(super) async fn handle_udp_stream(
                     tracing::warn!(tunnel_id, "UDP 分帧长度非法，关闭流");
                     return;
                 };
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).await.is_err() {
+                if payload.len() < len {
+                    payload.resize(len, 0);
+                }
+                if reader.read_exact(&mut payload[..len]).await.is_err() {
                     return;
                 }
                 counters.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-                if socket.send(&payload).await.is_err() {
+                if socket.send(&payload[..len]).await.is_err() {
                     return;
                 }
             }
@@ -252,13 +249,16 @@ pub(super) async fn handle_udp_stream(
     let down = {
         let counters = Arc::clone(&counters);
         async move {
+            // 回包缓冲按 UDP 单包上限预置（`recv` 截断是静默的，不能靠按需增长发现超长包），
+            // 但成帧缓冲复用一块，避免每个包一次分配 + 一次拷贝
             let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
+            let mut frame = Vec::new();
             loop {
                 let len = match socket.recv(&mut reply).await {
                     Ok(len) => len,
                     Err(_) => return,
                 };
-                let Ok(frame) = encode_udp_frame(&reply[..len]) else {
+                let Ok(()) = encode_udp_frame_into(&mut frame, &reply[..len]) else {
                     continue;
                 };
                 counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);

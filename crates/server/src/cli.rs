@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use crate::config::DEFAULT_CONFIG_PATH;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -13,16 +12,29 @@ use clap::{Parser, Subcommand};
     after_help = "客户端是独立二进制 `frl-client`，零配置，只需一条接入码：\n  frl-client --token \"frl1://...\""
 )]
 pub(super) struct Cli {
-    /// 配置文件路径
-    #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
-    pub(super) config: PathBuf,
+    /// 配置文件路径（默认：可执行文件所在目录的 frl.toml）
+    #[arg(long, global = true)]
+    pub(super) config: Option<PathBuf>,
 
     /// 只做配置与自检，不启动服务
     #[arg(long)]
     pub(super) check_config: bool,
 
+    /// 由 Windows 服务控制器拉起时使用（`service install` 会写进服务命令行）
+    #[arg(long, hide = true)]
+    pub(super) run_as_service: bool,
+
     #[command(subcommand)]
     pub(super) command: Option<Command>,
+}
+
+impl Cli {
+    /// 生效的配置文件路径：显式 `--config` 优先，否则用可执行文件所在目录的 `frl.toml`
+    pub(super) fn config_path(&self) -> PathBuf {
+        self.config
+            .clone()
+            .unwrap_or_else(crate::config::default_config_path)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,6 +75,11 @@ pub(super) enum Command {
     Db {
         #[command(subcommand)]
         action: DbAction,
+    },
+    /// 系统服务：注册 / 卸载 / 启停 / 状态（Windows SCM 与 Linux systemd 同一套命令）
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// 流量聚合数据维护（日层不自动清理，靠这里手动清）
     Stats {
@@ -221,6 +238,26 @@ pub(super) enum DbAction {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum ServiceAction {
+    /// 注册为系统服务（已存在时原地更新启动参数，不删除重建）
+    Install {
+        /// 启动类型：auto | manual | disabled（首次安装默认 auto；已安装时不指定则保持现状）
+        #[arg(long, value_parser = ["auto", "manual", "disabled"])]
+        start_type: Option<String>,
+    },
+    /// 卸载服务（先停止再删除）
+    Uninstall,
+    /// 启动服务
+    Start,
+    /// 停止服务（优雅退出：GoAway + 会话收尾）
+    Stop,
+    /// 重启服务
+    Restart,
+    /// 查看服务状态与启动类型
+    Status,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum StatsAction {
     /// 删除 N 天之前的日层聚合（0 = 全部删除；分钟/小时层由服务自动清理）
@@ -276,5 +313,59 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// 服务子命令不依赖配置与库；`--start-type` 只接受三个取值。
+    #[test]
+    fn service_subcommand_parses() {
+        assert!(Cli::try_parse_from(["frl", "service", "status"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["frl", "service", "install", "--start-type", "manual"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["frl", "service", "install", "--start-type", "always"]).is_err()
+        );
+        // 不指定必须解析成 None：否则重复 install 会把手工设成手动的服务改回自启
+        let cli = Cli::try_parse_from(["frl", "service", "install"]).unwrap();
+        match cli.command {
+            Some(Command::Service {
+                action: ServiceAction::Install { start_type },
+            }) => assert!(start_type.is_none()),
+            other => panic!("意外的解析结果: {other:?}"),
+        }
+        // 服务控制器写入的命令行：--run-as-service 在前，其余参数照常解析
+        assert!(
+            Cli::try_parse_from(["frl", "--run-as-service", "--config", "frl.toml", "server"])
+                .is_ok()
+        );
+    }
+
+    /// 省略 `--config` 时取**可执行文件所在目录**的 frl.toml，而不是当前工作目录
+    #[test]
+    fn config_defaults_to_next_to_the_exe() {
+        let cli = Cli::try_parse_from(["frl"]).unwrap();
+        assert!(
+            cli.config.is_none(),
+            "未指定时必须保持 None，交给 config_path 解析"
+        );
+        let resolved = cli.config_path();
+        assert!(
+            resolved.is_absolute(),
+            "默认路径必须是绝对路径: {resolved:?}"
+        );
+        assert!(resolved.ends_with("frl.toml"));
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(resolved.parent().unwrap().to_path_buf(), exe_dir);
+    }
+
+    /// 显式 `--config` 原样生效（相对路径仍按调用者的 cwd 解析）
+    #[test]
+    fn explicit_config_wins() {
+        let cli = Cli::try_parse_from(["frl", "--config", "/etc/frl/frl.toml"]).unwrap();
+        assert_eq!(cli.config_path(), PathBuf::from("/etc/frl/frl.toml"));
     }
 }

@@ -1,7 +1,7 @@
 # Ferriline 方案与实施计划（v4）
 
 > Rust 实现的反向代理 / 端口映射系统，架构对标 [nps](https://github.com/yisier/nps)：客户端主动连接服务端，服务端集中定义端口映射，一个服务端管理多个客户端，对外统一提供服务。
-> 原文单文件已按章节拆分为以下分册（内容逐字保留，仅做位置拆分），本文件仅作导航索引。
+> 原文单文件已按章节拆分为以下分册，本文件仅作导航索引；分册内容随实现修订回写，与代码不符时以代码为准。
 >
 > 基线：v4（2026-12-09）。实现进展与偏差以「实现修订」两册为准。
 
@@ -10,7 +10,7 @@
 | 分册 | 内容 | 何时读 |
 | --- | --- | --- |
 | [00-overview.md](implementation-plan/00-overview.md) | 定位、目标与非目标、与 nps / frp / sing-box 的对标结论 | 接手项目时先读 |
-| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~015 全部理由 | 改动前确认约束来源 |
+| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~016 全部理由 | 改动前确认约束来源 |
 | [02-protocol.md](implementation-plan/02-protocol.md) | 分层、帧格式、消息集、错误码、承载一致性契约 | 改协议 / 加承载前必读 |
 | [03-server-design.md](implementation-plan/03-server-design.md) | 模块划分、端口分配、隧道 supervisor、管理面与数据模型 | 改服务端前必读 |
 | [04-client-design.md](implementation-plan/04-client-design.md) | 零配置接入码、端点回退、重连与本地目标校验 | 改客户端前必读 |
@@ -27,6 +27,6 @@
 1. 先读 `00` + `01`：知道做什么、为什么这么分层。
 2. 再看与手头任务相关的设计分册（`02`~`05`）。
 3. `08` / `09` 是「实现修订」的历史轨迹（哪一轮改了什么、为什么）；**设计分册已于 2026-12-09 按代码实测回写**（UI 方案、心跳方向、承载重启语义、指标与 API 清单等），两者若仍有出入，以代码为准并顺手修正 `08`/`09` 之外的正文。
-4. `10` / `11` 是梯队设计：`10` 的 C/D/E 已实现、A/B 待做；`11` 的 Geo 能力仍是设计，未写代码。
+4. `10` / `11` 是梯队设计：`10` 的 C/D/E 已实现、A/B 待做；`11` 的数据面 Geo 能力已实现（本地库 + per-tunnel 国家黑白名单）。
 
 相关文档：[里程碑验收手册](milestone-acceptance.md)、[全面审查报告](full-review.md)、[M8 压测结果](stress-test-m8.txt)。

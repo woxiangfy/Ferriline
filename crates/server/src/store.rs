@@ -59,6 +59,8 @@ pub fn now_ms() -> i64 {
 pub struct ClientRow {
     pub id: i64,
     pub name: String,
+    /// `remote`（接入码接入）或 `local`（服务端自身，本机转发）
+    pub kind: String,
     pub token_hash: String,
     pub token_prev_hash: Option<String>,
     /// 上一份凭据开始生效的时间（毫秒）；宽限期判定用
@@ -78,6 +80,23 @@ pub struct ClientRow {
     pub last_seen_at: Option<i64>,
     pub created_at: i64,
 }
+
+impl ClientRow {
+    /// 是否是「服务端自身」这条内置记录
+    ///
+    /// 它的隧道不经过任何客户端会话：服务端直接连目标（见 `tunnel/local.rs`），
+    /// 因此不能删、不能轮换凭据、也不能踢下线。
+    pub fn is_local(&self) -> bool {
+        self.kind == LOCAL_CLIENT_KIND
+    }
+}
+
+/// 客户端归属类型：接入码接入的普通客户端
+pub const REMOTE_CLIENT_KIND: &str = "remote";
+/// 客户端归属类型：服务端自身（本机转发）
+pub const LOCAL_CLIENT_KIND: &str = "local";
+/// 「服务端自身」这条内置记录的固定名称
+pub const LOCAL_CLIENT_NAME: &str = "server-self";
 
 /// 接入点记录（ADR-015：一个 `ip:port` + 该端口允许的接入方式）
 ///
@@ -271,6 +290,10 @@ pub struct EndpointExport {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClientExport {
+    /// `remote`（接入码接入）或 `local`（服务端自身）。v7 新增：
+    /// 旧 bundle 没有这个键，按 `remote` 处理——它的语义就是「有凭据的普通客户端」
+    #[serde(default = "default_remote_client_kind")]
+    pub kind: String,
     pub name: String,
     pub token_hash: String,
     pub token_prev_hash: Option<String>,
@@ -282,6 +305,10 @@ pub struct ClientExport {
     pub enabled: i64,
     pub remark: Option<String>,
     pub created_at: i64,
+}
+
+fn default_remote_client_kind() -> String {
+    REMOTE_CLIENT_KIND.to_string()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -391,6 +418,7 @@ impl Store {
         MIGRATOR.run(&pool).await.context("执行数据库迁移失败")?;
 
         let store = Self { pool };
+        store.ensure_local_client().await?;
         store.seed_bridge_endpoints().await?;
         Ok(store)
     }

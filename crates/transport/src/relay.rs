@@ -33,6 +33,13 @@ use tokio::time::{Instant, timeout_at};
 /// 心跳超时、连接被整条断掉。
 pub const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
 
+/// 单方向转发缓冲
+///
+/// 每个数据流两条泵各持一块，也就是每条连接 2 × [`RELAY_BUF`]（服务端与客户端
+/// 各一份）。取 8 KiB 而不是 16 KiB：16 KiB 已远超常见 BDP 所需的单次搬运量，
+/// 而这块内存随并发线性增长——1k 连接省 16 MB、10k 连接省 160 MB。
+const RELAY_BUF: usize = 8 * 1024;
+
 /// 进程累计「半关闭后静默超时」次数
 ///
 /// 这个数就是 F6 的线上体温计：只要它还在涨，说明仍然存在「一侧已结束、另一侧
@@ -52,9 +59,21 @@ pub fn stalled_total() -> u64 {
 // 让 relay 的半关闭链路死锁：一侧等不到对端的 EOF，整条连接永久挂住（F6）。
 // 下面的常量驱动两个兜底：读侧自唤醒（重 poll）+ shutdown 后确认并重试。
 // 已用纯 TCP（无 relay / 无 yamux）对照复现，确认根因不在多路复用层。
+//
+// 自唤醒**只在 Windows 编译**：其它平台没有「漏就绪通知」问题，任何定时重 poll
+// 都是纯开销。早先无条件下每 250ms 重 poll，等于每条数据流每秒 8 次无意义唤醒
+// （万级并发下每秒 8 万次），且每次循环都要新建并取消一个定时器。
 
-/// pending 的读每隔多久重新 poll 一次，兜住「漏就绪通知」
-const READ_SELF_WAKE: Duration = Duration::from_millis(250);
+/// 静默多久之后才开始重 poll
+///
+/// 活跃连接每读到一段数据就复位，定时器随读就绪立即取消；只有真的静默满这个时长，
+/// 自唤醒才会真正触发。
+#[cfg(windows)]
+const SELF_WAKE_FIRST: Duration = Duration::from_secs(2);
+
+/// 自唤醒的退避上限：长时间静默的连接按这个节奏重试即可（兜底不必高频）
+#[cfg(windows)]
+const SELF_WAKE_MAX: Duration = Duration::from_secs(30);
 
 /// 本方 shutdown 之后等对端确认收尾的宽限
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -280,38 +299,67 @@ where
     let done_tx = mine_done.clone();
     let _notify = DoneGuard(mine_done);
 
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; RELAY_BUF];
     // 对端已 EOF 之后才启用；每读到新字节就顺延
     let mut deadline: Option<Instant> = None;
+    // Windows 漏就绪通知的兜底：静默超过阈值后按退避节奏重 poll 一次。
+    // 其它平台恒为 `None`，热路径上不会创建任何定时器。
+    #[cfg(windows)]
+    let mut self_wake: Option<Instant> = Some(Instant::now() + SELF_WAKE_FIRST);
+    #[cfg(windows)]
+    let mut wake_gap = SELF_WAKE_FIRST;
+    #[cfg(not(windows))]
+    let self_wake: Option<Instant> = None;
 
     loop {
         if deadline.is_none() && *peer_done.borrow() {
             deadline = Some(Instant::now() + idle);
         }
-        // 无论是否已 arm 静默截止，读都带自唤醒：Windows 下 FIN 的就绪通知可能
-        // 被漏掉（数据已到读缓冲，但 read 永远 Pending），定时重 poll 能捞回来。
-        let read: io::Result<usize> = match deadline {
-            Some(at) => match tokio::select! {
-                r = timeout_at(at, reader.read(&mut buf)) => r,
-                _ = tokio::time::sleep(READ_SELF_WAKE) => continue,
-            } {
-                Ok(result) => result,
-                Err(_) => {
-                    STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        idle_secs = idle.as_secs(),
-                        bytes = progress.bytes,
-                        "半关闭后对端静默超时，强制收尾"
-                    );
-                    // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
-                    // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
-                    // 对端至少拿到干净的 EOF（复审 R7）。
-                    let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
-                    return Ok((progress.bytes, true));
+        // 三种等待形态，只有真的需要时才挂定时器：
+        // ① 半关闭兜底（可能叠加自唤醒）② 仅自唤醒 ③ 纯读，零定时器
+        let read: io::Result<usize> = match (deadline, self_wake) {
+            (Some(stall), wake) => {
+                let at = wake.map_or(stall, |wake| wake.min(stall));
+                match timeout_at(at, reader.read(&mut buf)).await {
+                    Ok(result) => result,
+                    Err(_) if at == stall => {
+                        STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            idle_secs = idle.as_secs(),
+                            bytes = progress.bytes,
+                            "半关闭后对端静默超时，强制收尾"
+                        );
+                        // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
+                        // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
+                        // 对端至少拿到干净的 EOF（复审 R7）。
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
+                        return Ok((progress.bytes, true));
+                    }
+                    Err(_) => {
+                        // 自唤醒到点：按退避节奏安排下一次，再重试本轮读
+                        #[cfg(windows)]
+                        {
+                            wake_gap = (wake_gap * 2).min(SELF_WAKE_MAX);
+                            self_wake = Some(Instant::now() + wake_gap);
+                        }
+                        continue;
+                    }
                 }
-            },
-            None => tokio::select! {
-                result = reader.read(&mut buf) => result,
+            }
+            (None, Some(wake)) => tokio::select! {
+                result = timeout_at(wake, reader.read(&mut buf)) => match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // 长时间静默后的重 poll：捞回被漏掉的就绪通知
+                        #[cfg(windows)]
+                        {
+                            wake_gap = (wake_gap * 2).min(SELF_WAKE_MAX);
+                            self_wake = Some(Instant::now() + wake_gap);
+                        }
+                        continue;
+                    }
+                },
                 changed = peer_done.changed() => {
                     // 发送端没来得及置位就消失了：按「对端已结束」处理，
                     // 否则这里会立刻再次就绪、空转成忙循环
@@ -320,12 +368,26 @@ where
                     }
                     continue;
                 }
-                _ = tokio::time::sleep(READ_SELF_WAKE) => continue,
+            },
+            (None, None) => tokio::select! {
+                result = reader.read(&mut buf) => result,
+                changed = peer_done.changed() => {
+                    if changed.is_err() && !*peer_done.borrow() {
+                        deadline = Some(Instant::now() + idle);
+                    }
+                    continue;
+                }
             },
         };
         let n = read?;
         if n == 0 {
             break;
+        }
+        // 有数据流动：自唤醒的退避复位，活跃连接重新回到「不挂定时器」
+        #[cfg(windows)]
+        {
+            wake_gap = SELF_WAKE_FIRST;
+            self_wake = Some(Instant::now() + SELF_WAKE_FIRST);
         }
         if let Some(bucket) = bucket.as_mut() {
             bucket.take(n as u64).await;

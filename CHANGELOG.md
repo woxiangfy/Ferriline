@@ -21,11 +21,12 @@ M8 高并发停滞、SNI 分流、隧道 ACL / 限速 / 健康检查、配置快
 - **SNI 分流隧道**：`kind=sni` 的隧道按 ClientHello 的 `server_name` 分流，同一 443 可挂多条
   隧道；只读不终结 TLS，证书与密钥始终留在客户端。主机名大小写归一、非法写法建隧道即报错。
 - **隧道级来源 ACL、限速与健康检查**：`allow_cidrs` / `deny_cidrs`（deny 优先）、
-  `rate_kbps` 每方向限速、服务端借数据面 `Probe` 流探测目标；SNI 与 UDP 路径同样执行接入决策。
+  `rate_kbps` 每方向限速；目标健康由客户端按真实数据连接的成败被动判定，随 `StatsSync`
+  上报（`TunnelStats.health`），服务端不自建探测流；SNI 与 UDP 路径同样执行接入决策。
 - **隧道级 PROXY protocol 注入**：隧道可配 `proxy_proto=none|v1|v2`（默认 none，仅 tcp/sni），
   客户端连上内网目标前先写一段标准 PROXY 头，内网 nginx / HAProxy 开启 `proxy_protocol`
   后即可在日志里看到公网访客真实 IP；流头随之升到 6 字节并携带源/目的地址，
-  `PROTO_VER=2` 且不保留旧版本窗口，**服务端与客户端必须同版本**；同一内网目标禁止混用模式。
+  `PROTO_VER=3` 且不保留旧版本窗口（v3 删除探测流并新增 `TunnelStats.health`），**服务端与客户端必须同版本**；同一内网目标禁止混用模式。
 - **数据面国家黑白名单（Geo，per-tunnel）**：`allow_countries` / `deny_countries`
   （ISO 3166-1 alpha-2，deny 优先，空 allow 不限），TCP / SNI / UDP 共用同一判定入口；
   库用本地 DB-IP Lite CSV（`data_dir/geoip/country-v4.csv(.gz)`、`country-v6.csv(.gz)`，不联网；
@@ -75,7 +76,7 @@ M8 高并发停滞、SNI 分流、隧道 ACL / 限速 / 健康检查、配置快
 - 管理面：内嵌单页 UI（零构建）、REST、CSRF、Argon2id 口令、登录限流。
 - 安全策略：三档预设、三层合并、IP 白名单、`target_allowlist`、fail2ban、伪装响应、两道有效期。
 - 可观测性：Prometheus 指标、`/healthz`、`/readyz`、连接日志批量落盘与保留期清理。
-- 交付：systemd unit、Dockerfile、Windows 服务脚本。
+- 交付：`frl service install`（Windows SCM / Linux systemd 内置注册）、systemd unit 模板、Dockerfile、NSSM 兜底脚本。
 - 数据库每日 `VACUUM INTO` 备份（保留 7 份）与启动完整性检查。
 
 ### 变更
@@ -108,8 +109,7 @@ M8 高并发停滞、SNI 分流、隧道 ACL / 限速 / 健康检查、配置快
 - **UDP 隧道不执行来源 ACL**：`UdpCtx` 里没有策略字段，CLI/API 配了等于没配。改为逐包判定
   （UDP 源可伪造，按包比按会话可靠）。
 - UDP 隧道的 `rate_kbps` 此前可设但无效，现在建隧道与 PATCH 都明确拒绝（422），不再静默。
-- UDP 隧道不再参与 TCP 探测：此前健康检查用 `TcpStream::connect` 探 UDP 端口，导致健康的
-  UDP 隧道在管理面长期显示 `down`。
+- UDP 隧道曾因 TCP 探测被误判为 `down`：v3 起删除探测流，健康只由真实连接驱动，UDP 自然保持 `unknown`。
 - SNI 分流只 `peek` 一次即解析：ClientHello 跨 TCP 段时（如后量子混合密钥交换）被误判为
   「无 SNI」并断开，表现为偶发握手失败。现按记录头长度续读，仍受 3s / 4 KiB 上限约束。
 - `sni_host` 未归一化大小写：`A.example.com` 与 `a.example.com` 能同时建成功，路由表互相覆盖，

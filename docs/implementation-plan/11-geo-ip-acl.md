@@ -266,7 +266,7 @@ CIDR/Geo 拒绝的来源继续消耗 `accept_rate_per_tunnel`，持续扫描可�
 
 **回归基线**
 
-`cargo test --all` 不得低于当前 194 passed / 6 ignored；新增用例只增不减。
+`cargo test --all` 不得低于当前 252 passed / 6 ignored；新增用例只增不减。
 
 ## 11. 实施顺序（已完成）
 

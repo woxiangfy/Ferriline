@@ -59,16 +59,19 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         enabled: row.enabled,
     })
     .collect();
+    // 只导出真实客户端：「服务端自身」是启动时自动补齐的内置归属（`kind='local'`），
+    // 导入方打开库时同样会补齐一条，写进 bundle 只会让导入端去覆盖一行没有凭据的记录
     let clients = sqlx::query_as::<_, ClientRow>(
-        "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
+        "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                 enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
                 client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
-         FROM clients ORDER BY id",
+         FROM clients WHERE kind = 'remote' ORDER BY id",
     )
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
     .map(|row| ClientExport {
+        kind: row.kind,
         name: row.name,
         token_hash: row.token_hash,
         token_prev_hash: row.token_prev_hash,
@@ -146,6 +149,9 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
 
     Ok(ConfigBundle {
         // v6：隧道条目补上 PROXY protocol 注入模式（proxy_proto）。
+        // v7：客户端条目补 `kind`——`local`（服务端自身）不进 bundle，导入端跳过
+        // 内置归属，避免把一行没有凭据的内置记录写成有凭据的普通行。
+        // v6：隧道条目补 `proxy_proto`。
         // v5：隧道条目补上数据面国家黑白名单（allow_countries / deny_countries）。
         // v4：ADR-016 把握手路径升为 settings.bridge_path，端点不再导出 `path`。
         // 旧文件照样能读：端点里多余的 `path` 键被 serde 忽略，设置里的 bridge_path 随
@@ -155,7 +161,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 6,
+        version: 7,
         exported_at: now_ms(),
         settings,
         endpoints,
@@ -208,6 +214,16 @@ pub(super) async fn import_config_on(
     }
 
     for client in &bundle.clients {
+        // 内置归属不能从 bundle 里恢复：它是开库时补齐的内置行，没有凭据。
+        // 旧 bundle（v6 及以前没有 `kind` 键）如果手工构造了同名行，会命中
+        // `ON CONFLICT(name)` 把内置行写成「有凭据的 local 行」——按名称一并拦掉。
+        if client.kind == LOCAL_CLIENT_KIND || client.name == LOCAL_CLIENT_NAME {
+            report.skipped.push(format!(
+                "client:{}（内置归属不可导入，由开库自动补齐）",
+                client.name
+            ));
+            continue;
+        }
         let result = sqlx::query(
             "INSERT INTO clients
                 (name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,

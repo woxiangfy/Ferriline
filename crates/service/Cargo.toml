@@ -1,0 +1,16 @@
+[package]
+name = "frl-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+tokio-util = "0.7.20"
+
+# 只在 Windows 目标上参与编译：SCM 的服务注册/管理与进程内 service dispatcher
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+# 只用 ERROR_* 错误码做分支判断，不需要 Win32_System_Services 那一揽子声明
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }

@@ -4,6 +4,7 @@
 > 便于后期回归时逐条核对；设计取舍与偏差以 `docs/implementation-plan.md` 为准，
 > 压测数据以 `docs/stress-test-m8.txt` 为准。
 > 本文只记录「看完代码能确定的事实」，不重复设计方案。
+> 表格中的代码位置与行号是审查时快照，重构后可能漂移；以文件与符号名为准，问题最终状态以 §7 为准。
 
 ---
 
@@ -11,7 +12,7 @@
 
 | 项 | 结论 |
 | --- | --- |
-| 架构一致性 | **通过**。四个 crate 的职责边界、控制面/数据面模型、承载矩阵与文档一致 |
+| 架构一致性 | **通过**。业务四个 crate（`proto` / `transport` / `server` / `client`）与 `service` 的职责边界、控制面/数据面模型、承载矩阵与文档一致 |
 | 安全策略 | **发现 1 处绕过并已修复**（F1：`strict` 预设可被「只提交单个字段」放宽） |
 | 错误路径 | **通过**。拒绝接入、会话收尾、任务取消都有明确落点，无可被远端触发的 `unwrap`/越界 |
 | 竞态 | **通过（含 1 项既有缺陷已记录）**。presence 竞态已修；UDP 会话表持锁跨 `await` 属已知设计风险（F4） |
@@ -53,17 +54,16 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | --- | --- | --- |
 | 客户端零配置，只吃一条接入码（ADR-010） | `client/src/cli.rs` 的 `resolve` 只解析 token/token_file/FRL_TOKEN，其余全部来自 `ConfigSync` | 符合 |
 | 服务端 TOML 只留 `data_dir`/`[admin] bind`/`[security]`/`[log]`（ADR-004） | `server/src/config.rs:15-23` `deny_unknown_fields`，多写一个键直接报错 | 符合 |
-| 服务端配置以 DB 为主 | 承载、端口区间、策略、限额全在 `settings`/`carriers`/`clients` 表 | 符合 |
+| 服务端配置以 DB 为主 | 承载方式、端口区间、策略、限额全在 `settings`/`bridge_endpoints`/`clients` 表 | 符合 |
 | 承载矩阵 tcp/tls/ws/wss/httpupgrade + quic | `server/src/bridge.rs:661-695`（前五者统一走 yamux）、`quic_accept_loop`；`client/src/session.rs:194-241` | 符合 |
 | 未实现的承载/隧道类型不能假装在服务 | `bridge.rs:419-426` 跳过并告警；`tunnel.rs:256-259` | 符合 |
 | 策略三层合并 preset→settings→clients.policy_json（§8.2） | `security.rs:430-451`（读 DB）、`admin.rs:1498-1525`（合并校验）、`client_policy.rs` | 符合 |
 | `target_allowlist` 实现但不强制，客户端侧强制执行（§8.10） | 服务端不下发即不限制：`tunnel.rs:433-441`；客户端每次建流校验：`client/src/session.rs:476-485` | 符合 |
 | 接入码两道有效期（§8.6） | `bridge.rs:894-914`：`enroll_expires_at` 只在 `enrolled_at IS NULL` 时生效；`token_expires_at` 对一切新连接生效；在线会话 30s 内断开：`bridge.rs:1020-1045` | 符合 |
 | 管理面不启 TLS、默认只监听 loopback（ADR-011） | `admin.rs:113-118` 只 `TcpListener::bind`；`config.rs:64` 默认 `127.0.0.1:8080`；非 loopback 时启动告警 `main.rs:242-247` | 符合 |
-| MVP 只做 TCP/UDP 转发 | `bridge.rs:14` `IMPLEMENTED_CARRIERS`、`tunnel.rs:35` `IMPLEMENTED_KINDS`、`store.rs:680` 插入前拒绝其它 kind | 符合 |
+| MVP 只做 TCP/UDP 转发 | `proto/src/stream.rs::is_tunnel_kind`（`tunnel.rs:360`）、`proto/src/carrier.rs::implemented`（`commands/endpoint.rs:111`）、`store/tunnels.rs` 插入前拒绝其它 kind | 符合 |
 | 统计口径 `bytes_in`=用户→目标、`bytes_out`=目标→用户 | 服务端 `tunnel.rs:578-582`（`copy_bidirectional` 返回 `(to_public, from_public)` 后交换赋值）；客户端 `session.rs:508-518` | 符合 |
 | 审计保留 180 天，连接日志按 `log_retention_days` | `connlog.rs:118-145` 两条清理路径分开 | 符合 |
-| 仓库不是 git 仓库 | 目录下无 `.git`，无需提交 | 符合 |
 
 ---
 
@@ -168,31 +168,11 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 
 ## 8. 本轮修复（F1）
 
-**问题**：`check_strict_tightening` 只在 `patch.preset == Some(Strict)` 时生效。
-当策略已经是 `strict`，管理员（或拿到 CSRF 的会话）只提交 `{"ip_allowlist_enabled": false}`
-就能通过校验，把 strict 悄悄降级为「不强制 IP 白名单」，与 §8.2「strict 只能收紧不能放宽」冲突。
-
-**修复**：
-
-- `security.rs`：`check_strict_tightening(patch, preset)` 改为接收**合并后的生效预设**
-  （`patch.preset` 省略时取当前值），不再只看本次提交是否带 `preset`。
-- `admin.rs::patch_security`：先算 `preset = patch.preset.unwrap_or(current.preset)`，
-  再按该预设计做收紧校验。
-- 新增单测 `strict_scope_applies_when_preset_omitted`（`security.rs`）：
-  同一份 `{"ip_allowlist_enabled": false}` 在 `Strict` 下被拒、在 `Balanced` 下通过。
-
-**行为变化**：在 `strict` 下省略 `preset` 的 PATCH 现在会按 strict 规则校验；
-若确有放宽需求，必须显式提交 `{"preset": "balanced"}`——这是有意的显式动作，会写进审计。
-
-**复查方法**：
-
-```powershell
-# 前置：PATCH /api/security {"preset":"strict"}，然后只提交一个放宽字段
-Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErrorCheck `
-  -Headers @{ 'X-CSRF-Token' = $csrf } -ContentType 'application/json' `
-  -Body '{"ip_allowlist_enabled":false}'
-# 期望：422，消息指出「strict 下不能关闭 IP 白名单」
-```
+`check_strict_tightening` 原先只在 `patch.preset == Some(Strict)` 时生效，只提交
+`{"ip_allowlist_enabled": false}` 就能把 strict 静默降级。现在它接收**合并后的生效预设**
+（`patch.preset.unwrap_or(current.preset)`），`strict` 下省略 `preset` 也会被拒；确需放宽必须
+显式提交 `{"preset":"balanced"}`（写审计）。回归用例 `strict_scope_applies_when_preset_omitted`，
+复查命令见 §10。
 
 ---
 
@@ -201,8 +181,8 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 ### 9.1 F6 高并发偶发停滞（已降级：可复现的成因在我们自己的 driver）
 
 **状态（2026-12-09 第三轮，附带上游 issue 核对）**：可复现的成因已定位并修复，属于我们
-自己的代码；剩余的一次现场，卡点在「我方 relay → echo 目标」的半关闭链路上，不在 yamux
-内部。F6 从「阻塞发布的上游缺陷」降级为「低概率、继续观测」。
+自己的代码；剩余现场卡在 relay → echo 目标的半关闭链路，不在 yamux 内部。F6 从「阻塞发布的
+上游缺陷」降级为「低概率、继续观测」。
 
 **一、我们的 driver 是一个真实阻塞源（已修）**
 `drive()` 里唯一的 await 是 `inbound.send(stream)`，而通道容量只有 64：通道一满 driver 就
@@ -224,22 +204,15 @@ Invoke-WebRequest http://127.0.0.1:18080/api/security -Method Patch -SkipHttpErr
 | [#216](https://github.com/libp2p/rust-yamux/issues/216) | 显式关连接后 `poll_read` 不返回 | master 已修，0.15.0 未发布 | 待 0.15 发布后评估升级 |
 | [rust-libp2p#5410](https://github.com/libp2p/rust-libp2p/issues/5410) | 单流写入 >400 KiB 死锁，ping/RTT 仍走，不自行恢复 | open，维护者选择「先文档化」 | 长距离大流量场景需注意 |
 
-**三、为什么不再把剩余现象归给 yamux**
-1. 现场是 1200 条流里停 1 条，其余 1199 条与后续 8 轮都在**同一条 yamux 连接**上跑完。
-2. `#227` 的失效模式是整条连接死锁（stream 命令全部滞留、读门控关闭），与第 1 点矛盾。
-3. 控制面另有独立心跳超时（`bridge.rs` 的 `dead_after`），整连接死锁会被它踢掉；现场没有。
-4. yamux 打点日志显示：服务端**已收到 FIN 并正确返回 EOF**（`fin-data` → `read-eof`），
-   卡住的是我方 relay 到 echo 目标的半关闭链路（`下行=读（1019 B）`），这一层不在 yamux 里。
-5. `poll_close` 是立即返回（只入队 `CloseStream`，不等对端 FIN），所以「等 FIN 卡死」也不成立。
+**三、剩余现象为何不归给 yamux**
+现场是 1200 条流里停 1 条，其余 1199 条与后续 8 轮都在同一条 yamux 连接上跑完；`#227` 若命中
+会让整条连接死锁，控制面心跳也会把它踢掉，但现场没有。yamux 打点显示服务端已收到 FIN 并返回
+EOF，卡住的是 relay 到 echo 目标的半关闭链路。**不做 vendor 补丁**，再复现先看看门狗日志。
 
-结论：F6 的可复现成因是 driver 阻塞交接（已修）；剩余单次观测更可能是压测脚本的半关闭
-链路，而非 yamux。**不做 vendor 补丁**，若后续再复现，先看第 5 节的看门狗日志。
-
-**四、顺手修掉的真实缺陷：错误分支跳过了半关闭**
-`copy_bidirectional` 出错时原先用 `?` 直接返回，跳过两侧 `shutdown()`，流随即被 drop；
-yamux 对 `State::Open` 的流会发 **RST**（见其 `on_drop_stream`），对端既可能丢尾部数据，
-也拿不到干净 EOF。服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs` 已改为「先半关闭两侧，
-再决定返回错误」，字节计数在错误路径上也照常结算。
+**四、顺手修掉的真实缺陷**
+`copy_bidirectional` 出错时原实现用 `?` 直接返回，跳过 `shutdown()` 后流被 drop，yamux 会发
+RST、对端拿不到干净 EOF；服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs` 已改为先半关闭
+两侧再返回错误，错误路径也照常结算字节。
 
 **五、兜底：连接看门狗（`Watchdog`）**
 yamux 的 `next_ping` 不注册定时 waker，完全空闲的连接一个帧都不会有；一旦「双方都不再读
@@ -251,51 +224,21 @@ socket」，内核缓冲里既无数据也无错误，driver 与所有流会永�
 
 ### 9.1.1 第四轮（2026-12-09 晚）：把「低频偶发」变成「分钟级可复现」并修掉
 
-第三轮把剩余现象判给「压测脚本的半关闭链路」，实际上是把尾巴留下了。这一轮换掉探针后，
-同一个现场在**分钟级**就能复现，缺陷也落到了确定的位置。
+把压测接受侧拆成两条单向泵、在每个 await 边界记阶段码后，同一现场在 1200 并发 × 12 轮下
+分钟级复现（6 次命中 4 次）：上行已调用 `shutdown(Write)` 且返回 `Ok`，但对端从未收到 FIN，
+连接在内核里仍是 ESTABLISHED，下行永远等不到 EOF。纯 TCP 对照（4.8 万条）计数一条不差，
+说明真实 socket 的半关闭可靠；而 `tokio::net::TcpStream::shutdown_std` 会把 `NotConnected`
+吞成 `Ok`，所以「返回 Ok」不等于「FIN 已发出」。
 
-**一、探针改造：每个 `await` 都要留痕**
-压测接受侧原本用 `copy_bidirectional`，停滞时只能说「在转发」。现在拆成两条单向泵，
-每个 await 边界写阶段码，并记录**该方向已传字节 / 最后进展时刻 / 半关闭错误码**；
-echo 端另记 `accept / 收到FIN / 读错误 / 已回FIN`，外加「这条连接是否仍存活」。
-停滞时还能用 `netstat` 取内核里该连接的真实状态。
+**修复**：新增 `frl_transport::relay`，替换服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs`
+里的 `copy_bidirectional`。语义一致，只多一条兜底：一侧读到 EOF 后，另一侧静默超过
+`HALF_CLOSE_IDLE`（60s）就强制收尾并打 `warn`（带方向字节数）。判据是「静默」而非总时长，
+合法长响应只要还有字节流动就不会被收掉。
 
-**二、复现率与结论**
-1200 并发 × 12 轮单次仅 2~3 秒，因此可以连续跑：6 次里命中 4 次。现场固定为：
-
-```
-上行 阶段=完成         已传=1019 B
-下行 阶段=等目标回显/FIN 已传=1019 B 静默=120s
-echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
-目标侧连接（netstat）：两端 ESTABLISHED
-```
-
-即：回显数据双向都通了 1019 B，上行已经调用过 `shutdown(Write)` 且返回 `Ok`，
-但对端**从未收到 FIN**，连接在内核里仍是 ESTABLISHED，于是下行永远等不到 EOF。
-
-**三、排除 yamux**
-- 纯 TCP 对照（不经过 yamux）：1200 并发 × 10 轮 × 4 次 = **4.8 万条**，echo 侧计数全部对上，
-  一条不差。说明「真实 socket 的半关闭」本身是可靠的。
-- `tokio::net::TcpStream::shutdown_std` 会把 `NotConnected` 吞成 `Ok`（tokio 1.54
-  `split_owned.rs:489`），所以「返回 Ok」不等于「FIN 已发出」。
-- 卡点在 `relay → 目标` 这一层，`stream` 侧（yamux）已正确给出 EOF。
-
-**四、修复：`frl_transport::relay`**
-新增 `crates/transport/src/relay.rs`，替换服务端 `tunnel/tcp.rs` 与客户端 `session/data.rs`
-里的 `copy_bidirectional`。语义一致，只多一条兜底：**一侧读到 EOF 后，另一侧若静默超过
-`HALF_CLOSE_IDLE`（60s）就强制收尾**，并打 `warn`（带方向字节数）。
-判据是「静默」而不是「总时长」，因此合法的长响应（SSE、大文件）只要还有字节在流动就不会被收掉。
-
-**五、验证**
-- `FRL_STRESS_RELAY=1` 跑同一压测：第 2 次运行**耗时 62.23s 后通过**——正是 60s 兜底
-  把原本会永久挂住的现场收掉；另外两次 2~3s 正常完成。此前同现场是 120s 超时直接失败。
-- 门禁：`cargo test --all` 93 passed / 5 ignored；`cargo clippy --all-targets` 0 告警；
-  `tests/e2e/tcp-e2e.sh`（tls）4 MiB × 4 连接通过。
-
-**六、仍然未知的一点（不阻塞）**
-`shutdown(Write)` 为什么在该现场返回 `Ok` 却未发出 FIN，没有定论（可以在 tokio/winsock 层，
-也可能与并发下 socket 状态有关）。兜底不依赖这个答案：无论 FIN 为何丢失，连接都会在
-60s 内干净收尾，`active_streams` 会归零，用户拿到 EOF 而不是等 120s 心跳。
+**验证**：`FRL_STRESS_RELAY=1` 跑同一压测，第 2 次运行在 62.23s 后通过——正是 60s 兜底把原本
+会永久挂住的现场收掉（此前同现场是 120s 超时失败）；门禁 93 passed / 5 ignored，
+`tests/e2e/tcp-e2e.sh`（tls）4 MiB × 4 连接通过。`shutdown(Write)` 为何返回 `Ok` 却未发出 FIN
+仍无定论，但兜底不依赖该答案：连接总会在 60s 内干净收尾，`active_streams` 会归零。
 
 ### 9.2 P2 项（不影响 MVP 交付）
 
@@ -313,7 +256,7 @@ echo 端：accept=12000 收到FIN=11999 读错误=0 已回FIN=11999
 
 | 编号 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、81 + 0 + 42 + 24（6 ignored）= 147 passed |
+| 通用门禁 | `cargo fmt --all --check` / `cargo clippy --all-targets` / `cargo test --all` | 全绿、0 告警、252 passed / 6 ignored（基线见 `AGENTS.md`） |
 | F1 | §8 的 PowerShell 片段 | 422 |
 | F2 | PATCH `{"port_range_start":20000,"port_range_end":10000}` 后 `GET /api/settings` | 422，且两项都保持原值（已修） |
 | F3 | 同一隧道 PATCH `{"name":"x","public_port":<已占用>}` | 409，且 `name` 不变（已修） |
@@ -363,17 +306,11 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 
 ### 11.2 三条必须讲清楚的
 
-**R1 / R2 为什么算「高」**：安全控制失效分两种，报错的那种还好（用户会来问），静默放行的
-那种最坏——运维以为自己限制住了来源，实际公网谁都能连。这两条恰好都属于后者，而且与
-`acl.rs` 模块文档里的承诺（「避免出现『以为拦住了其实没拦』的歧义」）直接冲突。
-
-**R10 是个产品级缺口**：CLI `tunnel add --kind sni` 一直可用（该命令已于 2026-12-12 移除，
-建隧道只走管理面），e2e 也一直绿，所以没人发现
-`POST /api/tunnels` 对 `kind=sni` 返回「隧道类型非法: sni（可选 tcp/udp）」。UI 走的就是这个
-接口，等于第一梯队里最有价值的能力在管理面不可达。
-
-**R9 的失效方式很隐蔽**：两条只差大小写的隧道都能建成功，`reconcile_sni` 却按小写建路由表，
-后写的一条覆盖前一条。现象是「其中一条域名永远 404/握手失败」，而库里两条状态都是 running。
+R1 / R2 算「高」是因为它们静默放行：运维以为限制住了来源，实际公网谁都能连，且与 `acl.rs`
+的承诺直接冲突。R10 是产品级缺口：CLI `tunnel add --kind sni` 一直可用（该命令已于
+2026-12-12 移除，建隧道只走管理面），e2e 也绿，所以没人发现 `POST /api/tunnels` 对
+`kind=sni` 返回非法——UI 走的就是这个接口。R9 的失效很隐蔽：两条只差大小写的隧道都能建成功，
+`reconcile_sni` 按小写建路由表，后写的覆盖前一条，表现为其中一条永远 404 / 握手失败。
 
 ### 11.3 改了什么
 
@@ -405,4 +342,3 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 | --- | --- |
 | 限速 e2e | 只有 `relay` 单测覆盖令牌桶（64 KiB @ 32 KiB/s 下界 500 ms）；跑满一个限速场景要几十秒，留到 Linux 环境一并验 |
 | R12 IPv6 | 公网监听统一 `0.0.0.0`，与 ACL 的 `::ffff:` 归一化配合时能工作，但纯 IPv6 部署不可用；属既有限制，需要单独一轮 |
-| ~~探测成本~~ | 已消除：v3 删除 `Probe` 流，健康随真实流量被动判定，零额外连接与零额外流量 |

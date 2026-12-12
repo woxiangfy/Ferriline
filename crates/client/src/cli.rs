@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use crate::session::{SessionConfig, Target};
 
@@ -52,6 +52,48 @@ pub(crate) struct Cli {
     /// 日志格式：text | json
     #[arg(long, default_value = "text")]
     log_format: String,
+
+    /// 由 Windows 服务控制器拉起时使用（`service install` 会写进服务命令行）
+    #[arg(long, hide = true)]
+    pub(crate) run_as_service: bool,
+
+    #[command(subcommand)]
+    pub(crate) command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// 系统服务：注册 / 卸载 / 启停 / 状态（Windows SCM 与 Linux systemd 同一套命令）
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum ServiceAction {
+    /// 注册为系统服务（已存在时原地更新启动参数，不删除重建）
+    Install {
+        /// 接入码文件（绝对路径；接入码等同凭据，不要放进服务启动参数）
+        #[arg(long = "token-file")]
+        token_file: PathBuf,
+        /// 服务端地址，与前台运行一致（可用逗号分隔多个候选地址）
+        #[arg(long)]
+        server: String,
+        /// 启动类型：auto | manual | disabled（首次安装默认 auto；已安装时不指定则保持现状）
+        #[arg(long, value_parser = ["auto", "manual", "disabled"])]
+        start_type: Option<String>,
+    },
+    /// 卸载服务（先停止再删除）
+    Uninstall,
+    /// 启动服务
+    Start,
+    /// 停止服务
+    Stop,
+    /// 重启服务
+    Restart,
+    /// 查看服务状态与启动类型
+    Status,
 }
 
 /// 一个服务端（一条码）的连接计划
@@ -247,9 +289,13 @@ fn build_plan(token: &str, servers: Vec<String>, cli: &Cli) -> Result<ServerPlan
 }
 
 /// 初始化日志：级别与格式都只接受已知取值，写错直接报错而不是静默退回 info
-pub(crate) fn init_tracing(cli: &Cli) -> Result<()> {
+///
+/// `service_mode = true`（Windows 服务）时 stdout 没有接收方，日志改写到
+/// `<exe 目录>/logs/frl-client.log`。
+pub(crate) fn init_tracing(cli: &Cli, service_mode: bool) -> Result<()> {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
     match cli.log_level.as_str() {
         "trace" | "debug" | "info" | "warn" | "error" => {}
         other => bail!("--log-level 取值非法: {other}"),
@@ -257,9 +303,26 @@ pub(crate) fn init_tracing(cli: &Cli) -> Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level));
     // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
+    let (writer, ansi) = if service_mode {
+        match frl_service::open_log_file("frl-client") {
+            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
+            Err(err) => {
+                eprintln!(
+                    "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"
+                );
+                (BoxMakeWriter::new(std::io::stdout), false)
+            }
+        }
+    } else {
+        (
+            BoxMakeWriter::new(std::io::stdout),
+            std::io::stdout().is_terminal(),
+        )
+    };
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_ansi(std::io::stdout().is_terminal());
+        .with_ansi(ansi)
+        .with_writer(writer);
     match cli.log_format.as_str() {
         "json" => {
             builder.json().init();
@@ -285,6 +348,8 @@ mod tests {
             path: None,
             log_level: "info".into(),
             log_format: "text".into(),
+            run_as_service: false,
+            command: None,
         }
     }
 
@@ -407,5 +472,37 @@ mod tests {
         let b = invite_code("b", &["wss"]);
         let err = resolve(&cli_parts(vec![&a, &b], vec!["1.1.1.1:8024"])).unwrap_err();
         assert!(err.to_string().contains("数量不一致"));
+    }
+
+    /// 服务子命令自带 `--token-file` / `--server`，不经过连接计划解析（安装时还没有 token）
+    #[test]
+    fn service_subcommand_parses() {
+        assert!(Cli::try_parse_from(["frl-client", "service", "status"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "frl-client",
+                "service",
+                "install",
+                "--token-file",
+                "client.token",
+                "--server",
+                "1.2.3.4:8024",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "frl-client",
+                "service",
+                "install",
+                "--token-file",
+                "client.token",
+                "--server",
+                "1.2.3.4:8024",
+                "--start-type",
+                "always",
+            ])
+            .is_err()
+        );
     }
 }

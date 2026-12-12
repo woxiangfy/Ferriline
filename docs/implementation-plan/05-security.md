@@ -1,6 +1,6 @@
 # 方案与实施计划 · 安全设计与可配置策略
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
 ## 8. 安全设计与可配置策略
 
@@ -104,9 +104,16 @@ max_login_attempts  = 5
 | `Hello` | `proto_ver`、token 查表、启用、**首次接入截止**、**凭据有效期**、IP 白名单、`carrier` 是否允许、明文承载是否允许带 token | `Error{unauthorized, reason}` 后断开，计数并累加 fail2ban |
 | `ConfigSync` / 建流 | 隧道归属、`kind` 允许、流配额 | 关闭流，`policy_denied` |
 | 客户端侧 dial | `target_allowlist`（由 客户端强制执行） | 关闭流，`policy_denied` |
+| 服务端本机 dial | 目标可达性（`frl_proto::target`）+ 服务端侧来源 ACL / 国家名单 / 限速；**没有** `target_allowlist` | 关闭流 / 快速拒绝 |
 | 转发中 | 空闲超时、UDP 会话上限、每隧道速率 | 关闭流 / 丢包 |
 
 > 策略只在连接与流这一层生效，服务端不解析业务载荷（无 DPI）。
+>
+> **本机归属隧道（`clients.kind='local'`，即「服务端自身」）不经过客户端**，因此
+> `target_allowlist` 那一行对它为空：它能连的地址就是服务端进程能连的地址。这是
+> 有意为之（否则「把本机服务映射出去」这个用途不成立），代价是安全边界从「客户端
+> 所在内网」变成「服务端所在内网」。运维侧对策是把这类隧道与普通隧道一视同仁地套上
+> 来源 ACL / 国家名单，并且只由可信管理员创建——创建页对此有明确提示。
 
 ### 8.6 token 生命周期
 
@@ -119,7 +126,7 @@ max_login_attempts  = 5
 - UI 在列表与详情展示「未接入 / 剩余 N 天 / 已过期」，到期前 7 天起在总览页告警。
 - 停用：`enabled=0` 立即断会话并在 30s 内拒绝重连。
 - 接入码：可随时重新生成（含新 token 或仅换端点）；旧码按宽限期失效。
-- 比对：token 不逐字节比较，而是 `SHA-256(token)` 后按 `token_hash` 索引查库，因此**不需要** `ConstantTimeEq`（`subtle` 依赖已移除）。
+- 比对：token 不逐字节比较，而是 `SHA-256(token)` 后按 `token_hash` 索引查库，因此**不需要** `ConstantTimeEq`；`subtle` 仅保留在 `transport` 的 SPKI 指纹比对处。
 - 管理面密码 Argon2id（`m=64MiB, t=3, p=2`）。
 
 ### 8.7 滥用防护
@@ -127,7 +134,7 @@ max_login_attempts  = 5
 - fail2ban：按 IP 滑动窗口计数，超阈值 `block_secs` 内拒绝，计入 `frl_security_blocked_ips` / `frl_security_blocked_conns_total`。
 - 伪装：未通过鉴权的探测不返回产品名与版本；`decoy_response` 可选假 nginx 404 或直接关闭。
 - 新连接速率按 IP 限流（60 次/分钟固定窗口），超限直接拒绝并计入 `frl_security_probe_limited_total`。此处的「探测」指未鉴权的扫描式建连，**不是** HTTP 探测端点（`/__frl/probe` 未实现）。
-- 资源防护：每 IP 连接上限、每隧道 accept 速率、会话流上限、UDP 会话上限、管理面请求体（**当前是 axum 默认 2 MiB，未显式设置**，F5）、登录 5 次 / 5 分钟。
+- 资源防护：每 IP 连接上限、每隧道 accept 速率、会话流上限、UDP 会话上限、管理面请求体（`DefaultBodyLimit::max(1 MiB)`）、登录 5 次 / 5 分钟。
 - 日志脱敏：token 只打印前 6 位；连接日志只记元数据。
 
 ### 8.8 审计

@@ -5,7 +5,9 @@ use frl_proto::msg::health;
 use super::*;
 
 /// 连续多少次真实连接失败判定 `down`（中间成功一次即清零）
-const HEALTH_FAIL_THRESHOLD: u32 = 2;
+///
+/// 与协议层同源：服务端本机转发（`server/tunnel/local.rs`）用的是同一个阈值。
+const HEALTH_FAIL_THRESHOLD: u32 = frl_proto::HEALTH_FAIL_THRESHOLD;
 /// `down` 之后多久没有新证据退回 `unknown`
 ///
 /// 不许长期保持 `down`：`down` 期间服务端会快速拒绝新连接，而客户端的证据只来自

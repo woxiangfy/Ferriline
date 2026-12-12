@@ -43,6 +43,8 @@ pub(crate) fn health_str(value: u8) -> &'static str {
 pub(crate) struct HealthCell {
     state: AtomicU8,
     ts: AtomicI64,
+    /// 连续连接失败次数（成功一次清零）：本机归属由服务端自己连目标，这是它的证据
+    connect_failures: std::sync::atomic::AtomicU32,
 }
 
 impl HealthCell {
@@ -89,7 +91,26 @@ impl HealthCell {
     /// （`apply` 按调用顺序覆盖，不比较时间戳）；旧上报若真带着 `down`，说明另一条
     /// 仍在线会话刚观测到它，本来就应该采信。
     pub(crate) fn reset(&self) -> bool {
+        self.connect_failures.store(0, Ordering::Relaxed);
         self.state.swap(HEALTH_UNKNOWN, Ordering::Relaxed) != HEALTH_UNKNOWN
+    }
+
+    /// 本机归属：目标连上了，这是最可靠的「可达」证据
+    pub(crate) fn note_connect_ok(&self) -> bool {
+        self.connect_failures.store(0, Ordering::Relaxed);
+        self.apply(HEALTH_UP)
+    }
+
+    /// 本机归属：目标连接失败（只认网络层原因），连续
+    /// [`frl_proto::HEALTH_FAIL_THRESHOLD`] 次才判 `down`
+    ///
+    /// 阈值与客户端侧同源：一次失败可能只是目标在重启，不该立刻把整条隧道掐掉。
+    pub(crate) fn note_connect_fail(&self) -> bool {
+        let failures = self.connect_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures < frl_proto::HEALTH_FAIL_THRESHOLD {
+            return false;
+        }
+        self.apply(HEALTH_DOWN)
     }
 }
 
@@ -168,5 +189,33 @@ mod tests {
         assert!(cell.reset());
         assert_eq!(cell.state(), HEALTH_UNKNOWN);
         assert!(!cell.reset(), "已经是 unknown 时不算变化");
+    }
+
+    /// 本机归属（服务端自己连目标）的证据必须与客户端侧同口径：
+    /// 第一次失败不判死，连续第二次才 `down`，成功一次即清零
+    #[test]
+    fn local_connect_evidence_uses_shared_threshold() {
+        let cell = HealthCell::default();
+        assert!(!cell.note_connect_fail(), "第一次失败不该立刻判死");
+        assert_eq!(cell.state(), HEALTH_UNKNOWN);
+        assert!(cell.note_connect_fail(), "连续第二次失败应判 down");
+        assert!(cell.is_down());
+
+        assert!(cell.note_connect_ok(), "一次成功就应恢复 up");
+        assert_eq!(cell.state(), HEALTH_UP);
+        // 成功会清零失败计数：之后的单次失败不能再判死
+        assert!(!cell.note_connect_fail());
+        assert_eq!(cell.state(), HEALTH_UP);
+    }
+
+    /// 改目标时失败计数也要清掉：否则新目标的第一次失败会继承旧目标的欠账
+    #[test]
+    fn reset_clears_failure_streak() {
+        let cell = HealthCell::default();
+        cell.note_connect_fail();
+        // 状态本来就是 unknown，复位不产生状态变化；这里只关心失败计数被清零
+        cell.reset();
+        assert!(!cell.note_connect_fail(), "复位后应重新计数");
+        assert_eq!(cell.state(), HEALTH_UNKNOWN);
     }
 }

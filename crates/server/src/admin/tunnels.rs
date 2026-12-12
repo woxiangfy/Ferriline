@@ -1,10 +1,12 @@
 use super::*;
 
-pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str) -> Value {
+pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str, local: bool) -> Value {
     json!({
         "id": tunnel.id,
         "client_id": tunnel.client_id,
         "client_name": client_name,
+        // 归属是「服务端自身」时前端要换个说法：目标在服务端本机/本网段，不经过客户端
+        "client_kind": if local { crate::store::LOCAL_CLIENT_KIND } else { crate::store::REMOTE_CLIENT_KIND },
         "name": tunnel.name,
         "kind": tunnel.kind,
         "public_port": tunnel.public_port,
@@ -29,9 +31,9 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
     let clients = state.store.clients().await?;
     let tunnels = state.store.tunnels().await?;
     let server_stats = state.tunnels.stats().await;
-    let names: std::collections::HashMap<i64, &str> = clients
+    let names: std::collections::HashMap<i64, (&str, bool)> = clients
         .iter()
-        .map(|client| (client.id, client.name.as_str()))
+        .map(|client| (client.id, (client.name.as_str(), client.is_local())))
         .collect();
     // 先建索引再逐行拼装：逐行 `iter().find()` / `for_tunnel().await` 会退化成
     // O(T²) 且每行取一次锁，隧道上千时列表页明显变慢
@@ -43,7 +45,11 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
 
     let mut items = Vec::with_capacity(tunnels.len());
     for tunnel in &tunnels {
-        let mut value = tunnel_json(tunnel, names.get(&tunnel.client_id).copied().unwrap_or("-"));
+        let (client_name, local) = names
+            .get(&tunnel.client_id)
+            .copied()
+            .unwrap_or(("-", false));
+        let mut value = tunnel_json(tunnel, client_name, local);
         if let Some(stat) = server_by_tunnel.get(&tunnel.id) {
             value["stats"] = json!(stat);
         }
@@ -183,7 +189,7 @@ pub(super) async fn create_tunnel(
     .await;
     Ok((
         StatusCode::CREATED,
-        Json(tunnel_json(&tunnel, &client.name)),
+        Json(tunnel_json(&tunnel, &client.name, client.is_local())),
     ))
 }
 
@@ -301,12 +307,12 @@ pub(super) async fn update_tunnel(
         .tunnel_by_id(id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("隧道不存在: {id}")))?;
-    let client_name = state
-        .store
-        .client_by_id(tunnel.client_id)
-        .await?
-        .map(|client| client.name)
+    let client = state.store.client_by_id(tunnel.client_id).await?;
+    let client_name = client
+        .as_ref()
+        .map(|client| client.name.clone())
         .unwrap_or_else(|| "-".to_string());
+    let local = client.as_ref().is_some_and(|client| client.is_local());
     audit_op(
         &state,
         &session,
@@ -331,7 +337,7 @@ pub(super) async fn update_tunnel(
         )),
     )
     .await;
-    Ok(Json(tunnel_json(&tunnel, &client_name)))
+    Ok(Json(tunnel_json(&tunnel, &client_name, local)))
 }
 
 pub(super) async fn delete_tunnel(

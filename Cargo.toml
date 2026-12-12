@@ -1,15 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/transport", "crates/server", "crates/client"]
+members = ["crates/proto", "crates/transport", "crates/service", "crates/server", "crates/client"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 frl-proto = { path = "crates/proto" }
+frl-service = { path = "crates/service" }
 frl-transport = { path = "crates/transport" }
 
 [profile.release]

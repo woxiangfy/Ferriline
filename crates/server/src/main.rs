@@ -50,18 +50,71 @@ use cli::*;
 use commands::*;
 use tools::*;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// 服务身份：SCM 服务名 / systemd unit 名都是 `frl`
+pub(crate) const SERVICE: frl_service::ServiceSpec = frl_service::ServiceSpec {
+    name: "frl",
+    display_name: "ferriline 服务端",
+    description: "ferriline 反向代理 / 端口映射服务端",
+};
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+
+    // 服务管理既不读配置也不开库：安装服务时配置与数据库可能都还没就绪
+    if let Some(Command::Service { action }) = &cli.command {
+        return service_command(&cli, action.clone());
+    }
+
+    if cli.run_as_service {
+        #[cfg(windows)]
+        {
+            return run_as_windows_service(cli);
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!(
+                "--run-as-service 只用于 Windows 服务；Linux 由 systemd 直接拉起，执行 frl service install"
+            );
+        }
+    }
+
+    // 显式建运行时：服务模式下 main 要直接进入 SCM dispatcher（它会阻塞到服务停止）
+    let runtime = tokio::runtime::Runtime::new().context("创建 Tokio 运行时失败")?;
+    runtime.block_on(async_main(cli, None))
+}
+
+/// Windows 服务入口：SCM 拉起后由 dispatcher 在后台线程调用，直到服务停止才返回
+#[cfg(windows)]
+fn run_as_windows_service(cli: Cli) -> Result<()> {
+    frl_service::run_as_service(&SERVICE, move |ctx| async move {
+        async_main(cli, Some(ctx)).await
+    })
+}
+
+/// 主体逻辑；`service` 为 `Some` 表示当前进程由 Windows 服务控制器拉起
+async fn async_main(cli: Cli, service: Option<frl_service::ServiceContext>) -> Result<()> {
+    let config_path = cli.config_path();
+    let config = Config::load(&config_path)?;
 
     if cli.check_config {
+        // 默认路径在 exe 目录，先把「到底读了哪个文件」打出来，免得排障时猜
+        println!(
+            "配置文件: {}{}",
+            config_path.display(),
+            if config_path.exists() {
+                ""
+            } else {
+                "（不存在，使用默认配置）"
+            }
+        );
         println!("{}", config.describe());
         println!("配置检查通过");
         return Ok(());
     }
 
-    init_tracing(&config);
+    init_tracing(&config, service.is_some());
+    // 配置文件可能不在当前目录（默认在 exe 目录），开机第一条日志就把来源钉死
+    tracing::info!(path = %config_path.display(), "配置已加载");
 
     if config.admin_bind_is_public() && !config.admin.tls {
         tracing::warn!(
@@ -104,7 +157,7 @@ async fn main() -> Result<()> {
         Command::Echo { .. } | Command::UdpBench { .. } | Command::Bench { .. } => {
             unreachable!("内置工具已在打开数据库前处理")
         }
-        Command::Server => run_server(config, store).await,
+        Command::Server => run_server(config, store, service).await,
         Command::Client { action } => client_command(&store, action).await,
         Command::Endpoint { action } => endpoint_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
@@ -114,10 +167,19 @@ async fn main() -> Result<()> {
         Command::Stats { action } => stats_command(&store, action).await,
         Command::Geoip { action } => geoip_command(&config, &store, action).await,
         Command::Db { .. } => unreachable!("数据库子命令已在打开数据库前处理"),
+        Command::Service { .. } => unreachable!("服务管理已在启动前处理"),
     }
 }
 
-async fn run_server(config: Config, store: Store) -> Result<()> {
+async fn run_server(
+    config: Config,
+    store: Store,
+    mut service: Option<frl_service::ServiceContext>,
+) -> Result<()> {
+    // checkpoint 2：进入服务端启动流程（1 已由服务入口上报）
+    if let Some(ctx) = &service {
+        ctx.report_progress(2)?;
+    }
     // DB 是唯一真相：损坏就立刻停，继续运行只会把坏页写散、把备份也弄脏
     let conclusion = store.integrity_check().await?;
     if !conclusion.eq_ignore_ascii_case("ok") {
@@ -388,8 +450,12 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
     // 流量聚合：每分钟采样一次计数器，写分钟 / 小时 / 天三档
     traffic::start(store.clone(), Arc::clone(&tunnels), cancel.clone());
     ready.store(true, Ordering::SeqCst);
+    // 启动流程全部成功：服务模式下这时才向 SCM 报 Running
+    if let Some(ctx) = &service {
+        ctx.report_ready()?;
+    }
 
-    wait_for_shutdown().await?;
+    wait_for_shutdown(service.as_mut()).await?;
     tracing::info!("收到退出信号，开始优雅退出");
     // 先置 not-ready，让负载均衡/健康检查停止派流量
     ready.store(false, Ordering::SeqCst);
@@ -400,11 +466,10 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
     while registry.len().await > 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if registry.len().await > 0 {
-        tracing::warn!(
-            remaining = registry.len().await,
-            "优雅退出超时，仍有会话未收尾，强制退出"
-        );
+    let remaining = registry.len().await;
+    if remaining > 0 {
+        // 先取值再打日志：把字段值和 await 塞进同一个宏会让整个 future 不再是 Send
+        tracing::warn!(remaining, "优雅退出超时，仍有会话未收尾，强制退出");
     }
     // 连接日志是批量落盘：退出前给它一个刷盘窗口
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -412,8 +477,17 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
     Ok(())
 }
 
-/// 退出信号：Ctrl-C；Unix 下同时处理 SIGTERM（systemd/docker stop 发的是它）
-async fn wait_for_shutdown() -> Result<()> {
+/// 退出信号：服务模式下等 SCM 的停止请求；前台运行时等 Ctrl-C / SIGTERM
+async fn wait_for_shutdown(service: Option<&mut frl_service::ServiceContext>) -> Result<()> {
+    if let Some(ctx) = service {
+        ctx.wait_shutdown().await;
+        return Ok(());
+    }
+    wait_os_signal().await
+}
+
+/// 前台运行的退出信号：Ctrl-C；Unix 下同时处理 SIGTERM（systemd/docker stop 发的是它）
+async fn wait_os_signal() -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -431,15 +505,38 @@ async fn wait_for_shutdown() -> Result<()> {
     }
 }
 
-fn init_tracing(config: &Config) {
+/// 初始化日志
+///
+/// `service_mode = true`（Windows 服务）时 stdout 没有接收方（Session 0 没有控制台），
+/// 日志改写到 `<exe 目录>/logs/frl.log`，与前台运行的日志格式保持一致。
+fn init_tracing(config: &Config, service_mode: bool) {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(config.log.level.clone()));
     // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
+    let (writer, ansi) = if service_mode {
+        match frl_service::open_log_file("frl") {
+            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
+            Err(err) => {
+                eprintln!(
+                    "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"
+                );
+                (BoxMakeWriter::new(std::io::stdout), false)
+            }
+        }
+    } else {
+        (
+            BoxMakeWriter::new(std::io::stdout),
+            std::io::stdout().is_terminal(),
+        )
+    };
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_ansi(std::io::stdout().is_terminal());
+        .with_ansi(ansi)
+        .with_writer(writer);
     if config.log.format == "json" {
         builder.json().init();
     } else {

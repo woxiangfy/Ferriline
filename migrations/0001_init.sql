@@ -10,6 +10,8 @@
 CREATE TABLE IF NOT EXISTS clients (
   id                INTEGER PRIMARY KEY,
   name              TEXT    NOT NULL UNIQUE,
+  -- 'remote'：需要接入码接入的客户端；'local'：服务端自身（本机转发，没有会话）
+  kind              TEXT    NOT NULL DEFAULT 'remote' CHECK (kind IN ('remote','local')),
   token_hash        TEXT    NOT NULL,
   token_prev_hash   TEXT,
   -- 上一份凭据开始生效的时间（毫秒）；token 轮换宽限期判定用，空 = 没有宽限期旧凭据
@@ -31,6 +33,9 @@ CREATE TABLE IF NOT EXISTS clients (
 );
 CREATE INDEX IF NOT EXISTS idx_clients_token ON clients(token_hash);
 CREATE INDEX IF NOT EXISTS idx_clients_prev_token ON clients(token_prev_hash);
+-- 「服务端自身」只能有一行：kind='local' 的部分唯一索引把它钉死，
+-- 避免并发启动或外部改库后出现两条本机归属。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_local ON clients(kind) WHERE kind = 'local';
 
 CREATE TABLE IF NOT EXISTS tunnels (
   id            INTEGER PRIMARY KEY,

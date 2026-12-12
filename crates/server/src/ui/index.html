@@ -915,13 +915,15 @@ function renderTabs() {
   if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest", inline: "center" });
 }
 function updateBadges() {
-  const online = state.clients.filter((c) => c.online).length;
+  // 内置「服务端自身」不计入客户端徽标（它不是接入的机器）
+  const real = state.clients.filter((c) => !c.local);
+  const online = real.filter((c) => c.online).length;
   const running = state.tunnels.filter((t) => t.state === "running").length;
   const set = (key, text) => {
     const el = document.querySelector(`[data-badge="${key}"]`);
     if (el) el.textContent = text || "";
   };
-  set("clients", `${online}/${state.clients.length}`);
+  set("clients", `${online}/${real.length}`);
   set("tunnels", `${running}/${state.tunnels.length}`);
 }
 function setHeader(page) {
@@ -1259,29 +1261,35 @@ async function renderClients() {
       return a.id - b.id;
     });
 
-  const onlineCount = items.filter((c) => c.online).length;
+  // 头部计数只统计运维登记的客户端：内置「服务端自身」不算一台接入的机器
+  const realClients = items.filter((c) => !c.local);
+  const onlineCount = realClients.filter((c) => c.online).length;
   const rows = filtered.map((c) => {
     const expired = c.token_expires_at && c.token_expires_at < Date.now();
-    const status = c.online
+    // 「服务端自身」是内置归属：没有凭据、也不会有会话，状态固定为「内置」
+    const status = c.local
+      ? `<span class="tag on">内置</span>`
+      : c.online
       ? `<span class="tag on">在线</span>`
       : c.enabled ? `<span class="tag off">离线</span>` : `<span class="tag warn">已停用</span>`;
     // 在线时展示「当前实际在跑哪几条会话」（一个客户端可同时从多个接入点接入）；
     // 离线时退回最近一次接入用的方式
     const live = (c.carriers || []).filter(Boolean).map(methodLabel);
-    const carrierCell = live.length
+    let carrierCell = live.length
       ? `${esc(live.join(" + "))}${live.length > 1 ? ` <span class="tag on">${live.length} 路</span>` : ""}`
       : esc(c.last_carrier ? methodLabel(c.last_carrier) : "-");
+    if (c.local) carrierCell = `<span class="hint">服务端直连目标</span>`;
     return [
       `<span class="mono hint">#${c.id}</span>`,
-      `<b>${esc(c.name)}</b>${c.remark ? `<div class="sub">${esc(c.remark)}</div>` : ""}`,
+      `<b>${esc(c.local ? "服务端自身" : c.name)}</b>${c.remark ? `<div class="sub">${esc(c.remark)}</div>` : ""}`,
       status,
       `<span class="num">${c.tunnels}</span>`,
       carrierCell,
-      `${esc(c.client_hostname || "未接入过")}${c.client_version ? `<div class="sub">${esc(c.client_version)}</div>` : ""}`,
+      `${esc(c.client_hostname || (c.local ? "本进程" : "未接入过"))}${c.client_version ? `<div class="sub">${esc(c.client_version)}</div>` : ""}`,
       `<span class="mono" title="${esc(c.last_peer || "最近一次成功接入的来源 IP")}">${esc(peerIp(c.last_peer) || "-")}</span>`,
-      expired ? `<span class="tag err">已过期</span>` : c.token_expires_at ? ago(c.token_expires_at) : `<span class="hint">不限</span>`,
+      c.local ? `<span class="hint">不适用</span>` : expired ? `<span class="tag err">已过期</span>` : c.token_expires_at ? ago(c.token_expires_at) : `<span class="hint">不限</span>`,
       `<button class="btn ghost sm" data-act="detail" data-id="${c.id}" title="查看该客户端的隧道与最近连接">隧道</button>
-       <button class="btn ghost sm" data-act="more" data-id="${c.id}" title="详情、策略与更多操作">详情</button>`,
+       ${c.local ? "" : `<button class="btn ghost sm" data-act="more" data-id="${c.id}" title="详情、策略与更多操作">详情</button>`}`,
     ];
   });
   const cols = [
@@ -1294,7 +1302,7 @@ async function renderClients() {
   document.getElementById("page").innerHTML = `
     <div class="section">
       <div class="section-head"><h2>客户端</h2>
-        <span class="desc">${onlineCount} 在线 / ${items.length} 总计</span>
+        <span class="desc">${onlineCount} 在线 / ${realClients.length} 总计</span>
         <span class="spacer"></span>
         <button class="btn sm" id="client-new">${svg("plus")}新建客户端</button></div>
       <div class="toolbar">
@@ -1368,6 +1376,19 @@ async function renderClients() {
   });
 
   function openClientActions(client) {
+    // 内置归属：没有凭据、没有会话，所有管理动作都不适用
+    if (client.local) {
+      drawer({
+        title: "服务端自身", sub: `内置归属 #${client.id}`,
+        body: `<dl class="kv">
+            <dt>归属</dt><dd><span class="tag on">内置</span> 本机转发</dd>
+            <dt>隧道数</dt><dd>${client.tunnels}</dd>
+            <dt>说明</dt><dd class="hint">该归属下的隧道由服务端直接连目标（本机 / 本网段），不经过任何客户端，也没有接入码。</dd>
+          </dl>
+          <p class="hint" style="margin-top:12px">要停用或删除这类隧道，请到「隧道」页操作；客户端策略里的 target_allowlist 对本机隧道不生效。</p>`,
+      });
+      return;
+    }
     drawer({
       title: client.name, sub: `客户端 #${client.id}`,
       body: `<dl class="kv">
@@ -1702,7 +1723,7 @@ async function renderTunnels() {
     const addr = `${host}:${t.public_port}`;
     const drops = Object.entries(s.dropped_by_reason || {});
     return [
-      `<b>${esc(t.name)}</b><div class="sub">${esc(t.client_name)}${t.sni_host ? ` · SNI ${esc(t.sni_host)}` : ""}</div>`,
+      `<b>${esc(t.name)}</b><div class="sub">${esc(t.client_kind === "local" ? "服务端自身" : t.client_name)}${t.sni_host ? ` · SNI ${esc(t.sni_host)}` : ""}</div>`,
       `<span class="tag plain">${esc(t.kind.toUpperCase())}</span>`,
       `<span class="addr" style="display:inline-flex;align-items:center;gap:6px">
         <span class="mono">${esc(addr)}</span>
@@ -1736,7 +1757,7 @@ async function renderTunnels() {
         </select>
         <select id="tunnel-client" style="width:auto">
           <option value="0">全部客户端</option>
-          ${state.clients.map((c) => `<option value="${c.id}" ${f.client === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+          ${state.clients.map((c) => `<option value="${c.id}" ${f.client === String(c.id) ? "selected" : ""}>${esc(c.local ? "服务端自身" : c.name)}</option>`).join("")}
         </select>
       </div>
       ${table([
@@ -1762,7 +1783,7 @@ async function renderTunnels() {
       sub: "公网端口映射到客户端侧的内网目标；端口留空则在端口区间内自动分配",
       body: `<div class="form-grid cols-3">
           <label class="field"><span class="lbl">客户端</span>
-            <select name="client_id" required>${state.clients.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></label>
+            <select name="client_id" required>${state.clients.map((c) => `<option value="${c.id}">${esc(c.local ? "服务端自身（本机转发）" : c.name)}</option>`).join("")}</select></label>
           <label class="field"><span class="lbl">隧道名称</span>
             <input name="name" required placeholder="例如 ssh" autocomplete="off" spellcheck="false" /></label>
           <label class="field"><span class="lbl">协议</span>
@@ -1774,6 +1795,10 @@ async function renderTunnels() {
           <label class="field"><span class="lbl">公网端口 <span class="tip">留空自动分配</span></span>
             <input name="public_port" type="number" min="1" max="65535" placeholder="自动" /></label>
         </div>
+        <p class="hint" data-local-hint hidden style="margin:12px 0 0">
+          本机转发：目标由服务端直接连接（本机或服务端所在网段），不经过任何客户端，也没有接入码；
+          客户端策略里的目标白名单（target_allowlist）对这类隧道不生效，只受服务端侧的来源/国家/限速规则约束。
+        </p>
         <details style="margin-top:16px" data-adv>
           <summary class="hint" style="cursor:pointer">接入限制：SNI 主机名 / 来源 / 国家 / 限速</summary>
           <div class="form-grid" style="margin-top:12px">
@@ -1822,6 +1847,15 @@ async function renderTunnels() {
       if (sni) adv.open = true;
     };
     kindSel.onchange = syncSni; syncSni();
+    // 选中「服务端自身」时把「最后一跳由谁执行」说清楚：这类隧道没有接入码，
+    // 也不受客户端目标白名单约束
+    const clientSel = form.querySelector('[name="client_id"]');
+    const localHint = form.querySelector("[data-local-hint]");
+    const syncClient = () => {
+      const picked = state.clients.find((c) => String(c.id) === clientSel.value);
+      localHint.hidden = !(picked && picked.local);
+    };
+    clientSel.onchange = syncClient; syncClient();
   }
 
   const q = document.getElementById("tunnel-q");
@@ -1853,7 +1887,7 @@ async function renderTunnels() {
     const logs = (data.items || []).filter((l) => Number(l.tunnel_id) === t.id);
     const s = t.stats || {};
     const box = drawer({
-      title: `${t.name} 的连接`, sub: `${t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
+      title: `${t.name} 的连接`, sub: `${t.client_kind === "local" ? "服务端自身" : t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
       body: `<div class="stats secondary" style="grid-template-columns:repeat(3,minmax(0,1fr))">
           <div class="stat"><div class="k">活动连接</div><div class="v">${s.active_streams ?? 0}</div></div>
           <div class="stat"><div class="k">累计连接</div><div class="v">${s.total_streams ?? 0}</div></div>
@@ -1884,7 +1918,7 @@ async function renderTunnels() {
     if (!t) return;
     const canSni = t.kind === "sni";
     const box = drawer({
-      title: `${t.name}`, sub: `${t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
+      title: `${t.name}`, sub: `${t.client_kind === "local" ? "服务端自身" : t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
       body: `<form id="tunnel-edit">
           <div class="form-grid">
             <label class="field"><span class="lbl">名称</span><input name="name" value="${esc(t.name)}" required /></label>
@@ -2853,7 +2887,7 @@ async function renderLogs() {
       </div>
       <select id="log-tunnel" style="width:auto">
         <option value="0">全部隧道</option>
-        ${tunnels.map((t) => `<option value="${t.id}" ${f.tunnel === String(t.id) ? "selected" : ""}>${esc(t.client_name)} / ${esc(t.name)}</option>`).join("")}
+        ${tunnels.map((t) => `<option value="${t.id}" ${f.tunnel === String(t.id) ? "selected" : ""}>${esc(t.client_kind === "local" ? "服务端自身" : t.client_name)} / ${esc(t.name)}</option>`).join("")}
       </select>
     </div>
     ${table([{ label: "时间" }, { label: "隧道" }, { label: "客户端" }, { label: "来源" },

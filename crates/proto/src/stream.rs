@@ -387,16 +387,27 @@ pub enum UdpFrameError {
 ///
 /// 载荷长度必须落在 1..=UDP_MAX_PAYLOAD，空包没有语义所以直接拒绝。
 pub fn encode_udp_frame(payload: &[u8]) -> Result<Vec<u8>, UdpFrameError> {
+    let mut out = Vec::with_capacity(UDP_FRAME_LEN + payload.len());
+    encode_udp_frame_into(&mut out, payload)?;
+    Ok(out)
+}
+
+/// 把 `[len u16 BE][payload]` 编码进可复用缓冲（先清空）
+///
+/// UDP 数据面每个包都要发一帧，逐包新建 `Vec` 等于给高 pps 场景平白加一次分配 +
+/// 一次拷贝；调用方持有一个 scratch 反复用，只付拷贝这一次。
+pub fn encode_udp_frame_into(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), UdpFrameError> {
     if payload.is_empty() {
         return Err(UdpFrameError::Empty);
     }
     if payload.len() > UDP_MAX_PAYLOAD {
         return Err(UdpFrameError::TooLarge);
     }
-    let mut out = Vec::with_capacity(UDP_FRAME_LEN + payload.len());
+    out.clear();
+    out.reserve(UDP_FRAME_LEN + payload.len());
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(payload);
-    Ok(out)
+    Ok(())
 }
 
 /// 解析 UDP 分帧头，返回载荷长度
@@ -560,6 +571,22 @@ mod tests {
         assert_eq!(&frame[..2], &[0, 5]);
         assert_eq!(&frame[2..], b"hello");
         assert_eq!(decode_udp_len([frame[0], frame[1]]).unwrap(), 5);
+    }
+
+    #[test]
+    fn udp_frame_into_reuses_buffer() {
+        let mut scratch = Vec::with_capacity(64);
+        encode_udp_frame_into(&mut scratch, b"hello").unwrap();
+        assert_eq!(scratch, encode_udp_frame(b"hello").unwrap());
+        // 复用同一个缓冲：上一包的字节必须被清掉，否则会把两个包粘在一起
+        encode_udp_frame_into(&mut scratch, b"hi").unwrap();
+        assert_eq!(scratch, encode_udp_frame(b"hi").unwrap());
+        // 非法载荷要报错，且不能半截写入
+        assert_eq!(
+            encode_udp_frame_into(&mut scratch, &[]),
+            Err(UdpFrameError::Empty)
+        );
+        assert_eq!(scratch, encode_udp_frame(b"hi").unwrap());
     }
 
     #[test]

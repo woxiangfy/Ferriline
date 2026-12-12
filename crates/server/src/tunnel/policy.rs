@@ -41,20 +41,16 @@ impl SourcePolicy {
         }
     }
 
-    /// `None` 表示这条隧道不做来源过滤
-    fn acl(&self) -> Option<crate::acl::Acl> {
-        self.acl
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
-    }
-
     /// 规则为空时返回 `true`，调用方不必先查 is_open
+    ///
+    /// 这里**不克隆规则**：UDP 每个包都会走一遍（见 `udp::run`），克隆两个 `Vec`
+    /// 等于给高 pps 场景加一份无谓的分配。锁只覆盖纯内存判定，写侧（配置变更）极少。
     ///
     /// `pub(crate)` 是为了让 UDP 数据面也能复用同一份判定：UDP 没有 accept 环节，
     /// 只能在建会话（收第一个包）时按来源判断。
     pub(crate) fn permits(&self, ip: IpAddr) -> bool {
-        match self.acl() {
+        let guard = self.acl.lock().unwrap_or_else(|err| err.into_inner());
+        match guard.as_ref() {
             Some(acl) => acl.permits(ip),
             None => true,
         }

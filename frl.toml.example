@@ -4,6 +4,10 @@
 #   cp frl.toml.example frl.toml
 #   ./frl --config frl.toml --check-config     # 自检，不启动
 #
+# 配置路径：`--config` 省略时读「可执行文件所在目录」的 frl.toml。把本文件放在
+# frl.exe / frl 旁边就能直接运行、直接 `service install`，不必写 --config。
+# 放在别处（如 /etc/frl）时必须显式 --config。
+#
 # 这里就是全部，一个不多一个不少：多写一个键（或拼错）会因 `deny_unknown_fields`
 # 直接启动失败。根上只有 `data_dir` 一个键，其余全部属于下面的 `[admin]` /
 # `[security]` / `[log]` 三张表——比如入口路径是 `[admin]` 下的 `path`，不是根键。
@@ -18,7 +22,8 @@
 # 数据目录：frl.db、tls/（数据面自签证书）、backups/（每日 VACUUM INTO 快照），
 # 以及按需出现的 admin_tls/ 与 admin.path。
 # 必须可写；不要放 NFS / SMB / 同步盘（SQLite WAL 在上面不可靠）。
-# 相对路径按进程工作目录解析，systemd / Windows 服务里务必写绝对路径。
+# 相对路径按进程工作目录解析：Windows 服务启动时会切到 exe 所在目录，systemd unit 用
+# WorkingDirectory 指向 exe 目录；但迁移/备份时不必反推工作目录，建议始终写绝对路径。
 data_dir = "./data"
 
 [admin]

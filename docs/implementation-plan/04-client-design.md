@@ -1,6 +1,6 @@
 # 方案与实施计划 · 客户端设计
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
 ## 7. 客户端设计
 
@@ -73,7 +73,7 @@ stateDiagram-v2
 ### 7.4 部署形态
 
 - Linux（主）：systemd unit（`Restart=always`、`LimitNOFILE=1048576`、`EnvironmentFile` 存接入码），或 Docker（`network_mode: host`）。
-- Windows：`packaging/windows-service.ps1` 用 **NSSM** 注册（`AppStdout` 收集 stdout 并轮转、`AppStopMethodConsole` 把停止转成 Ctrl-C、`AppExit Default Restart` 自动重启、带卸载分支）；**不能用 `sc.exe create`**——`frl` 是控制台程序，没有 SCM 的 service dispatcher，`Start-Service` 报 1053 并杀掉进程。控制台模式排障；无 splice，走用户态拷贝。客户端本身没有 `--install-service` 参数。详见 `docs/deployment-windows.md`。
+- Windows：两个二进制都用 `service install` 注册为 SCM 服务（进程内 service dispatcher，`Start-Service` 不再报 1053）；`packaging/windows-service.ps1`（NSSM）只在需要外部 stdout 轮转或旧版本二进制没有 `--run-as-service` 时作为兜底。**不要手工 `sc.exe create`**。控制台模式排障；无 splice，走用户态拷贝。详见 `docs/deployment-windows.md`。
 - 单实例承载全部隧道；不实现 nps 的「单隧道单进程」模式。
 
 ---

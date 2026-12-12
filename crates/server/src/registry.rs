@@ -481,6 +481,7 @@ mod tests {
         ClientRow {
             id,
             name: format!("c{id}"),
+            kind: crate::store::REMOTE_CLIENT_KIND.to_string(),
             token_hash: String::new(),
             token_prev_hash: None,
             token_prev_at: None,

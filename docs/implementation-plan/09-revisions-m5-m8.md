@@ -1,6 +1,6 @@
 # 方案与实施计划 · 实现修订（M5–M8 与全面审查）
 
-> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册，正文按章节原样拆出，内容未改写。
+> 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 > 本册承接第 15 章后半段（15.1–15.6 见 [08-revisions-m0-m4.md](08-revisions-m0-m4.md)），从 15.7 开始。
 
 ### 15.7 M5 Web 管理界面（已实现）
@@ -112,7 +112,7 @@ Windows 端到端验收（`%TEMP%\frl-m7-e2e.ps1`，全部通过）：
 偏差与未做项：
 
 - **优雅退出的 Windows 验证**：Windows 无可用的 SIGTERM，`sc.exe stop` 对控制台进程是强制结束，最后一批连接日志（≤500ms）可能丢失。脚本化验证放在 Linux（`systemctl stop` 后检查 客户端日志出现 `GoAway` 且 3s 内重连）；Windows 交互场景用 Ctrl-C 可触发同一条路径。
-- **日志轮转交给外部**：服务端只写 stdout（systemd journald / docker json-file / NSSM 重定向），不在进程内做文件切割；`log_retention_days` 管的是 DB 里的连接日志，不是文件。
+- **日志轮转交给外部**：服务端只写 stdout（systemd journald / docker json-file / NSSM 重定向），不在进程内做文件切割；`log_retention_days` 管的是 DB 里的连接日志，不是文件。（2026-12-12 起 Windows 内置服务模式改写 `<exe>/logs/<服务名>.log`，仍不做切割。）
 - **`/metrics` 不含 histogram**：延迟分位需要逐连接采样，M8 压测里用外部计时（`frl bench` 的平均速率）代替。
 - **没有内置告警**：Prometheus 侧用 `frl_sessions_online == 0`、`frl_security_blocked_ips > 0` 之类的规则即可。
 
@@ -175,3 +175,6 @@ M8 收尾后按「架构一致性 / 错误路径 / 竞态 / 资源泄漏 / 文�
 | F7~F14 | `MAX_CONFIG_PAYLOAD` 未引用、`decode_udp_len` 不校验上限、白名单命中即返回、ws 伪装响应体含诊断文本、启动自检缺明文承载告警、改端口未走分配互斥锁、`sessions` 表残留、ws/httpupgrade 读头超时逐字节计时 |
 
 文档同步：§15.2 中「无 SIGTERM 处理」一条已过时（M7 已实现），本次改为如实描述。
+
+> 注（2026-12-12）：上表 F2–F5 与 F8–F14 已在 2026-12-09 加固轮修复，F6 于 2026-12-10 修复；
+> 当前状态与复查口径以 `docs/full-review.md` §7 / §10 为准。

@@ -28,6 +28,13 @@ pub(super) struct TunnelCtx {
     pub(super) health: Arc<super::health::HealthCell>,
     pub(super) geo: Arc<crate::geo::GeoStore>,
     pub(super) kind: String,
+    /// 归属是「服务端自身」：不找客户端会话，直接连 `target`（见 `tunnel/local.rs`）
+    pub(super) local: bool,
+    /// 当前目标（本地隧道每次连接都读它，改目标无需重建监听）
+    pub(super) target: Arc<StdRwLock<(String, u16)>>,
+    /// 本机归属的在途连接计数：远端按客户端会话结算配额，本机没有会话，
+    /// 只能按隧道计（见 `tunnel/local.rs` 的 `Inflight`）。远端隧道恒为 0。
+    pub(super) local_inflight: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 在途连接计数：随转发任务结束自动减一
@@ -197,6 +204,13 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
     let mut bytes_out = 0u64;
 
     let result = async {
+        // 本机归属：没有客户端会话可开，服务端自己连目标（`tunnel/local.rs`）
+        if ctx.local {
+            let (copied_in, copied_out, outcome) = super::local::forward(ctx, public, peer).await;
+            bytes_in = copied_in;
+            bytes_out = copied_out;
+            return outcome;
+        }
         // 并发流配额：超出单客户端上限时拒绝，不占用会话资源
         let global_max = ctx.security.current().settings.max_streams_per_client;
         let Some(_slot) = ctx
