@@ -1,43 +1,73 @@
 name: Release
 
+# 版本号只有一个来源：Cargo.toml 的 [workspace.package] version。
+# - 打 `v*` 标签触发：标签必须等于 `v<version>`，否则直接失败，避免产物名与二进制自报版本脱节。
+# - 手动触发：不需要任何输入，同样是「发 v<version>」；标签由 GitHub Release 创建在默认分支当前提交。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 要发布的标签（如 v0.1.0）
-        required: true
-      geoip_month:
-        description: GeoIP 数据月份（YYYY-MM，留空用当月）
-        required: false
 
 permissions:
   contents: write
+
+# 同一时间只允许一个发版任务，避免两个版本同时往 Release 传资产
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: 解析版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        name: 从 Cargo.toml 读取版本
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version *=/ { gsub(/[" ]/, "", $3); print $3; exit }
+          ' Cargo.toml)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::无法从 Cargo.toml 的 [workspace.package] 解析出合法版本号（当前：'$version'）"
+            exit 1
+          fi
+          tag="v${version}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" != "$tag" ]; then
+            echo "::error::标签 ${GITHUB_REF_NAME} 与 Cargo.toml 版本 ${tag} 不一致：先把 workspace version 改成 ${version} 再打标签"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "发版版本：${tag}"
+
   geoip:
-    name: 准备 GeoIP 库
+    name: 准备 GeoIP 库（当月）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: 下载并拆分 DB-IP Lite
         shell: pwsh
-        # 默认当月；当月地址未发布时脚本自动回退上个月。
-        # 需要固定版本时在仓库 Variables 里设置 GEOIP_MONTH，或手动触发时填 geoip_month。
-        run: ./packaging/fetch-geoip.ps1 -Out geoip -Month "${{ github.event.inputs.geoip_month || vars.GEOIP_MONTH }}"
+        # 不需要传月份：脚本默认取当月，当月地址尚未发布时自动回退上个月。
+        run: ./packaging/fetch-geoip.ps1 -Out geoip
       - uses: actions/upload-artifact@v4
         with:
-          name: frl-geoip
+          name: geoip
           path: geoip
           if-no-files-found: error
 
   build:
     name: 构建 ${{ matrix.target }}
-    needs: geoip
+    needs: [version, geoip]
     strategy:
       fail-fast: false
       matrix:
@@ -57,9 +87,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: frl-geoip
+          name: geoip
           path: geoip
 
       - name: 发布构建
@@ -67,19 +97,25 @@ jobs:
 
       - name: 打包
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${VERSION#v}"
-          STAGE="frl-${VERSION}-${{ matrix.target }}"
           BIN="target/${{ matrix.target }}/release"
-          mkdir -p "$STAGE"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "$BIN/frl.exe" "$BIN/frl-client.exe" "$STAGE/"
-          else
-            cp "$BIN/frl" "$BIN/frl-client" "$STAGE/"
+          STAGE="frl-${VERSION}-${{ matrix.target }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then SUFFIX=".exe"; else SUFFIX=""; fi
+
+          # 二进制自报版本必须等于 Cargo.toml 版本，否则产物名是假的
+          got=$("$BIN/frl${SUFFIX}" --version)
+          got=${got%$'\r'}
+          if [ "$got" != "frl ${VERSION}" ]; then
+            echo "::error::二进制版本 '$got' 与 Cargo.toml 版本 '$VERSION' 不一致"
+            exit 1
           fi
-          cp README.md CHANGELOG.md LICENSE "$STAGE/"
+
+          mkdir -p "$STAGE"
+          cp "$BIN/frl${SUFFIX}" "$BIN/frl-client${SUFFIX}" "$STAGE/"
+          cp README.md LICENSE "$STAGE/"
           mkdir -p "$STAGE/packaging"
           cp -r packaging/* "$STAGE/packaging/"
           # 内置数据目录：解压后直接 `./frl server` 就能用默认 data_dir=./data 加载
@@ -95,7 +131,7 @@ jobs:
 
   publish:
     name: 发布到 GitHub Release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -104,9 +140,20 @@ jobs:
           pattern: frl-*
           merge-multiple: true
 
+      - name: 校验资产齐全
+        run: |
+          set -euo pipefail
+          count=$(find dist -name '*.tar.gz' | wc -l)
+          if [ "$count" -ne 3 ]; then
+            echo "::error::期望 3 个平台产物，实际 $count 个"
+            find dist -type f
+            exit 1
+          fi
+
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
           files: dist/*.tar.gz
           generate_release_notes: true
           fail_on_unmatched_files: true

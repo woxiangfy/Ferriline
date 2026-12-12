@@ -40,7 +40,7 @@ pub fn bytes_out_total() -> u64 {
     BYTES_OUT.load(Ordering::Relaxed)
 }
 
-/// 管理面入口前缀之外的请求数（这是「有人在扫」的唯一信号）
+/// 管理面未命中的请求数（前缀之外被断连 + 前缀之内 404，这是「有人在扫」的唯一信号）
 pub fn admin_miss_inc() {
     ADMIN_MISS.fetch_add(1, Ordering::Relaxed);
 }

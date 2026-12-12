@@ -13,7 +13,7 @@
 | `geo-e2e.sh` | 数据面国家黑白名单：allow / deny 判定、UDP 逐包判定、指标、库缺失与损坏的失败语义 |
 | `config-e2e.sh` | 配置快照与回滚：变更即落快照、重复对齐不落、回滚精确恢复、管理员口令不参与回滚 |
 | `admin-tls-e2e.sh` | 管理面自签 TLS：只监听 HTTPS、Cookie 带 `Secure`、启动日志指纹与证书一致 |
-| `admin-path-e2e.sh` | 随机入口路径：前缀外全部 404 且响应体一致、前缀内语义不变、Cookie `Path` 收窄、重启后前缀稳定 |
+| `admin-path-e2e.sh` | 随机入口路径：前缀外直接断连（零字节）、前缀内语义不变、Cookie `Path` 收窄、重启后前缀稳定 |
 | `local-e2e.sh` | 本机归属隧道（「服务端自身」）：内置 `kind='local'` 行自动补齐且拒绝删除；TCP / UDP / 不可达三条隧道**不启动任何 `frl-client`** 即 `running`；`bench` 4 MiB × 2 与 `udp-bench` 2×40 校验；目标不可达连续两次后 `health=down` 并快速拒绝 |
 
 ```bash

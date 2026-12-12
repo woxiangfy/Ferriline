@@ -434,7 +434,7 @@ async fn run_server(
         ),
         None => tracing::info!(
             entry = %entry,
-            "管理面已启动（入口含随机前缀；前缀之外一律 404，`frl admin path` 可随时取回）"
+            "管理面已启动（入口含随机前缀；前缀之外直接断连，`frl admin path` 可随时取回）"
         ),
     }
 

@@ -3,11 +3,12 @@
 #
 # 断言的四件事：
 #   1. **没有任何例外**：根路径下的 `/`、`/healthz`、`/readyz`、`/metrics`、`/api/*`、
-#      `/favicon.ico`、常见扫描路径全部 404，且响应体逐字相同；
+#      `/favicon.ico`、常见扫描路径全部**直接断连、零字节响应**（不是 404——404 仍等于
+#      承认「这里有服务」）；
 #   2. 前缀内语义不变：页面可登录、未登录的 `/api/overview` 是 401（不是 404）、
-#      `/healthz` 与 `/metrics` 仍是 200；
+#      `/healthz` 与 `/metrics` 仍是 200、前缀内打错路径仍是可读的 JSON 404；
 #   3. 会话 Cookie 的 Path 缩到前缀下（同域反代下别的服务拿不到 sid）；
-#   4. 前缀稳定：重启不变；删掉 admin.path 才换新的，旧前缀立刻 404。
+#   4. 前缀稳定：重启不变；删掉 admin.path 才换新的，旧前缀立刻失效（断连）。
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -99,19 +100,16 @@ start_server() {
 start_server
 ok "服务端就绪（前缀内 /healthz 200）"
 
-step "没有任何例外：根路径全部 404，且响应体逐字相同"
-ref=""
+step "没有任何例外：根路径全部直接断连（零字节响应）"
+# curl 在这种情况下拿到空回复：http_code 是 000，响应体为空。
+# 判据不能只看 404——404（尤其 JSON 404）依然等于告诉扫描器「这个端口后面有服务」。
 for path in "/" "/healthz" "/readyz" "/metrics" "/api/overview" "/favicon.ico" "/.env" "/admin"; do
   code=$(hit "http://127.0.0.1:$PORT_ADMIN$path")
-  [ "$code" = "404" ] || die "根路径 $path 期望 404，实际 $code"
+  [ "$code" = "000" ] || die "根路径 $path 期望直接断连（000），实际 $code"
   got=$(body "http://127.0.0.1:$PORT_ADMIN$path")
-  case "$got" in
-    *not_found*|*not\ found*) : ;;
-    *) die "根路径 $path 的 404 响应体不像统一 404：$got" ;;
-  esac
-  if [ -z "$ref" ]; then ref="$got"; elif [ "$got" != "$ref" ]; then die "$path 的响应体与其他路径不同（会泄露「这里有什么」）"; fi
+  [ -z "$got" ] || die "根路径 $path 回了字节（等于承认这里有服务）：$got"
 done
-ok "8 条根路径全 404，响应体一致：$ref"
+ok "8 条根路径全部断连，零字节响应"
 
 step "前缀内：页面与健康检查"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/")
@@ -132,6 +130,10 @@ code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/readyz")
 metrics=$(body "http://127.0.0.1:$PORT_ADMIN/$P/metrics")
 case "$metrics" in *"frl_up 1"*) : ;; *) die "前缀内 /metrics 缺 frl_up" ;; esac
 ok "/healthz、/readyz → 200；/metrics 含 frl_up"
+# 前缀内打错路径仍是可读的 JSON 404：走到这儿的人已经知道前缀，不必再藏
+code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/api/nope")
+[ "$code" = "404" ] || die "前缀内未知路径期望 404，实际 $code"
+ok "前缀内未知路径 → 404（前端可读的报错）"
 
 step "前缀内：未登录仍 401（语义不变，不是 404）"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/api/overview")
@@ -172,7 +174,7 @@ code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")
 [ "$code" = "200" ] || die "重启后旧前缀失效（$code）"
 ok "重启后仍是 /$P"
 
-step "删掉 admin.path：换新前缀，旧前缀立刻 404"
+step "删掉 admin.path：换新前缀，旧前缀立刻失效"
 OLD=$P
 kill "$SERVER_PID" 2>/dev/null || true
 sleep 1
@@ -186,7 +188,7 @@ code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")
 [ "$code" = "200" ] || die "新前缀不可用（$code）"
 ok "新前缀 /$P 可用"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$OLD/healthz")
-[ "$code" = "404" ] || die "旧前缀仍可达（$code）：前缀没有真正轮换"
-ok "旧前缀 /$OLD 已 404"
+[ "$code" = "000" ] || die "旧前缀仍可达（$code）：前缀没有真正轮换"
+ok "旧前缀 /$OLD 已失效（直接断连）"
 
 step "通过（E：管理面随机入口路径，无例外）"

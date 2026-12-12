@@ -67,13 +67,13 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
 
     if prefix.is_empty() {
         println!("管理面入口：{scheme}://{}/（根路径）", config.admin.bind);
-        println!("  提示：[admin] path = \"auto\" 可改成随机前缀，前缀之外一律 404");
+        println!("  提示：[admin] path = \"auto\" 可改成随机前缀，前缀之外直接断连");
         return Ok(());
     }
 
     println!("管理面入口：{scheme}://{}{prefix}/", config.admin.bind);
     println!("  前缀文件：{}（0600）", file.display());
-    println!("  前缀之外一律 404（含 /healthz、/metrics）：探针与抓取也要带上前缀");
+    println!("  前缀之外一律直接断连（含 /healthz、/metrics）：探针与抓取也要带上前缀");
     if explicit == "auto" {
         println!("  重置：frl admin path --reset（旧链接立即失效，需同步改探针/监控/反代）");
     }

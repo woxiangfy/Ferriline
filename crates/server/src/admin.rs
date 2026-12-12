@@ -6,7 +6,9 @@
 //! （见 [`crate::auth`]）。`/healthz`、`/readyz`、`/metrics` 不鉴权：它们供本机探针与
 //! Prometheus 抓取。
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -17,10 +19,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
-use axum::{Json, Router};
+use axum::{BoxError, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
 use crate::allocator::PortRange;
 use crate::auth::{self, Auth, LoginError, SessionInfo};
@@ -141,12 +144,80 @@ pub fn render_shell(prefix: &str) -> Arc<String> {
 /// 会话 Cookie 的 `Path`：有前缀时必须缩到前缀下
 ///
 /// 缩到前缀下有两个作用：同域反代的其它服务读不到 sid；浏览器也不会把 Cookie
-/// 发到前缀之外的路径上去（那里全是 404，发了也没用，还多一次暴露面）。
+/// 发到前缀之外的路径上去（那里连响应都没有，发了也没用，还多一次暴露面）。
 pub fn cookie_path(prefix: &str) -> String {
     if prefix.is_empty() {
         "/".to_string()
     } else {
         format!("{prefix}/")
+    }
+}
+
+/// 请求路径是否落在入口前缀下（`prefix` 为 `""` 即 `path = "/"` 部署，一律算前缀内）
+///
+/// 边界必须按「整段匹配」判：`/abc` 与 `/abc/...` 算前缀内，`/abcd` **不算**——
+/// 只做 `starts_with` 会让 `/abcd` 这类邻居路径绕过拦截。
+fn inside_prefix(prefix: &str, path: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 前缀之外：一个字节都不回，直接断开连接
+///
+/// 「统一 404」只统一了状态码，`Content-Type: application/json` 与 `code`/`message`
+/// 的响应体依然等于声明「这个端口后面是一个 JSON API」——与前缀机制「扫不到」的目标相反。
+/// 所以前缀之外不进路由，而是在 hyper 的 service 层返回错误：hyper 拿到 service 错误
+/// 就不再写响应（`proto::h1::dispatch` 在 `write_head` 之前 `?`），连接原地关掉。
+#[derive(Debug)]
+struct OutsidePrefix;
+
+impl std::fmt::Display for OutsidePrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("前缀之外的请求：直接断开")
+    }
+}
+
+impl std::error::Error for OutsidePrefix {}
+
+/// 管理面的 hyper service：前缀内交给 Router，前缀外断连
+///
+/// 不用 axum 中间件是因为它（以及 `Router` 本身）的错误类型是 `Infallible`，
+/// 表达不了「这条连接我不要了」；hyper 的 `service_fn` 又拿不到 `Router` 的 tower 入口，
+/// 所以这里手写一个薄 `Service`，具体实现只有三行。
+struct GuardedService {
+    app: Router,
+    prefix: Arc<str>,
+    peer: SocketAddr,
+}
+
+impl hyper::service::Service<Request<hyper::body::Incoming>> for GuardedService {
+    type Response = Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, BoxError>> + Send>>;
+
+    fn call(&self, mut req: Request<hyper::body::Incoming>) -> Self::Future {
+        let app = self.app.clone();
+        let prefix = self.prefix.clone();
+        let peer = self.peer;
+        Box::pin(async move {
+            if !inside_prefix(&prefix, req.uri().path()) {
+                // 计数照旧：这是「有人在扫」的唯一信号，接 fail2ban 也靠它
+                crate::metrics::admin_miss_inc();
+                return Err(Box::new(OutsidePrefix) as BoxError);
+            }
+            // 手写 accept 循环就丢了 `into_make_service_with_connect_info`，
+            // 而登录限流与审计都依赖真实来源 IP，所以每连接注入一次 ConnectInfo
+            req.extensions_mut().insert(ConnectInfo(peer));
+            // `Router` 的错误类型是 `Infallible`，只能空 match 掉
+            app.oneshot(req)
+                .await
+                .map_err(|never: std::convert::Infallible| match never {})
+        })
     }
 }
 
@@ -271,10 +342,13 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state.clone());
 
-    // 全部路由挂到前缀下，前缀之外一律 404：没有任何例外（探针与 /metrics 也在里面）。
-    // fallback 内外各挂一次：内层管「前缀内的未知路径」，外层管「前缀本身不对」——
-    // 只挂外层的话，前缀内打错一个字会拿到 axum 的纯文本 404，与我们的 JSON 不一致。
+    // 全部路由挂到前缀下，没有任何例外（探针与 /metrics 也在里面）。
+    // 前缀之外**不进路由**：由 [`GuardedService`] 在 hyper 层直接断连。回 404（哪怕是空体）
+    // 仍等于承认「这个端口后面有服务」，`application/json` 的 404 更进一步声明「后面是
+    // JSON API」。内层 fallback 只服务「前缀内的未知路径」——走到那儿的人已经知道前缀了，
+    // 再给一个可读的错误不构成额外泄露，前端的报错体验也保住。
     let app = app.fallback(not_found);
+    let prefix: Arc<str> = Arc::from(prefix);
     let app = if prefix.is_empty() {
         app
     } else {
@@ -283,7 +357,7 @@ pub async fn serve(
         let entry = Router::new()
             .route(&format!("{prefix}/"), get(shell))
             .with_state(state);
-        entry.nest(prefix, app).fallback(not_found)
+        entry.nest(&prefix, app)
     };
 
     let addr: SocketAddr = bind.parse().context("管理面地址非法")?;
@@ -305,12 +379,17 @@ pub async fn serve(
                         Ok(pair) => pair,
                         Err(err) => {
                             tracing::warn!(error = %err, "管理面 accept 失败");
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         }
                     };
                     let acceptor = acceptor.clone();
-                    let app = app.clone();
+                    let service = GuardedService {
+                        app: app.clone(),
+                        prefix: prefix.clone(),
+                        peer,
+                    };
+                    let cancel = cancel.clone();
                     tokio::spawn(async move {
                         // 握手也要有上限：不设的话，一个只连不握手的连接能一直占着任务
                         let stream = match tokio::time::timeout(
@@ -329,44 +408,77 @@ pub async fn serve(
                                 return;
                             }
                         };
-                        // 手写 accept 循环就丢了 `into_make_service_with_connect_info`，
-                        // 而登录限流与审计都依赖真实来源 IP，所以每连接注入一次 ConnectInfo
-                        let service = app.layer(middleware::from_fn(
-                            move |mut req: Request, next: Next| async move {
-                                req.extensions_mut().insert(ConnectInfo(peer));
-                                next.run(req).await
-                            },
-                        ));
-                        if let Err(err) = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                hyper_util::rt::TokioIo::new(stream),
-                                hyper_util::service::TowerToHyperService::new(service),
-                            )
-                            .await
-                        {
-                            tracing::debug!(%peer, error = %err, "管理面连接结束");
-                        }
+                        serve_conn(stream, service, cancel, peer).await;
                     });
                 }
                 tracing::info!("管理面（TLS）已停止接受连接");
             });
         }
+        // 明文分支也手写 accept 循环：`axum::serve` 拿不到「按路径断连」的入口，
+        // 而这里必须与 TLS 分支共用同一个 [`GuardedService`]，否则两条路径的伪装行为会分叉
         None => {
             tokio::spawn(async move {
-                let result = axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move { cancel.cancelled().await })
-                .await;
-                if let Err(err) = result {
-                    tracing::warn!(error = %err, "管理面退出异常");
+                loop {
+                    let accepted = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        result = listener.accept() => result,
+                    };
+                    let (stream, peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "管理面 accept 失败");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let service = GuardedService {
+                        app: app.clone(),
+                        prefix: prefix.clone(),
+                        peer,
+                    };
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        serve_conn(stream, service, cancel, peer).await;
+                    });
                 }
+                tracing::info!("管理面已停止接受连接");
             });
         }
     }
 
     Ok(local)
+}
+
+/// 服务一条管理面连接，并在停机时先让在途响应写完
+///
+/// 等价于 `axum::serve` 的优雅停机：手写 accept 循环后没人替我们做这一步，
+/// 而配置写操作被打断会留下「界面报错、其实已经生效」的假象。
+async fn serve_conn<S>(
+    stream: S,
+    service: GuardedService,
+    cancel: CancellationToken,
+    peer: SocketAddr,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let conn = hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+    tokio::pin!(conn);
+    let result = tokio::select! {
+        result = conn.as_mut() => result,
+        _ = cancel.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            conn.as_mut().await
+        }
+    };
+    if let Err(err) = result {
+        // 前缀之外的断连是「预期内的拒绝」，端口被扫描时会很密集：进 trace，别在 debug 刷屏
+        if err.is_user() {
+            tracing::trace!(%peer, "管理面连接已按伪装策略断开");
+        } else {
+            tracing::debug!(%peer, error = %err, "管理面连接结束");
+        }
+    }
 }
 
 /// 用 PEM 构造管理面的 rustls 接收器（只跑 HTTP/1.1）
@@ -426,10 +538,11 @@ async fn shell(State(state): State<AdminState>) -> impl IntoResponse {
     )
 }
 
-/// 前缀之外的一切：统一 404，与「路径本来就不存在」逐字相同
+/// 前缀**内**的未知路径：统一 404，与「这个路径本来就不存在」逐字相同
 ///
 /// 不 301（`Location` 会把前缀写进响应头）、不 401/403（等于告诉扫描器「这里有东西」）。
 /// 也**不记 path**：扫描器会把 payload 塞进 URL，原样记下来就是往日志里灌脏数据。
+/// 前缀之外根本不走到这里——那些请求在 [`GuardedService`] 里就被断连了。
 async fn not_found() -> impl IntoResponse {
     crate::metrics::admin_miss_inc();
     (
@@ -476,3 +589,91 @@ use self::settings::*;
 use self::snapshots::*;
 use self::traffic::*;
 use self::tunnels::*;
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[test]
+    fn prefix_boundary_matches_whole_segment_only() {
+        // 根路径部署：全部算前缀内，行为与引入前缀前一致
+        assert!(inside_prefix("", "/"));
+        assert!(inside_prefix("", "/api/clients"));
+        // 前缀本身、带尾斜杠的入口、前缀下的路径都算前缀内
+        assert!(inside_prefix("/abc", "/abc"));
+        assert!(inside_prefix("/abc", "/abc/"));
+        assert!(inside_prefix("/abc", "/abc/api/clients"));
+        // 邻居路径不能因为字符串前缀相同就被放行
+        assert!(!inside_prefix("/abc", "/abcd"));
+        assert!(!inside_prefix("/abc", "/abcd/healthz"));
+        assert!(!inside_prefix("/abc", "/"));
+        assert!(!inside_prefix("/abc", "/api/clients"));
+    }
+
+    /// 前缀之外的请求：连接被关掉，读到的字节必须是 0
+    ///
+    /// 这条用例钉的是「前端看到的东西」——回 404（尤其 JSON 404）等于承认这里有服务。
+    #[tokio::test]
+    async fn outside_prefix_closes_without_writing_bytes() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .fallback(not_found);
+        let (addr, _task) = serve_once(app, "/abc").await;
+
+        let mut client = TcpStream::connect(addr).await.expect("连接管理面");
+        client
+            .write_all(b"GET /api/clients HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("发送请求");
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
+            .await
+            .expect("等待断连超时")
+            .expect("读取响应");
+        assert_eq!(read, 0, "前缀之外不应回任何字节，实际: {buf:?}");
+    }
+
+    /// 前缀之内：未知路径仍是可读的 404（前端与排障依赖它）
+    #[tokio::test]
+    async fn inside_prefix_keeps_json_not_found() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .fallback(not_found);
+        let (addr, _task) = serve_once(app, "/abc").await;
+
+        let mut client = TcpStream::connect(addr).await.expect("连接管理面");
+        // 必须带 `Connection: close`：否则 keep-alive 会一直挂着，读不到 EOF
+        client
+            .write_all(b"GET /abc/api/nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("发送请求");
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
+            .await
+            .expect("读取响应超时")
+            .expect("读取响应");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 404"), "实际响应: {text}");
+        assert!(text.contains("not_found"), "实际响应: {text}");
+    }
+
+    /// 起一个只服务一条连接的 [`GuardedService`]，返回监听地址与后台任务
+    async fn serve_once(app: Router, prefix: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定临时端口");
+        let addr = listener.local_addr().expect("取本地地址");
+        let prefix = Arc::from(prefix);
+        let task = tokio::spawn(async move {
+            let (socket, peer) = listener.accept().await.expect("接受连接");
+            let service = GuardedService { app, prefix, peer };
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                .await;
+        });
+        (addr, task)
+    }
+}

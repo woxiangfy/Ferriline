@@ -185,7 +185,9 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 所以直连公网时应当配真证书。
 
 **入口路径**：`[admin] path` 默认 `"auto"`，首启生成 22 字符随机前缀（落在 `data_dir/admin.path`），
-扫不到也就猜不到；启动日志的 `entry=` 与 `frl admin path` 都能取回，`frl admin path --reset` 重来。
+扫不到也就猜不到；前缀之外的请求**直接断连、不回任何字节**（不是 404，404 仍等于承认这里有服务），
+所以探针漏配前缀时看到的是空回复而不是 404。启动日志的 `entry=` 与 `frl admin path` 都能取回，
+`frl admin path --reset` 重来。
 要从根路径访问就显式写 `path = "/"`——那等于放弃这层加固，别在公网部署上这么做。
 
 ---
@@ -376,8 +378,8 @@ frl geoip status
 frl geoip reload
 ```
 
-- 发版流水线会按当月自动下载并打包，可用仓库 Variables 的 `GEOIP_MONTH`（`YYYY-MM`）
-  或手动触发 Release 时的 `geoip_month` 固定数据版本。
+- 发版流水线默认取**当月**数据，当月地址尚未发布时脚本自动回退上个月；不需要任何输入。
+  版本号以 `Cargo.toml` 的 `[workspace.package] version` 为准，`v*` 标签必须与之一致。
 - 服务端按文件 mtime/size 每 60s 检查一次，换库后自动热重载；重载失败会保留旧快照并告警。
 - 已配置国家名单但库缺失/损坏：**服务端拒绝启动**（避免带着「拒绝一切」的规则上线）。
 - 未配置国家名单：能力关闭，热路径完全不查表，也不需要这份库。

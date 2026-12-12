@@ -144,7 +144,7 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     counter(
         &mut out,
         "frl_admin_miss_total",
-        "管理面入口前缀之外的请求数（扫描信号；接了 fail2ban 也看它）",
+        "管理面未命中的请求数（前缀之外被断连 + 前缀之内 404；扫描信号，接了 fail2ban 也看它）",
         crate::metrics::admin_miss_total().to_string(),
     );
     counter(

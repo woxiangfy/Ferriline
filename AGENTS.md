@@ -39,7 +39,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：258 passed / 6 ignored；按 crate 为 server 143、client 24、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
+- **运行测试**：`cargo test --all`（基线：261 passed / 6 ignored；按 crate 为 server 146、client 24、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -89,7 +89,7 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frl-client` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 258 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 261 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单）、`tests/e2e/local-e2e.sh`（本机归属隧道），步骤参考 `docs/milestone-acceptance.md`。
 
@@ -124,7 +124,6 @@
 | 文档名称 | 相对路径 | 说明 |
 | --- | --- | --- |
 | 项目说明（对外） | `README.md` | 定位、快速开始、配置边界、部署与构建入口 |
-| 变更日志（对外） | `CHANGELOG.md` | 面向使用者的版本级变更，发版时按 Keep a Changelog 追加 |
 | 方案与实施计划（索引） | `docs/implementation-plan.md` | 总体设计、ADR、协议、服务端/客户端设计、安全策略、实施与测试策略 |
 | 里程碑验收手册（索引） | `docs/milestone-acceptance.md` | M0–M9 每步的可执行验收命令与期望结果 |
 | 全面审查报告 | `docs/full-review.md` | 架构一致性、错误路径、竞态、泄漏审查与遗留问题清单（F1–F14） |

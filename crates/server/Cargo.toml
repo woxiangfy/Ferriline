@@ -34,6 +34,9 @@ sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "derive", "macros", "migrate"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
 tokio-util = "0.7.20"
+# 管理面要在 hyper 的 service 层拦截「前缀之外的请求」（直接断连而不是回 404），
+# 需要直接驱动 axum Router（tower::Service）；`util` 只为 `ServiceExt::oneshot`
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
