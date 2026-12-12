@@ -1,0 +1,60 @@
+# Ferriline（frl）服务端配置模板 —— 列出 frl.toml 的全部可用键
+#
+# 用法：
+#   cp frl.toml.example frl.toml
+#   ./frl --config frl.toml --check-config     # 自检，不启动
+#
+# 这里就是全部，一个不多一个不少：多写一个键（或拼错）会因 `deny_unknown_fields`
+# 直接启动失败。根上只有 `data_dir` 一个键，其余全部属于下面的 `[admin]` /
+# `[security]` / `[log]` 三张表——比如入口路径是 `[admin]` 下的 `path`，不是根键。
+# 没写进来的（接入点与方式勾选、端口区间、保留端口、客户端策略、
+# 限额、日志保留期、流量聚合保留期、数据面选路）全部存 SQLite，由 UI / CLI
+# 修改后热生效——这是「DB 是唯一真相」，不是遗漏。
+#
+# 环境变量覆盖（容器化常用，不必改文件；优先级高于本文件）：
+#   FRL_DATA_DIR / FRL_ADMIN_BIND / FRL_LOG_LEVEL / FRL_LOG_FORMAT /
+#   FRL_ALLOW_PLAINTEXT_TOKEN
+
+# 数据目录：frl.db、tls/（数据面自签证书）、backups/（每日 VACUUM INTO 快照），
+# 以及按需出现的 admin_tls/ 与 admin.path。
+# 必须可写；不要放 NFS / SMB / 同步盘（SQLite WAL 在上面不可靠）。
+# 相对路径按进程工作目录解析，systemd / Windows 服务里务必写绝对路径。
+data_dir = "./data"
+
+[admin]
+# 管理面监听地址。默认只监听 loopback：远程运维走 SSH 隧道或前置反代，
+# 不要把 0.0.0.0 直接暴露在公网（明文口令）。
+bind = "127.0.0.1:8080"
+
+# 管理面是否只提供 HTTPS（默认 false = 明文）。
+# 打开后不再监听明文，也不做 80→443 跳转（避免两套面、两套 Cookie 语义）。
+# 不配 tls_cert / tls_key 时用 data_dir/admin_tls/ 下的自签证书（浏览器会告警）。
+tls = false
+
+# 外部证书 / 私钥（PEM）。必须成对出现，且 tls = true 才允许配；
+# 注释掉表示用自签。反代终止 TLS 时保持 tls = false 更省事。
+#tls_cert = "/etc/letsencrypt/live/ferriline.example.com/fullchain.pem"
+#tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
+
+# 管理面入口路径：
+#   "auto" 默认：首启生成 22 字符随机前缀并固定到 data_dir/admin.path（0600）；
+#          忘前缀用 `frl admin path` 查，启动日志的 entry= 也直接给出完整 URL
+#   "/"    全部路径在根下（自己承担被扫到的风险，通常只在本机隧道调试时用）
+#   其它   显式路径，如 "/x7k2m9"（≥8 字符，只含字母 / 数字 / - / _）
+# 它与 bind 同属 bootstrap 层（决定「怎么到达管理面」），所以只能在 TOML。
+path = "auto"
+
+[security]
+# 弱化安全的总开关，只能在 TOML 打开（默认 false）。
+# 打开会放宽 strict 预设的部分强制项，仅用于受控内网调试。
+allow_insecure = false
+
+# 是否允许明文承载（ws / tcp）携带 token（默认 false）。
+# 明文承载默认拒绝携带 token，只有调试才打开；也可用 FRL_ALLOW_PLAINTEXT_TOKEN=1 覆盖。
+allow_plaintext_token = false
+
+[log]
+# trace | debug | info | warn | error
+level = "info"
+# text | json（json 便于 journald / 采集器按行解析）
+format = "text"

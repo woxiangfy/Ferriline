@@ -1,13 +1,13 @@
 //! 数据面来源国家黑白名单：本地 DB-IP Lite CSV 加载、区间匹配与热重载。
 //!
 //! 设计见 `docs/implementation-plan/11-geo-ip-acl.md`。这里只做三件事：
-//! 1. 把 `country-v4.csv` / `country-v6.csv` 解析成有序区间表；
+//! 1. 把 `country-v4.csv(.gz)` / `country-v6.csv(.gz)` 解析成有序区间表；
 //! 2. 按归一化后的来源 IP 做二分查找；
 //! 3. 维护「最近一份可用快照」与健康状态，供执行点、指标和 CLI 使用。
 //!
-//! 不联网、不自动下载、不引入新依赖。
+//! 不联网、不自动下载；`.gz` 用纯 Rust 的 flate2 解压，不引入系统 zlib。
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +15,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
 use tokio_util::sync::CancellationToken;
 
-/// 单个文件上限；DB-IP Country Lite 远小于此值
+/// 单个文件（压缩前或解压后）上限；DB-IP Country Lite 远小于此值
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 两个文件合计的行数上限，防止误放超大文件把内存打满
 const MAX_ROWS: usize = 5_000_000;
@@ -28,6 +29,19 @@ pub const STALE_AFTER_SECS: i64 = 90 * 24 * 3600;
 
 const V4_FILE: &str = "country-v4.csv";
 const V6_FILE: &str = "country-v6.csv";
+
+/// 库文件基名；实际文件可以是 `.csv`（未压缩）或 `.csv.gz`
+pub(crate) const LIBRARY_FILES: [&str; 2] = [V4_FILE, V6_FILE];
+
+/// 解析实际使用的库文件：优先未压缩 `.csv`，否则 `.csv.gz`
+pub(crate) fn resolve_file(dir: &Path, base: &str) -> Option<PathBuf> {
+    let plain = dir.join(base);
+    if plain.is_file() {
+        return Some(plain);
+    }
+    let gz = dir.join(format!("{base}.gz"));
+    gz.is_file().then_some(gz)
+}
 
 /// ISO 3166-1 alpha-2（含 `XK`），必须保持字典序以支持二分查找
 static ISO_ALPHA2: &[&str] = &[
@@ -233,33 +247,31 @@ pub struct GeoIndex {
 
 impl GeoIndex {
     fn load(dir: &Path) -> Result<Self> {
-        let v4_path = dir.join(V4_FILE);
-        let v6_path = dir.join(V6_FILE);
+        let v4_path = resolve_file(dir, V4_FILE);
+        let v6_path = resolve_file(dir, V6_FILE);
         let mut present = false;
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut source_bytes = 0u64;
         let mut max_mtime_ms = 0i64;
 
-        if v4_path.exists() {
+        if let Some(path) = &v4_path {
             present = true;
-            let (mtime, size) = file_stamp(&v4_path)?;
+            let (mtime, size) = file_stamp(path)?;
             source_bytes += size;
             max_mtime_ms = max_mtime_ms.max(mtime);
-            v4 = parse_v4(&v4_path)?;
+            v4 = parse_v4(path)?;
         }
-        if v6_path.exists() {
+        if let Some(path) = &v6_path {
             present = true;
-            let (mtime, size) = file_stamp(&v6_path)?;
+            let (mtime, size) = file_stamp(path)?;
             source_bytes += size;
             max_mtime_ms = max_mtime_ms.max(mtime);
-            v6 = parse_v6(&v6_path)?;
+            v6 = parse_v6(path)?;
         }
         if !present {
             bail!(
-                "缺少 GeoIP 库文件：{} 或 {}（目录 {}）",
-                V4_FILE,
-                V6_FILE,
+                "缺少 GeoIP 库文件：{V4_FILE}(.gz) 或 {V6_FILE}(.gz)（目录 {}）",
                 dir.display()
             );
         }
@@ -315,12 +327,57 @@ fn file_stamp(path: &Path) -> Result<(i64, u64)> {
     Ok((mtime_ms, meta.len()))
 }
 
-fn parse_v4(path: &Path) -> Result<Vec<(u32, u32, Country)>> {
+/// 打开库文件：`.gz` 透明解压，并限制解压后的字节数，防止压缩炸弹。
+fn open_library(path: &Path) -> Result<Box<dyn BufRead>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("打开 GeoIP 文件失败: {}", path.display()))?;
+    let raw: Box<dyn Read> = if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    Ok(Box::new(BufReader::new(LimitedReader::new(
+        raw,
+        MAX_FILE_BYTES,
+    ))))
+}
+
+/// 解压后字节数上限；超过即报错，避免 gzip 炸弹把内存打满
+struct LimitedReader<R> {
+    inner: R,
+    limit: u64,
+    read: u64,
+}
+
+impl<R> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("GeoIP 文件解压后超过 {} 字节上限", self.limit),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn parse_v4(path: &Path) -> Result<Vec<(u32, u32, Country)>> {
+    let reader = open_library(path)?;
     let mut rows = Vec::new();
     let mut first_data = true;
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    for (index, line) in reader.lines().enumerate() {
         let line_no = index + 1;
         let line = line.with_context(|| format!("读取 {} 第 {line_no} 行失败", path.display()))?;
         let line = line.trim();
@@ -355,11 +412,10 @@ fn parse_v4(path: &Path) -> Result<Vec<(u32, u32, Country)>> {
 }
 
 fn parse_v6(path: &Path) -> Result<Vec<(u128, u128, Country)>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("打开 GeoIP 文件失败: {}", path.display()))?;
+    let reader = open_library(path)?;
     let mut rows = Vec::new();
     let mut first_data = true;
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    for (index, line) in reader.lines().enumerate() {
         let line_no = index + 1;
         let line = line.with_context(|| format!("读取 {} 第 {line_no} 行失败", path.display()))?;
         let line = line.trim();
@@ -532,15 +588,17 @@ impl GeoStore {
 
     /// 文件签名是否与当前快照不同（只比较，不加载）
     ///
-    /// 未加载过时返回 `false`：能力默认关闭，不主动替用户加载库。
+    /// 未加载过时：只有库文件真正出现（且非空）才触发一次加载；仍然缺失时返回 `false`，
+    /// 避免每 60s 空转。这样「启动时没有库、运行中补放文件」也能自动生效。
     pub fn needs_reload(&self) -> bool {
+        let stamp = source_stamp(&self.dir);
         let Ok(state) = self.state.read() else {
             return false;
         };
-        let Some(index) = state.index.as_ref() else {
-            return false;
-        };
-        index.source_stamp != source_stamp(&self.dir)
+        match state.index.as_ref() {
+            Some(index) => index.source_stamp != stamp,
+            None => stamp != (0, 0),
+        }
     }
 
     /// 每 60s 检查一次文件变化；需要 `Arc<GeoStore>`
@@ -583,8 +641,11 @@ impl GeoStore {
 fn source_stamp(dir: &Path) -> (i64, u64) {
     let mut max_mtime_ms = 0i64;
     let mut total = 0u64;
-    for name in [V4_FILE, V6_FILE] {
-        let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+    for base in LIBRARY_FILES {
+        let Some(path) = resolve_file(dir, base) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         total += meta.len();
@@ -707,6 +768,18 @@ mod tests {
     }
 
     #[test]
+    fn loads_library_that_appears_after_startup() {
+        let dir = temp_dir("appears-later");
+        let store = GeoStore::new(dir.clone());
+        assert!(!store.needs_reload(), "库还没放进来时不应反复尝试");
+        write(&dir, V4_FILE, "203.0.113.0,203.0.113.255,CN\n");
+        assert!(store.needs_reload(), "库从无到有后应触发一次加载");
+        store.load().unwrap();
+        assert!(!store.needs_reload(), "加载完成后签名应一致");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn detects_file_change_for_hot_reload() {
         let (store, dir) = store_with("203.0.113.0,203.0.113.255,CN\n", "");
         assert!(!store.needs_reload(), "文件没动就不该重载");
@@ -779,5 +852,90 @@ mod tests {
         assert!(!store.is_loaded());
         assert_eq!(store.lookup(IpAddr::from([203, 0, 113, 9])), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn write_gz(dir: &Path, name: &str, body: &str) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(dir.join(name)).expect("创建 gz 文件");
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        encoder.write_all(body.as_bytes()).expect("写入 gz");
+        encoder.finish().expect("完成 gz");
+    }
+
+    #[test]
+    fn loads_gzip_library_and_hot_reloads() {
+        let dir = temp_dir("gz");
+        write_gz(&dir, "country-v4.csv.gz", "203.0.113.0,203.0.113.255,CN\n");
+        let store = GeoStore::new(dir.clone());
+        let status = store.load().expect("加载 gz 库");
+        assert_eq!(status.v4_rows, 1);
+        assert_eq!(status.v6_rows, 0);
+        assert_eq!(
+            store
+                .lookup("203.0.113.9".parse().unwrap())
+                .map(|c| c.to_string()),
+            Some("CN".to_string())
+        );
+
+        // 行数变化才能保证 mtime/size 签名变化
+        write_gz(
+            &dir,
+            "country-v4.csv.gz",
+            "198.51.100.0,198.51.100.255,US\n198.51.101.0,198.51.101.255,DE\n",
+        );
+        assert!(store.needs_reload(), "替换 gz 后要能发现变化");
+        store.load().expect("重载 gz 库");
+        assert_eq!(
+            store
+                .lookup("198.51.100.9".parse().unwrap())
+                .map(|c| c.to_string()),
+            Some("US".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_csv_takes_precedence_over_gzip() {
+        let dir = temp_dir("gz-preference");
+        write(&dir, V4_FILE, "203.0.113.0,203.0.113.255,CN\n");
+        write_gz(&dir, "country-v4.csv.gz", "203.0.113.0,203.0.113.255,US\n");
+        let store = GeoStore::new(dir.clone());
+        store.load().expect("加载库");
+        assert_eq!(
+            store
+                .lookup("203.0.113.9".parse().unwrap())
+                .map(|c| c.to_string()),
+            Some("CN".to_string()),
+            "同时存在时应优先未压缩文件，避免旧 .gz 静默覆盖"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_gzip_keeps_last_good_snapshot() {
+        let dir = temp_dir("gz-corrupt");
+        write_gz(&dir, "country-v4.csv.gz", "203.0.113.0,203.0.113.255,CN\n");
+        let store = GeoStore::new(dir.clone());
+        store.load().expect("加载 gz 库");
+
+        std::fs::write(dir.join("country-v4.csv.gz"), b"not a gzip stream").expect("写坏文件");
+        let err = store.load().expect_err("损坏的 gz 必须报错");
+        assert!(!format!("{err:#}").is_empty());
+        assert_eq!(
+            store
+                .lookup("203.0.113.9".parse().unwrap())
+                .map(|c| c.to_string()),
+            Some("CN".to_string()),
+            "重载失败必须保留上一份可用快照"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn limited_reader_stops_oversized_stream() {
+        let mut reader = LimitedReader::new(std::io::Cursor::new(vec![b'x'; 32]), 16);
+        let mut sink = Vec::new();
+        let err = std::io::Read::read_to_end(&mut reader, &mut sink).expect_err("超过上限必须报错");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

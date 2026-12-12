@@ -24,6 +24,9 @@
 install -m755 frl /usr/local/bin/frl
 useradd --system --home /var/lib/frl --shell /usr/sbin/nologin frl 2>/dev/null || true
 install -d /var/lib/frl /etc/frl
+# 发行包自带国家库；不用国家名单可跳过这两行
+install -d -o frl -g frl /var/lib/frl/geoip
+install -m644 data/geoip/* /var/lib/frl/geoip/
 chown -R frl:frl /var/lib/frl /etc/frl
 
 cat > /etc/frl/frl.toml <<'EOF'
@@ -31,6 +34,9 @@ data_dir = "/var/lib/frl"
 
 [admin]
 bind = "127.0.0.1:8080"
+# 入口前缀：默认 auto = 首启生成随机前缀，完整 URL 看启动日志 entry= 或 frl admin path；
+# 想固定根路径就显式写 "/"
+path = "auto"
 
 [security]
 allow_insecure = false
@@ -50,13 +56,13 @@ systemctl enable --now frl
 ufw allow 8024/tcp && ufw allow 8024/udp
 ufw allow 10000:20000/tcp                          # 隧道端口段，按需收窄
 
-# 建客户端，拿接入码（只显示一次）
-sudo -u frl frl --config /etc/frl/frl.toml client add --name laptop
-
-# 建映射：内网 127.0.0.1:22 → 服务端 10000
-sudo -u frl frl --config /etc/frl/frl.toml tunnel add \
-  --client laptop --name ssh --kind tcp --target 127.0.0.1:22
+# 取管理面入口路径（默认随机前缀；下面用它登录）
+sudo -u frl frl --config /etc/frl/frl.toml admin path
 ```
+
+然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射
+（内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
+CLI 不再提供 `client add` / `tunnel add`：策略闸门与审计都只在管理面这一条路径上。
 
 > **CLI 一定要用 `frl` 账户跑。** 这些子命令直接写 SQLite；用 root 跑会生成 `root:root` 的  
 > `frl.db`，之后 systemd 里的 `frl` 用户打不开，表现为「启动即报数据库错误」，而错误信息不会  
@@ -109,7 +115,8 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 
 ### 3.1 `frl.toml` 能写什么
 
-只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）：
+只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）。
+完整的带注释模板（全部可用键与默认值）在仓库根 `frl.toml.example`，`cp` 成 `frl.toml` 后改 `data_dir` 即可：
 
 | 键                                                        | 说明                                                                  |
 | -------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -142,7 +149,8 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 
 ```bash
 ssh -N -L 8080:127.0.0.1:8080 user@服务器
-# 本地浏览器打开 http://127.0.0.1:8080
+# 浏览器打开启动日志里的 entry（形如 http://127.0.0.1:8080/<前缀>/）
+# 忘了前缀：sudo -u frl frl --config /etc/frl/frl.toml admin path
 ```
 
 **B. 反代 + 真证书**：nginx/Caddy 挂域名与证书，后端指 `127.0.0.1:8080`。  
@@ -161,8 +169,9 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 开了 `tls = true` 就**不再监听明文**（不做 80→443 跳转）。自签会在浏览器报警，  
 所以直连公网时应当配真证书。
 
-**入口路径**：`[admin] path` 默认 `"/"`；设 `"auto"` 会生成 22 字符随机前缀（落在 `data_dir/admin.path`），  
-扫不到也就猜不到。忘了前缀用 `frl admin path` 打印，`frl admin path --reset` 重来。
+**入口路径**：`[admin] path` 默认 `"auto"`，首启生成 22 字符随机前缀（落在 `data_dir/admin.path`），
+扫不到也就猜不到；启动日志的 `entry=` 与 `frl admin path` 都能取回，`frl admin path --reset` 重来。
+要从根路径访问就显式写 `path = "/"`——那等于放弃这层加固，别在公网部署上这么做。
 
 ---
 
@@ -170,13 +179,13 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 
 ### 4.1 接入码怎么给
 
-`frl client add --name X` 或 UI「新建」都会输出一条 `frl1://…`，**只显示一次**。  
+管理面「客户端 → 新建」会输出一条 `frl1://…`，**只显示一次**（CLI 不再提供 `client add`）。  
 它内含 token（身份）、pin（服务端公钥指纹）、握手路径与允许方式，**不含地址**；客户端启动时用 `--server` 给出实际可达的 `ip:端口`（接入码绑定一台服务器，多台服务器各一条码）。它与 token 等同凭据：
 
 - 走加密 IM / 密码管理器传递，别贴群里、别进工单。
 - 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；  
   怀疑泄露就用「轮换 token」（`POST /api/clients/{id}/token`，换 token 并踢下线）。  
-  CLI 只能 `client add` / `client list`，重发必须走管理面。
+  CLI 只保留 `client list`，登记、发码与重发都必须走管理面。
 - 换服务端证书后**所有旧接入码失效**，必须重发（pin 变了）。
 
 ### 4.2 别把 token 写进命令行
@@ -221,6 +230,8 @@ cat > /srv/frl/frl.toml <<'EOF'
 data_dir = "/var/lib/frl"
 [admin]
 bind = "127.0.0.1:8080"
+# 默认 auto：前缀落在卷里的 /var/lib/frl/admin.path，`docker exec frl frl admin path` 取回
+path = "auto"
 EOF
 
 docker run -d --name frl --restart=always \
@@ -274,6 +285,9 @@ systemctl start frl                            # 启动时自动跑迁移，不�
 
 迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动。
 
+> `0.1.0` 未对外发版前是例外：schema 已合并为单一 `0001_init.sql`，拆分迁移时代建的旧库
+> 不能升级——启动会报「由合并前的拆分迁移创建」，按提示复制 `data_dir` 留档后删库重建。
+
 ### 回滚
 
 ```bash
@@ -298,23 +312,42 @@ frl config import --in frl-config.json --dry-run
 ### 国家黑白名单（GeoIP 库）
 
 隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，
-不联网、不调用外部 API。库文件由运维自己放：
+不联网、不调用外部 API。
+
+**发行包已内置** `data/geoip/country-v4.csv.gz` / `country-v6.csv.gz`（落盘约 4.7 MB，
+解压后约 32 MB）。解压后在包目录直接 `./frl server` 就会按默认 `data_dir=./data` 加载；
+systemd / Docker 部署把整个 `data/geoip/` 复制到实际 `data_dir/geoip/` 即可。
+数据由 DB-IP 提供（CC BY 4.0），包内 `data/geoip/NOTICE.txt` 是必须保留的署名。
+
+加载器同时支持未压缩 `.csv` 和 `.csv.gz`；两者同时存在时优先 `.csv`。压缩文件解压后
+上限 64 MiB，用来挡住压缩炸弹。
+
+需要更新或固定某个月份时：
 
 ```bash
-# 1. 下载 DB-IP Lite Country CSV（CC BY 4.0，按月更新）
+# 方式一：用发行包自带的脚本（PowerShell 5.1+ / 7；默认当月，当月未发布自动回退上个月）
+pwsh packaging/fetch-geoip.ps1 -Out data/geoip
+pwsh packaging/fetch-geoip.ps1 -Out data/geoip -Month 2026-12
+
+# 方式二：手动下载 DB-IP Lite Country CSV（CC BY 4.0，按月更新）
 #    https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.csv.gz
 gzip -d dbip-country-lite-*.csv.gz
 
-# 2. 按地址族拆成两个文件（加载器要求单文件单族；表头行会被自动忽略）
+# 按地址族拆成两个文件（加载器要求单文件单族；表头行会被自动忽略）
 sudo -u frl mkdir -p /var/lib/frl/geoip
 awk -F, '$1 ~ /:/ {print > "/var/lib/frl/geoip/country-v6.csv"; next}
          {print > "/var/lib/frl/geoip/country-v4.csv"}' dbip-country-lite-*.csv
 
-# 3. 校验（不需要管理面，不重启服务端）
+# 可选：压缩存储（加载器直接读 .csv.gz；同时存在 .csv 时优先未压缩文件）
+gzip -9 /var/lib/frl/geoip/country-v4.csv /var/lib/frl/geoip/country-v6.csv
+
+# 校验（不需要管理面）
 frl geoip status
 frl geoip reload
 ```
 
+- 发版流水线会按当月自动下载并打包，可用仓库 Variables 的 `GEOIP_MONTH`（`YYYY-MM`）
+  或手动触发 Release 时的 `geoip_month` 固定数据版本。
 - 服务端按文件 mtime/size 每 60s 检查一次，换库后自动热重载；重载失败会保留旧快照并告警。
 - 已配置国家名单但库缺失/损坏：**服务端拒绝启动**（避免带着「拒绝一切」的规则上线）。
 - 未配置国家名单：能力关闭，热路径完全不查表，也不需要这份库。
@@ -328,11 +361,8 @@ frl geoip reload
 端口映射本身是四层透传，内网服务看到的来源 IP 是 **frl-client 的地址**。要让日志里出现真实访客 IP，
 给隧道开 PROXY 注入，并让内网目标监听接受这段前缀：
 
-```bash
-# 隧道级开关：none（默认）/ v1（文本）/ v2（二进制）；仅 tcp、sni 有效
-frl tunnel add --client edge --name web --target 10.0.0.8:8080 --port 10080 --proxy-proto v1
-# 已建隧道只在管理面（隧道编辑里）改这个字段，没有独立 CLI 子命令
-```
+隧道级开关 `proxy_proto` 取 `none`（默认）/ `v1`（文本）/ `v2`（二进制），仅 tcp、sni 有效。
+建隧道时在管理面「隧道 → 新建」里选，已有隧道在「隧道编辑」里改；CLI 没有对应子命令。
 
 ```nginx
 server {
@@ -376,7 +406,7 @@ HAProxy 对应 `bind :8080 accept-proxy`。要点：
 
 - **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
 - **别把接入码写进命令行、脚本参数、CI 变量日志**——它就是凭据。
-- **别手改 `migrations/*.sql`**——sqlx 校验 checksum，改了服务端起不来。
+- **别手改 `migrations/0001_init.sql`**——发版前它是唯一迁移，改完必须删旧开发库重建；sqlx 校验 checksum，动过之后旧库直接起不来。
 - **别把 `data_dir` 设成共享盘/NFS**——SQLite 的 WAL 在 NFS 上不可靠。
 - **别用 `root` 跑服务端**——unit 里已经限定 `frl` 账户 + `CAP_NET_BIND_SERVICE`，够用。
 - **别指望 `frl db backup` 替代异地备份**——同盘快照挡不住磁盘故障。

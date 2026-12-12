@@ -1,26 +1,33 @@
 //! `frl setting`：设置项读写。
+//!
+//! 可改的键与管理面共用同一份白名单（[`crate::store::SETTING_KEYS`]）：两边各记一份
+//! 就会出现「页面能改、CLI 说没有这个键」，而且拼错的键会静默写进库、永远不生效。
 
 use anyhow::{Result, bail};
 
 use crate::cli::SettingAction;
 use crate::registry::Selection;
-use crate::store::Store;
+use crate::store::{SETTING_KEYS, Store, is_editable_setting};
 
 pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Result<()> {
     match action {
         SettingAction::List => {
-            for key in ["public_host", Selection::KEY] {
-                let value = store.setting(key).await?;
-                let shown = match (key, value) {
-                    (_, Some(value)) => value,
-                    (Selection::KEY, None) => "primary_backup（默认）".to_string(),
-                    _ => "（未设置）".to_string(),
+            for key in SETTING_KEYS {
+                let shown = match (store.setting(key).await?, key) {
+                    (Some(value), _) => value,
+                    (None, Selection::KEY) => {
+                        format!("{}（默认）", Selection::parse(None).as_str())
+                    }
+                    (None, _) => "（未设置，使用默认值）".to_string(),
                 };
                 println!("{key} = {shown}");
             }
             Ok(())
         }
         SettingAction::Set { key, value } => {
+            if !is_editable_setting(&key) {
+                bail!("不支持的设置项: {key}（可用：{}）", SETTING_KEYS.join(", "));
+            }
             // 选路策略是枚举值：写错一个词不报错、静默退回主备，比直接拒绝更难查
             if key == Selection::KEY && !matches!(value.as_str(), "primary_backup" | "round_robin")
             {

@@ -140,6 +140,7 @@ pub(super) async fn serve_session(
     .await?;
 
     ctx.store.mark_enrolled(client.id).await?;
+    let peer_text = peer.to_string();
     ctx.store
         .set_online(
             client.id,
@@ -147,6 +148,7 @@ pub(super) async fn serve_session(
             Some(&carrier),
             Some(&hello.client_ver),
             hello.hostname.as_deref(),
+            Some(&peer_text),
         )
         .await?;
 
@@ -156,7 +158,7 @@ pub(super) async fn serve_session(
         .insert(
             &client,
             &carrier,
-            &peer.to_string(),
+            &peer_text,
             Arc::clone(&session),
             config_tx,
             max_streams,
@@ -169,8 +171,8 @@ pub(super) async fn serve_session(
         client= %hello.client_ver,
         "客户端已接入"
     );
-    // 掉线期间探测可能把目标误判成不可用（探的是已死未收的旧会话）；
-    // 客户端既然回来了，健康状态就该重新判，而不是让它先吃几秒「快速拒绝」
+    // 掉线期间客户端不会再产生真实连接，也就没有新的健康证据；客户端既然回来了，
+    // 健康状态就该重新判，而不是让它先吃几秒「快速拒绝」
     ctx.tunnels.reset_health(client.id).await;
 
     let session_id = guard.session_id();
@@ -186,7 +188,7 @@ pub(super) async fn serve_session(
     let _ = timeout(Duration::from_secs(2), session.close()).await;
     if offline {
         ctx.store
-            .set_online(client.id, false, None, None, None)
+            .set_online(client.id, false, None, None, None, None)
             .await?;
     }
     tracing::info!(client = %client.name, carrier = %carrier, "客户端会话已断开");
@@ -300,6 +302,9 @@ async fn session_loop(
                     }
                     Some(MsgType::StatsSync) => {
                         let stats: StatsSync = frameio::parse_msg(&payload)?;
+                        // 健康随统计上报：先让 accept 闸门拿到最新结论，再进展示用的汇总。
+                        // 顺序有意义——闸门读的是隧道运行态的聚合值，晚一步就多拒一次连接。
+                        ctx.tunnels.apply_health(client.id, &stats.per_tunnel).await;
                         // 按会话归集：同一客户端的多条会话各报各的，查询时再求和
                         ctx.stats.report(client.id, session_id, stats).await;
                     }

@@ -257,14 +257,15 @@
     input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
     input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 
-    /* ---------- 预设卡片 ---------- */
-    .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    /* ---------- 预设选择 ---------- */
+    .preset-list { display: grid; gap: 8px; }
     .preset-card { text-align: left; font-family: inherit; background: var(--panel-2); border: 1px solid var(--line-2);
-      border-radius: 10px; padding: 13px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 5px;
+      border-radius: 10px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 5px;
       color: var(--text); transition: border-color .12s, background .12s; }
     .preset-card:hover { border-color: #37455a; }
-    .preset-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+    .preset-card.sel { border-color: var(--accent); background: var(--accent-soft); }
     .preset-card .pc-top { display: flex; align-items: center; gap: 7px; }
+    .preset-card .pc-top input { width: auto; margin: 0; }
     .preset-card b { font-size: 13.5px; font-weight: 600; letter-spacing: .01em; }
     .preset-card .pc-desc { color: var(--faint); font-size: 11.5px; line-height: 1.55; }
     .preset-card .pc-now { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; color: var(--muted);
@@ -282,13 +283,26 @@
     .pol-ctl input[type="number"] { width: 104px; text-align: right; }
     .pol-ctl .unit { color: var(--faint); font-size: 11.5px; width: 42px; flex: none; }
     .pol-badge { font-size: 11px; }
-    .pol-preview { color: var(--warn); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .pol-row.invalid { background: rgba(248, 81, 73, .05); }
     .pol-row.invalid .pol-label b { color: var(--err); }
     .pol-warn { color: var(--err); font-size: 11px; margin-top: 2px; }
     .pol-reset { opacity: .45; }
     .pol-reset:hover { opacity: 1; }
     .pol-group-count { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+    /* ---------- 来源 / 国家限制 ---------- */
+    .rule-block { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2);
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+    .rule-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .rule-head b { font-size: 13px; font-weight: 500; }
+    .rule-head .spacer { flex: 1; }
+    .rule-block textarea { min-height: 86px; background: #0d1218; }
+    .rule-block .field-hint { line-height: 1.6; }
+    .rule-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .rule-chips button { border: 1px solid var(--line-2); background: var(--panel-3); color: var(--muted);
+      border-radius: 999px; padding: 2px 10px; font-size: 11.5px; font-family: inherit; cursor: pointer; }
+    .rule-chips button:hover { border-color: var(--accent); color: var(--text); }
+    .rule-chips button.on { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
 
     /* ---------- 设置页左右分栏 ---------- */
     .settings-shell { display: grid; grid-template-columns: 176px minmax(0, 1fr); gap: 20px; align-items: start; }
@@ -401,7 +415,7 @@
       .sec-row { align-items: flex-start; flex-direction: column; gap: 8px; }
       .sec-row > div:last-child { width: 100%; }
       .sec-row input[type="number"], .sec-row select { flex: 1; width: auto !important; }
-      .preset-grid { grid-template-columns: 1fr; }
+      .preset-list { grid-template-columns: 1fr; }
       .pol-row { grid-template-columns: 1fr; gap: 8px; }
       .pol-ctl { justify-content: flex-start; flex-wrap: wrap; }
       .pol-ctl input[type="number"] { flex: 1; width: auto; }
@@ -468,6 +482,7 @@
           <p class="sub" id="page-sub"></p>
         </div>
         <div class="top-actions">
+          <span id="page-extra" class="page-actions"></span>
           <span class="page-actions" id="page-actions"></span>
           <button class="btn ghost sm" id="refresh-btn" title="重新加载当前页">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg><span>刷新</span>
@@ -571,6 +586,17 @@ function fmtDuration(secs) {
   return `${Math.floor(h / 24)} 天 ${h % 24} 小时`;
 }
 function ago(ms) { return `<span title="${esc(fmtTime(ms))}">${esc(relTime(ms))}</span>`; }
+// 注册表里存的是 ip:port（必要时带 IPv6 方括号），列表只展示 IP，端口留给 title / 详情
+function peerIp(peer) {
+  const text = String(peer || "");
+  if (!text) return "";
+  if (text.startsWith("[")) {
+    const end = text.indexOf("]");
+    return end > 0 ? text.slice(1, end) : text;
+  }
+  const first = text.indexOf(":");
+  return first > 0 && first === text.lastIndexOf(":") ? text.slice(0, first) : text;
+}
 
 // ---------- 反馈 ----------
 function toast(msg, kind = "info", detail = "") {
@@ -762,6 +788,16 @@ function clearPageActions() {
   el._onSave = null;
   el._onDiscard = null;
 }
+/// 页面级常驻动作（当前只用于安全策略的「预设」入口）：贴在顶栏「保存/放弃」左侧
+function setPageExtra(html, onClick) {
+  const el = document.getElementById("page-extra");
+  if (!el) return;
+  el.innerHTML = html || "";
+  if (onClick) {
+    const btn = el.querySelector("button");
+    if (btn) btn.onclick = onClick;
+  }
+}
 /**
  * 顶栏的「未保存」动作区：页面把保存/放弃挂到这里，避免浮动条遮住正在编辑的行。
  *
@@ -909,6 +945,7 @@ async function route() {
   const page = PAGES.find((p) => p.key === state.page) || PAGES[0];
   clearAutoRefresh();
   clearPageActions();
+  setPageExtra("");
   setHeader(page);
   renderTabs();
   const render = {
@@ -1212,7 +1249,7 @@ async function renderClients() {
       if (s === "offline" && (c.online || !c.enabled)) return false;
       if (s === "disabled" && c.enabled) return false;
       if (!f.q) return true;
-      const hay = `${c.id} ${c.name} ${c.client_hostname || ""} ${c.remark || ""}`.toLowerCase();
+      const hay = `${c.id} ${c.name} ${c.client_hostname || ""} ${c.remark || ""} ${c.last_peer || ""}`.toLowerCase();
       return hay.includes(f.q.toLowerCase());
     })
     .sort((a, b) => {
@@ -1241,15 +1278,16 @@ async function renderClients() {
       `<span class="num">${c.tunnels}</span>`,
       carrierCell,
       `${esc(c.client_hostname || "未接入过")}${c.client_version ? `<div class="sub">${esc(c.client_version)}</div>` : ""}`,
-      ago(c.last_seen_at),
+      `<span class="mono" title="${esc(c.last_peer || "最近一次成功接入的来源 IP")}">${esc(peerIp(c.last_peer) || "-")}</span>`,
       expired ? `<span class="tag err">已过期</span>` : c.token_expires_at ? ago(c.token_expires_at) : `<span class="hint">不限</span>`,
-      `<button class="btn ghost sm" data-act="invite" data-id="${c.id}">重置接入码</button>
-       <button class="icon-btn" data-act="more" data-id="${c.id}" title="更多操作">⋯</button>`,
+      `<button class="btn ghost sm" data-act="detail" data-id="${c.id}" title="查看该客户端的隧道与最近连接">隧道</button>
+       <button class="btn ghost sm" data-act="more" data-id="${c.id}" title="详情、策略与更多操作">详情</button>`,
     ];
   });
   const cols = [
     { label: "ID", hideMobile: true }, { label: "名称" }, { label: "状态" }, { label: "隧道" },
-    { label: "接入方式", hideMobile: true }, { label: "主机 / 版本" }, { label: "最近接入" }, { label: "凭据到期" },
+    { label: "接入方式", hideMobile: true }, { label: "主机 / 版本" }, { label: "IP 地址", hideMobile: true },
+    { label: "凭据到期" },
     { label: "操作", cls: "actions", noLabel: true },
   ];
 
@@ -1267,7 +1305,7 @@ async function renderClients() {
         </div>
         <span class="spacer"></span>
         <select id="client-sort" style="width:auto">
-          ${[["id", "按 ID"], ["name", "按名称"], ["seen", "按最近接入"], ["expire", "按到期时间"]].map(([k, l]) =>
+          ${[["id", "按 ID"], ["name", "按名称"], ["seen", "按最近在线"], ["expire", "按到期时间"]].map(([k, l]) =>
             `<option value="${k}" ${f.sort === k ? "selected" : ""}>${l}</option>`).join("")}
         </select>
       </div>
@@ -1317,23 +1355,9 @@ async function renderClients() {
   };
   document.getElementById("client-sort").onchange = (e) => { f.sort = e.target.value; renderClients(); };
 
-  document.querySelectorAll('#page [data-act="invite"]').forEach((btn) => btn.onclick = async () => {
-    const id = btn.dataset.id;
-    const client = items.find((c) => c.id === Number(id));
-    const go = await confirmModal({
-      title: "重置接入码？",
-      body: `客户端 <b>${esc(client ? client.name : id)}</b> 当前会话会立即断开，旧凭据作废，需要用新接入码重新接入。`,
-      confirmText: "重置并断开", danger: true,
-    });
-    if (!go) return;
-    setBusy(btn, true, "重置");
-    try {
-      const data = await api("POST", `/api/clients/${id}/token`, { kick: true });
-      await renderClients();
-      openInviteModal(data.invite, `客户端 ${esc(client ? client.name : id)}`, data.server_hint);
-      ok("接入码已重置");
-    } catch (err) { fail("重置失败", err.message); }
-    finally { setBusy(btn, false); }
+  document.querySelectorAll('#page [data-act="detail"]').forEach((btn) => btn.onclick = () => {
+    const client = items.find((c) => c.id === Number(btn.dataset.id));
+    if (client) openClientDetail(client);
   });
 
   document.querySelectorAll('#page [data-act="more"]').forEach((btn) => btn.onclick = () => {
@@ -1348,10 +1372,11 @@ async function renderClients() {
       title: client.name, sub: `客户端 #${client.id}`,
       body: `<dl class="kv">
           <dt>状态</dt><dd>${client.online ? '<span class="tag on">在线</span>' : client.enabled ? '<span class="tag off">离线</span>' : '<span class="tag warn">已停用</span>'}</dd>
+          <dt>IP 地址</dt><dd><span class="mono" title="最近一次成功接入的来源地址（含端口）">${esc(client.last_peer || "-")}</span></dd>
           <dt>隧道数</dt><dd>${client.tunnels}</dd>
           <dt>主机</dt><dd>${esc(client.client_hostname || "-")}</dd>
           <dt>版本</dt><dd>${esc(client.client_version || "-")}</dd>
-          <dt>最近接入</dt><dd>${esc(fmtTime(client.last_seen_at))}</dd>
+          <dt>最近在线</dt><dd>${esc(fmtTime(client.last_seen_at))}</dd>
           <dt>凭据到期</dt><dd>${client.token_expires_at ? esc(fmtTime(client.token_expires_at)) : "不限"}</dd>
           <dt>备注</dt><dd>${esc(client.remark || "-")}</dd>
         </dl>
@@ -1361,8 +1386,9 @@ async function renderClients() {
           <button class="btn ghost" data-a="policy">编辑策略</button>
           <button class="btn ghost" data-a="toggle">${client.enabled ? "停用客户端" : "启用客户端"}</button>
           <button class="btn ghost" data-a="kick">踢下线</button>
-          <button class="btn ghost" data-a="detail">查看隧道与连接</button>
+          <button class="btn ghost" data-a="reset">重置接入码</button>
         </div>
+        <p class="hint" style="margin-top:8px">重置接入码会立即断开当前会话并作废旧凭据，新接入码只展示一次。</p>
         <div class="divider"></div>
         <h3 style="color:var(--err)">危险操作</h3>
         <button class="btn danger" data-a="delete">删除客户端</button>
@@ -1379,8 +1405,18 @@ async function renderClients() {
           closeLayer(); await renderClients(); ok("已踢下线");
         } else if (act === "policy") {
           closeLayer(); await openPolicy(client);
-        } else if (act === "detail") {
-          closeLayer(); await openClientDetail(client);
+        } else if (act === "reset") {
+          closeLayer();
+          const go = await confirmModal({
+            title: "重置接入码？",
+            body: `客户端 <b>${esc(client.name)}</b> 当前会话会立即断开，旧凭据作废，需要用新接入码重新接入。`,
+            confirmText: "重置并断开", danger: true,
+          });
+          if (!go) return;
+          const data = await api("POST", `/api/clients/${client.id}/token`, { kick: true });
+          await renderClients();
+          openInviteModal(data.invite, `客户端 ${esc(client.name)}`, data.server_hint);
+          ok("接入码已重置");
         } else if (act === "delete") {
           closeLayer();
           const go = await confirmModal({
@@ -1501,6 +1537,10 @@ function stateTag(s) {
   const cls = s === "running" ? "on" : s === "error" ? "err" : "off";
   return `<span class="tag ${cls}">${esc(stateText(s))}</span>`;
 }
+// 目标健康（客户端被动上报）：unknown 表示还没有真实连接证据，不是故障
+function healthText(v) {
+  return ({ up: "可达", down: "不可达", unknown: "未知" })[v] || "未知";
+}
 function cidrCount(text) {
   return String(text || "").split(",").map((s) => s.trim()).filter(Boolean).length;
 }
@@ -1516,6 +1556,120 @@ async function publicHost() {
     state.publicHost = (s.items && s.items.public_host) || location.hostname;
   } catch (_) { state.publicHost = location.hostname; }
   return state.publicHost;
+}
+
+// ---------- 来源 / 国家限制（不限 / 仅允许 / 拒绝） ----------
+// 后端同时保留 allow / deny 两列且 deny 优先；界面收敛成三选一，保存时只写选中的那一列，
+// 避免出现「两个名单同时存在、实际效果取决于优先级」这种难以解释的状态。
+const COMMON_COUNTRIES = [
+  ["CN", "中国大陆"], ["HK", "香港"], ["TW", "台湾"], ["MO", "澳门"],
+  ["JP", "日本"], ["KR", "韩国"], ["SG", "新加坡"], ["US", "美国"],
+  ["GB", "英国"], ["DE", "德国"], ["FR", "法国"], ["RU", "俄罗斯"],
+];
+const RULE_META = {
+  cidrs: {
+    label: "来源限制",
+    placeholders: { allow: "192.168.1.0/24\n10.0.0.0/8\n2001:db8::/32", deny: "203.0.113.0/24\n198.51.100.7/32" },
+    hints: {
+      none: "不限制来源 IP。",
+      allow: "只有命中名单的来源可以访问。每行一个 CIDR（IPv4 / IPv6），也可用逗号分隔；留空无法保存。",
+      deny: "命中名单的来源会被拒绝，其余放行。每行一个 CIDR，也可用逗号分隔。",
+    },
+    upper: false,
+  },
+  countries: {
+    label: "国家 / 地区限制",
+    placeholders: { allow: "CN\nHK\nJP", deny: "RU\nKP" },
+    hints: {
+      none: "不按国家/地区限制。",
+      allow: "只有名单内的国家/地区可以访问。填 ISO 3166-1 两位码，每行一个；服务端需先在 data_dir/geoip/ 放好国家库，否则国家名单无法保存。",
+      deny: "名单内的国家/地区会被拒绝，其余放行。填 ISO 3166-1 两位码，每行一个。",
+    },
+    upper: true,
+  },
+};
+function parseList(value, upper) {
+  const parts = String(value || "").split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
+  return [...new Set(upper ? parts.map((s) => s.toUpperCase()) : parts)];
+}
+function listLines(value) { return parseList(value, false).join("\n"); }
+
+function ruleEditor(kind, allow, deny) {
+  const meta = RULE_META[kind];
+  const mode = deny ? "deny" : allow ? "allow" : "none";
+  const text = listLines(mode === "deny" ? deny : mode === "allow" ? allow : "");
+  const chips = kind === "countries"
+    ? `<div class="rule-chips" data-chips>${COMMON_COUNTRIES.map(([code, name]) =>
+        `<button type="button" data-code="${code}" title="${esc(name)}">${code}</button>`).join("")}</div>`
+    : "";
+  return `<div class="rule-block" data-rule="${kind}">
+      <div class="rule-head"><b>${meta.label}</b><span class="spacer"></span>
+        <div class="seg" data-mode>${[["none", "不限"], ["allow", "仅允许"], ["deny", "拒绝"]].map(([v, l]) =>
+          `<button type="button" data-mode-value="${v}" class="${mode === v ? "active" : ""}">${l}</button>`).join("")}</div></div>
+      ${chips}
+      <textarea data-rule-text spellcheck="false" ${mode === "none" ? "hidden" : ""}
+        placeholder="${esc(meta.placeholders[mode === "deny" ? "deny" : "allow"])}">${esc(text)}</textarea>
+      <div class="field-hint" data-rule-hint>${meta.hints[mode]}</div>
+    </div>`;
+}
+
+/** 绑定模式切换与快捷国家码；`readRules(form)` 负责按当前模式取值并校验 */
+function wireRules(root) {
+  root.querySelectorAll("[data-rule]").forEach((block) => {
+    const kind = block.dataset.rule;
+    const meta = RULE_META[kind];
+    const text = block.querySelector("[data-rule-text]");
+    const hint = block.querySelector("[data-rule-hint]");
+    const buttons = [...block.querySelectorAll("[data-mode-value]")];
+    let mode = (buttons.find((b) => b.classList.contains("active")) || buttons[0]).dataset.modeValue;
+    const paint = () => {
+      text.hidden = mode === "none";
+      text.placeholder = meta.placeholders[mode === "deny" ? "deny" : "allow"];
+      hint.textContent = meta.hints[mode];
+    };
+    buttons.forEach((btn) => btn.onclick = () => {
+      mode = btn.dataset.modeValue;
+      buttons.forEach((b) => b.classList.toggle("active", b === btn));
+      // 切回「不限」就清掉文本，避免下次切回来看到旧值却以为仍在生效
+      if (mode === "none") text.value = "";
+      paint();
+      if (chips) refreshChips();
+    });
+    const chips = block.querySelector("[data-chips]");
+    const refreshChips = () => {
+      if (!chips) return;
+      const set = new Set(parseList(text.value, meta.upper));
+      chips.querySelectorAll("[data-code]").forEach((b) => b.classList.toggle("on", set.has(b.dataset.code)));
+    };
+    if (chips) {
+      chips.querySelectorAll("[data-code]").forEach((btn) => btn.onclick = () => {
+        const code = btn.dataset.code;
+        const set = new Set(parseList(text.value, meta.upper));
+        if (set.has(code)) set.delete(code); else set.add(code);
+        text.value = [...set].join("\n");
+        refreshChips();
+      });
+      text.addEventListener("input", refreshChips);
+      refreshChips();
+    }
+    paint();
+    block._read = () => {
+      const value = mode === "none" ? "" : parseList(text.value, meta.upper).join(",");
+      if (mode === "allow" && !value) {
+        throw apiError(`${meta.label}选择了「仅允许」，但没有填写任何内容`, "invalid", 422);
+      }
+      return { allow: mode === "allow" ? value : "", deny: mode === "deny" ? value : "" };
+    };
+  });
+}
+function readRules(form) {
+  const out = {};
+  form.querySelectorAll("[data-rule]").forEach((block) => {
+    const { allow, deny } = block._read ? block._read() : { allow: "", deny: "" };
+    out[`allow_${block.dataset.rule}`] = allow;
+    out[`deny_${block.dataset.rule}`] = deny;
+  });
+  return out;
 }
 
 // ---------- 隧道 ----------
@@ -1554,15 +1708,13 @@ async function renderTunnels() {
         <span class="mono">${esc(addr)}</span>
         <button class="icon-btn" data-copy="${esc(addr)}" title="复制公网地址">${svg("copy")}</button></span>`,
       `<span class="mono">${esc(t.target)}</span>`,
-      `${stateTag(t.state)}${t.enabled ? "" : '<div class="sub">已禁用</div>'}${t.last_error ? `<div class="sub" style="color:var(--err)">${esc(t.last_error)}</div>` : ""}`,
+      `${stateTag(t.state)}${t.enabled ? "" : '<div class="sub">已禁用</div>'}${s.health ? `<div class="sub" title="目标健康由客户端用真实连接被动判定，零流量时为未知；上报超过 60s 未更新自动回到未知">目标 ${healthText(s.health)}</div>` : ""}${t.last_error ? `<div class="sub" style="color:var(--err)">${esc(t.last_error)}</div>` : ""}`,
       `<span class="num" title="自该监听建立起累计，禁用、改端口或重启会归零；总累计看概览">${fmtBytes(s.bytes_in)} / ${fmtBytes(s.bytes_out)}</span>
        <div class="sub">连接 ${s.total_streams ?? 0} · 活动 ${s.active_streams ?? 0}${s.dropped ? ` · 丢弃 ${s.dropped}` : ""}</div>
        ${drops.length ? `<div class="sub" style="color:var(--warn)" title="按丢弃原因拆分，与 /metrics 的 frl_tunnel_dropped_reason_total 一致">${drops.map(([reason, count]) => `${esc(dropReasonText(reason))} ${count}`).join(" · ")}</div>` : ""}`,
       policy.length ? `<span class="tag warn plain">${esc(policy.join(" · "))}</span>` : `<span class="hint">不限</span>`,
-      `<button class="btn ghost sm" data-edit="${t.id}">编辑</button>
-       <button class="btn ghost sm" data-toggle="${t.id}">${t.enabled ? "禁用" : "启用"}</button>
-       <button class="icon-btn" data-del="${t.id}" title="删除隧道">
-         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg></button>`,
+      `<button class="btn ghost sm" data-conn="${t.id}" title="查看该隧道的最近连接">连接</button>
+       <button class="btn ghost sm" data-edit="${t.id}" title="修改配置、启停或删除">详情</button>`,
     ];
   });
 
@@ -1623,38 +1775,35 @@ async function renderTunnels() {
             <input name="public_port" type="number" min="1" max="65535" placeholder="自动" /></label>
         </div>
         <details style="margin-top:16px" data-adv>
-          <summary class="hint" style="cursor:pointer">接入限制：SNI 主机名 / 来源网段 / 国家 / 限速</summary>
+          <summary class="hint" style="cursor:pointer">接入限制：SNI 主机名 / 来源 / 国家 / 限速</summary>
           <div class="form-grid" style="margin-top:12px">
             <label class="field" data-sni hidden><span class="lbl">SNI 主机名 <span class="tip">按域名分流，必填</span></span>
               <input name="sni_host" placeholder="wiki.example.com" spellcheck="false" /></label>
-            <label class="field"><span class="lbl">来源白名单 <span class="tip">CIDR，逗号分隔</span></span>
-              <input name="allow_cidrs" placeholder="192.168.1.0/24, 10.0.0.0/8" spellcheck="false" /></label>
-            <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
-              <input name="deny_cidrs" placeholder="203.0.113.0/24" spellcheck="false" /></label>
-            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，需先装 GeoIP 库</span></span>
-              <input name="allow_countries" placeholder="CN, HK" spellcheck="false" /></label>
-            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表</span></span>
-              <input name="deny_countries" placeholder="RU, KP" spellcheck="false" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0 = 不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="0" /></label>
             <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
               <select name="proxy_proto"><option value="none">不注入</option><option value="v1">v1（文本）</option><option value="v2">v2（二进制）</option></select></label>
           </div>
+          <div style="display:grid;gap:12px;margin-top:14px">
+            ${ruleEditor("cidrs", "", "")}
+            ${ruleEditor("countries", "", "")}
+          </div>
         </details>`,
       saveText: "创建隧道",
-      onSave: async (fd) => {
+      onSave: async (fd, form) => {
         const port = fd.get("public_port");
         const kind = String(fd.get("kind"));
         if (kind === "sni" && !String(fd.get("sni_host") || "").trim()) {
           throw apiError("SNI 隧道必须填主机名", "invalid", 422);
         }
+        const rules = readRules(form);
         await api("POST", "/api/tunnels", {
           client_id: Number(fd.get("client_id")), name: String(fd.get("name") || "").trim(),
           kind, public_port: port ? Number(port) : null,
           sni_host: kind === "sni" ? String(fd.get("sni_host") || "").trim() : null,
           target_host: String(fd.get("target_host") || "").trim(), target_port: Number(fd.get("target_port")),
-          allow_cidrs: fd.get("allow_cidrs") || null, deny_cidrs: fd.get("deny_cidrs") || null,
-          allow_countries: fd.get("allow_countries") || null, deny_countries: fd.get("deny_countries") || null,
+          allow_cidrs: rules.allow_cidrs || null, deny_cidrs: rules.deny_cidrs || null,
+          allow_countries: rules.allow_countries || null, deny_countries: rules.deny_countries || null,
           rate_kbps: Number(fd.get("rate_kbps") || 0),
           proxy_proto: String(fd.get("proxy_proto") || "none"),
         });
@@ -1662,6 +1811,7 @@ async function renderTunnels() {
         ok("隧道已创建");
       },
     });
+    wireRules(form);
     const kindSel = form.querySelector('[name="kind"]');
     const sniField = form.querySelector("[data-sni]");
     const adv = form.querySelector("[data-adv]");
@@ -1693,32 +1843,48 @@ async function renderTunnels() {
   document.querySelectorAll('#page [data-edit]').forEach((b) => b.onclick = () => {
     openTunnelEditor(items.find((t) => t.id === Number(b.dataset.edit)), host);
   });
-  document.querySelectorAll('#page [data-toggle]').forEach((b) => b.onclick = async () => {
-    const t = items.find((x) => x.id === Number(b.dataset.toggle));
-    if (!t) return;
-    try {
-      await api("PATCH", `/api/tunnels/${t.id}`, { enabled: !t.enabled });
-      await renderTunnels(); ok(t.enabled ? "隧道已禁用" : "隧道已启用");
-    } catch (err) { fail("操作失败", err.message); }
+  document.querySelectorAll('#page [data-conn]').forEach((b) => b.onclick = () => {
+    const t = items.find((x) => x.id === Number(b.dataset.conn));
+    if (t) openTunnelConnections(t);
   });
-  document.querySelectorAll('#page [data-del]').forEach((b) => b.onclick = async () => {
-    const t = items.find((x) => x.id === Number(b.dataset.del));
-    if (!t) return;
-    const go = await confirmModal({
-      title: `删除隧道 ${t.name}？`,
-      body: `公网端口 <span class="mono">${t.public_port}</span> 会释放，正在转发的连接会中断。此操作不可撤销。`,
-      confirmText: "删除", danger: true,
+
+  async function openTunnelConnections(t) {
+    const data = await api("GET", "/api/logs/connections?limit=500").catch(() => ({ items: [] }));
+    const logs = (data.items || []).filter((l) => Number(l.tunnel_id) === t.id);
+    const s = t.stats || {};
+    const box = drawer({
+      title: `${t.name} 的连接`, sub: `${t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
+      body: `<div class="stats secondary" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+          <div class="stat"><div class="k">活动连接</div><div class="v">${s.active_streams ?? 0}</div></div>
+          <div class="stat"><div class="k">累计连接</div><div class="v">${s.total_streams ?? 0}</div></div>
+          <div class="stat"><div class="k">累计流量</div><div class="v">${fmtBytes(s.bytes_in)} / ${fmtBytes(s.bytes_out)}</div></div>
+        </div>
+        <div class="divider"></div>
+        <h3>最近连接（${logs.length}）</h3>
+        ${table([{ label: "时间" }, { label: "来源" }, { label: "入" }, { label: "出" }, { label: "结果" }],
+          logs.map((l) => [
+            ago(l.started_at), `<span class="mono">${esc(l.remote)}</span>`,
+            `<span class="num">${fmtBytes(l.bytes_in)}</span>`, `<span class="num">${fmtBytes(l.bytes_out)}</span>`,
+            l.error ? `<span class="tag err plain" title="${esc(l.error)}">${esc(String(l.error).slice(0, 36))}</span>` : `<span class="tag on">正常</span>`,
+          ]), { empty: "该隧道还没有连接记录", emptySub: "有用户访问公网端口后，这里会出现明细" })}
+        <p class="hint" style="margin-top:10px">连接记录在会话结束时落库；正在进行中的连接看上方「活动连接」。</p>`,
+      foot: `<span class="spacer"></span><button class="btn ghost" data-cancel>关闭</button>
+             <button class="btn" data-all>在连接日志中查看</button>`,
     });
-    if (!go) return;
-    try { await api("DELETE", `/api/tunnels/${t.id}`); await renderTunnels(); ok("隧道已删除"); }
-    catch (err) { fail("删除失败", err.message); }
-  });
+    box.querySelector("[data-cancel]").onclick = closeLayer;
+    box.querySelector("[data-all]").onclick = () => {
+      state.logFilter = { q: "", tunnel: String(t.id), result: "all" };
+      state.logPage = 0;
+      closeLayer();
+      location.hash = "#/logs";
+    };
+  }
 
   function openTunnelEditor(t, host) {
     if (!t) return;
     const canSni = t.kind === "sni";
     const box = drawer({
-      title: `${t.name}`, sub: `${t.client_name} · ${t.kind.toUpperCase()}`,
+      title: `${t.name}`, sub: `${t.client_name} · ${t.kind.toUpperCase()} · 公网端口 ${t.public_port}`,
       body: `<form id="tunnel-edit">
           <div class="form-grid">
             <label class="field"><span class="lbl">名称</span><input name="name" value="${esc(t.name)}" required /></label>
@@ -1728,14 +1894,6 @@ async function renderTunnels() {
             <label class="field"><span class="lbl">内网端口</span><input name="target_port" type="number" min="1" max="65535" value="${t.target_port}" required /></label>
             ${canSni ? `<label class="field full"><span class="lbl">SNI 主机名 <span class="tip">创建后不可修改，需要变更请重建隧道</span></span>
               <input value="${esc(t.sni_host || "")}" disabled /></label>` : ""}
-            <label class="field"><span class="lbl">来源白名单 <span class="tip">CIDR，逗号分隔</span></span>
-              <input name="allow_cidrs" value="${esc(t.allow_cidrs || "")}" placeholder="留空=不限" /></label>
-            <label class="field"><span class="lbl">来源黑名单 <span class="tip">优先于白名单</span></span>
-              <input name="deny_cidrs" value="${esc(t.deny_cidrs || "")}" placeholder="留空=不排除" /></label>
-            <label class="field"><span class="lbl">允许国家 <span class="tip">ISO 两位码，留空=不限</span></span>
-              <input name="allow_countries" value="${esc(t.allow_countries || "")}" placeholder="CN, HK" /></label>
-            <label class="field"><span class="lbl">拒绝国家 <span class="tip">优先于允许列表</span></span>
-              <input name="deny_countries" value="${esc(t.deny_countries || "")}" placeholder="留空=不排除" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="${Number(t.rate_kbps || 0)}" /></label>
             <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
@@ -1747,35 +1905,62 @@ async function renderTunnels() {
               <select name="enabled"><option value="1" ${t.enabled ? "selected" : ""}>启用</option>
                 <option value="0" ${t.enabled ? "" : "selected"}>禁用（保留配置，不监听）</option></select></label>
           </div>
-          <p class="hint" style="margin-top:12px">当前公网地址 <span class="mono">${esc(`${host}:${t.public_port}`)}</span>。
+          <div class="divider"></div>
+          <h3>来源与国家限制</h3>
+          <div style="display:grid;gap:12px">
+            ${ruleEditor("cidrs", t.allow_cidrs || "", t.deny_cidrs || "")}
+            ${ruleEditor("countries", t.allow_countries || "", t.deny_countries || "")}
+          </div>
+          <p class="form-error" data-err style="margin-top:10px"></p>
+          <p class="hint" style="margin-top:6px">当前公网地址 <span class="mono">${esc(`${host}:${t.public_port}`)}</span>。
           改端口或目标会让在线连接中断；来源规则与限速对下一次连接生效。</p>
-        </form>`,
+        </form>
+        <div class="divider"></div>
+        <h3 style="color:var(--err)">危险操作</h3>
+        <button class="btn danger" data-del>删除隧道</button>
+        <p class="hint" style="margin-top:8px">删除后公网端口立即释放，正在转发的连接会中断，且不可恢复。</p>`,
       foot: `<span class="spacer"></span><button class="btn ghost" data-cancel>取消</button>
              <button class="btn" data-save>保存</button>`,
     });
+    wireRules(box);
     box.querySelector("[data-cancel]").onclick = closeLayer;
+    box.querySelector("[data-del]").onclick = async () => {
+      const go = await confirmModal({
+        title: `删除隧道 ${t.name}？`,
+        body: `公网端口 <span class="mono">${t.public_port}</span> 会释放，正在转发的连接会中断。此操作不可撤销。`,
+        confirmText: "删除", danger: true,
+      });
+      if (!go) return;
+      try {
+        await api("DELETE", `/api/tunnels/${t.id}`);
+        closeLayer(); await renderTunnels(); ok("隧道已删除");
+      } catch (err) { fail("删除失败", err.message); }
+    };
     box.querySelector("[data-save]").onclick = async (e) => {
       const form = box.querySelector("#tunnel-edit");
+      const errEl = box.querySelector("[data-err]");
+      errEl.textContent = "";
       if (!form.reportValidity()) return;
       const btn = e.currentTarget;
       setBusy(btn, true, "保存");
       const fd = new FormData(form);
       try {
+        const rules = readRules(form);
         await api("PATCH", `/api/tunnels/${t.id}`, {
           name: String(fd.get("name") || "").trim(),
           public_port: Number(fd.get("public_port")),
           target_host: String(fd.get("target_host") || "").trim(),
           target_port: Number(fd.get("target_port")),
           enabled: fd.get("enabled") === "1",
-          allow_cidrs: String(fd.get("allow_cidrs") || "").trim(),
-          deny_cidrs: String(fd.get("deny_cidrs") || "").trim(),
-          allow_countries: String(fd.get("allow_countries") || "").trim(),
-          deny_countries: String(fd.get("deny_countries") || "").trim(),
+          allow_cidrs: rules.allow_cidrs,
+          deny_cidrs: rules.deny_cidrs,
+          allow_countries: rules.allow_countries,
+          deny_countries: rules.deny_countries,
           rate_kbps: Number(fd.get("rate_kbps") || 0),
           proxy_proto: String(fd.get("proxy_proto") || "none"),
         });
         closeLayer(); await renderTunnels(); ok("隧道已更新");
-      } catch (err) { fail("保存失败", err.message); }
+      } catch (err) { errEl.textContent = err.message || "保存失败"; }
       finally { setBusy(btn, false); }
     };
   }
@@ -2002,16 +2187,8 @@ async function renderSecurity() {
   fields.forEach((f) => {
     draft[f.key] = { value: saved.effective[f.key], inherits: !savedOverrideKeys.includes(f.key) };
   });
-  let sel = saved.preset;
-
+  const sel = saved.preset;
   const displayValue = (f) => (draft[f.key].inherits ? baselineOf(sel, f.key) : draft[f.key].value);
-  const fmtVal = (key, v) => {
-    const f = fields.find((x) => x.key === key);
-    if (!f) return String(v);
-    if (f.type === "bool") return v ? "开启" : "关闭";
-    if (f.type === "decoy") return DECOY_LABELS[v] || String(v);
-    return `${v}${f.unit ? " " + f.unit : ""}`;
-  };
 
   // strict 的「只能收紧」规则（与后端 check_strict_tightening 一一对应）
   function strictConflict(f, value) {
@@ -2055,38 +2232,24 @@ async function renderSecurity() {
       <div class="pol-label"><b>${esc(f.label)}</b>${f.tip ? `<div class="pt">${esc(f.tip)}</div>` : ""}
         <div class="pol-warn" data-warn></div></div>
       <div class="pol-ctl">
-        <span class="pol-preview" data-prev></span>
         <span class="tag plain pol-badge" data-badge>基线</span>
         ${control(f)}
         <button type="button" class="icon-btn pol-reset" data-reset="${f.key}" title="恢复继承基线">${svg("reset")}</button>
       </div>
     </div>`;
 
-  const presetCard = (p) => {
-    const b = presets[p.key] || {};
-    return `<button type="button" class="preset-card" data-preset="${p.key}" aria-pressed="${p.key === saved.preset}">
-        <div class="pc-top"><b>${p.label}</b>${p.key === saved.preset ? '<span class="tag on plain">当前</span>' : ""}</div>
-        <div class="pc-desc">${esc(p.desc)}</div>
-        <div class="pc-now"><i>并发流</i>${b.max_streams_per_client} <i>失败阈值</i>${b.fail_threshold}
-          <i>白名单</i>${b.ip_allowlist_enabled ? "强制" : "不强制"}</div>
-      </button>`;
-  };
-
   document.getElementById("page").innerHTML = `
     <div class="notice info">${svg("info")}<div>
       <b>三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。</b>本页每一项都可以「继承基线」或「写死覆盖」；
-      切换预设时继承项自动跟着变，覆盖项保持你的值——保存前下方的差异预览会逐条列出。
+      需要换预设请点右上角「预设」按钮，保存后本页会自动刷新。
       保存会清空 fail2ban 封禁状态，新策略立即生效；<code>allow_insecure</code>=${data.allow_insecure}、<code>allow_plaintext_token</code>=${data.allow_plaintext_token} 只能在 TOML 修改。
-      单客户端策略在「客户端 → ⋯ → 编辑策略」里，只能比这里更严。</div></div>
+      单客户端策略在「客户端 → 详情 → 编辑策略」里，只能比这里更严。</div></div>
     <form id="security-form">
-      <div class="section">
-        <div class="section-head"><h2>预设</h2>
-          <span class="desc">切换预设只改继承项；已覆盖的项不受影响</span>
-          <span class="spacer"></span>
-          <span class="pol-group-count" data-preset-now></span>
-          ${savedOverrideKeys.length ? '<button type="button" class="btn ghost sm" data-clear-inline>清除全部覆盖</button>' : ""}</div>
-        <div class="preset-grid">${PRESETS.map(presetCard).join("")}</div>
-        <div id="preset-preview" style="margin-top:12px"></div>
+      <div class="section-head" style="margin-bottom:14px">
+        <h2>全局策略</h2>
+        <span class="desc">当前预设 ${esc(saved.preset)}${savedOverrideKeys.length ? ` · ${savedOverrideKeys.length} 项显式覆盖` : " · 全部继承基线"}</span>
+        <span class="spacer"></span>
+        ${savedOverrideKeys.length ? '<button type="button" class="btn ghost sm" data-clear-inline>清除全部覆盖</button>' : ""}
       </div>
       ${SECURITY_GROUPS.map((g) => `
         <div class="section">
@@ -2120,7 +2283,6 @@ async function renderSecurity() {
       const rowEl = form.querySelector(`[data-row="${f.key}"]`);
       const value = displayValue(f);
       const badge = rowEl.querySelector("[data-badge]");
-      const prev = rowEl.querySelector("[data-prev]");
       const warn = rowEl.querySelector("[data-warn]");
       const resetBtn = rowEl.querySelector("[data-reset]");
       const overridden = !draft[f.key].inherits;
@@ -2128,13 +2290,6 @@ async function renderSecurity() {
 
       badge.textContent = overridden ? "覆盖" : "";
       badge.className = `tag ${overridden ? "info" : "plain"} pol-badge`;
-
-      // 继承项在切换预设后「会变成什么」只在真的变了时提示，避免满屏噪声
-      if (!overridden && String(baselineOf(saved.preset, f.key)) !== String(value)) {
-        prev.textContent = `${fmtVal(f.key, baselineOf(saved.preset, f.key))} → ${fmtVal(f.key, value)}`;
-      } else {
-        prev.textContent = "";
-      }
 
       const conflict = strictConflict(f, value);
       rowEl.classList.toggle("invalid", Boolean(conflict));
@@ -2157,35 +2312,12 @@ async function renderSecurity() {
       const n = g.fields.filter((f) => !draft[f.key].inherits).length;
       el.textContent = n ? `${n} 项覆盖` : "";
     });
-    form.querySelector("[data-preset-now]").textContent =
-      `当前生效 ${saved.preset} · 覆盖 ${savedOverrideKeys.length} 项`;
-
-    // 预设切换的影响预览：继承项会变什么、覆盖项会挡住什么
-    const box = document.getElementById("preset-preview");
-    if (sel === saved.preset) {
-      box.innerHTML = `<div class="hint">当前使用 <b>${esc(sel)}</b> 预设${
-        savedOverrideKeys.length ? `，其中 ${savedOverrideKeys.length} 项被显式覆盖（点行尾 ↺ 可恢复继承）` : "，所有项都继承基线"
-      }。</div>`;
-    } else {
-      const changed = fields.filter((f) => draft[f.key].inherits
-        && String(baselineOf(saved.preset, f.key)) !== String(baselineOf(sel, f.key)));
-      const pinned = fields.filter((f) => !draft[f.key].inherits
-        && String(draft[f.key].value) !== String(baselineOf(sel, f.key)));
-      box.innerHTML = `<div class="notice info" style="margin:0">${svg("info")}<div style="flex:1;min-width:0">
-        <b>切到 ${esc(sel)} 后：${changed.length} 项继承值将变化${pinned.length ? `，${pinned.length} 项被你的覆盖值固定` : ""}。</b>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
-          ${changed.map((f) => `<span class="tag warn plain">${esc(f.label)} ${esc(fmtVal(f.key, baselineOf(saved.preset, f.key)))} → ${esc(fmtVal(f.key, baselineOf(sel, f.key)))}</span>`).join("")}
-          ${pinned.map((f) => `<span class="tag info plain" title="这项是你的显式覆盖，切换预设不会改变它">${esc(f.label)} 固定为 ${esc(fmtVal(f.key, draft[f.key].value))}</span>`).join("")}
-          ${changed.length + pinned.length ? "" : '<span class="hint">没有任何参数变化。</span>'}
-        </div></div></div>`;
-    }
 
     const pending = Object.keys(patch).length + resets.length;
-    const changedPreset = sel !== saved.preset;
     // 改了就浮到顶栏：不挡内容，也不会滚出视野后找不到保存
-    if (changedPreset || pending > 0) {
+    if (pending > 0) {
       showPageActions({
-        label: invalid.length ? `${invalid.length} 项与 strict 冲突` : (pending > 0 ? `${pending} 项待保存` : "预设已切换"),
+        label: invalid.length ? `${invalid.length} 项与 strict 冲突` : `${pending} 项待保存`,
         saveText: "保存策略",
         saveDisabled: invalid.length > 0,
         onSave: () => form.requestSubmit(),
@@ -2194,29 +2326,55 @@ async function renderSecurity() {
     } else {
       clearPageActions();
     }
-    return { patch, resets, invalid, preset: sel };
+    return { patch, resets, invalid };
   }
 
-  const applyPreset = (next) => {
-    if (next === sel) return;
-    sel = next;
-    form.querySelectorAll("[data-preset]").forEach((c) => {
-      c.setAttribute("aria-pressed", String(c.dataset.preset === sel));
-      const now = c.dataset.preset === saved.preset;
-      const tag = c.querySelector(".pc-top .tag");
-      if (now && !tag) c.querySelector(".pc-top").insertAdjacentHTML("beforeend", '<span class="tag on plain">当前</span>');
-      if (!now && tag) tag.remove();
+  /** 右上角的预设弹窗：选择后直接 PATCH，再整页刷新，参数变化一眼可见 */
+  const openPresetPicker = () => {
+    const picker = formModal({
+      title: "切换安全预设",
+      sub: `当前预设 ${saved.preset}；预设决定所有「继承」项的参数`,
+      narrow: true,
+      body: `<div class="preset-list">${PRESETS.map((p) => {
+        const b = presets[p.key] || {};
+        const now = p.key === saved.preset;
+        return `<label class="preset-card${now ? " sel" : ""}" data-preset="${p.key}">
+            <div class="pc-top"><input type="radio" name="preset" value="${p.key}" ${now ? "checked" : ""} />
+              <b>${esc(p.label)}</b>${now ? '<span class="tag on plain">当前</span>' : ""}</div>
+            <div class="pc-desc">${esc(p.desc)}</div>
+            <div class="pc-now"><i>并发流</i>${b.max_streams_per_client} <i>失败阈值</i>${b.fail_threshold}
+              <i>白名单</i>${b.ip_allowlist_enabled ? "强制" : "不强制"}</div>
+          </label>`;
+      }).join("")}</div>
+      ${savedOverrideKeys.length ? `<label class="field" style="margin-top:14px;flex-direction:row;align-items:flex-start;gap:8px">
+          <input type="checkbox" name="clear_overrides" checked style="margin-top:3px" />
+          <span><b style="color:var(--text)">同时清除 ${savedOverrideKeys.length} 项显式覆盖</b>
+            <span class="tip" style="display:block">不清除时这些项会保留当前值，切换预设看不到它们的变化。</span></span>
+        </label>` : `<p class="hint" style="margin-top:14px">当前所有参数都继承预设基线，切换后立即生效。</p>`}
+      <p class="hint" style="margin-top:10px">保存后会清空 fail2ban 封禁状态，并自动刷新本页。</p>`,
+      saveText: "保存并刷新",
+      onSave: async (fd) => {
+        const preset = String(fd.get("preset") || saved.preset);
+        const body = { preset };
+        if (fd.get("clear_overrides") && savedOverrideKeys.length) body.reset = savedOverrideKeys;
+        if (preset === saved.preset && !body.reset) { ok("没有改动"); return; }
+        await api("PATCH", "/api/security", body);
+        ok(`已切换到 ${preset}`, "参数已刷新，新策略立即生效");
+        await renderSecurity();
+      },
     });
-    // 继承项跟着新基线走；覆盖项保持原值
-    fields.forEach((f) => {
-      if (draft[f.key].inherits) setControl(f, baselineOf(sel, f.key));
+    picker.querySelectorAll("[data-preset]").forEach((card) => {
+      card.onclick = () => {
+        picker.querySelectorAll("[data-preset]").forEach((c) => c.classList.toggle("sel", c === card));
+        const radio = card.querySelector('input[type="radio"]');
+        if (radio) radio.checked = true;
+      };
     });
-    sync();
   };
-
-  form.querySelectorAll("[data-preset]").forEach((card) => {
-    card.onclick = () => applyPreset(card.dataset.preset);
-  });
+  setPageExtra(
+    `<button class="btn ghost sm" title="切换 strict / balanced / compat 预设">${svg("settings")}预设：${esc(saved.preset)}</button>`,
+    () => openPresetPicker(),
+  );
 
   form.addEventListener("input", (e) => {
     const el = e.target;
@@ -2270,7 +2428,7 @@ async function renderSecurity() {
     if (invalid.length) { fail("保存失败", `与 strict 冲突：${invalid.join("、")}`); return; }
     const body = { preset: sel, ...patch };
     if (resets.length) body.reset = resets;
-    if (!Object.keys(patch).length && !resets.length && sel === saved.preset) { ok("没有改动"); return; }
+    if (!Object.keys(patch).length && !resets.length) { ok("没有改动"); return; }
     const btn = document.querySelector("#page-actions [data-pa-save]");
     setBusy(btn, true, "保存");
     try {

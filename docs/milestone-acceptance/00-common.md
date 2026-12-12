@@ -35,6 +35,8 @@ New-Item -ItemType Directory -Path "$Root\data" -Force | Out-Null
 data_dir = "$(($Root -replace '\\','/'))/data"
 [admin]
 bind = "127.0.0.1:18080"
+# 验收固定根路径：下面所有 Invoke-RestMethod 都按根拼，不带随机前缀
+path = "/"
 [security]
 allow_plaintext_token = false
 [log]
@@ -62,12 +64,14 @@ $client = (Resolve-Path '.\target\debug\frl-client.exe').Path
 
 & $frl --config $Root\frl.toml endpoint methods 1 tls           # 默认接入点只留 tls
 & $frl --config $Root\frl.toml endpoint listen 1 127.0.0.1:18024
-& $frl --config $Root\frl.toml client add --name 客户端         # 打印接入码（只显示一次）
-& $frl --config $Root\frl.toml tunnel add --client client-a --name t1 --kind tcp --target 127.0.0.1:19001
-# --port 省略即自动分配（10000–20000，见设置项 port_range_*）
+# 建客户端与建隧道只在管理面（CLI 已不提供 client add / tunnel add）：
+#   POST /api/clients  → 返回 invite（只显示一次）
+#   POST /api/tunnels  → client_name/name/kind/target_host/target_port，public_port 省略即自动分配
+# 脚本化参考 tests/e2e/lib/admin.sh；服务端已在运行时也直接可用。
 
 Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'echo', '--listen', '127.0.0.1:19001')
 Start-Process $frl -ArgumentList @('--config', "$Root\frl.toml", 'server')
+# $invite 由管理面 POST /api/clients 的响应取得，再交给客户端
 Start-Process $client -ArgumentList @('--token', $invite, '--server', '127.0.0.1:18024')
 
 & $frl --config $Root\frl.toml bench --addr 127.0.0.1:10001 --bytes 1048576 --conns 4

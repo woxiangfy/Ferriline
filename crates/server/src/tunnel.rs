@@ -2,25 +2,25 @@
 //!
 //! 按 DB 中的隧道定义绑定公网端口（SNI 隧道按域名共享端口，见 [`sni`]）；每条公网
 //! 连接在客户端会话上开一条独立流，先写 6 字节流头 `[tunnel_id][kind][flags]`（yamux 惰性
-//! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay`] 双向转发并结算字节数
+//! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay()`] 双向转发并结算字节数
 //! （比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见 `relay` 模块文档）。
 //!
 //! supervisor 以「事件通知 + 3s 兜底轮询」对齐 DB：管理面写完库后调用
 //! [`Supervisor::notify`]，变更在毫秒级生效；轮询只是兜底（外部直接改库、漏通知），
 //! 收敛慢几秒无妨，高频扫描反而白烧 CPU 与 DB 连接。
+//!
+//! 子模块：`counters`（逐隧道计数与 accept 限速）、`policy`（来源策略
+//! [`SourcePolicy`]）、`tcp`（公网监听与单连接转发）、`sni`（按域名共享端口）、
+//! `health`（客户端上报的目标健康）。
 
-use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use frl_proto::stream::{StreamHead, StreamKind};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use anyhow::{Context, Result};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +28,7 @@ use crate::confighub::ConfigHub;
 use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::security::Security;
-use crate::store::{ConnLogEntry, Store, TunnelRow, now_ms};
+use crate::store::{Store, TunnelRow};
 
 /// 没有操作者信息时写进快照的 actor（轮询收敛、外部直接改库都走这条）
 const SYSTEM_ACTOR: &str = "system";
@@ -40,373 +40,12 @@ const DEFAULT_UDP_IDLE_SECS: i64 = 60;
 /// UDP 每隧道会话上限默认值
 const DEFAULT_UDP_MAX_SESSIONS: i64 = 8192;
 
-/// 丢弃原因
-///
-/// 早先所有丢弃共用一个 `dropped` 计数，于是「被扫描」「被 ACL 拒」「目标挂了」
-/// 「会话表满」「发送队列满」在指标上长得一模一样：既没法据此告警，也没法判断
-/// 该调 ACL、调容量还是查目标。按原因拆开后，`dropped`（总数）仍保留，便于旧
-/// 报表继续工作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DropReason {
-    /// 每隧道 accept 速率超限
-    RateLimit,
-    /// 来源白/黑名单不匹配
-    Acl,
-    /// 来源国家不在允许范围
-    Geo,
-    /// 目标健康检查判定不可用，快速拒绝
-    TargetDown,
-    /// UDP 会话表已满
-    TableFull,
-    /// UDP 会话发送队列已满
-    QueueFull,
-    /// 客户端离线 / 没有可用会话
-    Offline,
-    /// 并发流配额用尽
-    Quota,
-    /// UDP 包超过单包上限
-    Oversize,
-    /// 开流或写流头失败
-    OpenStream,
-}
-
-impl DropReason {
-    const COUNT: usize = 10;
-
-    const ALL: [Self; Self::COUNT] = [
-        Self::RateLimit,
-        Self::Acl,
-        Self::Geo,
-        Self::TargetDown,
-        Self::TableFull,
-        Self::QueueFull,
-        Self::Offline,
-        Self::Quota,
-        Self::Oversize,
-        Self::OpenStream,
-    ];
-
-    /// 指标标签值（`frl_tunnel_dropped_reason_total{reason=...}`）
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::RateLimit => "rate_limit",
-            Self::Acl => "acl",
-            Self::Geo => "geo",
-            Self::TargetDown => "target_down",
-            Self::TableFull => "table_full",
-            Self::QueueFull => "queue_full",
-            Self::Offline => "offline",
-            Self::Quota => "quota",
-            Self::Oversize => "oversize",
-            Self::OpenStream => "open_stream",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// 单条隧道的并发与字节计数
-#[derive(Debug, Default)]
-pub(crate) struct TunnelCounters {
-    /// TCP：在途连接数；UDP：在途会话数
-    pub(crate) active: AtomicUsize,
-    pub(crate) total: AtomicU64,
-    /// 未正常完成的连接（开流失败、转发中断等）
-    pub(crate) failed: AtomicU64,
-    pub(crate) bytes_in: AtomicU64,
-    pub(crate) bytes_out: AtomicU64,
-    /// 按 [`DropReason`] 下标计数
-    dropped: [AtomicU64; DropReason::COUNT],
-}
-
-impl TunnelCounters {
-    /// 结算「公网 → 隧道」字节：同时累加进程级累计（overview / Prometheus 用）
-    pub(crate) fn add_in(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
-        crate::metrics::add_bytes(bytes, 0);
-    }
-
-    /// 结算「隧道 → 公网」字节
-    pub(crate) fn add_out(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
-        crate::metrics::add_bytes(0, bytes);
-    }
-
-    pub(crate) fn drop_inc(&self, reason: DropReason) {
-        self.dropped[reason.index()].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// 记一次失败连接（只在错误分支调用）
-    pub(crate) fn fail_inc(&self) {
-        self.failed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// 丢弃总数（等于各原因之和）
-    pub(crate) fn dropped_total(&self) -> u64 {
-        self.dropped
-            .iter()
-            .map(|counter| counter.load(Ordering::Relaxed))
-            .sum()
-    }
-
-    /// 按原因拆分（只带非零项，避免 JSON 与指标里塞满 0）
-    pub(crate) fn dropped_by_reason(&self) -> BTreeMap<&'static str, u64> {
-        DropReason::ALL
-            .iter()
-            .filter_map(|reason| {
-                let count = self.dropped[reason.index()].load(Ordering::Relaxed);
-                (count > 0).then(|| (reason.as_str(), count))
-            })
-            .collect()
-    }
-}
-
-/// 每秒 accept 计数器（简单的固定窗口限速）
-#[derive(Debug)]
-struct AcceptRate {
-    window: StdMutex<(Instant, u32)>,
-}
-
-impl AcceptRate {
-    fn new() -> Self {
-        Self {
-            window: StdMutex::new((Instant::now(), 0)),
-        }
-    }
-
-    /// `per_sec == 0` 表示不限
-    fn allow(&self, per_sec: u32) -> bool {
-        if per_sec == 0 {
-            return true;
-        }
-        let mut guard = self.window.lock().unwrap_or_else(|err| err.into_inner());
-        let (start, count) = &mut *guard;
-        if start.elapsed() >= Duration::from_secs(1) {
-            *start = Instant::now();
-            *count = 0;
-        }
-        if *count >= per_sec {
-            return false;
-        }
-        *count += 1;
-        true
-    }
-}
-
-/// 隧道统计（管理面展示与验收用）
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TunnelStat {
-    pub tunnel_id: i64,
-    pub client_id: i64,
-    pub client_name: String,
-    pub kind: String,
-    pub public_port: u16,
-    /// TCP：在途公网连接数；UDP：在途会话数；全部断开后必须归零
-    pub active_streams: usize,
-    pub total_streams: u64,
-    /// 未正常完成的连接数
-    pub failed: u64,
-    /// 公网 → 隧道（用户上传）的字节数
-    pub bytes_in: u64,
-    /// 隧道 → 公网（回给用户）的字节数
-    pub bytes_out: u64,
-    /// 丢弃总数（`dropped_by_reason` 之和）
-    pub dropped: u64,
-    /// 按原因拆分的丢弃数（只含非零项，原因见 `DropReason::as_str`）
-    pub dropped_by_reason: BTreeMap<&'static str, u64>,
-    /// 目标健康状态：up / down / unknown（探测未出结果或客户端离线）
-    pub health: &'static str,
-}
-
-/// 隧道级运行期策略：来源过滤与限速
-///
-/// 刻意做成「可原地更新」而不是随监听重建：改一条 CIDR 就断掉在途连接没有任何
-/// 道理，而重建监听还要冒一次 bind 失败的风险。
-pub(crate) struct TunnelPolicy {
-    acl: StdMutex<Option<crate::acl::Acl>>,
-    raw: StdMutex<(String, String)>,
-    countries: StdMutex<crate::geo::CountryRule>,
-    raw_countries: StdMutex<(String, String)>,
-    /// 每方向限速（字节/秒），0 = 不限
-    rate_bps: AtomicU64,
-    /// PROXY protocol 注入模式（`ProxyMode` 的 u8 值）
-    proxy: AtomicU8,
-}
-
-impl TunnelPolicy {
-    fn new(
-        allow: &str,
-        deny: &str,
-        allow_countries: &str,
-        deny_countries: &str,
-        rate_kbps: i64,
-        proxy_proto: &str,
-    ) -> Self {
-        Self {
-            acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
-            raw: StdMutex::new((allow.to_string(), deny.to_string())),
-            countries: StdMutex::new(parse_countries_or_deny(allow_countries, deny_countries)),
-            raw_countries: StdMutex::new((allow_countries.to_string(), deny_countries.to_string())),
-            rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
-            proxy: AtomicU8::new(parse_proxy_mode(proxy_proto).as_u8()),
-        }
-    }
-
-    /// `None` 表示这条隧道不做来源过滤
-    fn acl(&self) -> Option<crate::acl::Acl> {
-        self.acl
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
-    }
-
-    /// 规则为空时返回 `true`，调用方不必先查 is_open
-    ///
-    /// `pub(crate)` 是为了让 UDP 数据面也能复用同一份判定：UDP 没有 accept 环节，
-    /// 只能在建会话（收第一个包）时按来源判断。
-    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
-        match self.acl() {
-            Some(acl) => acl.permits(ip),
-            None => true,
-        }
-    }
-
-    /// 国家黑白名单；两列都空时直接放行，不查 Geo 库
-    ///
-    /// 这里**不克隆规则**：UDP 每个包都会走一遍，克隆两个 `Vec` 等于给高 pps 场景
-    /// 加一份无谓的分配。锁只覆盖纯内存判定，写侧（配置变更）极少，不会成为热点。
-    pub(crate) fn permits_country(&self, ip: IpAddr, geo: &crate::geo::GeoStore) -> bool {
-        self.countries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .permits(ip, geo)
-    }
-
-    pub(crate) fn rate_bps(&self) -> Option<u64> {
-        match self.rate_bps.load(Ordering::Relaxed) {
-            0 => None,
-            value => Some(value),
-        }
-    }
-
-    /// 当前 PROXY protocol 注入模式（数据面每次建流读一次，纯原子读）
-    pub(crate) fn proxy_mode(&self) -> frl_proto::stream::ProxyMode {
-        frl_proto::stream::ProxyMode::from_u8(self.proxy.load(Ordering::Relaxed))
-            .unwrap_or_default()
-    }
-
-    /// 热更新；返回策略是否真的变了（来源规则 / 国家名单 / 限速 / PROXY 模式）
-    ///
-    /// 调用方用这个返回值决定要不要落配置快照：只改国家名单或限速同样是配置变更，
-    /// 不回快照的话「回滚到上一版」会悄悄丢掉这些字段。
-    fn apply(
-        &self,
-        allow: &str,
-        deny: &str,
-        allow_countries: &str,
-        deny_countries: &str,
-        rate_kbps: i64,
-        proxy_proto: &str,
-    ) -> bool {
-        let new_rate = rate_bps_of(rate_kbps).unwrap_or(0);
-        let rate_changed = self.rate_bps.swap(new_rate, Ordering::Relaxed) != new_rate;
-        // 模式变了必须触发广播：客户端要拿到新的 TunnelDef 才会通过注入前的核对
-        let proxy_changed = self
-            .proxy
-            .swap(parse_proxy_mode(proxy_proto).as_u8(), Ordering::Relaxed)
-            != parse_proxy_mode(proxy_proto).as_u8();
-
-        let acl_changed = {
-            let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
-            if raw.0 == allow && raw.1 == deny {
-                false
-            } else {
-                *self.acl.lock().unwrap_or_else(|err| err.into_inner()) =
-                    Some(parse_acl_or_deny(allow, deny));
-                *raw = (allow.to_string(), deny.to_string());
-                true
-            }
-        };
-
-        let geo_changed = {
-            let mut raw = self
-                .raw_countries
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if raw.0 == allow_countries && raw.1 == deny_countries {
-                false
-            } else {
-                *self.countries.lock().unwrap_or_else(|err| err.into_inner()) =
-                    parse_countries_or_deny(allow_countries, deny_countries);
-                *raw = (allow_countries.to_string(), deny_countries.to_string());
-                true
-            }
-        };
-
-        rate_changed || acl_changed || geo_changed || proxy_changed
-    }
-}
-
-/// 解析来源规则；解析失败一律退化成「全部拒绝」并打错误日志
-///
-/// 写库前已校验过（`store::add_tunnel_full` / `set_tunnel_net_policy`），这里仍是
-/// 必要的第二道：手工改库、降级回旧版本留下的数据都可能带非法规则，而「静默放行」
-/// 恰恰是安全策略最不能接受的失效方式。
-fn parse_acl_or_deny(allow: &str, deny: &str) -> crate::acl::Acl {
-    match crate::acl::Acl::parse(allow, deny) {
-        Ok(acl) => acl,
-        Err(err) => {
-            tracing::error!(allow, deny, %err, "来源规则无法解析，已按「拒绝所有来源」处理");
-            crate::acl::Acl::deny_all()
-        }
-    }
-}
-
-/// 国家规则的兜底与 CIDR 一致：解析失败按「拒绝一切」处理
-fn parse_countries_or_deny(allow: &str, deny: &str) -> crate::geo::CountryRule {
-    match crate::geo::CountryRule::parse(allow, deny) {
-        Ok(rule) => rule,
-        Err(err) => {
-            tracing::error!(
-                allow_countries = allow,
-                deny_countries = deny,
-                %err,
-                "来源国家规则无法解析，已按「拒绝所有来源」处理"
-            );
-            crate::geo::CountryRule::deny_all()
-        }
-    }
-}
-
-fn rate_bps_of(rate_kbps: i64) -> Option<u64> {
-    frl_transport::kbps_to_bps(rate_kbps)
-}
-
-/// 解析 PROXY 模式；非法值退化为 `none`（写库前已校验，这里防手工改库）
-fn parse_proxy_mode(value: &str) -> frl_proto::stream::ProxyMode {
-    match frl_proto::stream::ProxyMode::parse(value) {
-        Some(mode) => mode,
-        None => {
-            tracing::error!(proxy_proto = value, "PROXY 模式非法，已按「不注入」处理");
-            frl_proto::stream::ProxyMode::None
-        }
-    }
-}
-
 /// 一条正在监听中的隧道
 struct Running {
     cancel: CancellationToken,
     counters: Arc<TunnelCounters>,
-    policy: Arc<TunnelPolicy>,
-    health: Arc<std::sync::atomic::AtomicU8>,
+    policy: Arc<SourcePolicy>,
+    health: Arc<health::HealthCell>,
     client_id: i64,
     client_name: String,
     kind: String,
@@ -516,17 +155,22 @@ impl Supervisor {
 
     /// 客户端重新接入时把隧道健康状态退回 unknown
     ///
-    /// `down` 只对「客户端在线时目标到底通不通」有意义。客户端掉线到被回收之间，
-    /// 探测拿到的是**已死但还没被摘掉**的会话（QUIC 要等空闲超时），于是把目标
-    /// 误判成 down；若不复位，客户端刚回来就会撞上「隧道不可用，快速拒绝」。
-    /// 退回 unknown 后由下一次探测（≤5s）重新判定，宁可多试一次也不误拒。
+    /// `down` 只对「客户端在线时目标到底通不通」有意义。掉线期间客户端不会再产生
+    /// 真实连接，也就没有新证据；若不复位，客户端刚回来就会撞上「隧道不可用，快速
+    /// 拒绝」，而它的新连接正是重新判定的唯一途径。退回 unknown 后由下一条真实连接
+    /// 重判，宁可多试一次也不误拒。
     pub async fn reset_health(&self, client_id: i64) {
         let map = self.running.lock().await;
         let mut cleared = Vec::new();
         for (id, run) in map.iter() {
-            if run.client_id == client_id
-                && run.health.swap(health::HEALTH_UNKNOWN, Ordering::Relaxed) == health::HEALTH_DOWN
-            {
+            if run.client_id == client_id && run.health.reset() {
+                cleared.push(*id);
+            }
+        }
+        drop(map);
+        let sni = self.sni.lock().await;
+        for (id, runtime) in sni.iter() {
+            if runtime.ctx.client_id == client_id && runtime.ctx.health.reset() {
                 cleared.push(*id);
             }
         }
@@ -534,8 +178,50 @@ impl Supervisor {
             tracing::info!(
                 client_id,
                 tunnels = ?cleared,
-                "客户端重新接入，隧道健康状态已复位（等下一次探测重判）"
+                "客户端重新接入，隧道健康状态已复位（等真实连接重判）"
             );
+        }
+    }
+
+    /// 采信一次客户端上报（`StatsSync` 里的 `TunnelStats.health`）
+    ///
+    /// 只看该客户端名下的隧道；取值非法或没有对应监听的上报直接忽略。状态真正
+    /// 变化时打一条日志，方便对照「用户看到秒失败」的时间点。
+    pub async fn apply_health(&self, client_id: i64, reports: &[frl_proto::msg::TunnelStats]) {
+        let mut changed = Vec::new();
+        {
+            let running = self.running.lock().await;
+            for report in reports {
+                let Some(run) = running.get(&report.tunnel_id) else {
+                    continue;
+                };
+                if run.client_id == client_id && run.health.apply(report.health) {
+                    changed.push((report.tunnel_id, report.health));
+                }
+            }
+        }
+        {
+            let sni = self.sni.lock().await;
+            for report in reports {
+                let Some(runtime) = sni.get(&report.tunnel_id) else {
+                    continue;
+                };
+                if runtime.ctx.client_id == client_id && runtime.ctx.health.apply(report.health) {
+                    changed.push((report.tunnel_id, report.health));
+                }
+            }
+        }
+        for (tunnel_id, state) in changed {
+            match state {
+                health::HEALTH_DOWN => tracing::warn!(
+                    tunnel_id,
+                    "客户端报告目标不可达，隧道标记为不可用（新连接将被快速拒绝）"
+                ),
+                health::HEALTH_UP => {
+                    tracing::info!(tunnel_id, "客户端报告目标可达，隧道恢复放行连接")
+                }
+                _ => tracing::info!(tunnel_id, "目标健康状态退回未知"),
+            }
         }
     }
 
@@ -583,7 +269,7 @@ impl Supervisor {
                 bytes_out: entry.counters.bytes_out.load(Ordering::Relaxed),
                 dropped: entry.counters.dropped_total(),
                 dropped_by_reason: entry.counters.dropped_by_reason(),
-                health: health::health_str(entry.health.load(Ordering::Relaxed)),
+                health: health::health_str(entry.health.state()),
             })
             .collect();
         drop(running);
@@ -685,13 +371,24 @@ impl Supervisor {
                             .get(&row.client_id)
                             .cloned()
                             .unwrap_or_else(|| format!("#{}", row.client_id));
-                        let target_changed = entry.target_host != row.target_host
-                            || entry.target_port != row.target_port as u16
-                            || entry.client_name != client_name;
-                        if target_changed {
+                        let target_moved = entry.target_host != row.target_host
+                            || entry.target_port != row.target_port as u16;
+                        let renamed = entry.client_name != client_name;
+                        if target_moved || renamed {
                             entry.target_host = row.target_host.clone();
                             entry.target_port = row.target_port as u16;
                             entry.client_name = client_name;
+                        }
+                        // 目标换了，旧目标的健康结论对新目标无效：退回 unknown 等真实连接重判。
+                        // 不复位的话，「旧目标已死（down）+ 新目标可用」会卡在快速拒绝里，
+                        // 而快速拒绝又让客户端拿不到新的证据，最长要等它一个过期窗口（90s）。
+                        if target_moved {
+                            entry.health.reset();
+                            tracing::info!(
+                                tunnel_id = row.id,
+                                target = %format!("{}:{}", row.target_host, row.target_port),
+                                "隧道目标已变更，健康状态退回 unknown（等下一条真实连接重判）"
+                            );
                         }
                         // 来源规则/国家名单/限速就地生效，不重建监听；但要落快照
                         let policy_changed = entry.policy.apply(
@@ -702,7 +399,7 @@ impl Supervisor {
                             row.rate_kbps,
                             &row.proxy_proto,
                         );
-                        Some(target_changed || policy_changed)
+                        Some(target_moved || renamed || policy_changed)
                     }
                     None => None,
                 }
@@ -720,7 +417,7 @@ impl Supervisor {
 
             let counters = Arc::new(TunnelCounters::default());
             let rate = Arc::new(AcceptRate::new());
-            let policy = Arc::new(TunnelPolicy::new(
+            let policy = Arc::new(SourcePolicy::new(
                 &row.allow_cidrs,
                 &row.deny_cidrs,
                 &row.allow_countries,
@@ -728,9 +425,8 @@ impl Supervisor {
                 row.rate_kbps,
                 &row.proxy_proto,
             ));
-            let health = Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
+            let health = Arc::new(health::HealthCell::default());
             let cancel = self.cancel.child_token();
-            let probe_cancel = cancel.clone();
             let client_name = names
                 .get(&row.client_id)
                 .cloned()
@@ -813,19 +509,8 @@ impl Supervisor {
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
-                    // 探测跟着监听走：监听被取消时探测也退出。
-                    // UDP 除外：探测是「在客户端 TCP 连一次目标」，UDP 目标上必然失败，
-                    // 结果就是所有健康 UDP 隧道在管理面长期显示 down（复审 R5）。
-                    // UDP 没有可用握手的探测手段，保持 unknown 比报一个错的 down 诚实。
-                    if row.kind != "udp" {
-                        tokio::spawn(health::probe_loop(
-                            self.registry.clone(),
-                            row.client_id,
-                            row.id,
-                            health,
-                            probe_cancel,
-                        ));
-                    }
+                    // 健康不再由服务端探测：客户端用真实数据连接被动判定，随
+                    // `StatsSync` 上报（见 `Supervisor::apply_health`）
                     changed = true;
                 }
                 Err(message) => {
@@ -868,7 +553,6 @@ impl Supervisor {
             .collect();
 
         let mut wanted: HashMap<u16, HashMap<String, Arc<TunnelCtx>>> = HashMap::new();
-        let mut fresh: Vec<(i64, Arc<TunnelCtx>, CancellationToken)> = Vec::new();
         {
             let mut current = self.sni.lock().await;
             let alive: std::collections::HashSet<i64> = sni_rows.iter().map(|row| row.id).collect();
@@ -913,7 +597,7 @@ impl Supervisor {
                     }
                     None => {
                         let counters = Arc::new(TunnelCounters::default());
-                        let policy = Arc::new(TunnelPolicy::new(
+                        let policy = Arc::new(SourcePolicy::new(
                             &row.allow_cidrs,
                             &row.deny_cidrs,
                             &row.allow_countries,
@@ -921,8 +605,7 @@ impl Supervisor {
                             row.rate_kbps,
                             &row.proxy_proto,
                         ));
-                        let health =
-                            Arc::new(std::sync::atomic::AtomicU8::new(health::HEALTH_UNKNOWN));
+                        let health = Arc::new(health::HealthCell::default());
                         let cancel = self.cancel.child_token();
                         let client_name = names
                             .get(&row.client_id)
@@ -944,7 +627,6 @@ impl Supervisor {
                             kind: "sni".to_string(),
                         });
                         structural = true;
-                        fresh.push((row.id, Arc::clone(&ctx), cancel.clone()));
                         current.entry(row.id).or_insert(SniRuntime {
                             port,
                             host: host.clone(),
@@ -958,16 +640,6 @@ impl Supervisor {
                     .or_default()
                     .insert(host.clone(), Arc::clone(&runtime.ctx));
             }
-        }
-
-        for (tunnel_id, ctx, cancel) in fresh {
-            tokio::spawn(health::probe_loop(
-                self.registry.clone(),
-                ctx.client_id,
-                tunnel_id,
-                Arc::clone(&ctx.health),
-                cancel,
-            ));
         }
 
         let mut ports = self.sni_ports.lock().await;
@@ -1059,49 +731,19 @@ fn stat_of_ctx(tunnel_id: i64, ctx: &TunnelCtx) -> TunnelStat {
         bytes_out: ctx.counters.bytes_out.load(Ordering::Relaxed),
         dropped: ctx.counters.dropped_total(),
         dropped_by_reason: ctx.counters.dropped_by_reason(),
-        health: health::health_str(ctx.health.load(Ordering::Relaxed)),
+        health: health::health_str(ctx.health.state()),
     }
 }
 
+mod counters;
 mod health;
+mod policy;
 mod sni;
 mod tcp;
 
 use tcp::{TunnelCtx, accept_loop, bind_listener};
 
+pub use counters::TunnelStat;
+pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};
+pub(crate) use policy::SourcePolicy;
 pub(crate) use tcp::ActiveGuard;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 回归：字节结算必须同时进「逐隧道」与「进程级累计」
-    ///
-    /// UDP 早先只写会话级计数、从不调用这里，导致 UDP 隧道流量在管理面与指标里
-    /// 恒为 0；本用例锁住这条统一的结算入口。
-    #[test]
-    fn counters_account_bytes_and_drop_reasons() {
-        let counters = TunnelCounters::default();
-        let before_in = crate::metrics::bytes_in_total();
-        let before_out = crate::metrics::bytes_out_total();
-
-        counters.add_in(1024);
-        counters.add_out(2048);
-        assert_eq!(counters.bytes_in.load(Ordering::Relaxed), 1024);
-        assert_eq!(counters.bytes_out.load(Ordering::Relaxed), 2048);
-        assert!(
-            crate::metrics::bytes_in_total() >= before_in + 1024,
-            "进程级累计必须同步增长"
-        );
-        assert!(crate::metrics::bytes_out_total() >= before_out + 2048);
-
-        counters.drop_inc(DropReason::TableFull);
-        counters.drop_inc(DropReason::TableFull);
-        counters.drop_inc(DropReason::Acl);
-        assert_eq!(counters.dropped_total(), 3);
-        let reasons = counters.dropped_by_reason();
-        assert_eq!(reasons.get("table_full"), Some(&2));
-        assert_eq!(reasons.get("acl"), Some(&1));
-        assert!(!reasons.contains_key("queue_full"), "只带非零项");
-    }
-}

@@ -25,6 +25,8 @@ data_dir = 'C:\frl\data'
 
 [admin]
 bind = "127.0.0.1:8080"
+# 入口前缀：默认 auto（首启生成随机前缀，URL 看启动日志或 frl admin path）
+path = "auto"
 
 [security]
 allow_insecure = false
@@ -33,6 +35,7 @@ allow_plaintext_token = false
 [log]
 level = "info"
 '@ | Set-Content -Encoding utf8 C:\frl\frl.toml
+# 需要全部可写键（含 TLS / 随机入口路径）时，用包内的完整模板：Copy-Item C:\frl\frl.toml.example C:\frl\frl.toml
 
 cd C:\frl
 .\frl.exe --config C:\frl\frl.toml --check-config        # 看最后两行 db/tls 路径对不对
@@ -43,9 +46,8 @@ New-NetFirewallRule -DisplayName 'frl 接入点 tcp' -Direction Inbound -Protoco
 New-NetFirewallRule -DisplayName 'frl 接入点 udp' -Direction Inbound -Protocol UDP -LocalPort 8024 -Action Allow
 New-NetFirewallRule -DisplayName 'frl 隧道端口'   -Direction Inbound -Protocol TCP -LocalPort 10000-20000 -Action Allow
 
-# 建客户端拿接入码（frl1://…，只显示一次）+ 建映射：内网 127.0.0.1:22 → 服务端 10000
-.\frl.exe --config C:\frl\frl.toml client add --name laptop
-.\frl.exe --config C:\frl\frl.toml tunnel add --client laptop --name ssh --kind tcp --target 127.0.0.1:22
+# 取管理面入口路径；客户端与映射都在管理面建（frl-client 只认接入码）
+.\frl.exe --config C:\frl\frl.toml admin path
 
 # 注册为服务（需要 nssm.exe，见 §3.2）
 .\windows-service.ps1 -Action install -Exe C:\frl\frl.exe -Args '--config C:\frl\frl.toml server'
@@ -245,6 +247,9 @@ Start-Service frl                                 # 启动时自动跑迁移
 
 迁移只增不改，升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会拒绝启动。
 
+> `0.1.0` 未对外发版前是例外：schema 已合并为单一 `0001_init.sql`，拆分迁移时代建的旧库
+> 不能升级——启动会报「由合并前的拆分迁移创建」，按提示复制 `data_dir` 留档后删库重建。
+
 ### 回滚
 
 ```powershell
@@ -263,7 +268,8 @@ Start-Service frl
 
 ```powershell
 ssh -N -L 8080:127.0.0.1:8080 user@服务器
-# 本地浏览器 http://127.0.0.1:8080
+# 浏览器打开启动日志里的 entry（形如 http://127.0.0.1:8080/<前缀>/）
+# 忘了前缀：.\frl.exe --config C:\frl\frl.toml admin path
 ```
 
 或者 RDP 到服务器本机开浏览器。要让管理面直接对外，按 `docs/deployment.md` §3.3 处理（配反代或 `[admin] tls = true` 加真证书），**别只把 bind 改成 `0.0.0.0`**。
@@ -299,4 +305,4 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 - **别在服务运行时覆盖 `frl.exe`**——文件被锁，先 `Stop-Service`。
 - **别把接入码写进服务参数或脚本**——`nssm get`、事件日志都看得见；用 `--token-file` + `icacls`。
 - **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
-- **别手改 `migrations/*.sql`**——sqlx 校验 checksum，改了服务端起不来。
+- **别手改 `migrations/0001_init.sql`**——发版前它是唯一迁移，改完必须删旧开发库重建；sqlx 校验 checksum，动过之后旧库直接起不来。

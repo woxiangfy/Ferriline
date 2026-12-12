@@ -102,14 +102,13 @@ fn promote(addr: SocketAddr) -> std::net::Ipv6Addr {
 /// 数据流类型（**线格式**，与 `tunnels.kind` 不是同一个集合）
 ///
 /// `sni` 隧道在线上仍然是 `Tcp`：SNI 分流只发生在服务端的公网监听侧，隧道里
-/// 跑的还是原始字节。`Probe` 是服务端发起的健康探测流，不承载用户数据。
+/// 跑的还是原始字节。健康状态不再占用流类型：客户端用真实数据连接被动判定，
+/// 随 `StatsSync` 上报（见 `msg::TunnelStats::health`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StreamKind {
     Tcp = 1,
     Udp = 2,
-    /// 健康检查：客户端连一下目标，成功写 1 字节即可
-    Probe = 3,
 }
 
 impl StreamKind {
@@ -121,7 +120,6 @@ impl StreamKind {
         Some(match value {
             1 => Self::Tcp,
             2 => Self::Udp,
-            3 => Self::Probe,
             _ => return None,
         })
     }
@@ -131,7 +129,6 @@ impl StreamKind {
         match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
-            Self::Probe => "probe",
         }
     }
 
@@ -178,7 +175,7 @@ pub struct StreamHead {
     pub tunnel_id: u32,
     pub kind: StreamKind,
     pub proxy: ProxyMode,
-    /// `proxy != None` 时必须存在；`Probe`/`Udp` 流恒为 `None`
+    /// `proxy != None` 时必须存在；`Udp` 流恒为 `None`
     pub addr: Option<StreamAddrs>,
 }
 
@@ -423,12 +420,22 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for kind in [StreamKind::Tcp, StreamKind::Udp, StreamKind::Probe] {
+        for kind in [StreamKind::Tcp, StreamKind::Udp] {
             let head = StreamHead::new(7, kind);
             let bytes = head.encode();
             assert_eq!(bytes.len(), STREAM_HEAD_LEN);
             assert_eq!(StreamHead::decode(&bytes).unwrap(), head);
         }
+    }
+
+    /// 3 曾是健康探测流，已随「被动健康上报」删除：必须当成未知类型拒绝
+    #[test]
+    fn retired_probe_kind_is_rejected() {
+        assert_eq!(StreamKind::from_u8(3), None);
+        assert_eq!(
+            StreamHead::decode(&[0, 0, 0, 1, 3, 0]),
+            Err(StreamHeadError::UnknownKind(3))
+        );
     }
 
     /// PROXY 地址块：v4 / v6 / 混族都要能原样往返，且长度可被 `extra_len` 预测

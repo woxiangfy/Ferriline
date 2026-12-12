@@ -1,8 +1,15 @@
 //! 控制面：心跳与配置下发（Ready 阶段）。
 
+use tokio::io::AsyncWrite;
+
 use super::*;
 
-/// Ready 阶段：定期心跳 + 处理配置下发
+/// 健康状态变化的去抖窗口：同一波变化合并成一次上报
+const STATS_DEBOUNCE: Duration = Duration::from_millis(200);
+/// 状态补发的最小间隔（周期上报之外的额外上报上限）
+const STATS_MIN_GAP: Duration = Duration::from_secs(5);
+
+/// Ready 阶段：定期心跳 + 处理配置下发 + 健康变化即时补发统计
 ///
 /// 这里的「断开」都归为 `Outcome::Disconnected`（而不是错误）：调用方据此区分
 /// 「会话曾建立」与「建连/握手失败」，前者不应累加失败次数、也不该切换端点。
@@ -11,6 +18,7 @@ pub(super) async fn ready_loop(
     heartbeat_secs: u64,
     table: TunnelTable,
     connected_at: Instant,
+    mut health_rx: mpsc::Receiver<()>,
 ) -> Result<Outcome> {
     let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
     let mut last_rx = Instant::now();
@@ -21,8 +29,14 @@ pub(super) async fn ready_loop(
         tokio::time::interval_at(tokio::time::Instant::now() + STATS_INTERVAL, STATS_INTERVAL);
     stats_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut reader, mut writer) = tokio::io::split(ctrl);
+    // 健康变化要「立即」让服务端看到（否则快速拒绝会白白多拒 30s），但大批隧道
+    // 同时抖动时不能变成刷帧：200ms 内合并、两次补发至少间隔 5s。
+    let mut last_stats_at = tokio::time::Instant::now();
+    let mut health_due: Option<tokio::time::Instant> = None;
+    let mut health_open = true;
 
     loop {
+        let due = health_due;
         tokio::select! {
             _ = ticker.tick() => {
                 let ping = Ping { ts: now_ms() };
@@ -36,15 +50,29 @@ pub(super) async fn ready_loop(
                 }
             }
             _ = stats_ticker.tick() => {
-                let sync = StatsSync {
-                    ts: now_ms(),
-                    per_tunnel: table.snapshot().await,
-                };
-                if let Err(err) = frameio::write_msg(&mut writer, MsgType::StatsSync, &sync).await {
+                last_stats_at = tokio::time::Instant::now();
+                if let Err(err) = report_stats(&mut writer, &table).await {
                     tracing::debug!(error = %err, "上报统计失败");
                     return Ok(Outcome::Disconnected { uptime: connected_at.elapsed() });
                 }
-                tracing::debug!(tunnels = sync.per_tunnel.len(), "已上报隧道统计");
+            }
+            _ = wait_until(due) => {
+                health_due = None;
+                last_stats_at = tokio::time::Instant::now();
+                if let Err(err) = report_stats(&mut writer, &table).await {
+                    tracing::debug!(error = %err, "上报统计失败");
+                    return Ok(Outcome::Disconnected { uptime: connected_at.elapsed() });
+                }
+            }
+            maybe = health_rx.recv(), if health_open => {
+                if maybe.is_none() {
+                    // 数据面已退出：不再有健康变化，靠周期上报即可
+                    health_open = false;
+                    continue;
+                }
+                let due = (tokio::time::Instant::now() + STATS_DEBOUNCE)
+                    .max(last_stats_at + STATS_MIN_GAP);
+                health_due = Some(health_due.map_or(due, |current| current.min(due)));
             }
             frame = frameio::read_frame_auto(&mut reader) => {
                 last_rx = Instant::now();
@@ -100,5 +128,32 @@ pub(super) async fn ready_loop(
                 }
             }
         }
+    }
+}
+
+/// 上报一次全量统计快照（周期上报与健康补发共用）
+async fn report_stats<W: AsyncWrite + Unpin>(writer: &mut W, table: &TunnelTable) -> Result<()> {
+    let sync = StatsSync {
+        ts: now_ms(),
+        per_tunnel: table.snapshot().await,
+    };
+    frameio::write_msg(writer, MsgType::StatsSync, &sync).await?;
+    tracing::debug!(
+        tunnels = sync.per_tunnel.len(),
+        health = ?sync
+            .per_tunnel
+            .iter()
+            .map(|stat| (stat.tunnel_id, stat.health))
+            .collect::<Vec<_>>(),
+        "已上报隧道统计"
+    );
+    Ok(())
+}
+
+/// 等到 `due`；没有待发任务时永久挂起（让 `select!` 这一支永不就绪）
+async fn wait_until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
     }
 }

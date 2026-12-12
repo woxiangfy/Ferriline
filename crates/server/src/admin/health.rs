@@ -249,7 +249,7 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
         ));
     }
     out.push_str(
-        "# HELP frl_tunnel_healthy 该隧道目标是否可用（1=up，0=down；unknown 不计入）\n# TYPE frl_tunnel_healthy gauge\n",
+        "# HELP frl_tunnel_healthy 该隧道目标是否可用（客户端被动上报：1=up，0=down；unknown 不计入）\n# TYPE frl_tunnel_healthy gauge\n",
     );
     for stat in &stats {
         if stat.health == "up" || stat.health == "down" {

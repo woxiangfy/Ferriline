@@ -21,16 +21,18 @@ crates/server/src/
 │  └─ session.rs      # 控制流握手、HelloAck/ConfigSync、会话读循环与收尾
 ├─ registry.rs        # 在线会话注册表（client_id → 会话集合；选路与配额）
 ├─ confighub.rs       # 配置版本 + 快照 + 推送（隧道/策略变更共用）
-├─ tunnel.rs          # 隧道 supervisor：与 DB diff、起停监听、计数
+├─ tunnel.rs          # 隧道 supervisor：与 DB diff、起停监听、SNI 运行态
+│  ├─ counters.rs     # 逐隧道计数（连接/字节/丢弃原因）与 accept 限速
+│  ├─ policy.rs       # 来源策略 `SourcePolicy`（CIDR / 国家 / 限速 / PROXY 注入）
 │  ├─ tcp.rs          # 公网监听、accept 限速、单连接转发
 │  ├─ sni.rs          # SNI 分流：按端口 accept、读 ClientHello、查路由表
-│  └─ health.rs       # 目标健康检查（借数据面开 Probe 流）
+│  └─ health.rs       # 目标健康状态单元（被动上报：采信 / 过期 / 复位，不做探测）
 ├─ udp.rs             # UDP 会话表与转发
 ├─ acl.rs             # 隧道级来源地址过滤（CIDR，deny 优先）
 ├─ allocator.rs       # 端口区间；TunnelWriter 把「分配 + 写库」放进同一临界区
 ├─ security.rs        # 预设/策略矩阵（取值、合并、校验、运行时计数）
 │  └─ abuse.rs        # fail2ban 与探测限流的滑动窗口状态
-├─ policy.rs          # 单客户端策略（目标白名单 / 类型 / 流上限）
+├─ client_policy.rs   # 单客户端准入策略（目标白名单 / 类型 / 流上限）
 ├─ enroll.rs          # 接入码生成（服务器级路径 + 启用端点方式并集；不含地址）
 ├─ auth.rs            # 管理面登录、会话、口令
 ├─ cert.rs            # 自签证书与 SPKI 指纹
@@ -177,7 +179,8 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - 按客户端聚合的量：配置推送（每条会话各发一份，备线接管不能拿旧配置）、`kick`（取消全部会话）、`max_streams`（配额按客户端共享，否则并行接入等于把上限翻倍）、在线数（`sessions_online` 是会话数，`frl_clients_online` / `/api/overview` 的 `clients_online` 才是客户端数）。
 - `/api/clients` 的每行带 `carriers`（该客户端当前各条会话的承载名），UI 承载列据此显示「wss + quic」这类多路状态。
 - **`routed` 计数**：每条会话记录被 `session_of` 选中的次数，`/api/sessions` 带出。它是「这条线到底有没有在干活」的唯一直接证据——主备下备线应长期为 0，轮转下两条都该 > 0；若「在线但 `routed` 恒为 0」，说明对端已死而空闲超时还没到。
-- **健康复位**：客户端重新接入时（`serve_session` 拿到会话后）调 `Supervisor::reset_health`，把该客户端名下所有 `down` 的隧道退回 `unknown`。不回退的话，掉线那 20s 里探测拿到的是「已死未收」的旧会话，会把目标误判成 down，客户端刚回来就吃「隧道不可用、快速拒绝」。
+- **健康复位**：客户端重新接入时（`serve_session` 拿到会话后）调 `Supervisor::reset_health`，把该客户端名下所有 `down` 的隧道退回 `unknown`。`down` 只对「客户端在线时目标到底通不通」成立；掉线期间客户端不再产生真实连接，也就没有新证据，不复位的话它刚回来就会吃「隧道不可用、快速拒绝」，而它的新连接正是重新判定的唯一途径。
+- **健康完全被动**：服务端不再为健康开任何流（v3 删除了 `Probe` 流）。客户端的真实 TCP 数据流在连目标那一步就顺手判定——成功一次即 `up`，连续 2 次「拒绝 / 不可达 / 超时」即 `down`（成功一次清零），从未连接保持 `unknown`，`down` 后 90s 无新证据退回 `unknown`。结论随 `StatsSync` 上报（`TunnelStats.health`），状态变化时客户端额外补发一次（200ms 去抖、最少间隔 5s）。服务端以 `HealthCell` 存「值 + 最近证据时间」：超过两个上报周期（60s）没有更新即视为 `unknown`；客户端离线（会话被移除、不再上报）自然过期。**`unknown` 不采信**：它是「这条会话没有证据」而不是结论——主备选路下备用会话永远分不到流、每 30s 恒报 `unknown`，照单全收会周期性抹掉主会话刚报的 `down` / `up`，快速拒绝就时灵时不灵；`down` 的退场由 60s 过期完成，不需要客户端显式报 `unknown`。`StatsHub` 的跨会话合并同口径（`unknown` 不参与「最新一份」竞争）。`accept` 闸门的 `target_down` 快速拒绝读的就是这个聚合值，零流量隧道不会被判死。
 
 ### 6.6 管理 REST API
 

@@ -7,8 +7,8 @@
 脚本来源：`%TEMP%\frl-m2-e2e.ps1`（按需重建，逻辑如下）。
 
 1. 建临时目录与 `frl.toml`，启用 `tls` 承载（127.0.0.1:18024）。
-2. `client add` 两次，用正则从输出提取 `frl1://...` 两条接入码。
-3. `tunnel add` 三条：客户端 -a → 19001/19002，客户端 -b → 19003，端口 10001/10002/10003。
+2. `POST /api/clients` 两次，从响应 `invite` 字段取两条 `frl1://...` 接入码（CLI 已无 `client add`）。
+3. `POST /api/tunnels` 三条：客户端 -a → 19001/19002，客户端 -b → 19003，端口 10001/10002/10003（CLI 已无 `tunnel add`）。
 4. 启动 3 个 `frl echo`、1 个 `frl server`、2 个 `frl-client`。
 5. 轮询 `/api/overview` 直到 `sessions_online=2 且 tunnels_running=3`。
 6. 对 10001/10002/10003 各做一次「写 4 字节读回 4 字节」校验。

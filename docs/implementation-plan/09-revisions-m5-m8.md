@@ -11,7 +11,7 @@
 | --- | --- |
 | `server/auth.rs`（新） | 单管理员会话：`Argon2id` 口令哈希（`hash_password`/`verify_password`，口令 ≥ 8 位）、内存会话表（TTL 默认 12h，来自设置项 `admin_session_ttl_hours`）、登录失败限流（同一用户名 5 次/5 分钟 → 429 带 `retry_after_secs`）、`SESSION_COOKIE="frl_sid"` 的 Cookie 拼装与解析 |
 | `server/admin.rs` | `AdminState{store,registry,started_at,ready,tunnels,stats,pin,alloc,auth,admin_user}`；`/api/auth/login` 单独挂载（不要求会话），其余 REST 走 `require_auth` 中间件：Cookie 会话校验 + 非 GET 必须带 `X-CSRF-Token`；统一错误体 `{code,message}` 映射 400/401/403/404/409/422/429/500；`/healthz`、`/readyz`、`/metrics` 不鉴权 |
-| `server/admin.rs`（设置项） | `SETTING_KEYS` 8 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`；数值项做区间校验，越界 422，未知键 400 |
+| `server/admin.rs`（设置项） | 设置项白名单（现为 `store::SETTING_KEYS`，12 项：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`、`traffic_minute_days`、`traffic_hour_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`）；数值项做区间校验，越界 422，未知键 400。白名单只有一处，`frl setting list|set` 与管理面共用（CLI 同样拒绝未知键） |
 | `server/ui/index.html`（新，`include_str!` 内嵌） | 单文件管理页（约 20 KB，无外部请求、无构建步骤）：登录、总览、客户端（一次性接入码展示与复制）、隧道（含实时 stats）、承载、设置（含改口令）、连接日志；`api()` 统一注入 CSRF 头，遇 401 自动回登录 |
 | `server/main.rs` | `frl admin set-password [--password]` / `frl admin clear-password`；启动时构造 `Auth` 并读取 `admin_session_ttl_hours`，口令未设置时打 WARN |
 | `server/store.rs` | `update_client`/`delete_client`/`reset_client_token`、`tunnel_by_id`/`update_tunnel`/`delete_tunnel`/`used_ports`、`recent_connection_logs`/`prune_connection_logs`、`setting_i64`、`set_carrier_full`；冲突用 `TunnelConflict`/`ColumnConflict` 表达（REST 映射 409） |
@@ -51,7 +51,7 @@ Windows 端到端验收（`%TEMP%\frl-m5-e2e.ps1`，全部通过）：
 | --- | --- |
 | `proto/rule.rs`（新） | `IpNet`（CIDR/单 IP，v4/v6）、`TargetRule`（`host:port`、`host`、`*.suffix`、`CIDR`、`[v6]:port`）、`ip_allowed`/`target_allowed`。**规则非法返回 `Err`**，调用方必须当拒绝处理，不能静默放行；10 条单测覆盖 v4/v6、跨地址族、通配、端口、非法规则 |
 | `server/security.rs`（新） | `Preset{strict,balanced,compat}` 三档基线；`Settings`（16 项：客户端/隧道/流/连接数上限、accept 速率、IP 白名单强制、两道有效期默认值、fail2ban 三参数、伪装响应、探测限流）；`Patch` 字段级覆盖；`validate` 区间与组合校验；`check_strict_tightening`（strict 下放宽 → 422）；`carrier_allowed_by_preset`（strict 只放行加密承载，quic 自带加密）；`Security`（`RwLock<Arc<Loaded>>` 热更新，reload 时清空 fail2ban 状态）；`AbuseGuard`（fail2ban 滑动窗口 + 探测限流窗口 + 定期 prune） |
-| `server/policy.rs` | `ClientPolicy` 增 `allowed_kinds`；`effective_max_streams(global)`（客户端取 min(全局)）；`kind_allowed`；`validate`（承载/类型枚举、CIDR 与目标规则格式）；`check_tighten`（strict 下 `max_streams` 不得超全局、不得允许明文承载）；未知字段保持忽略（向前兼容），JSON 结构错误必须拒绝接入 |
+| `server/client_policy.rs` | `ClientPolicy` 增 `allowed_kinds`；`effective_max_streams(global)`（客户端取 min(全局)）；`kind_allowed`；`validate`（承载/类型枚举、CIDR 与目标规则格式）；`check_tighten`（strict 下 `max_streams` 不得超全局、不得允许明文承载）；未知字段保持忽略（向前兼容），JSON 结构错误必须拒绝接入 |
 | `server/bridge.rs` | `BridgeCtx.security`；`admit()`：封禁 → 探测限流 → 全局/单 IP 连接数（上限来自策略，热更新后下一次 accept 生效）；`authorize()` 增「预设承载限制」「IP 白名单（全局强制 + 客户端规则）」，失败计数进 fail2ban；`HelloAck.max_streams` 与 `ConfigSync.policy` 用合并后的值；`session_loop` 增 30s 重校验（停用 / 凭证到期 → 写 `GoAway` 后断开）；`Registry` 增 `try_acquire_stream`（每客户端在途流计数 + `StreamSlot` Drop 归还）、`set_max_streams`、会话结束时清空脏计数 |
 | `server/tunnel.rs` | `TunnelCtx.security`；每隧道 accept 限速（1s 固定窗口，超限直接断开并计入 `dropped`）；`forward` 开流前申请流配额，超限直接关闭；`push_policy()`：策略变更只递增 revision 并只推该客户端（`broadcast` 只覆盖隧道变更，否则策略改动永远不推送——本次踩到的坑） |
 | `server/udp.rs` | UDP 会话同样占用流配额（`Session._stream_slot`），会话移除自动归还 |

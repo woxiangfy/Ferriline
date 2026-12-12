@@ -67,6 +67,7 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+path = "/"
 tls = true
 
 [log]

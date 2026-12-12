@@ -28,9 +28,10 @@ M8 高并发停滞、SNI 分流、隧道 ACL / 限速 / 健康检查、配置快
   `PROTO_VER=2` 且不保留旧版本窗口，**服务端与客户端必须同版本**；同一内网目标禁止混用模式。
 - **数据面国家黑白名单（Geo，per-tunnel）**：`allow_countries` / `deny_countries`
   （ISO 3166-1 alpha-2，deny 优先，空 allow 不限），TCP / SNI / UDP 共用同一判定入口；
-  库用本地 DB-IP Lite CSV（`data_dir/geoip/country-v4.csv`、`country-v6.csv`，不联网、不新增依赖），
+  库用本地 DB-IP Lite CSV（`data_dir/geoip/country-v4.csv(.gz)`、`country-v6.csv(.gz)`，不联网；
+  支持 gzip 存储，解压用纯 Rust flate2，不链系统 zlib），
   按文件变化 60s 内热重载；已配置国家名单但库缺失/损坏时拒绝启动，库不可用时拒绝写入（`422`）。
-  `frl geoip status|reload`、`frl tunnel add --allow-countries/--deny-countries`；
+  `frl geoip status|reload`；国家名单在建隧道时由管理面写入（CLI 已无 `tunnel add`）；
   指标 `frl_geo_db_ok` / `frl_geo_db_age_seconds` / `frl_geo_db_rows` / `frl_geo_denied_total`。
   **客户端接入面不做 Geo**（只限制公网访客访问隧道端口）。
 - **数据库快照 CLI**：`frl db backup|restore|check`（`VACUUM INTO` 一致性快照、恢复前必须停服、

@@ -1,5 +1,6 @@
 /target
 /data
+/geoip
 *.db
 *.db-wal
 *.db-shm

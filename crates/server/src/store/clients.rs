@@ -42,7 +42,7 @@ impl Store {
         let rows = sqlx::query_as::<_, ClientRow>(
             "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                    client_hostname, last_carrier, online, last_seen_at, created_at
+                    client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -70,7 +70,7 @@ impl Store {
         let row = sqlx::query_as::<_, ClientRow>(
             "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                    client_hostname, last_carrier, online, last_seen_at, created_at
+                    client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients
              WHERE token_hash = ?
                 OR (token_prev_hash = ? AND token_prev_at IS NOT NULL AND token_prev_at >= ?)
@@ -95,6 +95,8 @@ impl Store {
     }
 
     /// 更新在线状态与 客户端信息
+    ///
+    /// `peer` 只在成功接入时传入；断线写回时传 `None`，保留上一次的来源 IP。
     pub async fn set_online(
         &self,
         client_id: i64,
@@ -102,12 +104,14 @@ impl Store {
         carrier: Option<&str>,
         client_version: Option<&str>,
         client_hostname: Option<&str>,
+        peer: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE clients
              SET online = ?, last_carrier = COALESCE(?, last_carrier),
                  client_version = COALESCE(?, client_version),
                  client_hostname = COALESCE(?, client_hostname),
+                 last_peer = COALESCE(?, last_peer),
                  last_seen_at = ?
              WHERE id = ?",
         )
@@ -115,6 +119,7 @@ impl Store {
         .bind(carrier)
         .bind(client_version)
         .bind(client_hostname)
+        .bind(peer)
         .bind(now_ms())
         .bind(client_id)
         .execute(&self.pool)
@@ -136,7 +141,7 @@ impl Store {
         let row = sqlx::query_as::<_, ClientRow>(
             "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                    client_hostname, last_carrier, online, last_seen_at, created_at
+                    client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients WHERE name = ? LIMIT 1",
         )
         .bind(name)
@@ -150,7 +155,7 @@ impl Store {
         let row = sqlx::query_as::<_, ClientRow>(
             "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                    client_hostname, last_carrier, online, last_seen_at, created_at
+                    client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
              FROM clients WHERE id = ? LIMIT 1",
         )
         .bind(id)

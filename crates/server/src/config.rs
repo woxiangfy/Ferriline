@@ -37,11 +37,12 @@ pub struct AdminConfig {
     pub tls_cert: Option<PathBuf>,
     /// 外部私钥（PEM）
     pub tls_key: Option<PathBuf>,
-    /// 管理面入口路径：`"/"`（默认，全部路径都在根下）| `"auto"`（首启随机生成后固定）| 显式路径
+    /// 管理面入口路径：`"auto"`（默认，首启随机生成后固定）| `"/"`（全部路径都在根下）| 显式路径
     ///
     /// 与 `bind` 同属 bootstrap 层：它决定「怎么到达管理面」，不可能由管理面自己下发。
     /// `auto` 生成的值落在 `data_dir/admin.path`（0600），那是**状态**而不是第二个配置源，
-    /// 显式路径永远优先。
+    /// 显式路径永远优先。默认值选 `auto` 而不是 `/`：随机前缀几乎没有成本，
+    /// 却能让「管理面被扫到」这件事不发生。
     pub path: String,
 }
 
@@ -81,7 +82,7 @@ impl Default for AdminConfig {
             tls: false,
             tls_cert: None,
             tls_key: None,
-            path: "/".to_string(),
+            path: "auto".to_string(),
         }
     }
 }
@@ -196,7 +197,7 @@ impl Config {
         self.data_dir.join("tls")
     }
 
-    /// GeoIP 库目录（运维放置 `country-v4.csv` / `country-v6.csv`）
+    /// GeoIP 库目录（运维放置 `country-v4.csv(.gz)` / `country-v6.csv(.gz)`）
     pub fn geoip_dir(&self) -> PathBuf {
         self.data_dir.join("geoip")
     }
@@ -226,6 +227,8 @@ mod tests {
         let config = Config::default();
         assert!(config.validate().is_ok());
         assert!(!config.admin_bind_is_public());
+        // 默认走随机入口前缀：加固默认打开，而不是让用户记得去打开
+        assert_eq!(config.admin.path, "auto");
     }
 
     #[test]
@@ -233,6 +236,14 @@ mod tests {
         let err = toml::from_str::<Config>("data_dir = 1").unwrap_err();
         assert!(err.to_string().contains("data_dir"));
         assert!(toml::from_str::<Config>("unknown_key = true").is_err());
+    }
+
+    #[test]
+    fn example_template_parses() {
+        // 仓库根的模板列出全部可用键；它一旦与 Config 字段漂移（多写/少写/拼错），
+        // 这里立刻失败，而不是等用户 cp 之后启动才报 deny_unknown_fields。
+        let config: Config = toml::from_str(include_str!("../../../frl.toml.example")).unwrap();
+        config.validate().unwrap();
     }
 
     #[test]

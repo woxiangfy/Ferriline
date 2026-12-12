@@ -209,6 +209,34 @@ pub struct ConfigAck {
     pub failed: Vec<FailedTunnel>,
 }
 
+/// 目标健康状态（`TunnelStats.health` 的取值，**线格式**）
+///
+/// 由客户端用**真实数据连接**被动判定：连目标成功即 up，连续失败即 down，
+/// 没有任何证据（从未连过 / down 后长时间无新证据 / 客户端离线）一律 unknown。
+/// 服务端不合成探测，只采信上报值，因此 up 与 down 都代表「真的试过」。
+pub mod health {
+    /// 没有可用证据
+    pub const UNKNOWN: u8 = 0;
+    /// 最近一次真实连接成功
+    pub const UP: u8 = 1;
+    /// 连续多次真实连接失败
+    pub const DOWN: u8 = 2;
+
+    /// 与 REST / UI / 指标一致的字符串
+    pub fn as_str(value: u8) -> &'static str {
+        match value {
+            UP => "up",
+            DOWN => "down",
+            _ => "unknown",
+        }
+    }
+
+    /// 是否为合法取值（未知类型不该被采信）
+    pub fn is_valid(value: u8) -> bool {
+        value <= DOWN
+    }
+}
+
 /// `StatsSync`：客户端周期上报（M2 起使用）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelStats {
@@ -216,6 +244,11 @@ pub struct TunnelStats {
     pub open_streams: u32,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// 目标健康状态（[`health::UNKNOWN`] / [`health::UP`] / [`health::DOWN`]）
+    ///
+    /// 旧客户端不带该字段时按 unknown 处理：宁可显示「未知」，也不假装健康。
+    #[serde(default)]
+    pub health: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,5 +339,37 @@ mod tests {
         let back: Hello = serde_json::from_str(&json).unwrap();
         assert_eq!(back.token, "abc");
         assert_eq!(back.hostname.as_deref(), Some("devbox"));
+    }
+
+    /// 健康状态随统计上报：字段缺失（旧上报）必须解析成 unknown 而不是报错
+    #[test]
+    fn stats_health_field_is_backward_tolerant() {
+        let old = r#"{"ts":1,"per_tunnel":[{"tunnel_id":7,"open_streams":1,"bytes_in":2,"bytes_out":3}]}"#;
+        let sync: StatsSync = serde_json::from_str(old).unwrap();
+        assert_eq!(sync.per_tunnel[0].health, health::UNKNOWN);
+
+        let sync = StatsSync {
+            ts: 2,
+            per_tunnel: vec![TunnelStats {
+                tunnel_id: 7,
+                open_streams: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                health: health::DOWN,
+            }],
+        };
+        let json = serde_json::to_string(&sync).unwrap();
+        assert!(json.contains("\"health\":2"), "实际输出: {json}");
+        let back: StatsSync = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.per_tunnel[0].health, health::DOWN);
+    }
+
+    #[test]
+    fn health_values_are_bounded() {
+        assert_eq!(health::as_str(health::UNKNOWN), "unknown");
+        assert_eq!(health::as_str(health::UP), "up");
+        assert_eq!(health::as_str(health::DOWN), "down");
+        assert!(health::is_valid(health::DOWN));
+        assert!(!health::is_valid(3));
     }
 }

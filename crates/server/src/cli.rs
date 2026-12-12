@@ -29,7 +29,7 @@ pub(super) struct Cli {
 pub(super) enum Command {
     /// 启动服务端（默认命令）
     Server,
-    /// 客户端管理（登记身份与接入码；运行客户端请用独立二进制 frl-client）
+    /// 客户端列表（登记与发码只在管理面；运行客户端请用独立二进制 frl-client）
     Client {
         #[command(subcommand)]
         action: ClientAction,
@@ -44,7 +44,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: SettingAction,
     },
-    /// 隧道管理
+    /// 隧道列表与开关（新增只在管理面）
     Tunnel {
         #[command(subcommand)]
         action: TunnelAction,
@@ -117,19 +117,6 @@ pub(super) enum Command {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ClientAction {
-    /// 新增客户端并打印接入码（只展示一次）
-    Add {
-        #[arg(long)]
-        name: String,
-        /// 首次接入截止：多少小时内必须接入（0=不限）
-        #[arg(long, default_value_t = 0)]
-        enroll_ttl_hours: u64,
-        /// 凭据有效期：多少天后失效（0=不限）
-        #[arg(long, default_value_t = 0)]
-        token_ttl_days: u64,
-        #[arg(long)]
-        remark: Option<String>,
-    },
     /// 列出客户端
     List,
 }
@@ -253,53 +240,41 @@ pub(super) enum GeoipAction {
 }
 
 #[derive(Debug, Subcommand)]
-// `Add` 有十余个字段，远大于 Enable/Disable；装箱只为一个 clap 参数结构体换来间接层，
-// 不值得，这里直接放行
-#[allow(clippy::large_enum_variant)]
 pub(super) enum TunnelAction {
-    /// 新增隧道
-    Add {
-        /// 客户端名称
-        #[arg(long)]
-        client: String,
-        /// 隧道名称（同一客户端内唯一）
-        #[arg(long)]
-        name: String,
-        /// 隧道类型：tcp | udp | sni
-        #[arg(long, default_value = "tcp")]
-        kind: String,
-        /// sni 隧道按该主机名分流（kind=sni 时必填）
-        #[arg(long)]
-        sni_host: Option<String>,
-        /// 来源白名单（逗号分隔 CIDR，空 = 不限）
-        #[arg(long)]
-        allow_cidrs: Option<String>,
-        /// 来源黑名单（逗号分隔 CIDR，优先于白名单）
-        #[arg(long)]
-        deny_cidrs: Option<String>,
-        /// 允许的国家（ISO 3166-1 alpha-2，逗号分隔，空 = 不限）
-        #[arg(long)]
-        allow_countries: Option<String>,
-        /// 拒绝的国家（逗号分隔，优先于允许列表）
-        #[arg(long)]
-        deny_countries: Option<String>,
-        /// 每方向限速 KB/s（0 = 不限）
-        #[arg(long, default_value_t = 0)]
-        rate_kbps: i64,
-        /// PROXY protocol 注入：none | v1 | v2（仅 tcp/sni；目标需开启 proxy_protocol）
-        #[arg(long, default_value = "none")]
-        proxy_proto: String,
-        /// 对外端口；留空则在设置项的端口区间内自动分配
-        #[arg(long)]
-        port: Option<u16>,
-        /// 目标地址，如 127.0.0.1:22
-        #[arg(long)]
-        target: String,
-    },
     /// 列出隧道
     List,
     /// 启用隧道
     Enable { client: String, name: String },
     /// 禁用隧道
     Disable { client: String, name: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// 建客户端与建隧道只走管理面（策略闸门与审计都在那里）。
+    /// CLI 只剩 list / enable / disable，不得再长回 `add`——两边各写一套必然漂移。
+    #[test]
+    fn provisioning_subcommands_are_gone() {
+        assert!(Cli::try_parse_from(["frl", "client", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "client", "add", "--name", "laptop"]).is_err());
+        assert!(Cli::try_parse_from(["frl", "tunnel", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "tunnel", "enable", "a", "t"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "frl",
+                "tunnel",
+                "add",
+                "--client",
+                "a",
+                "--name",
+                "t",
+                "--target",
+                "127.0.0.1:22",
+            ])
+            .is_err()
+        );
+    }
 }

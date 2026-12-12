@@ -24,12 +24,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::allocator::PortRange;
 use crate::auth::{self, Auth, LoginError, SessionInfo};
-use crate::policy::ClientPolicy;
+use crate::client_policy::ClientPolicy;
 use crate::registry::Registry;
 use crate::security::{self, Security};
 use crate::stats::StatsHub;
 use crate::store::{
-    AuditEntry, ClientRow, ColumnConflict, Store, TunnelConflict, TunnelInvalid, TunnelRow, now_ms,
+    AuditEntry, ClientRow, ColumnConflict, SETTING_KEYS, Store, TunnelConflict, TunnelInvalid,
+    TunnelRow, now_ms,
 };
 
 /// 内嵌管理页（零构建，单文件）
@@ -152,24 +153,6 @@ pub fn cookie_path(prefix: &str) -> String {
 /// 内嵌图标：页面已用 data URI，这里给旧客户端和直接敲 /favicon.ico 的人一个真实响应
 /// 副本来自 `assets/brand/favicon.ico`（改图标时两处同步，换来 crate 自包含）
 const FAVICON_ICO: &[u8] = include_bytes!("ui/favicon.ico");
-
-/// 设置项白名单（UI 可改，且都能热生效或只需重启承载）
-const SETTING_KEYS: [&str; 12] = [
-    "public_host",
-    "port_range_start",
-    "port_range_end",
-    "port_range_reserved",
-    "log_retention_days",
-    // 0 表示不限制；与保留期一起构成存储硬边界
-    "log_max_rows",
-    "traffic_minute_days",
-    "traffic_hour_days",
-    "udp_session_idle_secs",
-    "max_udp_sessions_per_tunnel",
-    "admin_username",
-    // 数据面选路：`primary_backup`（默认）| `round_robin`
-    "data_plane",
-];
 
 /// 管理面 TLS 材料
 ///

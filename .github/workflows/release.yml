@@ -8,6 +8,9 @@ on:
       tag:
         description: 要发布的标签（如 v0.1.0）
         required: true
+      geoip_month:
+        description: GeoIP 数据月份（YYYY-MM，留空用当月）
+        required: false
 
 permissions:
   contents: write
@@ -16,8 +19,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  geoip:
+    name: 准备 GeoIP 库
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 下载并拆分 DB-IP Lite
+        shell: pwsh
+        # 默认当月；当月地址未发布时脚本自动回退上个月。
+        # 需要固定版本时在仓库 Variables 里设置 GEOIP_MONTH，或手动触发时填 geoip_month。
+        run: ./packaging/fetch-geoip.ps1 -Out geoip -Month "${{ github.event.inputs.geoip_month || vars.GEOIP_MONTH }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frl-geoip
+          path: geoip
+          if-no-files-found: error
+
   build:
     name: 构建 ${{ matrix.target }}
+    needs: geoip
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +57,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: frl-geoip
+          path: geoip
 
       - name: 发布构建
         run: cargo build --release --all --target ${{ matrix.target }}
@@ -58,6 +82,9 @@ jobs:
           cp README.md CHANGELOG.md LICENSE "$STAGE/"
           mkdir -p "$STAGE/packaging"
           cp -r packaging/* "$STAGE/packaging/"
+          # 内置数据目录：解压后直接 `./frl server` 就能用默认 data_dir=./data 加载
+          mkdir -p "$STAGE/data/geoip"
+          cp geoip/* "$STAGE/data/geoip/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
       - uses: actions/upload-artifact@v4

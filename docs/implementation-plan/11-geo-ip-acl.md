@@ -3,8 +3,10 @@
 > 状态：**已实施**（2026-12-11）。**范围已收窄：只做数据面**
 > （公网访客 → 隧道端口）；**客户端接入面（`bridge` accept / Hello）暂不做 Geo**。
 >
-> 实现：`crates/server/src/geo.rs`（库加载/索引/热重载）、迁移 `0013_tunnel_countries.sql`、
+> 实现：`crates/server/src/geo.rs`（库加载/索引/热重载）、迁移 `0001_init.sql` 的
+> `tunnels.allow_countries` / `deny_countries`、
 > 执行点 `tunnel/tcp.rs::gate` 与 `udp.rs` 收包路径；CLI `frl geoip status|reload`。
+> 国家名单的写入入口在管理面（`POST /api/tunnels` 与 UI 表单），CLI 已不提供 `tunnel add`。
 >
 > 前置阅读：[05-security.md](05-security.md)（三层策略与执行点）、
 > [10-tier2-design.md](10-tier2-design.md)（第二梯队的写法与验收口径）。
@@ -28,7 +30,7 @@
 | TCP accept | `tunnel/tcp.rs::admit` | 当前顺序是 **限速 → 来源 ACL → 目标健康** |
 | SNI 分流 | `tunnel/sni.rs` | 路由命中后复用 `tcp::admit`，R1 修复后不再另写一份 |
 | UDP | `udp.rs` 收包路径 | **逐包**判 CIDR，R2 修复后不再只判建会话 |
-| 流配额 / 目标健康 / 限速 | `tunnel/tcp.rs::forward`、`tunnel.rs` | 与来源判定解耦，Geo 不需要改 |
+| 流配额 / 目标健康 / 限速 | `tunnel/tcp.rs::forward`、`tunnel/counters.rs` | 与来源判定解耦，Geo 不需要改 |
 
 设计习惯值得保留：**规则解析失败一律拒绝**，而不是静默放行；这是来源类策略最不能出错的地方。
 
@@ -82,25 +84,29 @@
 
 **格式约定（加载器只依赖核心三列）**
 
-- 文件位于 `data_dir/geoip/`，固定文件名 `country-v4.csv`、`country-v6.csv`，
-  两者至少存在一个；缺失的那个表示「该地址族全部视为未知」。
+- 文件位于 `data_dir/geoip/`，固定基名 `country-v4.csv`、`country-v6.csv`；
+  每个文件可以是未压缩 `.csv`，也可以是 `.csv.gz`，两者同时存在时优先 `.csv`。
+  两个基名至少存在一个；缺失的那个表示「该地址族全部视为未知」。
 - 每行：`起始IP,结束IP,国家码`，允许后续多余列（忽略）；空行与 `#` 开头行跳过；
   首行若第一列不是 IP，视为表头跳过。
 - 国家码为 ISO 3166-1 alpha-2 大写；额外允许 `XK`（Kosovo，DB-IP 常见写法）。
   **库文件**只校验「两位字母」：供应商偶尔给未收录的代码，不能因此让整库加载失败；
   **用户名单**仍走严格 ISO 校验，所以库里的未知码永远不会被匹配到。
 - 加载时按起始地址排序并校验 `next.start > prev.end`；重叠、跨地址族、起止倒置、
-  国家码不是两位字母、文件超过上限（建议 64 MiB / 500 万行）一律报错并拒绝加载。
+  国家码不是两位字母、文件超过上限（压缩文件 ≤64 MiB、解压后 ≤64 MiB、合计 500 万行）
+  一律报错并拒绝加载。
 - IPv4 用 `u32` 区间、IPv6 用 `u128` 区间存有序数组，二分查找；
-  内存为数 MB 量级，不新增 crate。
+  索引本身不新增依赖；`.gz` 用 flate2（纯 Rust 后端，不链系统 zlib）解压，
+  解压后的 32 MB 只在加载瞬间占用，落盘为约 4.7 MB。
 
 ## 4. 数据模型
 
-新增迁移 `0013_tunnel_countries.sql`，**只加列不改旧列**：
+国家名单两列在 `0001_init.sql` 里直接建出（未对外发版，原 `0013_tunnel_countries.sql`
+已合并进单一迁移），**只加列不改旧列**：
 
 ```sql
-ALTER TABLE tunnels ADD COLUMN allow_countries TEXT NOT NULL DEFAULT '';
-ALTER TABLE tunnels ADD COLUMN deny_countries TEXT NOT NULL DEFAULT '';
+allow_countries TEXT NOT NULL DEFAULT '',
+deny_countries  TEXT NOT NULL DEFAULT '',
 ```
 
 - 两列都为空 = 不启用 Geo，热路径跳过查表。
@@ -111,10 +117,10 @@ ALTER TABLE tunnels ADD COLUMN deny_countries TEXT NOT NULL DEFAULT '';
   - `store::add_tunnel_full`（建隧道校验）；
   - `store::set_tunnel_net_policy`（改策略校验，与 CIDR/限速同一条 UPDATE）；
   - `admin::tunnels`（创建与更新请求体、列表输出）；
-  - `commands::tunnel`（`frl tunnel add` 参数与列表展示）；
+  - `commands::tunnel`（列表展示；建隧道入口在管理面，CLI 已无 `tunnel add`）；
   - `ui/index.html`（创建/编辑表单、列表列）；
-  - `tunnel::TunnelPolicy`（持有解析后的国家规则，热更新时替换）。
-- **进配置快照**：只改国家名单或限速同样是配置变更，`TunnelPolicy::apply` 必须上报，
+  - `tunnel::SourcePolicy`（`tunnel/policy.rs`；持有解析后的国家规则，热更新时替换）。
+- **进配置快照**：只改国家名单或限速同样是配置变更，`SourcePolicy::apply` 必须上报，
   调用方据此置 `changed` → 落快照/递增 revision；漏报会让「回滚上一版」丢掉这些字段。
 - **不进 `TunnelDef`、不下发客户端**：这是服务端单侧准入，客户端无感知。
 
@@ -177,6 +183,7 @@ CIDR/Geo 拒绝的来源继续消耗 `accept_rate_per_tunnel`，持续扫描可�
 - **重载**：janitor 每 60s 比较文件 mtime/size；变化时 `spawn_blocking` 解析，
   成功后整体替换 `Arc<GeoIndex>`；失败保留上一份快照、`last_error` 记原因、
   `frl_geo_load_errors_total` 递增并 `error!` 告警——**绝不退化成不限制**。
+  启动时库缺失、运行中首次放入文件同样会触发一次加载（文件仍缺失时不轮询，保持能力关闭）。
   `frl_geo_db_ok` 表示「当前是否有一份可用快照在服务」，重载失败时仍为 1（旧快照继续生效）。
 - **手动**：`frl geoip status`（打印文件路径、行数、库日期、是否健康）、
   `frl geoip reload`（本地加载并校验，写审计；服务端按文件变化自动热重载，
@@ -224,7 +231,8 @@ CIDR/Geo 拒绝的来源继续消耗 `accept_rate_per_tunnel`，持续扫描可�
 
 - 隧道创建/编辑表单新增两个输入框，并提示「deny 优先、留空不限、只影响新连接」。
 - 隧道列表/详情展示国家名单；未配置时明确标注「不限」。
-- `frl tunnel add` 增加 `--allow-countries` / `--deny-countries`；`frl tunnel list` 展示。
+- 建隧道时写入 `allow_countries` / `deny_countries`（管理面表单与 `POST /api/tunnels`；CLI 已无 `tunnel add`）；
+  `frl tunnel list` 展示。
 - 安全策略页**不新增字段**（本次不动 `settings.security`）。
 
 ## 10. 测试与验收
@@ -265,7 +273,7 @@ CIDR/Geo 拒绝的来源继续消耗 `accept_rate_per_tunnel`，持续扫描可�
 1. **Phase 0（前置小修）**：来源地址归一化（`geo::normalize_ip`）；`tunnel::admit` 顺序
    调整为 **CIDR → Geo → 健康 → 限速**。
 2. **Phase 1（数据层）**：CSV 解析 + 区间索引 + 加载/热重载 + `frl geoip status|reload` + 单测。
-3. **Phase 2（执行面）**：迁移 0013、store/allocator/CLI/API/UI 字段、`TunnelPolicy`、
+3. **Phase 2（执行面）**：迁移 0013、store/allocator/API/UI 字段（CLI 只保留列表展示）、`SourcePolicy`、
    TCP/SNI/UDP 执行点、`DropReason::Geo`、指标、审计。
 4. **Phase 3（验收与文档）**：`tests/e2e/geo-e2e.sh`、`docs/deployment.md` 的库放置说明、
    `05-security.md` 执行点、变更记录。

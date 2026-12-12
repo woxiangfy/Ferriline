@@ -2,6 +2,17 @@
 
 use super::*;
 
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use frl_proto::stream::StreamHead;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::store::{ConnLogEntry, now_ms};
+
 /// 一条隧道监听的上下文
 pub(super) struct TunnelCtx {
     pub(super) tunnel_id: i64,
@@ -13,8 +24,8 @@ pub(super) struct TunnelCtx {
     pub(super) counters: Arc<TunnelCounters>,
     pub(super) security: Arc<Security>,
     pub(super) rate: Arc<AcceptRate>,
-    pub(super) policy: Arc<TunnelPolicy>,
-    pub(super) health: Arc<std::sync::atomic::AtomicU8>,
+    pub(super) policy: Arc<SourcePolicy>,
+    pub(super) health: Arc<super::health::HealthCell>,
     pub(super) geo: Arc<crate::geo::GeoStore>,
     pub(super) kind: String,
 }
@@ -152,8 +163,8 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
 fn gate(
     per_sec: u32,
     rate: &AcceptRate,
-    policy: &TunnelPolicy,
-    health: &std::sync::atomic::AtomicU8,
+    policy: &SourcePolicy,
+    health: &super::health::HealthCell,
     geo: &crate::geo::GeoStore,
     peer: SocketAddr,
 ) -> Option<DropReason> {
@@ -166,8 +177,9 @@ fn gate(
     if !policy.permits_country(peer.ip(), geo) {
         return Some(DropReason::Geo);
     }
-    // 目标已被判死：握手照收再立刻断开，用户侧表现为「秒失败」而不是等到超时
-    if health.load(Ordering::Relaxed) == super::health::HEALTH_DOWN {
+    // 目标已被客户端判定不可达：握手照收再立刻断开，用户侧表现为「秒失败」
+    // 而不是等到超时。这里读的是最近一次上报的聚合值，过期会自动回到 unknown。
+    if health.is_down() {
         return Some(DropReason::TargetDown);
     }
     // 每隧道 accept 限速：只统计通过来源与健康检查的连接（挡扫描与放大）
@@ -288,13 +300,20 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
     use crate::geo::GeoStore;
-    use crate::tunnel::health::{HEALTH_DOWN, HEALTH_UP};
-    use crate::tunnel::{AcceptRate, TunnelPolicy};
-    use std::sync::atomic::AtomicU8;
+    use crate::tunnel::health::{HEALTH_DOWN, HEALTH_UP, HealthCell};
+    use crate::tunnel::{AcceptRate, SourcePolicy};
 
     fn peer(ip: &str) -> SocketAddr {
         format!("{ip}:1234").parse().expect("测试地址")
+    }
+
+    fn healthy() -> HealthCell {
+        let cell = HealthCell::default();
+        cell.apply(HEALTH_UP);
+        cell
     }
 
     fn empty_geo() -> GeoStore {
@@ -307,8 +326,8 @@ mod tests {
     #[test]
     fn acl_denial_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("10.0.0.0/8", "", "", "", 0, "none");
-        let health = AtomicU8::new(HEALTH_UP);
+        let policy = SourcePolicy::new("10.0.0.0/8", "", "", "", 0, "none");
+        let health = healthy();
         let geo = empty_geo();
 
         assert_eq!(
@@ -331,8 +350,9 @@ mod tests {
     #[test]
     fn target_down_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("", "", "", "", 0, "none");
-        let health = AtomicU8::new(HEALTH_DOWN);
+        let policy = SourcePolicy::new("", "", "", "", 0, "none");
+        let health = HealthCell::default();
+        health.apply(HEALTH_DOWN);
         let geo = empty_geo();
 
         assert_eq!(
@@ -340,7 +360,7 @@ mod tests {
             Some(DropReason::TargetDown)
         );
         // 健康恢复后第一次仍能通过，说明上一轮没有消耗令牌
-        health.store(HEALTH_UP, Ordering::Relaxed);
+        health.apply(HEALTH_UP);
         assert_eq!(
             gate(1, &rate, &policy, &health, &geo, peer("203.0.113.9")),
             None
@@ -362,8 +382,8 @@ mod tests {
         geo.load().expect("加载测试库");
 
         let rate = AcceptRate::new();
-        let policy = TunnelPolicy::new("", "", "", "XK", 0, "none");
-        let health = AtomicU8::new(HEALTH_UP);
+        let policy = SourcePolicy::new("", "", "", "XK", 0, "none");
+        let health = healthy();
 
         assert_eq!(
             gate(1, &rate, &policy, &health, &geo, peer("127.0.0.1")),
@@ -384,7 +404,7 @@ mod tests {
     /// 热更新要如实上报「策略变了」：调用方据此落配置快照，漏报会让回滚丢字段
     #[test]
     fn policy_apply_reports_every_change() {
-        let policy = TunnelPolicy::new("", "", "", "", 0, "none");
+        let policy = SourcePolicy::new("", "", "", "", 0, "none");
         assert!(!policy.apply("", "", "", "", 0, "none"), "无变化不应上报");
         assert!(
             policy.apply("", "", "CN", "", 0, "none"),

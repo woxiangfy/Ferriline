@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -15,6 +15,34 @@ use sqlx::{Row, SqlitePool};
 
 /// 版本化迁移（`migrations/<version>_<desc>.sql`，由 `_sqlx_migrations` 记录已执行版本）
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+/// 拒绝「合并迁移之前」创建的旧库
+///
+/// 0.1.0 未对外发版，历史上的 0001~0014 已合并成单一 `0001_init.sql`：旧库的
+/// `_sqlx_migrations` 里还有 0002 以后的记录，版本 1 的 checksum 也必然对不上。
+/// sqlx 自己的报错（`migration 1 was previously applied but has been modified`）看不出
+/// 该怎么办，这里提前给一条能执行的出路，而不是让启动失败停在半路。
+async fn reject_legacy_schema(pool: &SqlitePool) -> Result<()> {
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if recorded == 0 {
+        return Ok(());
+    }
+    let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await?;
+    match latest {
+        Some(version) if version > 1 => bail!(
+            "数据库由合并前的拆分迁移创建（已执行到版本 {version}），而当前二进制只有单一的 \
+             0001_init.sql。0.1.0 未对外发版，不提供在线升级：先把整个 data_dir 复制留档，\
+             再删除其中的 frl.db（连同 -wal / -shm）重新初始化。"
+        ),
+        _ => Ok(()),
+    }
+}
 
 /// 当前毫秒时间戳
 pub fn now_ms() -> i64 {
@@ -44,6 +72,8 @@ pub struct ClientRow {
     pub client_version: Option<String>,
     pub client_hostname: Option<String>,
     pub last_carrier: Option<String>,
+    /// 最近一次成功接入的来源地址（ip:port；离线后仍保留，便于识别「上次从哪连来的」）
+    pub last_peer: Option<String>,
     pub online: i64,
     pub last_seen_at: Option<i64>,
     pub created_at: i64,
@@ -357,6 +387,7 @@ impl Store {
             .await
             .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
 
+        reject_legacy_schema(&pool).await?;
         MIGRATOR.run(&pool).await.context("执行数据库迁移失败")?;
 
         let store = Self { pool };
@@ -389,6 +420,7 @@ mod snapshots;
 mod traffic;
 mod tunnels;
 
+pub use settings::{SETTING_KEYS, is_editable_setting};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficTier, floor_to as traffic_floor};
 pub use tunnels::TunnelSpec;

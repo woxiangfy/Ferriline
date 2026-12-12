@@ -76,6 +76,8 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+# 验收固定根路径：脚本里的 URL 都按根拼，不受默认 auto 入口前缀影响
+path = "/"
 
 [log]
 level = "info"
@@ -93,35 +95,11 @@ EOF
 grep -q 'v4=1' "$LOGS/geoip-reload-ok.log" || die "geoip reload 未报告 v4 行数"
 ok "库已加载（v4=1）"
 
-step "签发接入码与隧道"
 "$FRL" --config frl.toml endpoint methods 1 wss >"$LOGS/endpoint.log" 2>&1 || die "设置接入方式失败"
 "$FRL" --config frl.toml endpoint listen 1 "127.0.0.1:$PORT_CARRIER" >>"$LOGS/endpoint.log" 2>&1 \
   || die "接入点监听设置失败"
-"$FRL" --config frl.toml client add --name geo-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
-INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
-[ -n "$INVITE" ] || die "未解析到接入码：$(cat "$LOGS/client-add.log")"
 
-# 小写也接受，落库归一成大写（写入前校验）
-"$FRL" --config frl.toml tunnel add --client geo-a --name tcp-deny --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TCP_DENY" --deny-countries xk \
-  >"$LOGS/tunnel-deny.log" 2>&1 || die "新增 deny 隧道失败：$(cat "$LOGS/tunnel-deny.log")"
-"$FRL" --config frl.toml tunnel add --client geo-a --name tcp-allow --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TCP_ALLOW" --allow-countries XK \
-  >"$LOGS/tunnel-allow.log" 2>&1 || die "新增 allow 隧道失败"
-"$FRL" --config frl.toml tunnel add --client geo-a --name tcp-other --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TCP_OTHER" --allow-countries CN \
-  >"$LOGS/tunnel-other.log" 2>&1 || die "新增 allow=CN 隧道失败"
-"$FRL" --config frl.toml tunnel add --client geo-a --name udp-deny --kind udp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_UDP_DENY" --deny-countries XK \
-  >"$LOGS/tunnel-udp-deny.log" 2>&1 || die "新增 UDP deny 隧道失败"
-"$FRL" --config frl.toml tunnel add --client geo-a --name udp-allow --kind udp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_UDP_ALLOW" --allow-countries XK \
-  >"$LOGS/tunnel-udp-allow.log" 2>&1 || die "新增 UDP allow 隧道失败"
-"$FRL" --config frl.toml tunnel list >"$LOGS/tunnel-list.log" 2>&1 || die "tunnel list 失败"
-grep -q 'allow=XK' "$LOGS/tunnel-list.log" || die "列表未展示国家名单：$(cat "$LOGS/tunnel-list.log")"
-ok "5 条隧道（小写 xk 已归一为 XK）"
-
-step "启动 echo / 服务端 / 客户端"
+step "启动 echo / 服务端"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" --udp >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo-tcp.log" 2>&1 &
@@ -137,6 +115,30 @@ until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
   sleep 0.3
 done
 ok "服务端就绪"
+
+step "管理面登录：签发接入码与 5 条隧道"
+. "$ROOT/tests/e2e/lib/admin.sh"
+admin_login || die "管理面登录失败"
+INVITE=$(create_client geo-a) || die "建客户端失败"
+[ -n "$INVITE" ] || die "未解析到接入码"
+
+# 小写也接受，落库归一成大写（写入前校验）
+create_tunnel geo-a tcp-deny tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP_DENY" \
+  '"deny_countries":"xk"' >"$LOGS/tunnel-deny.log" 2>&1 \
+  || die "新增 deny 隧道失败：$(cat "$LOGS/tunnel-deny.log")"
+create_tunnel geo-a tcp-allow tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP_ALLOW" \
+  '"allow_countries":"XK"' >"$LOGS/tunnel-allow.log" 2>&1 || die "新增 allow 隧道失败"
+create_tunnel geo-a tcp-other tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP_OTHER" \
+  '"allow_countries":"CN"' >"$LOGS/tunnel-other.log" 2>&1 || die "新增 allow=CN 隧道失败"
+create_tunnel geo-a udp-deny udp "127.0.0.1:$PORT_ECHO" "$PORT_UDP_DENY" \
+  '"deny_countries":"XK"' >"$LOGS/tunnel-udp-deny.log" 2>&1 || die "新增 UDP deny 隧道失败"
+create_tunnel geo-a udp-allow udp "127.0.0.1:$PORT_ECHO" "$PORT_UDP_ALLOW" \
+  '"allow_countries":"XK"' >"$LOGS/tunnel-udp-allow.log" 2>&1 || die "新增 UDP allow 隧道失败"
+"$FRL" --config frl.toml tunnel list >"$LOGS/tunnel-list.log" 2>&1 || die "tunnel list 失败"
+grep -q 'allow=XK' "$LOGS/tunnel-list.log" || die "列表未展示国家名单：$(cat "$LOGS/tunnel-list.log")"
+ok "5 条隧道（小写 xk 已归一为 XK）"
+
+step "启动客户端"
 
 "$FRLC" --token "$INVITE" --server "127.0.0.1:$PORT_CARRIER" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)

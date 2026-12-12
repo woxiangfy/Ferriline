@@ -1,4 +1,9 @@
-//! 数据面：接流、按流头匹配本地隧道并双向转发（TCP/UDP，另含健康探测流）。
+//! 数据面：接流、按流头匹配本地隧道并双向转发（TCP/UDP）。
+//!
+//! 目标健康不是「探测」出来的，而是**顺便**判定：每条真实 TCP 数据流在连目标那一步
+//! 的成败就是最可靠的证据（见 `table.rs` 的 `note_connect_*`），结论随 `StatsSync`
+//! 上报。服务端不再下发探测流，PROXY protocol 目标上也就不会再出现周期性的
+//! 空连接噪音。
 
 use super::*;
 
@@ -60,15 +65,10 @@ pub(super) async fn handle_data_stream(
     let Some(entry) = table.get(head.tunnel_id).await else {
         bail!("未知隧道 {}（配置可能尚未同步）", head.tunnel_id);
     };
-    // 健康探测：服务端发起，不承载用户数据，因此不受 allowed_kinds 约束
-    if head.kind == StreamKind::Probe {
-        return probe_target(stream, &entry).await;
-    }
     // 服务端下发的类型白名单：tcp/udp 之外或未允许的类型直接拒绝
     let kind = match head.kind {
         StreamKind::Tcp => "tcp",
         StreamKind::Udp => "udp",
-        StreamKind::Probe => unreachable!("probe 已在上面提前返回"),
     };
     if !table.kind_allowed(kind).await {
         bail!("隧道 {} 的类型 {kind} 未被策略允许", head.tunnel_id);
@@ -87,7 +87,7 @@ pub(super) async fn handle_data_stream(
     let _stream_slot = StreamGuard::new(Arc::clone(&entry.counters));
 
     match head.kind {
-        StreamKind::Tcp => handle_tcp_stream(stream, &entry, &head).await,
+        StreamKind::Tcp => handle_tcp_stream(stream, &entry, &head, table).await,
         StreamKind::Udp => {
             // PROXY protocol 只对连接式协议成立：UDP 流带头会让目标把脏字节当载荷
             if head.proxy != ProxyMode::None {
@@ -95,27 +95,22 @@ pub(super) async fn handle_data_stream(
             }
             handle_udp_stream(stream, &entry).await
         }
-        StreamKind::Probe => unreachable!("probe 已在上面提前返回"),
     }
 }
 
-/// 健康探测：连一次目标，成功写 1 字节回执
+/// 连接失败是否算「目标不可达」的证据
 ///
-/// 失败时直接返回错误让流异常收尾——服务端据此判定目标不可用，不需要额外的
-/// 错误消息类型，也就不会因为「探测」这一步再改一次协议。
-async fn probe_target(mut stream: frl_transport::BoxStream, entry: &TunnelEntry) -> Result<()> {
-    let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
-    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
-        .await
-        .map_err(|_| anyhow!("探测目标 {target} 超时"))?
-        .with_context(|| format!("探测目标 {target} 失败"))?;
-    // 回执必须写回**会话流**（服务端在读它），不是写给目标：
-    // 写给目标的话服务端永远等不到 ack，健康隧道会被全部误判成 down。
-    stream.write_all(&[1u8]).await.context("写探测回执失败")?;
-    stream.flush().await.ok();
-    let _ = upstream.shutdown().await;
-    let _ = stream.shutdown().await;
-    Ok(())
+/// 只认网络层证据：拒绝 / 主机不可达 / 网络不可达 / 超时。本地资源错误（fd 耗尽、
+/// 地址不可用）与转发阶段的 RST/EOF 都不算——前者与被测目标无关，后者发生在连接
+/// 建立之后，拿来判断「目标能不能连上」只会制造假告警。
+fn counts_as_target_down(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::TimedOut
+    )
 }
 
 /// TCP 数据流：按流头写入 PROXY 前缀后，连目标双向透传
@@ -123,6 +118,7 @@ pub(super) async fn handle_tcp_stream(
     stream: frl_transport::BoxStream,
     entry: &TunnelEntry,
     head: &StreamHead,
+    table: &TunnelTable,
 ) -> Result<()> {
     let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
     // 先核对再拨号：模式不一致时不该在内网留下一次「什么都没写就断」的空连接
@@ -137,10 +133,24 @@ pub(super) async fn handle_tcp_stream(
             configured.as_str()
         );
     }
-    let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
-        .await
-        .map_err(|_| anyhow!("连接目标 {target} 超时"))?
-        .with_context(|| format!("连接目标 {target} 失败"))?;
+    // 连目标的成败就是健康证据：成功一次即 up，连续失败即 down（只认网络层原因）
+    let mut upstream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
+        Ok(Ok(upstream)) => {
+            note_connect_ok(entry, table);
+            upstream
+        }
+        Ok(Err(err)) => {
+            if counts_as_target_down(&err) {
+                note_connect_fail(entry, table);
+            }
+            return Err(err).with_context(|| format!("连接目标 {target} 失败"));
+        }
+        Err(_) => {
+            // 超时没有 io::Error，直接算证据：CONNECT_TIMEOUT 是明确的网络层判据
+            note_connect_fail(entry, table);
+            return Err(anyhow!("连接目标 {target} 超时"));
+        }
+    };
     upstream.set_nodelay(true).ok();
 
     if let Some(prefix) = head.proxy_prefix() {

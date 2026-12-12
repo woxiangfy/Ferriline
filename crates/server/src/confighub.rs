@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use frl_proto::msg::{ConfigSync, PolicyView};
 
-use crate::policy::ClientPolicy;
+use crate::client_policy::ClientPolicy;
 use crate::registry::Registry;
 use crate::security::Security;
 use crate::store::Store;

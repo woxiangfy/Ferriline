@@ -38,7 +38,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 
 | 维度 | 覆盖面 |
 | --- | --- |
-| 代码 | `crates/{proto,transport,server,client}` 共 31 个 `.rs`（约 1.1 万行）+ `migrations/000{1,2}_*.sql` |
+| 代码 | `crates/{proto,transport,server,client}` 共 31 个 `.rs`（约 1.1 万行）+ `migrations/0001_init.sql` |
 | 文档 | `implementation-plan.md`（§3 架构、§5 协议、§6 服务端、§7 客户端、§8 安全、§9 指标、§15 落地记录）、`milestone-acceptance.md`、`stress-test-m8.txt` |
 | 方法 | 逐模块通读 → 门禁复跑 → 与文档声称逐条对照 → e2e/压测遗留现象反查 |
 
@@ -51,12 +51,12 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 
 | 约束（来源） | 实现位置 | 结论 |
 | --- | --- | --- |
-| 客户端零配置，只吃一条接入码（ADR-010） | `client/src/main.rs:76-135` 只解析 token/token_file/FRL_TOKEN，其余全部来自 `ConfigSync` | 符合 |
+| 客户端零配置，只吃一条接入码（ADR-010） | `client/src/cli.rs` 的 `resolve` 只解析 token/token_file/FRL_TOKEN，其余全部来自 `ConfigSync` | 符合 |
 | 服务端 TOML 只留 `data_dir`/`[admin] bind`/`[security]`/`[log]`（ADR-004） | `server/src/config.rs:15-23` `deny_unknown_fields`，多写一个键直接报错 | 符合 |
 | 服务端配置以 DB 为主 | 承载、端口区间、策略、限额全在 `settings`/`carriers`/`clients` 表 | 符合 |
 | 承载矩阵 tcp/tls/ws/wss/httpupgrade + quic | `server/src/bridge.rs:661-695`（前五者统一走 yamux）、`quic_accept_loop`；`client/src/session.rs:194-241` | 符合 |
 | 未实现的承载/隧道类型不能假装在服务 | `bridge.rs:419-426` 跳过并告警；`tunnel.rs:256-259` | 符合 |
-| 策略三层合并 preset→settings→clients.policy_json（§8.2） | `security.rs:430-451`（读 DB）、`admin.rs:1498-1525`（合并校验）、`policy.rs` | 符合 |
+| 策略三层合并 preset→settings→clients.policy_json（§8.2） | `security.rs:430-451`（读 DB）、`admin.rs:1498-1525`（合并校验）、`client_policy.rs` | 符合 |
 | `target_allowlist` 实现但不强制，客户端侧强制执行（§8.10） | 服务端不下发即不限制：`tunnel.rs:433-441`；客户端每次建流校验：`client/src/session.rs:476-485` | 符合 |
 | 接入码两道有效期（§8.6） | `bridge.rs:894-914`：`enroll_expires_at` 只在 `enrolled_at IS NULL` 时生效；`token_expires_at` 对一切新连接生效；在线会话 30s 内断开：`bridge.rs:1020-1045` | 符合 |
 | 管理面不启 TLS、默认只监听 loopback（ADR-011） | `admin.rs:113-118` 只 `TcpListener::bind`；`config.rs:64` 默认 `127.0.0.1:8080`；非 loopback 时启动告警 `main.rs:242-247` | 符合 |
@@ -111,7 +111,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | fail2ban 状态 | 每 10 分钟 `prune`（`bridge.rs:458-473`） | 不会无限增长 |
 | 管理面会话 | `Auth::session` 每次访问 `retain` 过期项（`auth.rs:101-106`） | 正确 |
 | 客户端统计 | 会话结束 `remove_client`（`bridge.rs:830`） | 不把离线数据当实时值 |
-| 遗留：`sessions` 表 | `migrations/0001_init.sql:82-87` 建表但会话改为纯内存（`auth.rs`） | 无害残留（F13） |
+| 遗留：`sessions` 表 | 已不存在：合并后的 `0001_init.sql` 不建该表（会话纯内存，`auth.rs`） | 已消（F13） |
 
 ---
 
@@ -149,7 +149,7 @@ cargo test --all               → 44 + 28 + 16 通过，3 ignored（压测用�
 | F10 | 低 | ws 服务端回调的伪装响应体带中文诊断文本 | `transport/src/ws.rs` | **已修**：诊断只进日志 |
 | F11 | 低 | 启动自检缺「明文承载已启用」告警（仅 strict 下告警） | `server/src/main.rs` | **已修**：启用即告警，文案按预设区分 |
 | F12 | 低 | `PATCH /api/tunnels/{id}` 改 `public_port` 未走分配锁 | `admin/tunnels.rs` | **已修**：`TunnelWriter::update` 共用同一把锁 |
-| F13 | 低 | `sessions` 表建了但不再使用（会话为纯内存） | `migrations/0001_init.sql` | **已修**：新增迁移 `0005_drop_sessions.sql` |
+| F13 | 低 | `sessions` 表建了但不再使用（会话为纯内存） | `migrations/0001_init.sql` | **已修**：表不再创建（迁移已合并为单一文件） |
 | F14 | 低 | ws/httpupgrade 读头超时是「逐字节 10s」，注释写成整体超时 | `transport/src/http.rs` | **已修**：改为整体 10s 超时（slowloris 不可利用） |
 
 ### 已核查不成立（避免后期重复怀疑）
@@ -351,14 +351,15 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 | R2 | 高 | UDP 隧道完全不执行来源 ACL：`UdpCtx` 里没有 policy，CLI/API 却能配 `allow_cidrs` | `udp.rs`、`tunnel.rs` | **已修**：按包判定（UDP 源可伪造，按包比按会话可靠） |
 | R3 | 中 | UDP 隧道 `rate_kbps` 静默无效：限速只实现在 `relay`（TCP/SNI） | `store/tunnels.rs` | **已修**：建隧道与 PATCH 都明确拒绝 |
 | R4 | 中 | SNI 只 peek 一次：ClientHello 跨 TCP 段时被当成「无 SNI」并断开，表现为偶发握手失败 | `tunnel/sni.rs`、`proto/src/sni.rs` | **已修**：按记录头长度续读同一条 record |
-| R5 | 中 | UDP 隧道也被 TCP 探测（客户端 `TcpStream::connect`）→ 管理面长期显示 `down` | `tunnel.rs`、`client/session/data.rs` | **已修**：UDP 不启动探测，保持 `unknown` |
-| R6 | 低 | 来源规则解析失败时 `TunnelPolicy` 退化成「放行所有人」（fail-open） | `tunnel.rs` | **已修**：退化成 `Acl::deny_all()` + error 日志 |
+| R5 | 中 | UDP 隧道也被 TCP 探测（客户端 `TcpStream::connect`）→ 管理面长期显示 `down` | `tunnel.rs`、`client/session/data.rs` | **已修（v3）**：探测流整体删除，健康只由真实连接驱动，UDP 自然保持 `unknown` |
+| R6 | 低 | 来源规则解析失败时 `SourcePolicy` 退化成「放行所有人」（fail-open） | `tunnel/policy.rs` | **已修**：退化成 `Acl::deny_all()` + error 日志 |
 | R7 | 低 | 半关闭兜底收尾时直接返回，未显式半关闭 → 内核缓冲有未读数据时对端拿到 RST 而非 EOF | `transport/src/relay.rs` | **已修**：先 `shutdown()` 再返回 |
 | R8 | 低 | `sni_host` 校验只看长度与 `/`：`*.example.com`、`a.example.com:443` 都能建，但永不匹配 | `store/tunnels.rs` | **已修**：`is_hostname()` + 明确报错 |
 | R9 | 中 | `sni_host` 未归一化大小写：`A.example.com` 与 `a.example.com` 冲突判定漏判，路由表里互相覆盖，先建的那条永不命中 | `store/tunnels.rs`、`tunnel.rs` | **已修**：写入转小写，冲突判定用 `lower()` |
 | R10 | 中 | 管理面根本建不出 SNI 隧道：用「线格式类型」校验「隧道类型」，`sni` 被判非法 | `admin/tunnels.rs` | **已修**：改用 `is_tunnel_kind` |
-| R11 | 低 | `allowed_kinds` 按隧道类型判定，与线格式脱节：策略只允许 `tcp` 时 `sni` 被误拒 | `admin/tunnels.rs`、`policy.rs` | **已修**：按 `stream_kind_of()` 判定 |
+| R11 | 低 | `allowed_kinds` 按隧道类型判定，与线格式脱节：策略只允许 `tcp` 时 `sni` 被误拒 | `admin/tunnels.rs`、`client_policy.rs` | **已修**：按 `stream_kind_of()` 判定 |
 | R12 | 低 | 所有公网监听固定 `0.0.0.0`，纯 IPv6 环境不可用（`sni` 端口同样如此） | `tunnel.rs` | 记录，不改：与既有 TCP/UDP 一致，属既有限制 |
+| R13 | 中 | 健康检查由服务端每 5s 开一条 `Probe` 流：对目标造成周期性空连接（PROXY protocol 目标上留下一串 400/ERR），零流量隧道还被报成 `up`；1000 条隧道 = 200 流/秒 | `tunnel/health.rs`、`client/session/data.rs` | **已修（v3）**：删除探测流与 `StreamKind::Probe`，健康改为客户端用真实 TCP 数据连接的成败被动判定，随 `StatsSync` 上报（`TunnelStats.health`），状态变化即时补发；服务端只采信 + 60s 过期 |
 
 ### 11.2 三条必须讲清楚的
 
@@ -366,7 +367,8 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 那种最坏——运维以为自己限制住了来源，实际公网谁都能连。这两条恰好都属于后者，而且与
 `acl.rs` 模块文档里的承诺（「避免出现『以为拦住了其实没拦』的歧义」）直接冲突。
 
-**R10 是个产品级缺口**：CLI `tunnel add --kind sni` 一直可用，e2e 也一直绿，所以没人发现
+**R10 是个产品级缺口**：CLI `tunnel add --kind sni` 一直可用（该命令已于 2026-12-12 移除，
+建隧道只走管理面），e2e 也一直绿，所以没人发现
 `POST /api/tunnels` 对 `kind=sni` 返回「隧道类型非法: sni（可选 tcp/udp）」。UI 走的就是这个
 接口，等于第一梯队里最有价值的能力在管理面不可达。
 
@@ -382,7 +384,7 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 | `proto/src/sni.rs::record_len()` | 新增：由记录头算出整条 record 长度，供上面判断「还差多少」 |
 | `udp.rs` | `UdpCtx` 增加 `policy`；每个包进来先判来源，不匹配计入 `dropped` |
 | `acl.rs::deny_all()` | 规则解析失败时的兜底，`permits()` 恒 `false` |
-| `tunnel.rs` | `TunnelPolicy` 解析失败一律 fail-closed；UDP 不启动健康探测；UDP 上下文带 policy |
+| `tunnel/policy.rs` | `SourcePolicy` 解析失败一律 fail-closed；UDP 不启动健康探测；UDP 上下文带 policy |
 | `store/tunnels.rs` | `sni_host` 归一化 + `is_hostname()`；UDP 限速在建隧道与 PATCH 两处拒绝 |
 | `admin/tunnels.rs` | `is_tunnel_kind` 取代 `StreamKind::is_known`；`allowed_kinds` 按线格式判定 |
 | `relay.rs` | 静默兜底触发时先 `shutdown()`（5s 上限）再返回，保证对端拿到 EOF |
@@ -403,4 +405,4 @@ per-tunnel 的 `accept_loop` 里，而 SNI 端口由路由表共享、UDP 根本
 | --- | --- |
 | 限速 e2e | 只有 `relay` 单测覆盖令牌桶（64 KiB @ 32 KiB/s 下界 500 ms）；跑满一个限速场景要几十秒，留到 Linux 环境一并验 |
 | R12 IPv6 | 公网监听统一 `0.0.0.0`，与 ACL 的 `::ffff:` 归一化配合时能工作，但纯 IPv6 部署不可用；属既有限制，需要单独一轮 |
-| 探测成本 | 每隧道 5s 一次 `Probe` 流；1000 条隧道 = 200 流/秒。当前容量目标内可接受，但应在压测里显式测一次（第二梯队 A 会放大这个成本） |
+| ~~探测成本~~ | 已消除：v3 删除 `Probe` 流，健康随真实流量被动判定，零额外连接与零额外流量 |

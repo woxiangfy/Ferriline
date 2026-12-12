@@ -44,7 +44,7 @@ pub struct UdpCtx {
     /// 并发流配额用（UDP 会话同样算一条流）
     pub security: Arc<Security>,
     /// 来源规则：UDP 没有 accept 环节，只能在建会话（收到第一个包）时按来源判断
-    pub policy: Arc<crate::tunnel::TunnelPolicy>,
+    pub policy: Arc<crate::tunnel::SourcePolicy>,
     /// 数据面国家黑白名单的本地库
     pub geo: Arc<crate::geo::GeoStore>,
 }

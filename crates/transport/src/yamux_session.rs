@@ -258,12 +258,14 @@ async fn drive<T: FuturesRead + FuturesWrite + Unpin>(
         };
         match event {
             Some(Event::Inbound(stream)) => {
+                // 计数必须先加再交接：消费端收到流就 `fetch_sub`，若先 send 后 add，
+                // 高并发下 sub 会先于 add 落到 0 上，usize 回绕成 MAX 后 +1 直接 panic。
+                let depth = driver.depth.fetch_add(1, Ordering::Relaxed) + 1;
                 // 同步入队，绝不让 driver 停在交接上：driver 一停，整条连接的
                 // 数据、窗口更新与 FIN 全部停摆（这正是 F6 的成因）
                 if driver.inbound.send(stream).is_err() {
                     break;
                 }
-                let depth = driver.depth.fetch_add(1, Ordering::Relaxed) + 1;
                 if depth >= INBOUND_DEPTH_WARN && !driver.depth_warned {
                     driver.depth_warned = true;
                     tracing::warn!(

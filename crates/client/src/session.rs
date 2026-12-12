@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,7 +18,7 @@ use frl_proto::{DEAD_AFTER_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
 use frl_transport::{Mode, YamuxSession, frameio, tls};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -28,8 +28,8 @@ use crate::CONNECT_TIMEOUT;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// QUIC 握手超时：UDP 受限时要快速失败，不能像 TCP 那样等满建连超时
 const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// 统计上报间隔（`StatsSync`）
-const STATS_INTERVAL: Duration = Duration::from_secs(30);
+/// 统计上报间隔（`StatsSync`）：取自协议层，与服务端的「上报过期」阈值同源
+const STATS_INTERVAL: Duration = Duration::from_secs(frl_proto::STATS_INTERVAL_SECS);
 
 /// 接入码里的一个端点
 #[derive(Debug, Clone)]
@@ -180,7 +180,7 @@ pub async fn connect_once(
     on_ready();
 
     // 数据面与控制面同时存在：控制面（心跳/配置）维持会话，数据面接受服务端开的流
-    let table = TunnelTable::new();
+    let (table, health_rx) = TunnelTable::new();
     let stop = CancellationToken::new();
     let mut data_task = tokio::spawn(data_plane(
         Arc::clone(&session),
@@ -188,7 +188,14 @@ pub async fn connect_once(
         stop.clone(),
     ));
 
-    let outcome = ready_loop(&mut ctrl, ack.heartbeat_secs, table, Instant::now()).await;
+    let outcome = ready_loop(
+        &mut ctrl,
+        ack.heartbeat_secs,
+        table,
+        Instant::now(),
+        health_rx,
+    )
+    .await;
 
     // 控制面已结束：必须停掉数据面，否则重连后旧任务仍占着这条会话
     stop.cancel();

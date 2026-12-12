@@ -29,6 +29,16 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --all
+      - name: GeoIP 打包脚本语法
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "packaging/fetch-geoip.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
       - name: 迁移与仓库清洁
         run: |
           # 业务源码目录不允许出现 db / 日志 / 临时产物（AGENTS.md 4.3 零污染）

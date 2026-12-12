@@ -62,7 +62,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     let clients = sqlx::query_as::<_, ClientRow>(
         "SELECT id, name, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                 enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
-                client_hostname, last_carrier, online, last_seen_at, created_at
+                client_hostname, last_carrier, last_peer, online, last_seen_at, created_at
          FROM clients ORDER BY id",
     )
     .fetch_all(&mut *conn)

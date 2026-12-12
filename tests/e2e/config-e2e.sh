@@ -72,17 +72,16 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+# 验收固定根路径：脚本里的 URL 都按根拼，不受默认 auto 入口前缀影响
+path = "/"
 
 [log]
 level = "info"
 EOF
 
-step "准备：设置口令、签发客户端"
+step "准备：设置管理员口令"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置口令失败"
-"$FRL" --config frl.toml client add --name e2e-c >"$LOGS/client-add.log" 2>&1 \
-  || die "client add 失败"
-ok "接入点保持播种默认（方式跟着接入点走，ADR-015）"
 
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
@@ -96,27 +95,13 @@ until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
 done
 ok "服务端就绪"
 
-step "管理面登录"
-JAR="$RUN/cookies.txt"
-login=$(curl -s -c "$JAR" -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"e2e-Passw0rd"}' \
-  "http://127.0.0.1:$PORT_ADMIN/api/auth/login")
-CSRF=$(printf '%s' "$login" | sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p')
-[ -n "$CSRF" ] || die "登录失败：$login"
+step "管理面登录（建客户端与隧道只走管理面）"
+. "$ROOT/tests/e2e/lib/admin.sh"
+admin_login || die "管理面登录失败"
 ok "已登录（csrf ${#CSRF} 字符）"
 
-# 带会话 + CSRF 的管理面调用
-api() {
-  local method=$1 path=$2 data=${3:-}
-  if [ -n "$data" ]; then
-    curl -s -b "$JAR" -c "$JAR" -X "$method" \
-      -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
-      -d "$data" "http://127.0.0.1:$PORT_ADMIN$path"
-  else
-    curl -s -b "$JAR" -c "$JAR" -X "$method" -H "X-CSRF-Token: $CSRF" \
-      "http://127.0.0.1:$PORT_ADMIN$path"
-  fi
-}
+create_client e2e-c >"$LOGS/client-add.log" 2>&1 || die "建客户端失败：$(cat "$LOGS/client-add.log")"
+ok "客户端 e2e-c 已登记（接入点保持播种默认，ADR-015）"
 
 snap_count() {
   local out n
@@ -142,8 +127,7 @@ BASE=$(snap_count)
 ok "初始快照数 $BASE"
 
 step "第一次变更：新增隧道 t1"
-"$FRL" --config frl.toml tunnel add --client e2e-c --name t1 --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_T1" >"$LOGS/t1.log" 2>&1 \
+create_tunnel e2e-c t1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_T1" >"$LOGS/t1.log" 2>&1 \
   || die "新增 t1 失败：$(cat "$LOGS/t1.log")"
 wait_snap $((BASE + 1))
 REV_T1=$(api GET /api/config/snapshots | grep -o '"revision":[0-9]*' | head -1 | cut -d: -f2)
@@ -164,8 +148,7 @@ wait_snap $((BASE + 2))
 ok "设置变更也落快照"
 
 step "第三次变更：新增隧道 t2"
-"$FRL" --config frl.toml tunnel add --client e2e-c --name t2 --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_T2" >"$LOGS/t2.log" 2>&1 \
+create_tunnel e2e-c t2 tcp "127.0.0.1:$PORT_ECHO" "$PORT_T2" >"$LOGS/t2.log" 2>&1 \
   || die "新增 t2 失败"
 wait_snap $((BASE + 3))
 tunnels=$(api GET /api/tunnels)

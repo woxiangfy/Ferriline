@@ -7,7 +7,17 @@
 //! 证书与密钥始终在客户端侧（这样才不需要证书生命周期管理）。
 
 use super::*;
-// 显式引入 tokio 的 Instant：`super::*` 带进来的是 std 的，不能用于 `timeout_at`
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::RwLock as StdRwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+// 显式引入 tokio 的 Instant：`use super::*` 带进来的是 std 的，不能用于 `timeout_at`
 use tokio::time::{Instant, timeout_at};
 
 /// peek 的缓冲区大小：ClientHello 带 SNI 通常在 200~700 字节，4 KiB 足够覆盖

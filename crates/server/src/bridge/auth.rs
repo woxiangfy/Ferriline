@@ -9,7 +9,7 @@ use anyhow::Result;
 use frl_proto::msg::{ErrorCode, Hello, Reason};
 use frl_proto::{PROTO_VER, PROTO_VER_MIN};
 
-use crate::policy::ClientPolicy;
+use crate::client_policy::ClientPolicy;
 use crate::security;
 use crate::store::{ClientRow, now_ms};
 

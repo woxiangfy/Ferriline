@@ -44,7 +44,7 @@
 │  │  └─ src/frameio.rs        # 控制帧读写
 │  ├─ server/                  # 二进制 frl（含 src/ui/index.html 内嵌管理页）
 │  └─ client/                  # 二进制 frl-client（session/{control,data,table}.rs）
-├─ migrations/                 # sqlx 迁移（0001~0010，编译期内嵌，只增不改）
+├─ migrations/                 # sqlx 迁移（单一 0001_init.sql，编译期内嵌；发版后才改为只增不改）
 ├─ packaging/                  # Dockerfile、systemd unit、windows-service.ps1
 ├─ assets/brand/               # 图标 / 字标（UI 与打包共用）
 ├─ tests/                      # 集成 / e2e / 压测脚本与 out/ 产物

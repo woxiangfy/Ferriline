@@ -20,6 +20,7 @@ pub(super) fn client_json(
         "client_version": client.client_version,
         "client_hostname": client.client_hostname,
         "last_carrier": client.last_carrier,
+        "last_peer": client.last_peer,
         "last_seen_at": client.last_seen_at,
         "enrolled_at": client.enrolled_at,
         "enroll_expires_at": client.enroll_expires_at,

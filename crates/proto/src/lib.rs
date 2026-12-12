@@ -17,9 +17,13 @@ pub mod stream;
 /// 服务端接受 [`PROTO_VER_MIN`]..=[`PROTO_VER`] 的客户端。
 ///
 /// 2：流头由 5 字节扩到「6 字节 + 可选 PROXY 地址块」。这是**不兼容**变更——
-/// 旧客户端只会读 5 字节，多出来的字节会被当成业务数据。因此本版窗口收紧为
-/// 严格相等，滚动升级必须两端同次发布（见 AGENTS.md 4.1）。
-pub const PROTO_VER: u16 = 2;
+/// 旧客户端只会读 5 字节，多出来的字节会被当成业务数据。
+/// 3：删除健康探测流（`StreamKind` 只留 tcp/udp），健康状态改由客户端用真实
+/// 数据连接被动判定，随 `StatsSync` 的 `TunnelStats.health` 上报。
+///
+/// 两版都是不兼容变更，因此窗口收紧为严格相等，滚动升级必须两端同次发布
+/// （见 AGENTS.md 4.1）。
+pub const PROTO_VER: u16 = 3;
 
 /// 可接受的最低协议版本
 ///
@@ -40,6 +44,19 @@ pub fn proto_deprecated(ver: u16) -> bool {
 
 /// 控制流心跳间隔（秒）
 pub const HEARTBEAT_SECS: u64 = 15;
+
+/// `StatsSync` 上报周期（秒）
+///
+/// 客户端按这个周期上报统计与健康；服务端用两份周期的长度判断「上报是否断流」。
+/// 定义在协议层是因为它是**两端共用的时间契约**：只改一端会让健康过期判定失真
+/// （客户端变慢 → 服务端把实时结论当过期；客户端变快 → 过期判定永远不触发）。
+pub const STATS_INTERVAL_SECS: u64 = 30;
+
+/// 健康上报的过期阈值（毫秒）：两个 `StatsSync` 周期
+///
+/// 会话回收（QUIC 最长 20s）期间上报会断流，一周期不够；超过两周期还收不到，
+/// 只能承认「没有证据」，退回 `unknown` 而不是沿用离线前的 `up` / `down`。
+pub const HEALTH_REPORT_STALE_MS: i64 = STATS_INTERVAL_SECS as i64 * 2 * 1000;
 
 /// 会话判死时间（秒）：超过该时间未收到任何帧即断开
 pub const DEAD_AFTER_SECS: u64 = 90;
@@ -77,5 +94,20 @@ mod compat_tests {
         if PROTO_VER_MIN < PROTO_VER {
             assert!(proto_deprecated(PROTO_VER_MIN));
         }
+    }
+
+    /// 健康过期阈值必须由上报周期推导：两处各写一个字面量时，改一端不会报错，
+    /// 只会让「过期」判定悄悄失真
+    #[test]
+    fn health_staleness_follows_report_interval() {
+        assert_eq!(
+            HEALTH_REPORT_STALE_MS,
+            STATS_INTERVAL_SECS as i64 * 2 * 1000,
+            "过期阈值是两个上报周期"
+        );
+        assert!(
+            HEALTH_REPORT_STALE_MS > STATS_INTERVAL_SECS as i64 * 1000,
+            "低于一个周期会把正常上报判成过期"
+        );
     }
 }

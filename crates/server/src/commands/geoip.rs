@@ -76,7 +76,15 @@ fn print_status(dir: &std::path::Path, status: &crate::geo::GeoStatus) {
             .map(format_built_at)
             .unwrap_or_else(|| "-".to_string())
     );
-    println!("  文件大小  {} 字节", status.source_bytes);
+    println!(
+        "  文件大小  {} 字节{}",
+        status.source_bytes,
+        if is_compressed(dir) {
+            "（压缩后）"
+        } else {
+            ""
+        }
+    );
     if status.stale {
         println!("  提示      库文件已超过 90 天，建议更新（不阻断）");
     }
@@ -91,7 +99,7 @@ fn print_status_missing(dir: &std::path::Path, error: &str) {
     println!("  状态      未加载");
     println!("  原因      {error}");
     println!(
-        "  处理      把 DB-IP Lite Country CSV 放到该目录，命名为 country-v4.csv / country-v6.csv"
+        "  处理      把 DB-IP Lite Country CSV 放到该目录，命名为 country-v4.csv(.gz) / country-v6.csv(.gz)"
     );
 }
 
@@ -102,12 +110,26 @@ fn format_built_at(secs: i64) -> String {
 
 fn files(dir: &std::path::Path) -> String {
     let mut parts = Vec::new();
-    for name in ["country-v4.csv", "country-v6.csv"] {
-        let path = dir.join(name);
-        match std::fs::metadata(&path) {
-            Ok(meta) => parts.push(format!("{name}（{} 字节）", meta.len())),
-            Err(_) => parts.push(format!("{name}（缺失）")),
+    for base in crate::geo::LIBRARY_FILES {
+        match crate::geo::resolve_file(dir, base) {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| base.to_string());
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                parts.push(format!("{name}（{size} 字节）"));
+            }
+            None => parts.push(format!("{base} / {base}.gz（缺失）")),
         }
     }
     parts.join("，")
+}
+
+fn is_compressed(dir: &std::path::Path) -> bool {
+    crate::geo::LIBRARY_FILES.iter().any(|base| {
+        crate::geo::resolve_file(dir, base)
+            .and_then(|path| path.extension().map(|ext| ext == "gz"))
+            .unwrap_or(false)
+    })
 }

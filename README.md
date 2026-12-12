@@ -15,20 +15,8 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 ### 1. 准备服务端
 
 ```bash
-# 最小配置：只允许这四组键，其余全在 DB 里
-cat > frl.toml <<'EOF'
-data_dir = "./data"
-
-[admin]
-bind = "127.0.0.1:8080"
-
-[security]
-allow_insecure = false
-allow_plaintext_token = false
-
-[log]
-level = "info"
-EOF
+# 完整的配置模板：列出 frl.toml 的全部可用键与默认值（其余配置全在 DB 里）
+cp frl.toml.example frl.toml
 
 # 设置管理面口令（首次必须执行，否则无法登录 UI）
 ./frl --config frl.toml admin set-password
@@ -37,27 +25,25 @@ EOF
 ./frl --config frl.toml server
 ```
 
-管理面：<http://127.0.0.1:8080>（默认只监听 loopback，不启用 TLS；可选 `[admin] tls = true`，
-或用 `[admin] path = "auto"` 生成随机入口前缀）。
+管理面默认只监听 loopback、不启用 TLS。入口默认 `[admin] path = "auto"`：首启生成 22 字符
+随机前缀，**全部路由**（含 `/healthz`、`/metrics`）都在前缀下。具体 URL 看启动日志的 `entry=`，
+或随时 `frl admin path` 取回；确实要根路径就显式写 `path = "/"`。要 HTTPS 用 `[admin] tls = true`。
 默认一个**接入点** `default`（ADR-015：端口归接入点，方式勾选挂在端点上）：
 
 - `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `tls` / `wss` / `httpupgrade`（`ws` / `tcp` 需显式勾选），UDP 面只有 `quic`
 
 ### 2. 建客户端，拿接入码
 
-```bash
-./frl --config frl.toml client add --name laptop
-# 输出一条 frl1://… 接入码，只展示一次，请立刻保存
-```
+打开管理面（`frl admin path` 可取入口路径），在「客户端 → 新建」里创建；接入码只显示一次，请立刻保存。
 
-也可以在 UI 里「客户端 → 新建 → 复制接入码」。
+登记与发码只在管理面完成——安全策略闸门与审计都在那里，CLI 不再提供 `client add`。
+脚本化开通走管理面 REST（`POST /api/clients`，需登录会话 + CSRF 头），
+最小可参考实现见 [tests/e2e/lib/admin.sh](tests/e2e/lib/admin.sh)。
 
 ### 3. 建端口映射
 
-```bash
-# 把内网 127.0.0.1:22 暴露到服务端 10000 端口（--port 省略则自动分配）
-./frl --config frl.toml tunnel add --client laptop --name ssh --kind tcp --target 127.0.0.1:22
-```
+在管理面「隧道 → 新建」里选客户端、填内网目标即可；公网端口留空会自动分配。
+建隧道同样只走管理面（CLI 只保留 `tunnel list|enable|disable`），策略不允许的类型会直接 422，不会落库。
 
 ### 4. 在目标机器上跑客户端
 
@@ -80,6 +66,7 @@ export FRL_TOKEN="frl1://…" && ./frl-client --server 1.2.3.4:8024
 | SQLite（`data/frl.db`） | 接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期、数据面选路等一切可热改的配置 |
 
 配置文件多写一个键会直接启动失败（`deny_unknown_fields`）——DB 是唯一真相，避免第二配置来源。
+全部可用键与默认值见仓库根 [frl.toml.example](frl.toml.example)，`cp` 成 `frl.toml` 后按需改。
 容器场景可用 `FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、`FRL_LOG_FORMAT`、
 `FRL_ALLOW_PLAINTEXT_TOKEN` 覆盖对应项。
 
@@ -128,7 +115,7 @@ CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
 | `crates/transport` | 六种承载 + yamux / QUIC 多流会话 |
 | `crates/server` | 服务端 `frl`：控制面、数据面、管理面、存储 |
 | `crates/client` | 客户端 `frl-client` |
-| `migrations/` | sqlx 迁移，编译期内嵌，只增不改 |
+| `migrations/` | sqlx 迁移，编译期内嵌；未发版前只有单一 `0001_init.sql` |
 | `packaging/` | systemd / Dockerfile / Windows 服务脚本 |
 | `docs/` | 设计、验收、审查与变更记录 |
 | `tests/` | 集成 / e2e / 压测脚本 |

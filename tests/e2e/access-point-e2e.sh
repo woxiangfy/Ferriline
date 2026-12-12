@@ -77,6 +77,8 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+# 验收固定根路径：脚本里的 URL 都按根拼，不受默认 auto 入口前缀影响
+path = "/"
 
 [log]
 level = "info"
@@ -91,9 +93,26 @@ step "准备：一个接入点 :$PORT_AP，同时勾 TCP 族（tls+wss+httpupgra
 "$FRL" --config frl.toml endpoint list >>"$LOGS/endpoint.log" 2>&1 || die "endpoint list 失败"
 ok "接入点 :$PORT_AP（TCP: tls+wss+httpupgrade，UDP: quic，同端口）"
 
-step "签发接入码与隧道"
-"$FRL" --config frl.toml client add --name ap-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
-INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
+step "启动 echo / 服务端"
+"$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
+  || die "设置管理员口令失败"
+"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
+PIDS+=($!)
+"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
+SERVER_PID=$!
+PIDS+=($!)
+
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(metric frl_up)" = "1" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
+  sleep 0.3
+done
+ok "服务端就绪"
+
+step "管理面登录：签发接入码与隧道"
+. "$ROOT/tests/e2e/lib/admin.sh"
+admin_login || die "管理面登录失败"
+INVITE=$(create_client ap-a) || die "建客户端失败"
 [ -n "$INVITE" ] || die "未解析到接入码"
 TOKEN=$(python -c "
 import base64,json,sys
@@ -111,26 +130,9 @@ import base64,json,sys
 body=sys.argv[1][len('frl1://'):]
 print(json.loads(base64.urlsafe_b64decode(body+'==')).get('p',''))" "$INVITE")
 [ -n "$BRIDGE_PATH" ] || die "未解析到握手路径"
-"$FRL" --config frl.toml tunnel add --client ap-a --name ap1 --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
-  || die "tunnel add 失败：$(cat "$LOGS/tunnel-add.log")"
+create_tunnel ap-a ap1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
+  || die "建隧道失败：$(cat "$LOGS/tunnel-add.log")"
 ok "隧道 $PORT_TUNNEL → 127.0.0.1:$PORT_ECHO"
-
-step "启动 echo / 服务端"
-"$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
-  || die "设置管理员口令失败"
-"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
-PIDS+=($!)
-"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
-SERVER_PID=$!
-PIDS+=($!)
-
-deadline=$((SECONDS + WAIT_SECS))
-until [ "$(metric frl_up)" = "1" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
-  sleep 0.3
-done
-ok "服务端就绪"
 
 # 一个承载一轮：连上 → 会话在线 → 数据面通 → 断开
 # $3=1 时断言断开后会话归零（quic 靠空闲超时 20s 回收，所以等待窗口要 ≥20s）
@@ -206,22 +208,6 @@ done
 ok "两条会话并行在线（客户端 1，会话 2）"
 
 # 选路策略：非法值 422，合法值热生效（改完立刻写日志，不用重启）
-JAR="$RUN/cookies.txt"
-login=$(curl -s -c "$JAR" -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"e2e-Passw0rd"}' \
-  "http://127.0.0.1:$PORT_ADMIN/api/auth/login")
-CSRF=$(printf '%s' "$login" | sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p')
-[ -n "$CSRF" ] || die "登录失败：$login"
-api() {
-  local method=$1 path=$2 data=${3:-}
-  if [ -n "$data" ]; then
-    curl -s -b "$JAR" -c "$JAR" -X "$method" -H 'Content-Type: application/json' \
-      -H "X-CSRF-Token: $CSRF" -d "$data" "http://127.0.0.1:$PORT_ADMIN$path"
-  else
-    curl -s -b "$JAR" -c "$JAR" -X "$method" -H "X-CSRF-Token: $CSRF" \
-      "http://127.0.0.1:$PORT_ADMIN$path"
-  fi
-}
 status() {
   curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -c "$JAR" -X "$1" \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" -d "$2" \

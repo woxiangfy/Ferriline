@@ -493,6 +493,7 @@ mod tests {
             client_version: None,
             client_hostname: None,
             last_carrier: None,
+            last_peer: None,
             online: 0,
             last_seen_at: None,
             created_at: 0,

@@ -1,6 +1,8 @@
 # tests/e2e
 
-可重复执行的端到端冒烟。脚本只依赖已编译的 `target/debug/{frl,frl-client}` 与 `curl`，跑完自清理。
+可重复执行的端到端冒烟。脚本只依赖已编译的 `target/debug/{frl,frl-client}`、`curl` 与 `python`，跑完自清理。
+建客户端与建隧道由 `lib/admin.sh` 走管理面 REST（CLI 已无 `client add` / `tunnel add`），
+所以脚本顺序固定为「起服务端 → 登录 → 建资源 → 起客户端」。
 
 ## 脚本
 
@@ -32,6 +34,6 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 ## 已知边界
 
 - 脚本覆盖 `tcp` 隧道；UDP 需用 `frl udp-bench`（见 `docs/milestone-acceptance/02-m3-m5.md`），尚未脚本化。
-- 管理面只验「未登录 401」，登录 / CSRF / 策略链路仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
+- 登录 / CSRF 链路已由 `lib/admin.sh` 覆盖（未登录 401 由 `tcp-e2e.sh` 断言）；策略闸门的组合仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
 - `access-point-e2e.sh` 里 quic 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以该脚本比 `tcp-e2e.sh` 慢约 1 分钟。

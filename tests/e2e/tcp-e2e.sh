@@ -88,6 +88,8 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+# 验收固定根路径：脚本里的 URL 都按根拼，不受默认 auto 入口前缀影响
+path = "/"
 
 [security]
 $PLAINTEXT_SEC
@@ -110,10 +112,24 @@ esac
 "$FRL" --config frl.toml endpoint list >>"$LOGS/endpoint.log" 2>&1 || die "endpoint list 失败"
 ok "carrier=$CARRIER access-point=127.0.0.1:$PORT_CARRIER"
 
-step "签发接入码与隧道"
-"$FRL" --config frl.toml client add --name e2e-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
-INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
-[ -n "$INVITE" ] || die "未解析到接入码：$(cat "$LOGS/client-add.log")"
+step "启动 echo / 服务端"
+"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
+PIDS+=($!)
+
+"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
+PIDS+=($!)
+
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
+  sleep 0.3
+done
+ok "服务端就绪（/healthz 200）"
+
+step "管理面登录：签发接入码与隧道"
+. "$ROOT/tests/e2e/lib/admin.sh"
+admin_login || die "管理面登录失败"
+INVITE=$(create_client e2e-a) || die "建客户端失败"
 ok "接入码 ${#INVITE} 字符"
 
 # 接入码只含 wss/httpupgrade/quic；调试承载（tls/ws/tcp）用裸 token + --pin/--path。
@@ -140,25 +156,11 @@ print(json.loads(base64.urlsafe_b64decode(body+'=='))['p'])" "$INVITE")
     ;;
 esac
 
-"$FRL" --config frl.toml tunnel add --client e2e-a --name t1 --kind tcp \
-  --target "127.0.0.1:$PORT_ECHO" --port "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
-  || die "tunnel add 失败：$(cat "$LOGS/tunnel-add.log")"
+create_tunnel e2e-a t1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
+  || die "建隧道失败：$(cat "$LOGS/tunnel-add.log")"
 ok "隧道 $PORT_TUNNEL → 127.0.0.1:$PORT_ECHO"
 
-step "启动 echo / 服务端 / 客户端"
-"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
-PIDS+=($!)
-
-"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
-PIDS+=($!)
-
-deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
-  sleep 0.3
-done
-ok "服务端就绪（/healthz 200）"
-
+step "启动客户端"
 "$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 

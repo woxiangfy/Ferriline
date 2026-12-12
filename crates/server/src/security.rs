@@ -1,7 +1,7 @@
 //! 安全策略引擎（M6）。
 //!
 //! 三层模型（设计文档 8.2）：`preset` 基线 → `settings` 表的 `security` 键 →
-//! `clients.policy_json`（单客户端覆盖，见 [`crate::policy`]）。
+//! `clients.policy_json`（单客户端覆盖，见 [`crate::client_policy`]）。
 //!
 //! 这里只负责「取值、合并、校验、运行时计数」，执行点分散在
 //! `bridge`（握手/接入）、`tunnel`（accept/流配额）、`admin`（写入校验与审计）。

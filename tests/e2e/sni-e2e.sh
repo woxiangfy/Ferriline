@@ -65,6 +65,8 @@ data_dir = "data"
 
 [admin]
 bind = "127.0.0.1:$PORT_ADMIN"
+# 验收固定根路径：脚本里的 URL 都按根拼，不受默认 auto 入口前缀影响
+path = "/"
 
 [log]
 level = "debug"
@@ -78,9 +80,25 @@ esac
 "$FRL" --config frl.toml endpoint methods 1 "$ENDPOINT_METHODS" >"$LOGS/endpoint.log" 2>&1 \
   || die "设置接入方式失败：$(cat "$LOGS/endpoint.log")"
 
-step "签发接入码与隧道"
-"$FRL" --config frl.toml client add --name sni-a >"$LOGS/client-add.log" 2>&1 || die "client add 失败"
-INVITE=$(grep -o 'frl1://[A-Za-z0-9_=-]*' "$LOGS/client-add.log" | head -1)
+step "启动 echo / 服务端"
+"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
+PIDS+=($!)
+"$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/echo-udp.log" 2>&1 &
+PIDS+=($!)
+"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
+PIDS+=($!)
+
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
+  sleep 0.3
+done
+ok "服务端就绪"
+
+step "管理面登录：签发接入码与隧道"
+. "$ROOT/tests/e2e/lib/admin.sh"
+admin_login || die "管理面登录失败"
+INVITE=$(create_client sni-a) || die "建客户端失败"
 [ -n "$INVITE" ] || die "未解析到接入码"
 
 # 调试承载（tls/ws/tcp）不在接入码里，用裸 token + --pin/--path 启动
@@ -107,62 +125,51 @@ print(json.loads(base64.urlsafe_b64decode(body+'=='))['p'])" "$INVITE")
     ;;
 esac
 
-"$FRL" --config frl.toml tunnel add --client sni-a --name alpha --kind sni \
-  --sni-host alpha.example.com --port "$PORT_SNI" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t1.log" 2>&1 \
+create_tunnel sni-a alpha sni "127.0.0.1:$PORT_ECHO" "$PORT_SNI" \
+  '"sni_host":"alpha.example.com"' >"$LOGS/t1.log" 2>&1 \
   || die "新增 sni 隧道失败：$(cat "$LOGS/t1.log")"
-"$FRL" --config frl.toml tunnel add --client sni-a --name beta --kind sni \
-  --sni-host beta.example.com --port "$PORT_SNI" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t2.log" 2>&1 \
+create_tunnel sni-a beta sni "127.0.0.1:$PORT_ECHO" "$PORT_SNI" \
+  '"sni_host":"beta.example.com"' >"$LOGS/t2.log" 2>&1 \
   || die "新增第二条 sni 隧道失败（同端口应允许）：$(cat "$LOGS/t2.log")"
 ok "两条 sni 隧道共用 :$PORT_SNI"
 
 # 对照组：普通 tcp 隧道 + 只放行 10.0.0.0/8 的 ACL 隧道
-"$FRL" --config frl.toml tunnel add --client sni-a --name plain --kind tcp \
-  --port "$PORT_TCP" --target "127.0.0.1:$PORT_ECHO" >"$LOGS/t3.log" 2>&1 || die "新增 tcp 隧道失败"
-"$FRL" --config frl.toml tunnel add --client sni-a --name guarded --kind tcp --port "$PORT_TCP2" \
-  --target "127.0.0.1:$PORT_ECHO" --allow-cidrs "10.0.0.0/8" >"$LOGS/t4.log" 2>&1 \
+create_tunnel sni-a plain tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP" >"$LOGS/t3.log" 2>&1 \
+  || die "新增 tcp 隧道失败"
+create_tunnel sni-a guarded tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP2" \
+  '"allow_cidrs":"10.0.0.0/8"' >"$LOGS/t4.log" 2>&1 \
   || die "新增 ACL 隧道失败：$(cat "$LOGS/t4.log")"
-# 目标不存在：健康探测必须把它判成 down（并快速拒绝），而健康隧道不能被误杀
-"$FRL" --config frl.toml tunnel add --client sni-a --name dead --kind tcp --port "$PORT_DEAD" \
-  --target "127.0.0.1:$PORT_NOBODY" >"$LOGS/t5.log" 2>&1 || die "新增 dead 隧道失败"
+# 目标不存在：两次真实连接失败后必须被判成 down（并快速拒绝），健康隧道不能被误杀
+create_tunnel sni-a dead tcp "127.0.0.1:$PORT_NOBODY" "$PORT_DEAD" >"$LOGS/t5.log" 2>&1 \
+  || die "新增 dead 隧道失败"
 
 # sni + ACL：复审 R1 的回归。接入决策若还留在 tcp accept 循环里，这条隧道会照单全收。
-"$FRL" --config frl.toml tunnel add --client sni-a --name sni-guarded --kind sni \
-  --sni-host guarded.example.com --port "$PORT_SNI_GUARD" \
-  --target "127.0.0.1:$PORT_ECHO" --allow-cidrs "10.0.0.0/8" >"$LOGS/t6.log" 2>&1 \
+create_tunnel sni-a sni-guarded sni "127.0.0.1:$PORT_ECHO" "$PORT_SNI_GUARD" \
+  '"sni_host":"guarded.example.com","allow_cidrs":"10.0.0.0/8"' >"$LOGS/t6.log" 2>&1 \
   || die "新增带 ACL 的 sni 隧道失败：$(cat "$LOGS/t6.log")"
 
 # udp / udp + ACL：复审 R2 的回归
-"$FRL" --config frl.toml tunnel add --client sni-a --name udp-plain --kind udp \
-  --port "$PORT_UDP" --target "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/t7.log" 2>&1 \
+create_tunnel sni-a udp-plain udp "127.0.0.1:$PORT_UDP_ECHO" "$PORT_UDP" >"$LOGS/t7.log" 2>&1 \
   || die "新增 udp 隧道失败：$(cat "$LOGS/t7.log")"
-"$FRL" --config frl.toml tunnel add --client sni-a --name udp-guarded --kind udp \
-  --port "$PORT_UDP_GUARD" --target "127.0.0.1:$PORT_UDP_ECHO" \
-  --allow-cidrs "10.0.0.0/8" >"$LOGS/t8.log" 2>&1 || die "新增带 ACL 的 udp 隧道失败"
+create_tunnel sni-a udp-guarded udp "127.0.0.1:$PORT_UDP_ECHO" "$PORT_UDP_GUARD" \
+  '"allow_cidrs":"10.0.0.0/8"' >"$LOGS/t8.log" 2>&1 || die "新增带 ACL 的 udp 隧道失败"
 
 # 明确拒绝「配了不会生效」的写法：udp 限速、通配符 sni_host（复审 R3 / R8）
-"$FRL" --config frl.toml tunnel add --client sni-a --name udp-rate --kind udp \
-  --port 10017 --target "127.0.0.1:$PORT_UDP_ECHO" --rate-kbps 64 >"$LOGS/t9.log" 2>&1 \
-  && die "udp 隧道限速本应被拒绝（当前数据面不支持）"
+out=$(create_tunnel sni-a udp-rate udp "127.0.0.1:$PORT_UDP_ECHO" 10017 '"rate_kbps":64')
+case "$out" in
+  *'"code"'*) : ;;
+  *) die "udp 隧道限速本应被拒绝（当前数据面不支持）：$out" ;;
+esac
 ok "udp 隧道设置限速被明确拒绝，而不是静默无效"
-"$FRL" --config frl.toml tunnel add --client sni-a --name wild --kind sni \
-  --sni-host "*.example.com" --port "$PORT_SNI_GUARD" --target "127.0.0.1:$PORT_ECHO" \
-  >"$LOGS/t10.log" 2>&1 && die "通配符 sni_host 本应被拒绝（永不匹配）"
+out=$(create_tunnel sni-a wild sni "127.0.0.1:$PORT_ECHO" "$PORT_SNI_GUARD" \
+  '"sni_host":"*.example.com"')
+case "$out" in
+  *'"code"'*) : ;;
+  *) die "通配符 sni_host 本应被拒绝（永不匹配）：$out" ;;
+esac
 ok "通配符 sni_host 被拒绝，不会建出一条永不匹配的隧道"
 
-step "启动 echo / 服务端 / 客户端"
-"$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
-PIDS+=($!)
-"$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/echo-udp.log" 2>&1 &
-PIDS+=($!)
-"$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
-PIDS+=($!)
-
-deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
-  sleep 0.3
-done
-
+step "启动客户端"
 "$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 
@@ -230,18 +237,38 @@ step "回归：普通 tcp 隧道仍可用（ACL 未误伤）"
 grep -q '校验一致' "$LOGS/bench.log" || die "字节校验不一致"
 ok "$(grep '完成：' "$LOGS/bench.log" | tail -1)"
 
-step "健康检查：健康隧道不得被误杀，死目标必须被判 down（约 12s）"
-sleep 12
-alpha_health=$(metric 'frl_tunnel_healthy{tunnel="1"' | awk '{print $2}')
-[ "$alpha_health" = "1" ] || die "健康隧道被判 down（探测误杀），实际 health=${alpha_health:-none}"
-dead_health=$(metric 'frl_tunnel_healthy{tunnel="5"' | awk '{print $2}')
-[ "$dead_health" = "0" ] || die "死目标未被判 down，实际 health=${dead_health:-none}"
-ok "健康隧道 health=1、死目标 health=0"
+step "健康检查（被动上报）：有成功连接→up，连续失败→down，零流量→unknown"
+# 服务端不再合成探测：健康只来自客户端的真实数据连接。隧道 1 已经过上面的
+# openssl 尝试（客户端成功连上 echo），所以应当是 up 而不是 unknown。
+deadline=$((SECONDS + 15))
+until [ "$(metric 'frl_tunnel_healthy{tunnel="1"' | awk '{print $2}')" = "1" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "有成功连接的隧道应为 health=1，实际：$(metric 'frl_tunnel_healthy{tunnel="1"' || true)"
+  sleep 0.5
+done
+ok "隧道 1（有真实成功连接）health=1"
+
+# 死目标：连两次都失败（端口无人监听）→ 客户端连续失败判定 down 并补发上报
+for _ in 1 2; do
+  "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_DEAD" --bytes 4096 --conns 1 \
+    >/dev/null 2>&1 || true
+  sleep 0.3
+done
+deadline=$((SECONDS + 15))
+until [ "$(metric 'frl_tunnel_healthy{tunnel="5"' | awk '{print $2}')" = "0" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "死目标未被判 down，实际：$(metric 'frl_tunnel_healthy{tunnel="5"' || true)"
+  sleep 0.5
+done
+ok "隧道 5（连续两次真实连接失败）health=0"
+
+# 零流量隧道没有证据，必须保持 unknown：指标里根本不输出这一行，而不是假装 up
+[ -z "$(metric 'frl_tunnel_healthy{tunnel="6"' || true)" ] \
+  || die "零流量隧道不应有健康结论，实际：$(metric 'frl_tunnel_healthy{tunnel="6"')"
+ok "零流量隧道保持 unknown（/metrics 不输出）"
 
 "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP" --bytes 65536 --conns 1 >"$LOGS/bench2.log" 2>&1 \
-  || die "探测运行后正常隧道反而不可用：$(tail -n 5 "$LOGS/bench2.log")"
-grep -q '校验一致' "$LOGS/bench2.log" || die "探测运行后字节校验失败"
-ok "探测运行后正常隧道仍可转发"
+  || die "健康判定期间正常隧道反而不可用：$(tail -n 5 "$LOGS/bench2.log")"
+grep -q '校验一致' "$LOGS/bench2.log" || die "健康判定期间字节校验失败"
+ok "健康判定期间正常隧道仍可转发"
 
 echo
-echo "SNI / ACL / 健康检查端到端通过"
+echo "SNI / ACL / 健康检查（被动）端到端通过"

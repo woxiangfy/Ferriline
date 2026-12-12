@@ -9,6 +9,7 @@ mod auth;
 mod bridge;
 mod cert;
 mod cli;
+mod client_policy;
 mod commands;
 mod config;
 mod confighub;
@@ -16,7 +17,6 @@ mod connlog;
 mod enroll;
 mod geo;
 mod metrics;
-mod policy;
 mod registry;
 mod security;
 mod stats;
@@ -99,18 +99,16 @@ async fn main() -> Result<()> {
     }
 
     let store = Store::open(&config.data_dir).await?;
-    // 进程重启后内存里没有任何会话：清掉 DB 里可能残留的在线标记（崩溃时来不及置 0）
-    store.reset_online_all().await?;
 
     match cli.command.unwrap_or(Command::Server) {
         Command::Echo { .. } | Command::UdpBench { .. } | Command::Bench { .. } => {
             unreachable!("内置工具已在打开数据库前处理")
         }
         Command::Server => run_server(config, store).await,
-        Command::Client { action } => client_command(&config, &store, action).await,
+        Command::Client { action } => client_command(&store, action).await,
         Command::Endpoint { action } => endpoint_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
-        Command::Tunnel { action } => tunnel_command(&config, &store, action).await,
+        Command::Tunnel { action } => tunnel_command(&store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
         Command::Config { action } => config_command(&store, action).await,
         Command::Stats { action } => stats_command(&store, action).await,
@@ -129,6 +127,9 @@ async fn run_server(config: Config, store: Store) -> Result<()> {
         );
     }
     tracing::info!("数据库完整性检查通过");
+    // 只有服务端进程才代表「内存里没有任何会话」。放在各子命令之前会让
+    // `frl tunnel list` 这类只读命令把正在运行的客户端标成离线。
+    store.reset_online_all().await?;
 
     // 显式安装加密后端：不依赖 rustls「只启用一个 provider 时自动安装」的隐式行为
     frl_transport::tls::install_crypto_provider();
