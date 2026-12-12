@@ -113,6 +113,9 @@ esac
 ok "carrier=$CARRIER access-point=127.0.0.1:$PORT_CARRIER"
 
 step "启动 echo / 服务端"
+# 管理面登录要口令；CLI 直接写库，所以必须在服务端启动前设好
+"$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
+  || die "设置管理员口令失败：$(cat "$LOGS/pass.log")"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 
@@ -138,18 +141,9 @@ case "$CARRIER" in
     CLIENT_ARGS=(--token "$INVITE" --server "127.0.0.1:$PORT_CARRIER")
     ;;
   *)
-    TOKEN=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'=='))['t'])" "$INVITE")
-    PIN=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'=='))['pin'])" "$INVITE")
-    BRIDGE_PATH=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'=='))['p'])" "$INVITE")
+    TOKEN=$(invite_field t "$INVITE")
+    PIN=$(invite_field pin "$INVITE")
+    BRIDGE_PATH=$(invite_field p "$INVITE")
     [ -n "$TOKEN" ] && [ -n "$PIN" ] && [ -n "$BRIDGE_PATH" ] || die "调试承载未能从接入码解出 token/pin/path"
     CLIENT_ARGS=(--token "$TOKEN" --pin "$PIN" --carrier "$CARRIER" --path "$BRIDGE_PATH" \
       --server "127.0.0.1:$PORT_CARRIER")

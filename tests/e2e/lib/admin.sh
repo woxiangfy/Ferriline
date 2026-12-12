@@ -20,7 +20,7 @@ admin_login() {
     "$ADMIN_BASE/api/auth/login")
   CSRF=$(printf '%s' "$login" | sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p')
   if [ -z "$CSRF" ]; then
-    echo "管理面登录失败：$login" >&2
+    echo "管理面登录失败（先确认已在启动服务端前执行 frl admin set-password）：$login" >&2
     return 1
   fi
 }
@@ -36,6 +36,24 @@ api() {
     curl -s -b "$JAR" -c "$JAR" -X "$method" -H "X-CSRF-Token: $CSRF" \
       "$ADMIN_BASE$path"
   fi
+}
+
+# 从接入码里取字段：invite_field <t|p|pin> <frl1://...>
+# 纯 base64 + sed，不依赖 python（CI 上 `python` 是否存在不可依赖）
+invite_field() {
+  local field=$1 body=$2 json
+  body=${body#frl1://}
+  # urlsafe base64 → 标准 base64，并按长度补齐 `=`
+  body=$(printf '%s' "$body" | tr '_-' '/+')
+  case $((${#body} % 4)) in
+    2) body="${body}==" ;;
+    3) body="${body}=" ;;
+  esac
+  if ! json=$(printf '%s' "$body" | base64 -d 2>/dev/null); then
+    echo "接入码不是合法的 base64url" >&2
+    return 1
+  fi
+  printf '%s' "$json" | sed -n "s/.*\"$field\":\"\\([^\"]*\\)\".*/\\1/p"
 }
 
 # 建客户端并输出接入码（管理面是唯一发码入口）

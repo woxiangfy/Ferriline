@@ -100,6 +100,9 @@ ok "库已加载（v4=1）"
   || die "接入点监听设置失败"
 
 step "启动 echo / 服务端"
+# 管理面登录要口令；CLI 直接写库，所以必须在服务端启动前设好
+"$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
+  || die "设置管理员口令失败：$(cat "$LOGS/pass.log")"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" --udp >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo-tcp.log" 2>&1 &
