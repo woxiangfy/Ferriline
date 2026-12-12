@@ -149,16 +149,18 @@ PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
   metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  # 会话上线与隧道 running 是两个时刻，只等其中一个会抢跑（见 sni-e2e.sh 同款注释）
+  ready=0
   case "$metrics" in
-    *"frl_sessions_online 1"*) break ;;
+    *"frl_sessions_online 1"*) ready=$((ready + 1)) ;;
   esac
-  [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
+  case "$metrics" in
+    *"frl_tunnels_running 5"*) ready=$((ready + 1)) ;;
+  esac
+  if [ "$ready" -eq 2 ]; then break; fi
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线或 5 条隧道未 running：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
-case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
-  *"frl_tunnels_running 5"*) ;;
-  *) die "隧道未全部 running" ;;
-esac
 ok "客户端上线、5 条隧道 running"
 
 step "TCP：deny 命中拒绝 / allow 命中放行 / 未命中拒绝"

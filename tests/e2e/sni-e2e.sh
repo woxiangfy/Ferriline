@@ -169,13 +169,24 @@ PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
-    *'frl_tunnels_running 8'*) break ;;
+  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  # 两个条件都要：隧道监听在「会话注册」之前就已经 running，只等 running 会抢跑，
+  # 随后 SNI 分流以「客户端不在线」拒掉连接，计数断言必挂（CI 上实测 4ms 的窗口）
+  ready=0
+  case "$metrics" in
+    *'frl_sessions_online 1'*) ready=$((ready + 1)) ;;
   esac
-  [ "$SECONDS" -lt "$deadline" ] || die "8 条隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/server.log")"
+  case "$metrics" in
+    *'frl_tunnels_running 8'*) ready=$((ready + 1)) ;;
+  esac
+  if [ "$ready" -eq 2 ]; then break; fi
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端或 8 条隧道未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
 ok "客户端上线，8 条隧道 running（含 3 条 sni、2 条 udp）"
+
+# 后续 SNI 断言靠它发 ClientHello：缺了会表现为「计数一直是 0」，先给个明确报错
+command -v openssl >/dev/null 2>&1 || die "缺少 openssl（sni 分流验收要用它发 ClientHello）"
 
 metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | head -1; }
 total_of() { metric "frl_tunnel_total{tunnel=\"$1\"" | awk '{print $2}'; }
