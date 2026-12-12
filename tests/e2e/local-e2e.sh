@@ -110,9 +110,12 @@ ok "服务端就绪"
 step "校验内置「服务端自身」已自动补齐"
 . "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
+# 下面的断言要解析管理面返回的 JSON：ubuntu 只有 python3，不能写死 `python`
+PY=$(command -v python3 || command -v python || true)
+[ -n "$PY" ] || die "需要 python3 解析管理面返回的 JSON"
 CLIENTS=$(api GET /api/clients)
 printf '%s' "$CLIENTS" | grep -q '"kind":"local"' || die "没有内置 local 客户端：$CLIENTS"
-LOCAL_ID=$(printf '%s' "$CLIENTS" | python -c "
+LOCAL_ID=$(printf '%s' "$CLIENTS" | "$PY" -c "
 import json,sys
 for c in json.load(sys.stdin)['items']:
     if c['kind'] == 'local':
@@ -138,7 +141,7 @@ ok "三条隧道已创建"
 # 等到全部 running：本机归属不需要任何客户端在线
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  RUNNING=$(api GET /api/tunnels | python -c "
+  RUNNING=$(api GET /api/tunnels | "$PY" -c "
 import json,sys
 items=json.load(sys.stdin)['items']
 print(sum(1 for t in items if t.get('client_kind')=='local' and t['state']=='running'))
@@ -166,7 +169,7 @@ step "目标不可达：连续两次网络层失败后健康必须变 down"
 "$FRL" bench --addr "127.0.0.1:$PORT_TUNNEL_BAD" --bytes 1 --conns 1 >"$LOGS/bad2.log" 2>&1 || true
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  HEALTH=$(api GET /api/tunnels | python -c "
+  HEALTH=$(api GET /api/tunnels | "$PY" -c "
 import json,sys
 for t in json.load(sys.stdin)['items']:
     if t['name'] == 'local-bad':
@@ -179,7 +182,7 @@ done
 ok "健康已判 down（与客户端侧同一阈值 $HEALTH）"
 
 step "统计落在隧道上（服务端视角）"
-STATS=$(api GET /api/tunnels | python -c "
+STATS=$(api GET /api/tunnels | "$PY" -c "
 import json,sys
 for t in json.load(sys.stdin)['items']:
     if t['name'] == 'local-tcp':

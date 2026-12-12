@@ -67,7 +67,8 @@ trap cleanup EXIT
 step() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 ok()   { echo "  ok  - $*"; }
 die()  { echo "  FAIL- $*" >&2; exit 1; }
-hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" || echo 000; }
+# curl 连不上时 -w 自己就输出 000，不要再 `|| echo 000`（会拼成 000000）
+hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
 
 cd "$RUN"

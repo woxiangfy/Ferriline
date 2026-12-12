@@ -114,21 +114,12 @@ step "管理面登录：签发接入码与隧道"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client ap-a) || die "建客户端失败"
 [ -n "$INVITE" ] || die "未解析到接入码"
-TOKEN=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'=='))['t'])" "$INVITE")
-PIN=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'=='))['pin'])" "$INVITE")
+TOKEN=$(invite_field t "$INVITE")
+PIN=$(invite_field pin "$INVITE")
 [ -n "$TOKEN" ] || die "未解析到 token"
 # 握手路径只随接入码走（服务级设置，所有接入点共用）。try_carrier 用 --server 直连，
 # 客户端拿不到路径，这里从接入码顶层的 `p` 里解出来显式传 --path。
-BRIDGE_PATH=$(python -c "
-import base64,json,sys
-body=sys.argv[1][len('frl1://'):]
-print(json.loads(base64.urlsafe_b64decode(body+'==')).get('p',''))" "$INVITE")
+BRIDGE_PATH=$(invite_field p "$INVITE")
 [ -n "$BRIDGE_PATH" ] || die "未解析到握手路径"
 create_tunnel ap-a ap1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_TUNNEL" >"$LOGS/tunnel-add.log" 2>&1 \
   || die "建隧道失败：$(cat "$LOGS/tunnel-add.log")"
