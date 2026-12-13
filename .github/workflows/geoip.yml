@@ -36,7 +36,7 @@ jobs:
           }
           if (-not (Test-Path (Join-Path geoip 'NOTICE.txt'))) { throw "缺少 NOTICE.txt（CC BY 4.0 署名）" }
           "GeoIP 产物校验通过"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: geoip-latest
           path: geoip

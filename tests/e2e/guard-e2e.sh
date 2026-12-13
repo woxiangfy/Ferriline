@@ -5,7 +5,7 @@
 #   1. 隧道 rate_kbps 生效：同样 1 MiB，限速隧道耗时明显更久（≥ 2s），
 #      不限速隧道快得多；`frl_bytes_in_total` / `frl_bytes_out_total` 增量 ≥ 发送字节数。
 #   2. fail2ban：fail_threshold=1 时错 token 首次失败即封禁；封禁期内**正确**客户端也连不上
-#      （TCP 族与 QUIC 接入前一律被拒，sessions 保持 0，blocked_conns_total 增长）；
+#      （TCP 族与 QUIC 接入前一律被拒，在线客户端数保持 0，blocked_conns_total 增长）；
 #      封禁到期后正确客户端恢复上线。
 #   3. 单客户端策略 allowed_kinds=["udp"]：再建 tcp 隧道被 422 拒绝；已存在的 tcp 隧道
 #      数据流被客户端按策略拒绝；新建 udp 隧道并 `udp-bench` 通过。
@@ -33,6 +33,9 @@ RATE_KBPS=${RATE_KBPS:-256}
 # 限速下界：1 MiB / 256 KiB/s 约 3s（首秒有 1 个桶容量的突发），留 2s 余量
 MIN_SECS=${MIN_SECS:-2.0}
 WAIT_SECS=${WAIT_SECS:-30}
+# 会话回收窗口：强杀客户端时 quic 族没有 CONNECTION_CLOSE，只能等空闲超时（20s；
+# Windows 上实测约 28s），单独给一个更宽的窗口，别和「多久上线」混用同一个数
+TEARDOWN_SECS=${TEARDOWN_SECS:-45}
 
 BIN="$ROOT/target/debug"
 if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frl-client.exe"
@@ -173,9 +176,11 @@ step "fail2ban：fail_threshold=1，错 token 首次即封禁"
 # 正常客户端先下线，避免封禁期间它的重连干扰断言
 kill "$CLIENT_PID" 2>/dev/null || true
 wait "$CLIENT_PID" 2>/dev/null || true
-deadline=$((SECONDS + 15))
+# 同一客户端在 tcp 族与 udp 族各持一条会话（ADR-014）：tcp 侧立刻收尾，
+# quic 侧收不到关闭帧，要等服务端空闲超时（20s，Windows 实测约 28s）才回收
+deadline=$((SECONDS + TEARDOWN_SECS))
 until [ "$(metric frl_sessions_online)" = "0" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "客户端下线后会话未在 15s 内归零"
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端下线后会话未在 ${TEARDOWN_SECS}s 内归零（当前 $(metric frl_sessions_online)）"
   sleep 0.3
 done
 sec=$(api PATCH /api/security '{"fail_threshold":1,"fail_window_secs":60,"block_secs":8}') \
@@ -187,7 +192,8 @@ esac
 ok "策略已更新（fail_threshold=1，block_secs=8）"
 
 # 合法 base64url 但不对应任何客户端，服务端会按「凭据无效」计数
-"$FRLC" --token "AAAAAAAAAAAAAAAA" --carrier wss --pin "$PIN" --path "$BRIDGE_PATH" \
+# 前缀局部禁用 MSYS 的路径改写：`--path /ws/xxx` 会被 Git Bash 转成 Windows 路径（同 access-point-e2e.sh）
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" --token "AAAAAAAAAAAAAAAA" --carrier wss --pin "$PIN" --path "$BRIDGE_PATH" \
   --server "127.0.0.1:$PORT_AP" >"$LOGS/wrong.log" 2>&1 &
 WRONG_PID=$!
 PIDS+=($WRONG_PID)
@@ -216,7 +222,7 @@ while :; do
   [ "$SECONDS" -lt "$deadline" ] || die "封禁拒绝未覆盖 TCP/QUIC 两条路径（记录 ${BLOCK_LINES:-0} 条，路径 $CARRIERS_SEEN）"
   sleep 0.5
 done
-[ "$(metric frl_sessions_online)" = "0" ] || die "封禁期内正确客户端竟然上线"
+[ "$(metric frl_clients_online)" = "0" ] || die "封禁期内正确客户端竟然上线"
 ok "正确客户端在封禁期内被拒（blocked_conns +$((BLOCKED_AFTER - BLOCKED_BEFORE))，路径 $CARRIERS_SEEN）"
 
 step "封禁到期后自动恢复"
@@ -226,16 +232,17 @@ until [ "$(metric frl_security_blocked_ips)" = "0" ]; do
   sleep 0.5
 done
 deadline=$((SECONDS + 40))
-until [ "$(metric frl_sessions_online)" = "1" ]; do
+# 在线客户端数按客户端去重：该客户端会同时拉起 tcp 族与 udp 族两条会话
+until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "封禁到期后客户端未在 40s 内恢复：$(tail -n 20 "$LOGS/client-blocked.log")"
   sleep 0.5
 done
 ok "封禁到期，客户端已重新上线"
 kill "$BLOCKED_PID" 2>/dev/null || true
-# 等旧会话真正下线，否则下一步等 sessions=1 会误判为「策略客户端已上线」
-deadline=$((SECONDS + 15))
+# 等旧会话真正下线（quic 侧要等空闲超时），否则下一步会把残留会话误判成「策略客户端已上线」
+deadline=$((SECONDS + TEARDOWN_SECS))
 until [ "$(metric frl_sessions_online)" = "0" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "旧会话未在 15s 内下线"
+  [ "$SECONDS" -lt "$deadline" ] || die "旧会话未在 ${TEARDOWN_SECS}s 内下线（当前 $(metric frl_sessions_online)）"
   sleep 0.3
 done
 
@@ -244,7 +251,10 @@ INVITE_P=$(create_client e2e-policy) || die "建策略客户端失败"
 # 先建一条 tcp 隧道（此时策略尚未收紧），用来验证「已存在的隧道数据流也会被拒绝」
 create_tunnel e2e-policy p-tcp tcp "127.0.0.1:$PORT_ECHO" "$PORT_T_POLICY_TCP" \
   >"$LOGS/p-tcp.log" 2>&1 || die "建策略 tcp 隧道失败：$(cat "$LOGS/p-tcp.log")"
-POLICY_ID=$(api GET /api/clients | sed -n 's/.*"id":\([0-9]*\),"name":"e2e-policy".*/\1/p' | head -n 1)
+# 管理面 JSON 的键按字母序输出（serde_json 未开 preserve_order），所以不能假设 `"id"` 紧跟 `"name"`：
+# 先用 `tr` 把每个对象拆成一行，再在含目标名字的那行里取 id
+POLICY_ID=$(api GET /api/clients | tr '{' '\n' | grep -F '"name":"e2e-policy"' \
+  | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -n 1)
 [ -n "$POLICY_ID" ] || die "未解析到 e2e-policy 的 id"
 applied=$(api PUT "/api/clients/$POLICY_ID/policy" '{"allowed_kinds":["udp"]}') \
   || die "写入客户端策略失败：$applied"
@@ -273,7 +283,7 @@ ok "同一策略下新建 udp 隧道成功"
 "$FRLC" --token "$INVITE_P" --server "127.0.0.1:$PORT_AP" >"$LOGS/client-policy.log" 2>&1 &
 PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(metric frl_sessions_online)" = "1" ]; do
+until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "策略客户端未上线：$(tail -n 20 "$LOGS/client-policy.log")"
   sleep 0.3
 done

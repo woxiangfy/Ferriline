@@ -151,9 +151,10 @@ deadline=$((SECONDS + WAIT_SECS))
 while :; do
   metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
   # 会话上线与隧道 running 是两个时刻，只等其中一个会抢跑（见 sni-e2e.sh 同款注释）
+  # 在线数按客户端去重：同一客户端并行持有 tcp 族与 udp 族两条会话
   ready=0
   case "$metrics" in
-    *"frl_sessions_online 1"*) ready=$((ready + 1)) ;;
+    *"frl_clients_online 1"*) ready=$((ready + 1)) ;;
   esac
   case "$metrics" in
     *"frl_tunnels_running 5"*) ready=$((ready + 1)) ;;

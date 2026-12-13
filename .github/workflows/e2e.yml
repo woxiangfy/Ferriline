@@ -98,7 +98,7 @@ jobs:
         run: bash tests/e2e/tcp-e2e.sh
       - name: 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-logs-forward-${{ matrix.carrier }}
           path: tests/e2e/out/
@@ -124,7 +124,7 @@ jobs:
         run: bash "tests/e2e/${{ matrix.script }}"
       - name: 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-logs-${{ matrix.script }}
           path: tests/e2e/out/
@@ -142,7 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 构建（UI 用例拉起 target/debug/frl）
         run: cargo build --all --locked
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -157,7 +157,7 @@ jobs:
         run: npx playwright test
       - name: 失败时上传现场
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ui-test-results
           path: |

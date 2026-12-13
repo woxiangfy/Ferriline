@@ -173,9 +173,10 @@ while :; do
   metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
   # 两个条件都要：隧道监听在「会话注册」之前就已经 running，只等 running 会抢跑，
   # 随后 SNI 分流以「客户端不在线」拒掉连接，计数断言必挂（CI 上实测 4ms 的窗口）
+  # 在线数按客户端去重：同一客户端会并行持有 tcp 族与 udp 族两条会话，等「会话 = 1」会永久不满足
   ready=0
   case "$metrics" in
-    *'frl_sessions_online 1'*) ready=$((ready + 1)) ;;
+    *'frl_clients_online 1'*) ready=$((ready + 1)) ;;
   esac
   case "$metrics" in
     *'frl_tunnels_running 8'*) ready=$((ready + 1)) ;;

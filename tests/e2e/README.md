@@ -57,4 +57,5 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 - 脚本覆盖 `tcp` 隧道；UDP 映射的专项吞吐仍用 `frl udp-bench` 手工测（见 `docs/milestone-acceptance/02-m3-m5.md`），`quic` 数据面已由 `access-point-e2e.sh` 覆盖。
 - 登录 / CSRF 链路已由 `lib/admin.sh` 覆盖（未登录 401 由 `tcp-e2e.sh` 断言）；策略闸门的组合仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
-- `access-point-e2e.sh` 里 quic 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以该脚本比 `tcp-e2e.sh` 慢约 1 分钟。
+- `access-point-e2e.sh` / `guard-e2e.sh` / `recovery-e2e.sh` 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以这几个脚本比 `tcp-e2e.sh` 慢 20–40s。
+- 在线判定一律用 `frl_clients_online`（按客户端去重），不要用 `frl_sessions_online`：同一客户端会并行持有 tcp 族与 udp 族两条会话（ADR-014），等「会话 = 1」会永久不满足或只撞上几毫秒的窗口。

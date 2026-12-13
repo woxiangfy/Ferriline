@@ -139,7 +139,8 @@ ok "客户端 e2e-r、隧道 t1、设置 public_host 已写入"
 "$FRLC" --token "$INVITE" --server "127.0.0.1:$PORT_AP" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(metric frl_sessions_online)" = "1" ]; do
+# 在线客户端数按客户端去重（一个客户端会同时持有 tcp 族与 udp 族两条会话）
+until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
@@ -202,7 +203,8 @@ step "原接入码重新上线并转发"
 "$FRLC" --token "$INVITE" --server "127.0.0.1:$PORT_AP" >"$LOGS/client-after.log" 2>&1 &
 PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(metric frl_sessions_online)" = "1" ]; do
+# 同上：按客户端去重，不按会话条数
+until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "恢复后客户端未上线（token 哈希可能没恢复）：$(tail -n 20 "$LOGS/client-after.log")"
   sleep 0.3
 done

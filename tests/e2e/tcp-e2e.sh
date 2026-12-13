@@ -162,9 +162,10 @@ PIDS+=($!)
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
   metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
-  # 以「会话在线」为准：隧道监听在客户端接入前就已就绪，只看 tunnels_running 会抢跑
+  # 以「客户端在线」为准（同一客户端会持有多条会话，如 tcp 族 + udp 族，故按客户端去重）；
+  # 隧道监听在客户端接入前就已就绪，只看 tunnels_running 会抢跑
   case "$metrics" in
-    *"frl_sessions_online 1"*) break ;;
+    *"frl_clients_online 1"*) break ;;
   esac
   [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
