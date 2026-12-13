@@ -373,6 +373,50 @@ async fn token_rotation_grace_period() {
 }
 
 #[tokio::test]
+async fn token_prev_at_tracks_rotation() {
+    let (store, dir) = temp_store().await;
+    let (id, _) = store.add_client("laptop", None, None, None).await.unwrap();
+
+    // 新建：没有上一份凭据，宽限期判定无处发力
+    let created = store.client_by_id(id).await.unwrap().unwrap();
+    assert!(created.token_prev_hash.is_none() && created.token_prev_at.is_none());
+
+    // 带宽限期轮换：旧哈希留着（旧码还能用），`token_prev_at` 记本次轮换时刻
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .reset_client_token(id, 3_600_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let rotated = store.client_by_id(id).await.unwrap().unwrap();
+    let prev_at = rotated.token_prev_at.expect("宽限期内必须记录旧凭据时间");
+    assert!(
+        prev_at > created.created_at,
+        "轮换时间应晚于建库: {prev_at} <= {}",
+        created.created_at
+    );
+    assert!(
+        rotated.token_prev_hash.is_some(),
+        "宽限期内旧哈希必须留着，否则旧码立刻失效"
+    );
+
+    // 宽限期为 0：两列一起清空，旧码立刻失效
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store.reset_client_token(id, 0).await.unwrap().unwrap();
+    let immediate = store.client_by_id(id).await.unwrap().unwrap();
+    assert!(
+        immediate.token_prev_hash.is_none(),
+        "grace=0 必须清空旧哈希"
+    );
+    assert!(
+        immediate.token_prev_at.is_none(),
+        "grace=0 也必须清空旧凭据时间"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn audit_and_counters() {
     let (store, dir) = temp_store().await;
     assert_eq!(store.count_clients().await.unwrap(), 0);
@@ -588,6 +632,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
             deny_countries: "RU",
             rate_kbps: 512,
             proxy_proto: "v1",
+            max_conns: 0,
         })
         .await
         .unwrap();
@@ -634,6 +679,7 @@ async fn concurrent_net_policy_updates_keep_both_fields() {
             deny_countries: "",
             rate_kbps: 0,
             proxy_proto: "none",
+            max_conns: 0,
         })
         .await
         .unwrap();
@@ -801,6 +847,7 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
         deny_countries: "",
         rate_kbps: 0,
         proxy_proto: "none",
+        max_conns: 0,
     };
     let tcp = store
         .add_tunnel(owner, "ssh", "tcp", 20_030, "127.0.0.1", 22)
@@ -907,6 +954,7 @@ async fn tunnel_param_validation_is_store_side() {
             deny_countries: "",
             rate_kbps: 0,
             proxy_proto: "none",
+            max_conns: 0,
         }
     }
 
@@ -973,6 +1021,7 @@ async fn tunnel_proxy_proto_is_validated_and_target_consistent() {
             deny_countries: "",
             rate_kbps: 0,
             proxy_proto: proxy,
+            max_conns: 0,
         }
     }
 
@@ -1162,6 +1211,7 @@ async fn tunnel_patch_validates_everything_before_writing() {
             deny_countries: "",
             rate_kbps: 0,
             proxy_proto: "none",
+            max_conns: 0,
         })
         .await
         .unwrap();
@@ -1174,6 +1224,7 @@ async fn tunnel_patch_validates_everything_before_writing() {
                 name: Some("renamed"),
                 public_port: Some(20_061),
                 proxy_proto: Some("bogus"),
+                max_conns: None,
                 ..Default::default()
             },
         )
@@ -1209,6 +1260,7 @@ async fn tunnel_patch_validates_everything_before_writing() {
                     public_port: Some(20_061),
                     allow_cidrs: Some("10.0.0.0/8"),
                     proxy_proto: Some("v1"),
+                    max_conns: None,
                     ..Default::default()
                 },
             )
@@ -1254,6 +1306,7 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
         deny_countries: "",
         rate_kbps: 0,
         proxy_proto: proxy,
+        max_conns: 0,
     };
     store
         .add_tunnel_full(spec("web", 20_070, 8080, "v1"))
@@ -1274,6 +1327,7 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
             TunnelPatch {
                 target_port: Some(8080),
                 proxy_proto: Some("none"),
+                max_conns: None,
                 ..Default::default()
             },
         )
@@ -1292,6 +1346,7 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
                 TunnelPatch {
                     target_port: Some(7070),
                     proxy_proto: Some("v1"),
+                    max_conns: None,
                     ..Default::default()
                 },
             )
@@ -1301,6 +1356,106 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
     let row = store.tunnel_by_id(other).await.unwrap().unwrap();
     assert_eq!(row.target_port, 7070);
     assert_eq!(row.proxy_proto, "v1");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// S3：隧道级并发上限的写入、热改、值域与 UDP 限制
+///
+/// 上限是「噪声邻居」的唯一闸门：单条热门隧道不该吃掉全站 `max_streams_per_client`。
+/// 这里钉住三件事：能存能改、越界拒绝、UDP 上显式拒绝（静默接受一个不生效的配置
+/// 比报错更糟，与 `rate_kbps` 同口径）。
+#[tokio::test]
+async fn tunnel_max_conns_round_trip_and_guards() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("laptop", None, None, None).await.unwrap();
+    let spec = |name: &'static str, kind: &'static str, port: u16, max_conns: i64| TunnelSpec {
+        client_id: client,
+        name,
+        kind,
+        public_port: port,
+        sni_host: "",
+        target_host: "127.0.0.1",
+        target_port: 8080,
+        allow_cidrs: "",
+        deny_cidrs: "",
+        allow_countries: "",
+        deny_countries: "",
+        rate_kbps: 0,
+        max_conns,
+        proxy_proto: "none",
+    };
+
+    let id = store
+        .add_tunnel_full(spec("web", "tcp", 20_090, 32))
+        .await
+        .unwrap();
+    assert_eq!(store.tunnel_by_id(id).await.unwrap().unwrap().max_conns, 32);
+
+    // 0 = 不限，必须能改回去（否则「临时放开」只能删隧道重建）
+    assert!(
+        store
+            .patch_tunnel(
+                id,
+                TunnelPatch {
+                    max_conns: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.tunnel_by_id(id).await.unwrap().unwrap().max_conns, 0);
+
+    // 越界（手抖多打一位）必须报错，不能静默变成「事实上的不限」
+    let err = store
+        .patch_tunnel(
+            id,
+            TunnelPatch {
+                max_conns: Some(MAX_TUNNEL_CONNS + 1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("max_conns"), "{err}");
+    assert_eq!(
+        store.tunnel_by_id(id).await.unwrap().unwrap().max_conns,
+        0,
+        "校验失败不能留下半更新"
+    );
+
+    // UDP 隧道的容量单位是会话，写非 0 的上限必须立刻拒绝并指路
+    let err = store
+        .add_tunnel_full(spec("dns", "udp", 20_091, 16))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("max_udp_sessions_per_tunnel"),
+        "{err}"
+    );
+
+    // 导出必须带上这个字段，否则「导出→导入」等于把上限悄悄抹掉
+    assert!(
+        store
+            .patch_tunnel(
+                id,
+                TunnelPatch {
+                    max_conns: Some(64),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let bundle = store.export_config().await.unwrap();
+    assert_eq!(bundle.version, 8);
+    let exported = bundle
+        .tunnels
+        .iter()
+        .find(|tunnel| tunnel.name == "web")
+        .expect("导出应包含 web");
+    assert_eq!(exported.max_conns, 64);
 
     let _ = std::fs::remove_dir_all(dir);
 }

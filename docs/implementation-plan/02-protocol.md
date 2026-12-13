@@ -79,12 +79,14 @@ Framing      控制流：长度前缀帧（JSON）
 | --- | --- | --- | --- |
 | `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突） |
 | `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...]}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2） |
-| `Ping` / `Pong` | client → server / server → client | `{ts}` | **客户端单向发 `Ping`，服务端只回 `Pong`**；两侧均以「90s 未收到任何消息」判死 |
+| `Ping` / `Pong` | client → server / server → client | `{ts}` | **双向**：客户端按心跳周期发 `Ping`（服务端只回 `Pong`）；服务端回完 `Pong` 后也会顺手发一个自己的 `Ping`，仅用于实测会话 RTT（客户端照常回 `Pong`，`ts` 原样回显）。两侧均以「90s 未收到任何消息」判死 |
 | `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled, proxy_proto}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni`，`proxy_proto` 为 `none` / `v1` / `v2`（缺省 `none`） |
 | `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
 | `StatsSync` | 客户端 → server | `{ts, per_tunnel:[{tunnel_id, open_streams, bytes_in, bytes_out, health}]}` | 30s 一次，供 UI 展示。`health`：`0=unknown`、`1=up`、`2=down`（旧客户端缺该字段按 `unknown`），状态变化时客户端会额外补发一次 |
 | `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
 | `Error` | 双向 | `{code, reason?, message, tunnel_id?}` | `reason` 供 客户端输出可操作提示，见 5.8 |
+
+**预留（未实施，type 10 / 11）**：`Command`（server → client）与 `CommandResult`（client → server），用于「服务端让客户端重启 / 跑一个具名脚本」。设计要点：`Hello` / `HelloAck` 增加 `caps` 做能力协商（缺失即不支持）；命令带会话内单调 `id`，语义为**最多一次**（`restart` 成功后连接即断，结果包不会返回，成功判据是「断连 + 新会话」）；`action` 只允许枚举值，脚本体只存在客户端本地白名单；仅加密承载可下发。不升 `PROTO_VER`、不加流类型。完整定义见 [14-command-channel.md](14-command-channel.md)（ADR-018）。
 
 ### 5.6 TCP 数据流
 

@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+mod logfile;
 mod spec;
 
+pub use logfile::{DEFAULT_KEEP, DEFAULT_MAX_BYTES, RotatingWriter};
 pub use spec::{Action, ServiceSpec, StartType};
 
 #[cfg(windows)]
@@ -69,24 +71,21 @@ pub fn log_file_path(name: &str) -> Result<PathBuf> {
     Ok(dir.join("logs").join(format!("{name}.log")))
 }
 
-/// 打开（必要时创建目录与文件）服务模式日志文件，追加写
-pub fn open_log_file(name: &str) -> Result<std::fs::File> {
+/// 打开（必要时创建目录与文件）服务模式日志文件，按大小自动轮转
+///
+/// 纯追加写法在长期运行的服务上会写满系统盘——写满之后不只是服务挂，整机都受影响。
+/// 轮转策略见 [`logfile`]：单文件 32 MiB、保留 5 份，最坏占用约 192 MiB。
+pub fn open_log_file(name: &str) -> Result<RotatingWriter> {
     let path = log_file_path(name)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("创建日志目录失败: {}", dir.display()))?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    RotatingWriter::open(&path, DEFAULT_MAX_BYTES, DEFAULT_KEEP)
         .with_context(|| format!("打开日志文件失败: {}", path.display()))
 }
 
 /// 初始化 tracing（两个二进制共用，避免各写一份后漂移）
 ///
 /// `service_mode = true`（Windows 服务）时 stdout 没有接收方（Session 0 没有控制台），
-/// 日志改写到 `<exe 目录>/logs/<service_name>.log`，格式与前台运行保持一致。
+/// 日志改写到 `<exe 目录>/logs/<service_name>.log`（按大小轮转，见 [`open_log_file`]），
+/// 格式与前台运行保持一致。
 /// 打不开日志文件不算致命：退回 stdout 并告警，免得服务因为日志路径起不来。
 ///
 /// `level` 是 `RUST_LOG` 未设置时的默认级别；`json` 决定是否输出 JSON 行。
@@ -99,7 +98,7 @@ pub fn init_tracing(level: &str, json: bool, service_name: &str, service_mode: b
     // 重定向到文件/管道时不写 ANSI 颜色码：否则日志里混着控制字符，无法检索
     let (writer, ansi) = if service_mode {
         match open_log_file(service_name) {
-            Ok(file) => (BoxMakeWriter::new(std::sync::Arc::new(file)), false),
+            Ok(writer) => (BoxMakeWriter::new(writer), false),
             Err(err) => {
                 eprintln!(
                     "[WARNING] 打开服务日志文件失败（日志会写 stdout，服务下将丢失）: {err:#}"

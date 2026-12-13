@@ -34,6 +34,11 @@ const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 /// 流的发送队列里没被 driver 取出写走，对端只会看到 EOF，无法区分「鉴权失败」与
 /// 「网络抖动」，也就不会走长退避。
 const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(150);
+/// RTT 探测的在途有效期：超过它就把上一次当作「丢了」，允许再发一个
+///
+/// 心跳间隔是 15s，正常情况下 RTT 远小于它；这个上限只是防止对端某个版本不回 `Pong`
+/// 时探测被永久卡住（探测不参与判死，判死仍看 `DEAD_AFTER_SECS`）。
+const RTT_PROBE_TTL: Duration = Duration::from_secs(30);
 
 /// 会话级流程：控制流 → Hello → 鉴权 → HelloAck/ConfigSync → 会话循环
 ///
@@ -176,7 +181,9 @@ pub(super) async fn serve_session(
     ctx.tunnels.reset_health(client.id).await;
 
     let session_id = guard.session_id();
-    let result = session_loop(&ctx, &client, ctrl, config_rx, kick, session_id).await;
+    // RTT 采样槽与注册表共用：控制面写，管理面从快照读
+    let rtt = guard.rtt();
+    let result = session_loop(&ctx, &client, ctrl, config_rx, kick, session_id, rtt).await;
 
     // 返回 false 表示该客户端还有别的会话在线（ADR-014：tcp 族 + udp 族可以并行），
     // 这时不能写回离线——但仍要清掉**本会话**的统计子项，否则重连后的零值快照
@@ -203,6 +210,7 @@ async fn session_loop(
     mut config_rx: mpsc::Receiver<ConfigSync>,
     kick: CancellationToken,
     session_id: u64,
+    rtt: Arc<crate::registry::RttSample>,
 ) -> Result<()> {
     let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
     let mut last_touch = Instant::now();
@@ -211,6 +219,23 @@ async fn session_loop(
     revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 读与写必须拆开：配置推送要在同一个 select 里写控制流
     let (mut reader, mut writer) = tokio::io::split(ctrl);
+
+    // ---- RTT 探测：旁路在已有心跳上，客户端零改动 ----
+    // 服务端发 `Ping`，对端本来就回 `Pong`，于是用**本地单调时钟**量一次往返。
+    // `ts` 填「会话相对毫秒」而不是墙上时间：对端原样回显，两边时钟不同源也无所谓，
+    // 系统时间被 NTP 调整也不影响差值。同一时刻最多一个在途，不需要给每个包建表。
+    let started = Instant::now();
+    let mut probe: Option<(i64, Instant)> = None;
+    {
+        // 会话刚建立就探一次：管理面不用等第一个心跳周期（15s）才有数
+        let ts = started.elapsed().as_millis() as i64;
+        if frameio::write_msg(&mut writer, MsgType::Ping, &Ping { ts })
+            .await
+            .is_ok()
+        {
+            probe = Some((ts, Instant::now()));
+        }
+    }
 
     loop {
         tokio::select! {
@@ -275,8 +300,34 @@ async fn session_loop(
                     Some(MsgType::Ping) => {
                         let ping: Ping = frameio::parse_msg(&payload)?;
                         frameio::write_msg(&mut writer, MsgType::Pong, &Pong { ts: ping.ts }).await?;
+                        // 回完对端的 Pong 顺手探一次：不新增定时器，探测频率自然跟着心跳走。
+                        // 上一个还在途（RTT 超过心跳间隔的极端情况）就先不压新的。
+                        let idle = probe
+                            .as_ref()
+                            .is_none_or(|(_, at)| at.elapsed() >= RTT_PROBE_TTL);
+                        if idle {
+                            let ts = started.elapsed().as_millis() as i64;
+                            frameio::write_msg(&mut writer, MsgType::Ping, &Ping { ts }).await?;
+                            probe = Some((ts, Instant::now()));
+                        }
                     }
-                    Some(MsgType::Pong) => {}
+                    Some(MsgType::Pong) => {
+                        let pong: Pong = frameio::parse_msg(&payload)?;
+                        if let Some((sent, _)) = probe.take()
+                            && pong.ts == sent
+                        {
+                            let elapsed = started.elapsed().as_millis() as i64 - sent;
+                            // 只认自己刚发的那一个，且差值落在合理区间：迟到包、伪造包不算数
+                            if (0..=60_000).contains(&elapsed) {
+                                rtt.record(elapsed as u32, now_ms());
+                                tracing::debug!(
+                                    client = %client.name,
+                                    rtt_ms = elapsed,
+                                    "会话往返延迟"
+                                );
+                            }
+                        }
+                    }
                     Some(MsgType::ConfigAck) => {
                         let ack: ConfigAck = frameio::parse_msg(&payload)?;
                         if ack.failed.is_empty() {

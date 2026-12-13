@@ -17,6 +17,7 @@ static CONNLOG_DROPPED: AtomicU64 = AtomicU64::new(0);
 static GEO_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_GLOBAL_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_LOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
+static TUNNEL_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 /// 数据面累计流量（进程级，只会递增）
 ///
@@ -97,9 +98,20 @@ pub fn geo_load_errors_total() -> u64 {
 pub fn proto_reject_inc() {
     PROTO_REJECT.fetch_add(1, Ordering::Relaxed);
 }
-
 pub fn proto_reject_total() -> u64 {
     PROTO_REJECT.load(Ordering::Relaxed)
+}
+
+/// 隧道 accept 任务异常退出后被重建的次数
+///
+/// 这条计数是「端口其实已经死了但 UI 还显示 running」的唯一外部证据：正常重建
+/// （改配置、禁用）不计，只有任务 panic 引起的重建才计。
+pub fn tunnel_restart_inc() {
+    TUNNEL_RESTARTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn tunnel_restart_total() -> u64 {
+    TUNNEL_RESTARTS.load(Ordering::Relaxed)
 }
 
 /// 以兼容窗口内旧协议版本成功接入的次数（该升级了）

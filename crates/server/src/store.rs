@@ -22,6 +22,10 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 /// `_sqlx_migrations` 里还有 0002 以后的记录，版本 1 的 checksum 也必然对不上。
 /// sqlx 自己的报错（`migration 1 was previously applied but has been modified`）看不出
 /// 该怎么办，这里提前给一条能执行的出路，而不是让启动失败停在半路。
+///
+/// 判据是「库里执行过的版本号是否有本二进制不认识的」：合并前那批库里会留下
+/// 3~14 这些当前不存在的版本；而正常升级（1 → 2 → …）每个版本都认识，必须放行。
+/// 用「最大版本号 > 1」当判据在发布第二个迁移后就会把正常库误杀。
 async fn reject_legacy_schema(pool: &SqlitePool) -> Result<()> {
     let recorded: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
@@ -31,17 +35,19 @@ async fn reject_legacy_schema(pool: &SqlitePool) -> Result<()> {
     if recorded == 0 {
         return Ok(());
     }
-    let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
-        .fetch_one(pool)
+    let known: std::collections::HashSet<i64> = MIGRATOR.iter().map(|step| step.version).collect();
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
         .await?;
-    match latest {
-        Some(version) if version > 1 => bail!(
-            "数据库由合并前的拆分迁移创建（已执行到版本 {version}），而当前二进制只有单一的 \
-             0001_init.sql。0.1.0 未对外发版，不提供在线升级：先把整个 data_dir 复制留档，\
-             再删除其中的 frl.db（连同 -wal / -shm）重新初始化。"
-        ),
-        _ => Ok(()),
+    if applied.iter().any(|version| !known.contains(version)) {
+        let latest = applied.iter().copied().max().unwrap_or(0);
+        bail!(
+            "数据库由合并前的拆分迁移创建（已执行到版本 {latest}），当前二进制只认识 \
+             0001_init.sql 起的单线迁移。0.1.0 未对外发版，不提供跨这条线升级：先把整个 \
+             data_dir 复制留档，再删除其中的 frl.db（连同 -wal / -shm）重新初始化。"
+        );
     }
+    Ok(())
 }
 
 /// 当前毫秒时间戳
@@ -151,6 +157,8 @@ pub struct TunnelRow {
     pub deny_countries: String,
     /// 每方向限速 KB/s（0 = 不限）
     pub rate_kbps: i64,
+    /// 隧道级并发连接上限（0 = 不限）；UDP 隧道不用它（见 `max_udp_sessions_per_tunnel`）
+    pub max_conns: i64,
     /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
     pub proxy_proto: String,
 }
@@ -258,8 +266,9 @@ pub struct AuditRow {
 
 /// 配置导出/导入的完整快照（`frl config export`）
 ///
-/// 含 `token_hash`：**没有它，导入后所有接入码都会失效**。因此导出文件等同凭据，
-/// 必须按密钥管理（不要进版本库、不要走聊天工具传输）。
+/// 含 `token_hash`：**没有它，导入后所有接入码都会失效**（客户端手里的码不会被重发）。
+/// 它是不可逆的 SHA-256，泄露出去不能直接当凭据用；但足以让「某个已知 token」被验证，
+/// 所以导出文件仍按密钥管理（不要进版本库、不要走聊天工具传输）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConfigBundle {
     pub version: u32,
@@ -335,6 +344,9 @@ pub struct TunnelExport {
     pub deny_countries: String,
     #[serde(default)]
     pub rate_kbps: i64,
+    // v7 新增：隧道级并发连接上限（0 = 不限；旧文件按 0 处理）
+    #[serde(default)]
+    pub max_conns: i64,
     // v6 新增：隧道级 PROXY protocol 注入模式（旧文件用 none）
     #[serde(default = "default_none")]
     pub proxy_proto: String,
@@ -452,7 +464,7 @@ pub use endpoints::validate_methods;
 pub use settings::{SETTING_KEYS, is_editable_setting, validate_setting_value};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficTier, floor_to as traffic_floor};
-pub use tunnels::{TunnelPatch, TunnelSpec};
+pub use tunnels::{MAX_TUNNEL_CONNS, TunnelPatch, TunnelSpec};
 
 #[cfg(test)]
 mod tests;

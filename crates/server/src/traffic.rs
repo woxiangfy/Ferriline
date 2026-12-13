@@ -24,6 +24,11 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 const MINUTE_RETENTION_DAYS: i64 = 3;
 /// 小时层默认保留天数
 const HOUR_RETENTION_DAYS: i64 = 60;
+/// 日层默认保留天数
+///
+/// 日层是「一年趋势」的唯一来源，清太狠会让跨年对比失效；但不清就会无限增长——
+/// 备份文件随之变大、恢复变慢。400 天（约 13 个月）既能做同比，又给了硬上限。
+const DAY_RETENTION_DAYS: i64 = 400;
 /// 待写增量缓冲上限：DB 持续不可写时避免把内存吃满
 const PENDING_MAX: usize = 10_000;
 
@@ -157,11 +162,17 @@ async fn prune_once(store: &Store) {
         .await
         .unwrap_or(HOUR_RETENTION_DAYS)
         .clamp(1, 3_650);
+    let day_days = store
+        .setting_i64("traffic_day_days", DAY_RETENTION_DAYS)
+        .await
+        .unwrap_or(DAY_RETENTION_DAYS)
+        .clamp(1, 3_650);
     let now = now_ms() / 1000;
     let mut pruned = false;
     for (tier, days) in [
         (TrafficTier::Minute, minute_days),
         (TrafficTier::Hour, hour_days),
+        (TrafficTier::Day, day_days),
     ] {
         match store.prune_traffic_tier(tier, now - days * 86_400).await {
             Ok(0) => {}
@@ -176,7 +187,8 @@ async fn prune_once(store: &Store) {
             ),
         }
     }
-    // 日层不自动清理：由 `frl stats purge` 显式执行
+    // 日层也进自动清理后，`frl stats purge` 退化为「立刻清一次」的手动入口：
+    // 想在 janitor 周期（10 分钟）之前腾出空间时用
     if pruned && let Err(err) = store.wal_checkpoint().await {
         tracing::debug!(error = %err, "WAL checkpoint 失败（不影响清理结果）");
     }

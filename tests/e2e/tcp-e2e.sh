@@ -185,6 +185,24 @@ fi
 grep -q '校验一致' "$LOGS/bench.log" || die "bench 未输出校验一致：$(tail -n 5 "$LOGS/bench.log")"
 ok "$(grep '完成：' "$LOGS/bench.log" | tail -1)"
 
+step "会话延迟（RTT）：服务端旁路心跳实测"
+# 服务端在回 Pong 后顺手发自己的 Ping，客户端回 Pong；首个数在会话建立时即产生。
+# 这里只要「有值且合理」——真值取决于本机回环，不做时间断言（CI 上会抖）。
+RTT=""
+# 会话建立时就会探一次，正常首轮即有数；给到 15s 是为了容忍慢机器与一次丢包
+for _ in $(seq 1 60); do
+  RTT=$(api GET /api/clients \
+    | tr '{' '\n' | grep -F '"name":"e2e-a"' \
+    | sed -n 's/.*"rtt_ms":\([0-9][0-9]*\).*/\1/p' | head -1)
+  [ -n "$RTT" ] && break
+  sleep 0.25
+done
+[ -n "$RTT" ] || die "客户端列表没有 rtt_ms：$(api GET /api/clients)"
+[ "$RTT" -lt 60000 ] || die "rtt_ms 不合理：$RTT"
+ok "/api/clients 客户端 e2e-a rtt_ms=${RTT}ms"
+api GET /api/sessions | grep -q '"rtt_ms":[0-9]' || die "/api/sessions 缺 rtt_ms：$(api GET /api/sessions)"
+ok "/api/sessions 逐会话也带 rtt_ms"
+
 step "管理面与鉴权边界"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/api/overview");  [ "$code" = "401" ] || die "/api/overview 期望 401，实际 $code"
 ok "未登录 /api/overview → 401"

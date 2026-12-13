@@ -42,6 +42,9 @@ const SHELL_HTML: &str = include_str!("ui/index.html");
 /// 随机入口前缀落盘的文件名（相对 `data_dir`）
 pub const ADMIN_PATH_FILE: &str = "admin.path";
 
+/// 慢请求阈值：超过它的请求打 `warn`（「页面卡」的唯一现场证据）
+const SLOW_REQUEST: Duration = Duration::from_secs(1);
+
 /// 前缀长度：22 个 base64url 字符 = 132 bit，扫描到它不现实
 const PREFIX_CHARS: usize = 22;
 
@@ -364,6 +367,9 @@ pub async fn serve(
     // JSON API」。内层 fallback 只服务「前缀内的未知路径」——走到那儿的人已经知道前缀了，
     // 再给一个可读的错误不构成额外泄露，前端的报错体验也保住。
     let app = app.fallback(not_found);
+    // 访问日志放最外层（含 fallback）：鉴权失败、404、慢响应都要被记到，
+    // 否则「某个 API 偶发 500」「页面卡」只能靠猜
+    let app = app.layer(middleware::from_fn(access_log));
     let prefix: Arc<str> = Arc::from(prefix);
     let app = if prefix.is_empty() {
         app
@@ -511,6 +517,62 @@ fn tls_acceptor(tls: &AdminTls) -> Result<tokio_rustls::TlsAcceptor> {
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
+/// 管理面访问日志：method + 路径前缀 + 状态 + 耗时
+///
+/// 只记「前缀」而不是完整路径：`/api/tunnels/12` 归一成 `/api/tunnels`，既保留
+/// 「哪个接口慢」的定位能力，又不会把 URL 里可能出现的任意输入（扫描 payload、
+/// 未来可能加的查询参数）原样灌进日志。耗时超过 [`SLOW_REQUEST`] 或 5xx 时用
+/// `warn`，其余走 `debug`——正常请求量级是「每次页面操作几条」，`info` 会淹没事件。
+async fn access_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let route = route_label(req.uri().path());
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.to_string());
+    let started = Instant::now();
+    let response = next.run(req).await;
+    let status = response.status();
+    let elapsed = started.elapsed();
+    if status.is_server_error() || elapsed >= SLOW_REQUEST {
+        tracing::warn!(
+            %method,
+            route,
+            status = status.as_u16(),
+            ms = elapsed.as_millis() as u64,
+            peer = peer.as_deref().unwrap_or("-"),
+            "管理面请求慢或失败"
+        );
+    } else {
+        tracing::debug!(
+            %method,
+            route,
+            status = status.as_u16(),
+            ms = elapsed.as_millis() as u64,
+            peer = peer.as_deref().unwrap_or("-"),
+            "管理面请求"
+        );
+    }
+    response
+}
+
+/// 路径归一化成「接口前缀」：`/api/tunnels/12` → `/api/tunnels`
+///
+/// 非 `/api` 的路径只有内嵌页面、图标与四个探针/指标端点，逐个列出即可；其余一律
+/// 归到 `/other`——前端静态资源若将来从外部反代进来，也不该让日志里出现任意路径。
+fn route_label(path: &str) -> String {
+    match path {
+        "/" | "/favicon.ico" | "/metrics" | "/healthz" | "/readyz" => return path.to_string(),
+        _ => {}
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    match (segments.next(), segments.next()) {
+        (Some("api"), Some(resource)) => format!("/api/{resource}"),
+        (Some("api"), None) => "/api".to_string(),
+        _ => "/other".to_string(),
+    }
+}
+
 /// 鉴权中间件：Cookie 会话 + 写操作 CSRF
 async fn require_auth(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
     let Some(session_id) = req
@@ -611,7 +673,22 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    use super::clients::token_fingerprint;
     use super::*;
+
+    /// 访问日志只记接口前缀：既要能定位「哪个接口慢」，又不能把任意路径灌进日志
+    #[test]
+    fn access_log_keeps_only_the_route_prefix() {
+        assert_eq!(route_label("/api/tunnels/12"), "/api/tunnels");
+        assert_eq!(route_label("/api/clients"), "/api/clients");
+        assert_eq!(route_label("/api"), "/api");
+        assert_eq!(route_label("/"), "/");
+        assert_eq!(route_label("/metrics"), "/metrics");
+        assert_eq!(route_label("/healthz"), "/healthz");
+        // 未知路径（扫描 payload / 未来的静态资源）一律归一，不落原文
+        assert_eq!(route_label("/wp-admin/setup.php"), "/other");
+        assert_eq!(route_label("/api/../secret"), "/api/..");
+    }
 
     #[test]
     fn prefix_boundary_matches_whole_segment_only() {
@@ -705,5 +782,18 @@ mod tests {
                 .await;
         });
         (addr, task)
+    }
+
+    /// 凭据指纹只是哈希前缀：够用来指认某一份凭据，不够用来当凭据用
+    #[test]
+    fn token_fingerprint_is_hash_prefix_only() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(token_fingerprint(hash).as_deref(), Some("01234567"));
+        // 「服务端自身」的哈希是空串：没有凭据就不能凭空造一个指纹
+        assert_eq!(token_fingerprint(""), None);
+        // 短于 8 位的哈希（外部改库之类的异常数据）同样不给指纹
+        assert_eq!(token_fingerprint("abc"), None);
+        // 指纹必须是哈希的子串，不能是某种「加压」后的新值
+        assert!(hash.starts_with(token_fingerprint(hash).unwrap().as_str()));
     }
 }

@@ -133,6 +133,8 @@ pub struct NewTunnel<'a> {
     pub allow_countries: &'a str,
     pub deny_countries: &'a str,
     pub rate_kbps: i64,
+    /// 隧道级并发连接上限（0 = 不限）
+    pub max_conns: i64,
     /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
     pub proxy_proto: &'a str,
 }
@@ -178,6 +180,7 @@ impl TunnelWriter {
                 allow_countries: new.allow_countries,
                 deny_countries: new.deny_countries,
                 rate_kbps: new.rate_kbps,
+                max_conns: new.max_conns,
                 proxy_proto: new.proxy_proto,
             })
             .await?;

@@ -143,6 +143,12 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     );
     counter(
         &mut out,
+        "frl_tunnel_restarts_total",
+        "隧道 accept 任务异常退出后重建监听的次数（大于 0 表示端口曾经静默死亡）",
+        crate::metrics::tunnel_restart_total().to_string(),
+    );
+    counter(
+        &mut out,
         "frl_admin_miss_total",
         "管理面未命中的请求数（前缀之外被断连 + 前缀之内 404；扫描信号，接了 fail2ban 也看它）",
         crate::metrics::admin_miss_total().to_string(),

@@ -141,7 +141,7 @@ CREATE TABLE audit_logs (
 CREATE INDEX idx_audit_at ON audit_logs(at DESC);
 
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- 管理面会话保存在进程内内存（重启即失效），不落库；0003 迁移已删除预留的 sessions 表
+-- 管理面会话保存在进程内内存（重启即失效），不落库；预留的 sessions 表在迁移合并进 `0001` 时已删掉
 ```
 
 写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁），删完执行 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。
@@ -165,11 +165,12 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - 隧道：写库 → 广播 `ConfigChanged{revision}` → diff：
   - 新增 → bind + spawn；删除 → cancel；目标变化 → 只更新内存路由（不重建监听）；端口变化 → 删除 + 新增。
 - 全量 `ConfigSync` 推给在线 客户端 ，收到 `ConfigAck` 后更新 `state`。
-- 单隧道崩溃只影响自身，5s 后重试一次并记 `last_error`。
+- 单隧道崩溃只影响自身：`bind` 失败记 `last_error` 并等下一轮对齐；**accept 任务本身被外层监管**（`tcp::spawn_accept`），任务 panic 或非取消退出后按 200ms → 30s 指数退避重建监听（端口被抢时同样退避重试），重建次数进 `frl_tunnel_restarts_total`——这条计数是「DB 还写着 running、端口其实死过」的唯一外部证据。
 
 ### 6.5 TCP 转发要点
 
-- `accept` → 每 IP 连接上限 + 每隧道 accept 速率 → 查路由 → 取会话句柄。
+- `accept` → 准入闸门 → 查路由 → 取会话句柄。闸门顺序固定为「来源 ACL → 国家名单 → 目标健康 → **隧道级并发上限** → accept 速率」：前三道拒绝的流量不消耗 accept 令牌，隧道级上限同样在限速之前判；被上限拒绝计入 `dropped_by_reason.tunnel_limit`（`frl_tunnel_dropped_reason_total{reason="tunnel_limit"}`）。
+- **隧道级并发上限（`tunnels.max_conns`）**：0 = 不限，按公网侧在途连接数（TCP）/ 会话数计，SNI 隧道也各算一份；只拦单条热门隧道吃掉整个客户端 `max_streams_per_client` 的情况。UDP 隧道不用这一列（容量单位是会话，见 `max_udp_sessions_per_tunnel`），写入非 0 会被 422 拒绝。
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
@@ -183,6 +184,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - 按客户端聚合的量：配置推送（每条会话各发一份，备线接管不能拿旧配置）、`kick`（取消全部会话）、`max_streams`（配额按客户端共享，否则并行接入等于把上限翻倍）、在线数（`sessions_online` 是会话数，`frl_clients_online` / `/api/overview` 的 `clients_online` 才是客户端数）。
 - `/api/clients` 的每行带 `carriers`（该客户端当前各条会话的承载名），UI 承载列据此显示「wss + quic」这类多路状态。
 - **`routed` 计数**：每条会话记录被 `session_of` 选中的次数，`/api/sessions` 带出。它是「这条线到底有没有在干活」的唯一直接证据——主备下备线应长期为 0，轮转下两条都该 > 0；若「在线但 `routed` 恒为 0」，说明对端已死而空闲超时还没到。
+- **会话 RTT**：每条会话记一个 `RttSample`（`registry.rs`），由控制面**旁路在心跳上**实测——回完对端 `Pong` 后再发一个自己的 `Ping`，对端回 `Pong` 时用 `Instant` 求差；`ts` 填会话相对毫秒，不碰两端时钟。会话建立时先探一次，所以列表不用等 15s。`/api/sessions` 给逐会话值，`/api/clients` 给该客户端所有会话的**最小值**（回答「这台机器快不快」）；超过 45s（3 个心跳）没有新采样即视为过期，返回 `null` 让 UI 显示 `-`。存值用 `ms + 1`，因为 0ms 是合法测量值。无 wire 变更、客户端零改动。
 - **健康复位**：客户端重新接入时（`serve_session` 拿到会话后）调 `Supervisor::reset_health`，把该客户端名下所有 `down` 的隧道退回 `unknown`。`down` 只对「客户端在线时目标到底通不通」成立；掉线期间客户端不再产生真实连接，也就没有新证据，不复位的话它刚回来就会吃「隧道不可用、快速拒绝」，而它的新连接正是重新判定的唯一途径。
 - **健康完全被动**：服务端不再为健康开任何流（v3 删除了 `Probe` 流）。客户端的真实 TCP 数据流在连目标那一步就顺手判定——成功一次即 `up`，连续 2 次「拒绝 / 不可达 / 超时」即 `down`（成功一次清零），从未连接保持 `unknown`，`down` 后 90s 无新证据退回 `unknown`。结论随 `StatsSync` 上报（`TunnelStats.health`），状态变化时客户端额外补发一次（200ms 去抖、最少间隔 5s）。服务端以 `HealthCell` 存「值 + 最近证据时间」：超过两个上报周期（60s）没有更新即视为 `unknown`；客户端离线（会话被移除、不再上报）自然过期。**`unknown` 不采信**：它是「这条会话没有证据」而不是结论——主备选路下备用会话永远分不到流、每 30s 恒报 `unknown`，照单全收会周期性抹掉主会话刚报的 `down` / `up`，快速拒绝就时灵时不灵；`down` 的退场由 60s 过期完成，不需要客户端显式报 `unknown`。`StatsHub` 的跨会话合并同口径（`unknown` 不参与「最新一份」竞争）。`accept` 闸门的 `target_down` 快速拒绝读的就是这个聚合值，零流量隧道不会被判死。
 
@@ -202,7 +204,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | POST | `/api/auth/login` / `/api/auth/logout` / `/api/auth/password` | 登录 / 注销 / 改口令（会话 Cookie） |
 | GET | `/api/auth/me` | 当前用户 |
 | GET | `/api/overview` | 在线数、隧道数、活动连接、流量、承载分布（在线数取自内存注册表） |
-| GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数）；同一客户端可有多行 |
+| GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数、`rtt_ms`）；同一客户端可有多行 |
 | GET / POST | `/api/clients` | 列表 / 新建（**返回接入码**） |
 | GET | `/api/clients/{id}/enroll` | 重新生成接入码（可选重签 token） |
 | PATCH / DELETE | `/api/clients/{id}` | 改名/启停/删除 |

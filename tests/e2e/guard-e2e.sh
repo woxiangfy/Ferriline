@@ -9,6 +9,8 @@
 #      封禁到期后正确客户端恢复上线。
 #   3. 单客户端策略 allowed_kinds=["udp"]：再建 tcp 隧道被 422 拒绝；已存在的 tcp 隧道
 #      数据流被客户端按策略拒绝；新建 udp 隧道并 `udp-bench` 通过。
+#   4. 隧道级并发上限 max_conns=1：占住唯一名额后，第二条连接被立刻拒绝，
+#      并在该隧道统计里留下 `dropped_by_reason.tunnel_limit`（不静默）。
 #
 # 用法：
 #   tests/e2e/guard-e2e.sh
@@ -26,6 +28,7 @@ PORT_T_RATE=${PORT_T_RATE:-10035}
 PORT_T_FAST=${PORT_T_FAST:-10036}
 PORT_T_POLICY_TCP=${PORT_T_POLICY_TCP:-10037}
 PORT_T_POLICY_UDP=${PORT_T_POLICY_UDP:-10038}
+PORT_T_LIMIT=${PORT_T_LIMIT:-10039}
 PORT_ECHO=${PORT_ECHO:-19035}
 PORT_ECHO_UDP=${PORT_ECHO_UDP:-19036}
 BYTES=${BYTES:-1048576}
@@ -179,6 +182,36 @@ AFTER_OUT=$(( $(metric frl_bytes_out_total) + 0 ))
   || die "frl_bytes_in_total 增量不足：$BEFORE → $AFTER_IN（期望 ≥ $((BYTES * 2))）"
 [ "$AFTER_OUT" -ge $((BYTES * 2)) ] || die "frl_bytes_out_total 异常：$AFTER_OUT"
 ok "frl_bytes_in_total +$((AFTER_IN - BEFORE))、frl_bytes_out_total=$AFTER_OUT"
+
+step "隧道级并发上限：max_conns=1 时第二条连接被拒并留下计数"
+create_tunnel e2e-g t-limit tcp "127.0.0.1:$PORT_ECHO" "$PORT_T_LIMIT" '"max_conns":1' \
+  >"$LOGS/t-limit.log" 2>&1 || die "建并发上限隧道失败：$(cat "$LOGS/t-limit.log")"
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(metric frl_tunnels_running)" = "3" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "并发上限隧道未在 ${WAIT_SECS}s 内 running（当前 $(metric frl_tunnels_running)）"
+  sleep 0.3
+done
+wait_client_tunnels "$LOGS/client.log" 3 || die "客户端未在 ${WAIT_SECS}s 内拿到第 3 条隧道"
+
+# 占住唯一的名额：连接建立后服务端会为它开一条流，`active_streams` 随即变 1
+( exec 3<>"/dev/tcp/127.0.0.1/$PORT_T_LIMIT"; sleep 3 ) 2>/dev/null &
+HOLD_PID=$!
+PIDS+=($HOLD_PID)
+deadline=$((SECONDS + 10))
+until case "$(api GET /api/tunnels)" in *'"active_streams":1'*) true ;; *) false ;; esac; do
+  [ "$SECONDS" -lt "$deadline" ] || die "占用连接未在 10s 内计入 active_streams"
+  sleep 0.2
+done
+
+# 第二条连接：TCP 层能连上（服务端先 accept 再决定），但读不到任何字节就被断开
+( exec 4<>"/dev/tcp/127.0.0.1/$PORT_T_LIMIT" ) 2>/dev/null || true
+deadline=$((SECONDS + 10))
+until case "$(api GET /api/tunnels)" in *'"tunnel_limit"'*) true ;; *) false ;; esac; do
+  [ "$SECONDS" -lt "$deadline" ] || die "超限连接没有被计数（dropped_by_reason 里没有 tunnel_limit）"
+  sleep 0.2
+done
+ok "超限连接被拒并计入 dropped_by_reason.tunnel_limit"
+kill "$HOLD_PID" 2>/dev/null || true
 
 step "fail2ban：fail_threshold=1，错 token 首次即封禁"
 # 正常客户端先下线，避免封禁期间它的重连干扰断言

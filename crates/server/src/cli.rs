@@ -81,7 +81,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    /// 流量聚合数据维护（日层不自动清理，靠这里手动清）
+    /// 流量聚合数据维护（三档都自动清理，这里用于「立刻清一次」或按需清空）
     Stats {
         #[command(subcommand)]
         action: StatsAction,

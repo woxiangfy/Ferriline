@@ -16,8 +16,33 @@ pub struct TunnelSpec<'a> {
     pub allow_countries: &'a str,
     pub deny_countries: &'a str,
     pub rate_kbps: i64,
+    /// 隧道级并发连接上限（0 = 不限；UDP 隧道只能是 0）
+    pub max_conns: i64,
     /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
     pub proxy_proto: &'a str,
+}
+
+/// 隧道并发连接上限的取值上界
+///
+/// 与 `max_conns_per_ip` 同一个量级：单条隧道不可能需要十万级并发，上限的存在是
+/// 为了拦住手抖多打一个 0（那会让「限流」变成事实上的「不限」）。
+pub const MAX_TUNNEL_CONNS: i64 = 65_535;
+
+/// 归一化并校验隧道级并发上限
+fn check_max_conns(kind: &str, value: i64) -> Result<i64> {
+    if !(0..=MAX_TUNNEL_CONNS).contains(&value) {
+        return Err(invalid(&format!(
+            "max_conns 必须在 0..={MAX_TUNNEL_CONNS}（0 表示不限），收到 {value}"
+        )));
+    }
+    // 静默接受一个不会生效的配置是最坏的一种「成功」：UDP 的容量单位是会话，
+    // 由 max_udp_sessions_per_tunnel 控制，这里直接拒绝并指路（与 rate_kbps 同口径）
+    if kind == "udp" && value > 0 {
+        return Err(invalid(
+            "UDP 隧道不支持 max_conns，请改用设置项 max_udp_sessions_per_tunnel",
+        ));
+    }
+    Ok(value)
 }
 
 /// 隧道更新请求：只改传入的字段，`None` 表示不变
@@ -36,10 +61,17 @@ pub struct TunnelPatch<'a> {
     pub allow_countries: Option<&'a str>,
     pub deny_countries: Option<&'a str>,
     pub rate_kbps: Option<i64>,
+    /// 隧道级并发连接上限；`Some(0)` 表示改回不限
+    pub max_conns: Option<i64>,
     pub proxy_proto: Option<&'a str>,
 }
 
 impl TunnelPatch<'_> {
+    /// 是否带了并发上限字段（单独一条 UPDATE，与端口/名称校验无关）
+    fn touches_limits(&self) -> bool {
+        self.max_conns.is_some()
+    }
+
     /// 是否带了来源策略 / 限速字段（都没带就不必多一条 UPDATE）
     fn touches_net_policy(&self) -> bool {
         self.allow_cidrs.is_some()
@@ -125,7 +157,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
              FROM tunnels ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -147,7 +179,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
         .bind(client_id)
@@ -297,6 +329,7 @@ impl Store {
             .map_err(|err| invalid(&err.to_string()))?;
         let deny_countries = crate::geo::normalize_list(spec.deny_countries)
             .map_err(|err| invalid(&err.to_string()))?;
+        let max_conns = check_max_conns(spec.kind, spec.max_conns)?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分）见 `port_conflict`
@@ -348,8 +381,8 @@ impl Store {
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
-                 deny_countries, rate_kbps, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?)",
+                 deny_countries, rate_kbps, max_conns, proxy_proto)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
         .bind(name)
@@ -364,6 +397,7 @@ impl Store {
         .bind(allow_countries)
         .bind(deny_countries)
         .bind(spec.rate_kbps.max(0))
+        .bind(max_conns)
         .bind(proxy)
         .execute(&self.pool)
         .await
@@ -400,6 +434,7 @@ impl Store {
             allow_countries: "",
             deny_countries: "",
             rate_kbps: 0,
+            max_conns: 0,
             proxy_proto: "none",
         })
         .await
@@ -477,6 +512,27 @@ impl Store {
             )));
         }
         Ok(mode)
+    }
+
+    /// 更新隧道级并发连接上限（`0` = 不限）；返回是否命中
+    ///
+    /// 单独一条 UPDATE：它不参与端口/名称冲突校验，但要走同一套值域与 UDP 限制，
+    /// 否则「UI 拒绝、库里有值」会让数据面按一个谁也说不清的值放行。
+    pub async fn set_tunnel_max_conns(&self, id: i64, max_conns: Option<i64>) -> Result<bool> {
+        let Some(value) = max_conns else {
+            return Ok(false);
+        };
+        let Some(current) = self.tunnel_by_id(id).await? else {
+            return Ok(false);
+        };
+        let value = check_max_conns(&current.kind, value)?;
+        let affected = sqlx::query("UPDATE tunnels SET max_conns = ? WHERE id = ?")
+            .bind(value)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 
     /// 更新来源规则与限速（与端口/名称校验无关，单独一条 UPDATE）
@@ -581,7 +637,7 @@ impl Store {
         let row = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
              FROM tunnels WHERE id = ? LIMIT 1",
         )
         .bind(id)
@@ -715,6 +771,9 @@ impl Store {
                 patch.rate_kbps,
             )?;
         }
+        if let Some(value) = patch.max_conns {
+            check_max_conns(&current.kind, value)?;
+        }
         if let Some(mode) = patch.proxy_proto {
             self.check_proxy_proto(
                 id,
@@ -763,6 +822,9 @@ impl Store {
         if let Some(mode) = patch.proxy_proto
             && !self.set_tunnel_proxy_proto(id, Some(mode)).await?
         {
+            return Ok(false);
+        }
+        if patch.touches_limits() && !self.set_tunnel_max_conns(id, patch.max_conns).await? {
             return Ok(false);
         }
         Ok(true)

@@ -105,6 +105,12 @@ impl Supervisor {
                         ) {
                             structural = true;
                         }
+                        // SNI 隧道共用端口 listener，但并发上限仍按隧道各算一份
+                        let next_limit = row.max_conns.max(0) as usize;
+                        if runtime.ctx.max_conns.load(Ordering::Relaxed) != next_limit {
+                            runtime.ctx.max_conns.store(next_limit, Ordering::Relaxed);
+                            structural = true;
+                        }
                         // 本机 SNI 隧道：目标由服务端自己连，改目标必须就地换掉，
                         // 否则会一直往旧地址转发（普通隧道由客户端拿新配置解决）
                         if runtime.ctx.local {
@@ -153,6 +159,9 @@ impl Supervisor {
                                 row.target_host.clone(),
                                 row.target_port as u16,
                             ))),
+                            limit: Arc::new(std::sync::atomic::AtomicUsize::new(
+                                row.max_conns.max(0) as usize,
+                            )),
                         }));
                         structural = true;
                         current.entry(row.id).or_insert(SniRuntime {

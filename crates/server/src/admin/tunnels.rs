@@ -16,6 +16,7 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str, local: bool) ->
         "allow_countries": tunnel.allow_countries,
         "deny_countries": tunnel.deny_countries,
         "rate_kbps": tunnel.rate_kbps,
+        "max_conns": tunnel.max_conns,
         "proxy_proto": tunnel.proxy_proto,
         "target_host": tunnel.target_host,
         "target_port": tunnel.target_port,
@@ -89,6 +90,9 @@ pub(super) struct CreateTunnel {
     deny_countries: Option<String>,
     #[serde(default)]
     rate_kbps: Option<i64>,
+    /// 隧道级并发连接上限（0 = 不限；UDP 隧道只能为 0）
+    #[serde(default)]
+    max_conns: Option<i64>,
     /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
     #[serde(default)]
     proxy_proto: Option<String>,
@@ -164,6 +168,7 @@ pub(super) async fn create_tunnel(
                 allow_countries: &allow_countries,
                 deny_countries: &deny_countries,
                 rate_kbps: body.rate_kbps.unwrap_or(0).max(0),
+                max_conns: body.max_conns.unwrap_or(0),
                 proxy_proto: body.proxy_proto.as_deref().unwrap_or("none").trim(),
             },
         )
@@ -182,8 +187,11 @@ pub(super) async fn create_tunnel(
         Some(format!("tunnel:{id}")),
         Some(format!(
             "client={} name={name} kind={kind} port={public_port} target={target_host}:{} \
-             allow_countries={allow_countries:?} deny_countries={deny_countries:?}",
-            client.name, body.target_port
+             allow_countries={allow_countries:?} deny_countries={deny_countries:?} \
+             max_conns={}",
+            client.name,
+            body.target_port,
+            body.max_conns.unwrap_or(0)
         )),
     )
     .await;
@@ -250,6 +258,9 @@ pub(super) async fn update_tunnel(
         None => None,
     };
     let rate_kbps = object.get("rate_kbps").and_then(Value::as_i64);
+    // 只会是负数或超上界时由 store 拒绝（422）：这里不做 `clamp`，否则「填错了却
+    // 静默变成不限」比报错更难查
+    let max_conns = object.get("max_conns").and_then(Value::as_i64);
     let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
 
     // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
@@ -283,6 +294,7 @@ pub(super) async fn update_tunnel(
                 allow_countries: allow_countries.as_deref(),
                 deny_countries: deny_countries.as_deref(),
                 rate_kbps,
+                max_conns,
                 proxy_proto,
             },
         )
@@ -315,7 +327,7 @@ pub(super) async fn update_tunnel(
         Some(format!(
             "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
              allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?} \
-             proxy_proto={:?}",
+             max_conns={:?} proxy_proto={:?}",
             name,
             enabled,
             target_host,
@@ -326,6 +338,7 @@ pub(super) async fn update_tunnel(
             allow_countries.as_deref(),
             deny_countries.as_deref(),
             rate_kbps,
+            max_conns,
             proxy_proto
         )),
     )

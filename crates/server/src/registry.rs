@@ -12,7 +12,7 @@
 //! - `round_robin`：每条新连接轮转一条，把多条承载的吞吐叠起来。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use frl_proto::msg::ConfigSync;
@@ -65,6 +65,56 @@ impl Selection {
     }
 }
 
+/// 会话 RTT 采样：控制面写、管理面读
+///
+/// 测量方式是**旁路**在已有心跳上的：服务端回完对端 `Pong` 之后，顺手发一个自己的
+/// `Ping`；对端本来就对 `Ping` 回 `Pong`，于是服务端用**本地单调时钟**量一次往返。
+/// 因此客户端零改动、不新增连接、不新增定时任务。
+///
+/// 两个时钟各管一件事，不能混：
+/// - 测值用单调时钟（调用方用 `Instant` 求差），系统时间被 NTP 调整也不影响；
+/// - `at_ms` 记墙上时间，只用于管理面判「这个数新不新鲜」（超过 3 个心跳周期就显示 `-`）。
+#[derive(Debug, Default)]
+pub struct RttSample {
+    /// 最近一次实测往返 + 1（毫秒）
+    ///
+    /// 存 `ms + 1` 是为了让 0 单独表示「从未采样」——**0ms 本身是合法测量值**
+    /// （本机回环上很常见），若拿 0 当哨兵就会把首个数丢掉、白等一个心跳周期。
+    ms: AtomicU32,
+    /// 最近一次采样的墙上时间（毫秒时间戳）；0 = 从未采样
+    at_ms: AtomicI64,
+}
+
+/// 超过这个时长没有新采样，就认为数据已过期（3 个心跳周期 = 45s）
+pub const RTT_STALE_MS: i64 = 45_000;
+
+impl RttSample {
+    /// 记录一次实测值
+    pub fn record(&self, ms: u32, now_ms: i64) {
+        // 先写值再写时间：读侧先读时间判新鲜度，再读值，最多读到「新时间 + 旧值」，
+        // 不会把过期值当新的（反过来会）
+        self.ms.store(ms.saturating_add(1), Ordering::Relaxed);
+        self.at_ms.store(now_ms, Ordering::Release);
+    }
+
+    /// 最近一次实测值；从未采样或已过期时返回 `None`
+    pub fn fresh(&self, now_ms: i64) -> Option<u32> {
+        if now_ms.saturating_sub(self.at_ms.load(Ordering::Acquire)) > RTT_STALE_MS {
+            return None;
+        }
+        self.last()
+    }
+
+    /// 最近一次采样值（不判新鲜度）
+    pub fn last(&self) -> Option<u32> {
+        match self.ms.load(Ordering::Relaxed) {
+            0 => None,
+            // 存的是 `ms + 1`，减回来；0ms 也能正常返回
+            stored => Some(stored - 1),
+        }
+    }
+}
+
 /// 在线会话信息（管理面 `/api/sessions` 展示）
 #[derive(Debug, Clone)]
 pub struct OnlineSession {
@@ -80,12 +130,19 @@ pub struct OnlineSession {
     /// 轮转下两条都该 > 0。运维看到「两条会话在线但一条 routed 恒为 0」就知道掉线没被
     /// 感知（对端已死但空闲超时还没到）。
     routed: Arc<AtomicU64>,
+    /// 本会话到客户端的往返延迟（见 [`RttSample`]）
+    rtt: Arc<RttSample>,
 }
 
 impl OnlineSession {
     /// 该会话被选路选中的次数
     pub fn routed(&self) -> u64 {
         self.routed.load(Ordering::Relaxed)
+    }
+
+    /// 该会话当前的新鲜 RTT（毫秒）；未采样或超过 [`RTT_STALE_MS`] 为 `None`
+    pub fn rtt_ms(&self) -> Option<u32> {
+        self.rtt.fresh(now_ms())
     }
 }
 
@@ -181,6 +238,7 @@ impl Registry {
     ) -> (SessionGuard, CancellationToken) {
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let kick = CancellationToken::new();
+        let rtt = Arc::new(RttSample::default());
         let slot = SessionSlot {
             info: OnlineSession {
                 session_id,
@@ -190,6 +248,7 @@ impl Registry {
                 peer: peer.to_string(),
                 since_ms: now_ms(),
                 routed: Arc::new(AtomicU64::new(0)),
+                rtt: Arc::clone(&rtt),
             },
             session,
             config_tx,
@@ -229,6 +288,7 @@ impl Registry {
                 streams: Arc::clone(&self.streams),
                 session_id,
                 client_id: client.id,
+                rtt,
                 finished: false,
             },
             kick,
@@ -412,6 +472,8 @@ pub struct SessionGuard {
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
     session_id: u64,
     client_id: i64,
+    /// 本会话的 RTT 采样槽（与控制面循环共享，会话结束随之失效）
+    rtt: Arc<RttSample>,
     /// `finish()` 已收尾，Drop 不必再补一刀
     finished: bool,
 }
@@ -420,6 +482,11 @@ impl SessionGuard {
     /// 会话标识：统计按会话归集（同一客户端可并行持有多条会话）
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// 本会话的 RTT 采样槽：控制面循环用它写，管理面通过注册表快照读
+    pub fn rtt(&self) -> Arc<RttSample> {
+        Arc::clone(&self.rtt)
     }
 
     /// 正常收尾：移除自己的会话记录，返回「该客户端是否已完全没有会话」
@@ -697,5 +764,45 @@ mod tests {
         assert_eq!(Selection::parse(Some("round_robin")), Selection::RoundRobin);
         assert_eq!(Selection::parse(Some("round-robin")), Selection::RoundRobin);
         assert_eq!(Selection::RoundRobin.as_str(), "round_robin");
+    }
+
+    #[test]
+    fn rtt_sample_starts_unknown_and_tracks_freshness() {
+        let sample = RttSample::default();
+        // 从未采样：值和新鲜度都不该凭空给出一个数
+        assert_eq!(sample.fresh(1_000), None);
+        assert_eq!(sample.last(), None);
+
+        sample.record(23, 1_000);
+        assert_eq!(sample.fresh(1_000), Some(23));
+        assert_eq!(sample.fresh(1_000 + RTT_STALE_MS), Some(23));
+
+        // 超过 3 个心跳周期没有新采样 → 判过期，管理面显示 `-` 而不是旧值
+        assert_eq!(sample.fresh(1_001 + RTT_STALE_MS), None);
+        // 但原始值仍在：过期只是「不给前端看」，不是清零
+        assert_eq!(sample.last(), Some(23));
+
+        // 过期的会话重新回到新鲜：新值立即生效
+        sample.record(41, 200_000);
+        assert_eq!(sample.fresh(200_000), Some(41));
+    }
+
+    #[test]
+    fn rtt_sample_accepts_zero_millisecond() {
+        // 本机回环上 0ms 完全合法；它必须和「从未采样」区分开，否则首个样本被丢掉，
+        // 管理面要白等一个心跳周期（15s）才有数
+        let sample = RttSample::default();
+        assert_eq!(sample.last(), None);
+        sample.record(0, 1_000);
+        assert_eq!(sample.last(), Some(0));
+        assert_eq!(sample.fresh(1_000), Some(0));
+    }
+
+    #[test]
+    fn rtt_sample_ignores_clock_going_backwards() {
+        // 墙上时间被 NTP 往回调：`saturating_sub` 当成 0 龄，不能把新鲜数据判成过期
+        let sample = RttSample::default();
+        sample.record(15, 100_000);
+        assert_eq!(sample.fresh(90_000), Some(15));
     }
 }

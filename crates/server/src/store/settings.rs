@@ -7,7 +7,7 @@ use super::*;
 /// 其余键（`bridge_path`、`config_revision`、`admin_password_hash` 等）由程序内部
 /// 写入，不经由设置页 / `frl setting` 修改。这份清单必须只有一处：UI 能改、CLI 不能改
 /// （或反过来）会让「页面上有的设置 CLI 说没有」变成谜。
-pub const SETTING_KEYS: [&str; 12] = [
+pub const SETTING_KEYS: [&str; 13] = [
     "public_host",
     "port_range_start",
     "port_range_end",
@@ -17,6 +17,8 @@ pub const SETTING_KEYS: [&str; 12] = [
     "log_max_rows",
     "traffic_minute_days",
     "traffic_hour_days",
+    // 日层保留期：日层是跨月/同比口径的唯一来源，不清会无限增长（默认 400 天）
+    "traffic_day_days",
     "udp_session_idle_secs",
     "max_udp_sessions_per_tunnel",
     "admin_username",
@@ -59,7 +61,7 @@ pub fn validate_setting_value(key: &str, value: &str) -> std::result::Result<(),
                 return Err("log_retention_days 必须在 1..=3650".to_string());
             }
         }
-        "traffic_minute_days" | "traffic_hour_days" => {
+        "traffic_minute_days" | "traffic_hour_days" | "traffic_day_days" => {
             let days = int(key)?;
             if !(1..=3_650).contains(&days) {
                 return Err(format!("{key} 必须在 1..=3650 天"));

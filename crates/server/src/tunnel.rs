@@ -55,6 +55,8 @@ struct Running {
     public_port: u16,
     /// 当前目标；本地隧道的数据面直接读它（改目标不必重建监听）
     target: Arc<StdRwLock<(String, u16)>>,
+    /// 隧道级并发上限（`0` = 不限）：与数据面共享，改完热生效
+    limit: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// 隧道的归属客户端（名称 + 是否本机）
@@ -86,6 +88,8 @@ struct CtxParts<'a> {
     policy: Arc<SourcePolicy>,
     health: Arc<health::HealthCell>,
     target: Arc<StdRwLock<(String, u16)>>,
+    /// 隧道级并发上限（`0` = 不限）
+    limit: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// 隧道监听 supervisor
@@ -431,7 +435,13 @@ impl Supervisor {
                             row.rate_kbps,
                             &row.proxy_proto,
                         );
-                        Some(target_moved || renamed || policy_changed)
+                        // 并发上限同样是就地生效：改造它不必重建监听（会打断在途连接）
+                        let next_limit = row.max_conns.max(0) as usize;
+                        let limit_changed = entry.limit.load(Ordering::Relaxed) != next_limit;
+                        if limit_changed {
+                            entry.limit.store(next_limit, Ordering::Relaxed);
+                        }
+                        Some(target_moved || renamed || policy_changed || limit_changed)
                     }
                     None => None,
                 }
@@ -459,6 +469,9 @@ impl Supervisor {
                 &row.proxy_proto,
             ));
             let health = Arc::new(health::HealthCell::default());
+            let limit = Arc::new(std::sync::atomic::AtomicUsize::new(
+                row.max_conns.max(0) as usize
+            ));
             let cancel = self.cancel.child_token();
             let meta = meta_of(&names, row.client_id);
             let client_name = meta.name;
@@ -516,8 +529,10 @@ impl Supervisor {
                             policy: Arc::clone(&policy),
                             health: Arc::clone(&health),
                             target: Arc::clone(&target),
+                            limit: Arc::clone(&limit),
                         }));
-                        tokio::spawn(accept_loop(ctx, listener, cancel.clone()));
+                        // 崩溃能自愈：panic 后按退避重建监听，并计入 frl_tunnel_restarts_total
+                        let _task = spawn_accept(ctx, listener, cancel.clone());
                         Ok(())
                     }
                     Err(err) => Err(format!("绑定 {bind} 失败: {err}")),
@@ -538,6 +553,7 @@ impl Supervisor {
                             kind: row.kind.clone(),
                             public_port: row.public_port as u16,
                             target,
+                            limit,
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
@@ -586,6 +602,7 @@ impl Supervisor {
             rate: parts.rate,
             policy: parts.policy,
             health: parts.health,
+            max_conns: parts.limit,
             geo: Arc::clone(&self.geo),
             kind: parts.row.kind.clone(),
             local: parts.local,
@@ -621,7 +638,7 @@ mod policy;
 mod sni;
 mod tcp;
 
-use tcp::{TunnelCtx, accept_loop, bind_listener};
+use tcp::{TunnelCtx, bind_listener, spawn_accept};
 
 pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};

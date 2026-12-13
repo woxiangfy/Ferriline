@@ -38,10 +38,12 @@ pub(crate) enum DropReason {
     Oversize,
     /// 开流或写流头失败
     OpenStream,
+    /// 隧道级并发连接上限（`tunnels.max_conns`）已满
+    TunnelLimit,
 }
 
 impl DropReason {
-    const COUNT: usize = 10;
+    const COUNT: usize = 11;
 
     const ALL: [Self; Self::COUNT] = [
         Self::RateLimit,
@@ -54,6 +56,7 @@ impl DropReason {
         Self::Quota,
         Self::Oversize,
         Self::OpenStream,
+        Self::TunnelLimit,
     ];
 
     /// 指标标签值（`frl_tunnel_dropped_reason_total{reason=...}`）
@@ -69,6 +72,7 @@ impl DropReason {
             Self::Quota => "quota",
             Self::Oversize => "oversize",
             Self::OpenStream => "open_stream",
+            Self::TunnelLimit => "tunnel_limit",
         }
     }
 

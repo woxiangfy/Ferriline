@@ -118,16 +118,19 @@ max_login_attempts  = 5
 ### 8.6 token 生命周期
 
 - 生成：32 字节 CSPRNG，base64url（43 字符），仅接入码展示一次；库中存 hex(SHA-256(token))。
-- 轮换：`token_prev_hash` 保留 `token_grace_hours`；可勾选「立即踢出」。
+- 轮换：`token_prev_hash` 保留 `token_grace_hours`；`POST /api/clients/{id}/token` 的 `grace_hours`（0~720）可按请求覆盖策略默认值，`kick` 与它独立。管理面目前固定传 `kick: true`、不带 `grace_hours`，要留宽限期得直接调接口。
 - 两道有效期（相互独立，为空即不限）：
   - `enroll_expires_at`：**必须在此时间前完成首次接入**；超时后即使 token 正确也拒绝（`reason=enroll_expired`）。
   - `token_expires_at`：**凭据的可用期限**；到期后拒绝一切新连接（`reason=token_expired`），已建立的会话在 30s 内断开。
   - 首次接入成功写入 `enrolled_at`；此后只受凭据有效期约束。
-- UI 在列表与详情展示「未接入 / 剩余 N 天 / 已过期」，到期前 7 天起在总览页告警。
+- 凭据可追溯性（不泄露明文、**零 schema 变更**）：`token_fingerprint` 是 `token_hash` 前 8 位，只用于工单/审计里指认某一份凭据、以及判断手上的码是不是轮换前的旧码——不可逆，也不能拿来和运维手上的码做匹配（要补发只能重签）。签发时间不入库：没轮换过读 `created_at`，轮换过读 `token_prev_at`；宽限期为 0 的轮换会把 `token_prev_at` 一并清掉，那种情况「何时签发」不可考，故不提供该字段（宁缺勿假）。
+- UI 在列表与详情展示「未接入 / 剩余 N 天 / 已过期」，到期前 7 天起在总览页告警。`token_fingerprint` 已在 `/api/clients` 返回，管理面暂未展示。
 - 停用：`enabled=0` 立即断会话并在 30s 内拒绝重连。
 - 接入码：可随时重新生成（含新 token 或仅换端点）；旧码按宽限期失效。
 - 比对：token 不逐字节比较，而是 `SHA-256(token)` 后按 `token_hash` 索引查库，因此**不需要** `ConstantTimeEq`；`subtle` 仅保留在 `transport` 的 SPKI 指纹比对处。
 - 管理面密码 Argon2id（`m=64MiB, t=3, p=2`）。
+
+> **为什么不做「明文存库 + 管理端随时复制」**：库文件、每日备份、`config export`、容器卷、支持包与浏览器侧（XSS/扩展）都是泄露通道，而它们与「服务端是否绑公网」无关——所以不设运行期开关，只有「只存哈希」一条路径。运维的真实需求（丢码补发、多机部署）由「按宽限期重签」「每机一码」覆盖；批量装机靠重复调用创建接口，每份码仍只出现一次。
 
 ### 8.7 滥用防护
 
@@ -139,7 +142,7 @@ max_login_attempts  = 5
 
 ### 8.8 审计
 
-- 范围：登录成功/失败、客户端增删改、接入码查看与重置、token 轮换、踢下线、隧道增删改、策略与预设变更、承载启停、设置变更。
+- 范围：登录成功/失败、客户端增删改、**接入码签发**（`client.enroll` / `client.token_rotate`）、踢下线、隧道增删改、策略与预设变更、承载启停、设置变更。
 - 字段 `at / actor / action / target / detail(diff, 脱敏) / ip`；同步写；UI 可查；保留 180 天。
 - 只读 API `/api/audit`，不支持删单条（仅按保留期清理）。
 

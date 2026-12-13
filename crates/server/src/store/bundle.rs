@@ -101,12 +101,13 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             String,
             String,
             i64,
+            i64,
             String,
         ),
     >(
         "SELECT c.name, t.name, t.kind, t.public_port, t.sni_host, t.target_host, t.target_port,
                 t.enabled, t.allow_cidrs, t.deny_cidrs, t.allow_countries, t.deny_countries,
-                t.rate_kbps, t.proxy_proto
+                t.rate_kbps, t.max_conns, t.proxy_proto
          FROM tunnels t JOIN clients c ON c.id = t.client_id ORDER BY t.id",
     )
     .fetch_all(&mut *conn)
@@ -127,6 +128,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             allow_countries,
             deny_countries,
             rate_kbps,
+            max_conns,
             proxy_proto,
         )| TunnelExport {
             client,
@@ -142,6 +144,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
             allow_countries,
             deny_countries,
             rate_kbps,
+            max_conns,
             proxy_proto,
         },
     )
@@ -151,7 +154,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v6：隧道条目补上 PROXY protocol 注入模式（proxy_proto）。
         // v7：客户端条目补 `kind`——`local`（服务端自身）不进 bundle，导入端跳过
         // 内置归属，避免把一行没有凭据的内置记录写成有凭据的普通行。
-        // v6：隧道条目补 `proxy_proto`。
+        // v8：隧道条目补 `max_conns`（隧道级并发上限，0 = 不限）。
         // v5：隧道条目补上数据面国家黑白名单（allow_countries / deny_countries）。
         // v4：ADR-016 把握手路径升为 settings.bridge_path，端点不再导出 `path`。
         // 旧文件照样能读：端点里多余的 `path` 键被 serde 忽略，设置里的 bridge_path 随
@@ -161,7 +164,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 7,
+        version: 8,
         exported_at: now_ms(),
         settings,
         endpoints,
@@ -296,8 +299,8 @@ pub(super) async fn import_config_on(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
-                 deny_countries, rate_kbps, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                 deny_countries, rate_kbps, max_conns, proxy_proto)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(client_id, name) DO UPDATE SET
                  kind = excluded.kind, public_port = excluded.public_port,
                  sni_host = excluded.sni_host,
@@ -307,6 +310,7 @@ pub(super) async fn import_config_on(
                  allow_countries = excluded.allow_countries,
                  deny_countries = excluded.deny_countries,
                  rate_kbps = excluded.rate_kbps,
+                 max_conns = excluded.max_conns,
                  proxy_proto = excluded.proxy_proto",
         )
         .bind(client_id)
@@ -325,6 +329,14 @@ pub(super) async fn import_config_on(
         .bind(allow_countries)
         .bind(deny_countries)
         .bind(tunnel.rate_kbps.max(0))
+        // 与 store 的校验保持同一区间：导入是「按文件恢复」，越界值按 0（不限）落库，
+        // 而不是让整条隧道被跳过——恢复现场时丢一条隧道比丢一个上限严重得多。
+        // UDP 隧道该列恒为 0：它的容量由 `max_udp_sessions_per_tunnel` 控制。
+        .bind(if tunnel.kind == "udp" {
+            0
+        } else {
+            tunnel.max_conns.clamp(0, MAX_TUNNEL_CONNS)
+        })
         // 非法模式按 none 导入：整条隧道跳过比丢一个可选字段代价大得多
         .bind(
             frl_proto::stream::ProxyMode::parse(&tunnel.proxy_proto)

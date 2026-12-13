@@ -32,6 +32,8 @@ pub(super) struct TunnelCtx {
     pub(super) local: bool,
     /// 当前目标（本地隧道每次连接都读它，改目标无需重建监听）
     pub(super) target: Arc<StdRwLock<(String, u16)>>,
+    /// 隧道级并发连接上限（`0` = 不限）；管理面改完热生效，不必重建监听
+    pub(super) max_conns: Arc<std::sync::atomic::AtomicUsize>,
     /// 本机归属的在途连接计数：远端按客户端会话结算配额，本机没有会话，
     /// 只能按隧道计（见 `tunnel/local.rs` 的 `Inflight`）。远端隧道恒为 0。
     pub(super) local_inflight: Arc<std::sync::atomic::AtomicU64>,
@@ -71,6 +73,131 @@ pub(super) fn bind_listener(bind: &str) -> std::io::Result<TcpListener> {
     };
     socket.bind(addr)?;
     socket.listen(TUNNEL_BACKLOG)
+}
+
+/// 重建监听的退避：首次 200ms，逐次翻倍，上限 30s
+///
+/// 端口被别的进程抢走时（改端口后又被人占了），无限快速重试只会烧 CPU 与刷日志；
+/// 30s 的重试间隔足够短到「别人释放后很快恢复」，也足够长到不再制造噪声。
+const REBIND_BACKOFF_START: Duration = Duration::from_millis(200);
+const REBIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// 起一条「崩溃能自愈」的 accept 任务
+///
+/// 早先直接 `tokio::spawn(accept_loop(..))` 且不持有句柄：任务一旦 panic（数据面
+/// 里一处 `unwrap`、一次越界索引），端口就再也没有人 accept，而 DB 里的 `state`
+/// 仍是 `running`——UI 显示正常、用户连不上，`supervisor` 也只在配置变更时才重建。
+///
+/// 这里把「accept 循环」放在内层任务里，由外层观测它的退出原因：
+/// - 取消（禁用/改端口/进程退出）：正常结束，不计数；
+/// - panic 或「没被取消却自己退出」：按退避重建监听，并累加 `frl_tunnel_restarts_total`；
+/// - 重建时 bind 失败（端口被抢）：按同一退避继续试，只记 `debug`，不算一次重建。
+pub(super) fn spawn_accept(
+    ctx: Arc<TunnelCtx>,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // 第一次用 reconcile 里已经 bind 好的监听，之后的重建自己重新 bind
+        let mut pending = Some(listener);
+        let restarts = supervise(&cancel, ctx.tunnel_id, {
+            let ctx = Arc::clone(&ctx);
+            let cancel = cancel.clone();
+            move || {
+                let ctx = Arc::clone(&ctx);
+                let cancel = cancel.clone();
+                let bound = match pending.take() {
+                    Some(listener) => Some(listener),
+                    None => {
+                        let bind = format!("0.0.0.0:{}", ctx.public_port);
+                        match bind_listener(&bind) {
+                            Ok(listener) => {
+                                tracing::info!(
+                                    tunnel_id = ctx.tunnel_id,
+                                    %bind,
+                                    "隧道监听已重建"
+                                );
+                                Some(listener)
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    tunnel_id = ctx.tunnel_id,
+                                    %bind,
+                                    error = %err,
+                                    "重建隧道监听失败，退避后重试"
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
+                async move {
+                    // 返回值表示「这次是否真的跑过 accept 循环」：bind 失败不算重建
+                    match bound {
+                        Some(listener) => {
+                            accept_loop(ctx, listener, cancel).await;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            }
+        })
+        .await;
+        if restarts > 0 {
+            tracing::warn!(
+                tunnel_id = ctx.tunnel_id,
+                restarts,
+                "隧道 accept 任务曾被重建（查看上方的 panic / 异常退出日志）"
+            );
+        }
+    })
+}
+
+/// 反复执行 `once()`，直到取消为止；返回因异常退出而重建的次数
+///
+/// 抽成泛型是为了能单测「panic 之后确实重启了」——用真实 listener 造 panic 要么
+/// 依赖平台行为，要么把测试写成压测。
+async fn supervise<F, Fut>(cancel: &CancellationToken, tunnel_id: i64, mut once: F) -> u64
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let mut restarts = 0u64;
+    let mut backoff = REBIND_BACKOFF_START;
+    loop {
+        let joined = tokio::spawn(once()).await;
+        if cancel.is_cancelled() {
+            break;
+        }
+        match joined {
+            Ok(true) => {
+                restarts += 1;
+                crate::metrics::tunnel_restart_inc();
+                tracing::warn!(
+                    tunnel_id,
+                    "隧道 accept 循环在没有取消的情况下退出，正在重建监听"
+                );
+            }
+            Ok(false) => {}
+            Err(err) if err.is_panic() => {
+                restarts += 1;
+                crate::metrics::tunnel_restart_inc();
+                tracing::error!(tunnel_id, error = %err, "隧道 accept 任务 panic，正在重建监听");
+            }
+            Err(err) => {
+                restarts += 1;
+                crate::metrics::tunnel_restart_inc();
+                tracing::warn!(tunnel_id, error = %err, "隧道 accept 任务被取消，正在重建监听");
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(REBIND_BACKOFF_MAX);
+    }
+    restarts
 }
 
 pub(super) async fn accept_loop(
@@ -129,6 +256,8 @@ pub(super) enum Gate {
     Acl,
     Geo(super::policy::CountryGate),
     TargetDown,
+    /// 隧道级并发上限已满
+    TunnelLimit,
     RateLimit,
 }
 
@@ -138,6 +267,7 @@ impl Gate {
             Self::Acl => DropReason::Acl,
             Self::Geo(_) => DropReason::Geo,
             Self::TargetDown => DropReason::TargetDown,
+            Self::TunnelLimit => DropReason::TunnelLimit,
             Self::RateLimit => DropReason::RateLimit,
         }
     }
@@ -154,15 +284,20 @@ impl Gate {
 /// 挡在限速之外；目标已判死时同样不消耗配额。限速只统计真正会进入转发的连接。
 pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
-    let Some(gate) = gate(
+    let limit = ConnLimit {
+        max: ctx.max_conns.load(Ordering::Relaxed),
+        active: ctx.counters.active.load(Ordering::Relaxed),
+    };
+    let Some(gate) = gate(&GateInput {
         per_sec,
-        &ctx.rate,
-        &ctx.policy,
-        &ctx.health,
-        &ctx.geo,
-        &ctx.security,
+        rate: &ctx.rate,
+        policy: &ctx.policy,
+        health: &ctx.health,
+        geo: &ctx.geo,
+        security: &ctx.security,
         peer,
-    ) else {
+        limit,
+    }) else {
         return true;
     };
     ctx.counters.drop_inc(gate.reason());
@@ -182,6 +317,15 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
             %peer,
             "目标不可用，已快速拒绝连接"
         ),
+        // 超限是「容量问题」而不是「攻击信号」，逐连接 warn 会自己变成日志放大器；
+        // 告警走 `frl_tunnel_dropped_reason_total{reason="tunnel_limit"}`
+        Gate::TunnelLimit => tracing::debug!(
+            tunnel_id = ctx.tunnel_id,
+            %peer,
+            max = limit.max,
+            active = limit.active,
+            "隧道并发连接已达上限，已拒绝连接"
+        ),
         Gate::RateLimit => tracing::warn!(
             tunnel_id = ctx.tunnel_id,
             %peer,
@@ -192,18 +336,53 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     false
 }
 
-/// 四道闸门的纯判定；`None` 表示放行
+/// 闸门输入
 ///
-/// 抽出来是为了让单测能钉住顺序：ACL/Geo/健康拒绝后，accept 限速的令牌必须原样保留。
-fn gate(
-    per_sec: u32,
-    rate: &AcceptRate,
-    policy: &SourcePolicy,
-    health: &super::health::HealthCell,
-    geo: &crate::geo::GeoStore,
-    security: &Security,
-    peer: SocketAddr,
-) -> Option<Gate> {
+/// 参数多且分两类（策略 vs 运行态），打包成结构体：散着传既触发 clippy 的
+/// `too_many_arguments`，也看不出哪个值是配置、哪个是当场快照。
+#[derive(Clone, Copy)]
+pub(super) struct GateInput<'a> {
+    pub per_sec: u32,
+    pub rate: &'a AcceptRate,
+    pub policy: &'a SourcePolicy,
+    pub health: &'a super::health::HealthCell,
+    pub geo: &'a crate::geo::GeoStore,
+    pub security: &'a Security,
+    pub peer: SocketAddr,
+    /// 隧道级并发上限
+    pub limit: ConnLimit,
+}
+
+/// 隧道级并发上限的当场快照
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ConnLimit {
+    /// `0` = 不限（`tunnels.max_conns` 的默认值）
+    pub max: usize,
+    /// 当前在途连接数（TCP 连接 / UDP 会话）
+    pub active: usize,
+}
+
+impl ConnLimit {
+    fn exceeded(self) -> bool {
+        self.max > 0 && self.active >= self.max
+    }
+}
+
+/// 闸门判定；`None` 表示放行
+///
+/// 抽出来是为了让单测能钉住顺序：ACL/Geo/健康/连接上限拒绝后，accept 限速的令牌
+/// 必须原样保留——否则扫描流量能把合法访客挡在限速之外。
+fn gate(input: &GateInput<'_>) -> Option<Gate> {
+    let GateInput {
+        per_sec,
+        rate,
+        policy,
+        health,
+        geo,
+        security,
+        peer,
+        limit,
+    } = *input;
     // 来源白/黑名单：不匹配就直接断开。放在限速之前，被拒来源不消耗配额。
     if !policy.permits(peer.ip()) {
         // 直接丢弃即可：不写流头，客户端侧不会为此建流
@@ -219,7 +398,12 @@ fn gate(
     if health.is_down() {
         return Some(Gate::TargetDown);
     }
-    // 每隧道 accept 限速：只统计通过来源与健康检查的连接（挡扫描与放大）
+    // 隧道级并发上限：单条热门隧道不能吃掉整个客户端的流配额（噪声邻居）。
+    // 在 accept 限速之前判：超限的连接不该再消耗每秒新建配额
+    if limit.exceeded() {
+        return Some(Gate::TunnelLimit);
+    }
+    // 每隧道 accept 限速：只统计通过前面所有闸门的连接（挡扫描与放大）
     if !rate.allow(per_sec) {
         return Some(Gate::RateLimit);
     }
@@ -351,6 +535,29 @@ mod tests {
     use crate::tunnel::health::{HEALTH_DOWN, HEALTH_UP, HealthCell};
     use crate::tunnel::{AcceptRate, SourcePolicy};
 
+    /// 旧签名（不含并发上限）的测试入口：上限默认不限，保持原有断言逐字有效
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        per_sec: u32,
+        rate: &AcceptRate,
+        policy: &SourcePolicy,
+        health: &HealthCell,
+        geo: &GeoStore,
+        security: &Security,
+        peer: SocketAddr,
+    ) -> Option<Gate> {
+        gate(&GateInput {
+            per_sec,
+            rate,
+            policy,
+            health,
+            geo,
+            security,
+            peer,
+            limit: ConnLimit::default(),
+        })
+    }
+
     fn peer(ip: &str) -> SocketAddr {
         format!("{ip}:1234").parse().expect("测试地址")
     }
@@ -392,7 +599,7 @@ mod tests {
         let geo = empty_geo();
 
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -406,7 +613,7 @@ mod tests {
         );
         // 唯一的一个令牌仍在：允许的来源第一次通过
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -419,7 +626,7 @@ mod tests {
         );
         // 第二次才被限速
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -444,7 +651,7 @@ mod tests {
         let geo = empty_geo();
 
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -459,7 +666,7 @@ mod tests {
         // 健康恢复后第一次仍能通过，说明上一轮没有消耗令牌
         health.apply(HEALTH_UP);
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -492,7 +699,7 @@ mod tests {
         let health = healthy();
 
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -506,7 +713,7 @@ mod tests {
         );
         // 私网未知来源放行，且没有消耗唯一令牌
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -518,7 +725,7 @@ mod tests {
             None
         );
         assert_eq!(
-            gate(
+            check(
                 1,
                 &rate,
                 &policy,
@@ -555,7 +762,7 @@ mod tests {
         let policy = SourcePolicy::new(security.global_geo(), "", "", "", "", 0, "none");
         let health = healthy();
 
-        let denied = gate(
+        let denied = check(
             1,
             &rate,
             &policy,
@@ -609,5 +816,105 @@ mod tests {
         );
         assert!(!policy.apply("10.0.0.0/8", "", "", "", 128, "v1"));
         assert_eq!(policy.proxy_mode(), frl_proto::stream::ProxyMode::V1);
+    }
+
+    /// S6 回归：accept 任务 panic 之后必须被重建，而且只算一次重建
+    ///
+    /// 早先 `JoinHandle` 不持有、也没人观测：任务 panic 后端口静默死亡，DB 里仍是
+    /// `running`。这里用「第一次 panic、第二次主动取消」的假任务钉住重建行为。
+    #[tokio::test]
+    async fn accept_task_is_rebuilt_after_panic() {
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let cancel = CancellationToken::new();
+        let attempts = StdArc::new(AtomicUsize::new(0));
+        let before = crate::metrics::tunnel_restart_total();
+
+        let restarts = {
+            let attempts = StdArc::clone(&attempts);
+            let cancel_for_task = cancel.clone();
+            super::supervise(&cancel, 1, move || {
+                let round = attempts.fetch_add(1, AtomicOrdering::Relaxed);
+                let cancel = cancel_for_task.clone();
+                async move {
+                    if round == 0 {
+                        panic!("模拟 accept 任务崩溃");
+                    }
+                    // 第二次：模拟「重建后正常运行，随后随取消停止」
+                    cancel.cancel();
+                    true
+                }
+            })
+            .await
+        };
+
+        assert_eq!(attempts.load(AtomicOrdering::Relaxed), 2, "应重试一次");
+        assert_eq!(restarts, 1, "panic 只算一次重建");
+        assert!(
+            crate::metrics::tunnel_restart_total() > before,
+            "重建必须进指标（否则线上看不见端口死过）"
+        );
+    }
+
+    /// S3：隧道级并发上限满了就拒，且不消耗 accept 配额（与 ACL/Geo/健康同口径）
+    #[test]
+    fn conn_limit_rejects_without_consuming_accept_rate() {
+        let rate = AcceptRate::new();
+        let global = crate::security::GlobalGeo::open();
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
+        let health = healthy();
+        let geo = empty_geo();
+        let security = security();
+        let with = |active: usize, max: usize, per_sec: u32| GateInput {
+            per_sec,
+            rate: &rate,
+            policy: &policy,
+            health: &health,
+            geo: &geo,
+            security: &security,
+            peer: peer("203.0.113.9"),
+            limit: ConnLimit { max, active },
+        };
+
+        assert_eq!(
+            gate(&with(2, 2, 1)).map(Gate::reason),
+            Some(DropReason::TunnelLimit)
+        );
+        // 被上限拒的那次没有吃掉每秒唯一的一个令牌
+        assert_eq!(gate(&with(0, 2, 1)), None);
+        assert_eq!(
+            gate(&with(0, 2, 1)).map(Gate::reason),
+            Some(DropReason::RateLimit)
+        );
+        // 0 = 不限：在途再多也放行（per_sec = 0 同时关掉 accept 限速，只看上限）
+        assert_eq!(gate(&with(9_999, 0, 0)), None);
+    }
+
+    /// 绑定失败（返回 `false`）不消耗重建计数，但要继续重试
+    #[tokio::test]
+    async fn bind_failure_retries_without_counting_as_restart() {
+        let cancel = CancellationToken::new();
+        let rounds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let restarts = {
+            let rounds = std::sync::Arc::clone(&rounds);
+            let cancel_for_task = cancel.clone();
+            super::supervise(&cancel, 2, move || {
+                let round = rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cancel = cancel_for_task.clone();
+                async move {
+                    if round == 2 {
+                        cancel.cancel();
+                    }
+                    // 前两次都「绑定失败」：没有跑过 accept 循环
+                    false
+                }
+            })
+            .await
+        };
+
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(restarts, 0, "bind 失败不算重建");
     }
 }

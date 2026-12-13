@@ -1,4 +1,4 @@
-# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~017）
+# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~018）
 
 > 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
@@ -217,5 +217,15 @@ wire 影响：接入码 v3 payload 变为扁平 `p` / `m`；`PROTO_VER`、帧、
 代价：`frl.toml` 与 `frlc.toml` 只差一个字母，靠 `--check-config` 首行打印实际路径、以及两条「文件不存在」报错互相指名来区分；改名会让文档与脚本一次性失效（未发布，一次改净更省事）。
 
 落地状态（2026-12-13）：`crates/client/src/config.rs`、`--config` / `--check-config`、`FRLC_CONFIG`、`frlc.toml.example`、`service install` 只写 `--config`、改名（Cargo / 服务名 / unit / Dockerfile / NSSM 脚本 / 7 个 e2e / 当前行为文档）全部完成；门禁 287 passed / 6 ignored（客户端 25 → 45 条），`tcp-e2e.sh` 通过。详见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
+
+**ADR-018 命令通道：能力协商先行，消息语义最多一次**（设计稿，未实施）
+
+`00-overview.md` 1.2 曾把「远程命令下发 / 脚本执行」列为非目标；真要做时，协议层不是难点——难点是三条容易被忽略的语义：
+
+1. **先协商，再发命令**：`Hello` / `HelloAck` 各加 `caps: [String]`（`command.v1`、`command.script`），缺失即「不支持」。原因：两侧对未知 `MsgType` 都是「忽略 + debug」（ADR-008），老客户端收到命令不会报错也不会做事，服务端无从区分「没执行」与「执行失败」。`caps` 本身不改变任何现有行为，可独立先上线。
+2. **最多一次，不重试**：`Command{id, action, script?, argv?, timeout_ms}` → `CommandResult{id, status, …}`，同一会话同时只允许 1 条在途。`restart` 成功后连接即断，结果包永远不来——成功判据是「断连 + 新会话」；任何重试逻辑都会变成重启风暴。失败走 `CommandResult` 而非 `Error`（后者无关联 id，且语义是会话级异常）。
+3. **动作是枚举 + 具名脚本**：脚本体只存在客户端本地配置里（白名单），服务端 DB 只有名字与执行记录；客户端 `[commands] enabled` 默认关、有权回 `rejected`；仅加密承载可下发，明文直接 422。
+
+不升 `PROTO_VER`（仍 3）：新增消息号 10/11 + 可选字段，属小版本演进；不加流类型、不动 `ConfigSync` / `StatsSync`。完整设计、验收与复审记录见 [14-command-channel.md](14-command-channel.md)。
 
 ---

@@ -10,7 +10,7 @@
 - **技术栈**：Rust 2024 edition（`rust-version = 1.94`，下限由 `sqlx 0.9` 的声明决定，各 crate 用 `rust-version.workspace = true` 继承，CI 有 MSRV job 校验）；`tokio` + `rustls`/`tokio-rustls` + `quinn` + `yamux`；`axum` 0.8 管理面；`sqlx` 0.9（`sqlite-bundled`，无 CGO）；`clap` 4；`tracing`；`rcgen` 自签证书；`argon2` 管理面口令；Windows 服务注册用 `windows-service`（只挂在 `crates/service` 的 Windows 目标上）。管理面前端是**单文件内嵌 HTML**（`crates/server/src/ui/index.html`），无前端构建链。
 - **交付形态**：两个二进制 —— `frl`（服务端，读 `frl.toml`）与 `frlc`（客户端，读 `frlc.toml`）；两者都按「`--config` 覆盖 → 缺省读**可执行文件所在目录**的默认文件」定位配置（客户端多一层 `FRLC_CONFIG`；服务端的配置项另有 `FRL_*` 环境变量可覆盖），都能把**自己**注册成系统服务（Windows SCM / Linux systemd，`frl service install` / `frlc service install`），`packaging/` 另提供 Dockerfile、systemd unit 模板（`frl.service`、`frlc.service`）、NSSM 兜底脚本（`windows-service.ps1`）。客户端的连接信息（接入码 + 有序地址）写在 `frlc.toml` 里，`service install` 与前台运行共用同一份，服务参数不再携带凭据。
 - **平台**：日常开发与首轮验收在 Windows 10/11；发布目标是 Linux（systemd / Docker）。Linux 专属行为（splice、ulimit、fd 上限）用 WSL2 与容器补验。
-- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查（客户端被动上报，随 `StatsSync`）、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地；数据面 per-tunnel 国家黑白名单（第三梯队 Geo，迁移 0013）也已落地——库文件放 `data_dir/geoip/country-v4.csv(.gz)` / `country-v6.csv(.gz)`（DB-IP Lite CSV，本地加载、不联网；`.gz` 用纯 Rust flate2 解压，优先未压缩 `.csv`），`frl geoip status|reload` 查看与校验，未配置时能力关闭、热路径不查表；**全局国家名单**（`settings.security.allow_countries` / `deny_countries`，安全策略页编辑）与隧道名单两级合成——全局是下限、隧道只能收窄（`deny` 并集 + `allow` 交集），规则编译成 676 位比特集并按全局代际缓存，热路径「2 次原子读 → 1 次查库 → 1~2 次位测试」，拒绝事件首条 `warn` + 每 60s `info` 汇总（`frl_geo_denied_total` / `frl_geo_global_denied_total`，见 `docs/implementation-plan/13-global-geo-acl.md`）。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端在 `frlc.toml` 的 `addresses`（或命令行 `--server host:port1,port2`）里给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器写成多个 `[[server]]`（命令行则重复 `--token`/`--server` 按序配对）。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。**ADR-017（客户端配置化 + `frl-client` → `frlc`）** 已落地：`frlc.toml` 默认在 exe 目录、`[[server]]` 数组表承载多台服务器、连接来源整块选择（命令行 / `FRL_TOKEN` 覆盖文件）、`service install` 只写 `--config`、`--check-config` 打印展开后的承载并掩码 token（详见 `docs/implementation-plan/12-client-config-and-rename.md`）。两个二进制也能把**自己**注册成系统服务（Windows SCM / Linux systemd，`frl service install`）：Windows 侧内置 service dispatcher，`Start-Service` 不再报 1053，`packaging/windows-service.ps1`（NSSM）降级为兜底方案。
+- **当前状态**：M0–M9 已完成并验收，`0.1.0` 未对外发布。M8 的 F6（高并发偶发停滞）**已修复**：driver 阻塞交接 + `relay` 半关闭静默兜底 + 连接看门狗（见 `docs/full-review.md` §9.1）。第一梯队能力（SNI 分流、隧道 ACL、目标健康检查（客户端被动上报，随 `StatsSync`）、每方向限速）与第二梯队 C/D/E（配置快照回滚、管理面自签 TLS、随机入口路径）均已落地；数据面 per-tunnel 国家黑白名单（第三梯队 Geo，迁移 0013）也已落地——库文件放 `data_dir/geoip/country-v4.csv(.gz)` / `country-v6.csv(.gz)`（DB-IP Lite CSV，本地加载、不联网；`.gz` 用纯 Rust flate2 解压，优先未压缩 `.csv`），`frl geoip status|reload` 查看与校验，未配置时能力关闭、热路径不查表；**全局国家名单**（`settings.security.allow_countries` / `deny_countries`，安全策略页编辑）与隧道名单两级合成——全局是下限、隧道只能收窄（`deny` 并集 + `allow` 交集），规则编译成 676 位比特集并按全局代际缓存，热路径「2 次原子读 → 1 次查库 → 1~2 次位测试」，拒绝事件首条 `warn` + 每 60s `info` 汇总（`frl_geo_denied_total` / `frl_geo_global_denied_total`，见 `docs/implementation-plan/13-global-geo-acl.md`）。ADR-014（接入面按传输族建模）、**ADR-015（接入点 = 一个 `ip:port` + 方式勾选列表）** 与 **ADR-016（握手路径服务器级 + 地址有序故障转移）** 全部落地——`carriers` 表删除（迁移 0010）、方式挂端点（同端口 TCP+UDP 双 socket 是勾选 `quic` + TCP 方式的自然结果）、**握手路径升为服务器级设置 `bridge_path`**（迁移 0011 删除 `bridge_endpoints.path`；所有接入点共用 `/ws/<hex>`，不暴露为普通配置项，`frl endpoint rotate-path` 应急轮换）、**接入码 v3 扁平且不含地址**：`{v,t,p,m,pin,name}`，`p` 为服务器级路径、`m` 为启用接入点方式并集（只声明 `wss`/`httpupgrade`/`quic`，裸 `tls` 与明文方式仅调试）；客户端在 `frlc.toml` 的 `addresses`（或命令行 `--server host:port1,port2`）里给**有序故障切换地址**，同一时刻只用一个地址，故障/不稳定才切下一个且不主动切回（8s 无会话 / 全部承载被拒 / 连续 3 次失败 / 60s 内断开 3 次触发切换；鉴权失败长退避不切换）；多台独立服务器写成多个 `[[server]]`（命令行则重复 `--token`/`--server` 按序配对）。接入点与方式集合**热生效**：`bridge::Bridge::reload()` 按 DB 差量启停监听（管理面写接口与 `POST /api/endpoints/reload` 触发，不重启进程）；QUIC 显式设 `max_idle_timeout = 20s` + keep-alive，被强杀的客户端 20s 内回收。未发布意味着协议仍可改，但改 wire 必须两端同步（见 4.1）。**ADR-017（客户端配置化 + `frl-client` → `frlc`）** 已落地：`frlc.toml` 默认在 exe 目录、`[[server]]` 数组表承载多台服务器、连接来源整块选择（命令行 / `FRL_TOKEN` 覆盖文件）、`service install` 只写 `--config`、`--check-config` 打印展开后的承载并掩码 token（详见 `docs/implementation-plan/12-client-config-and-rename.md`）。两个二进制也能把**自己**注册成系统服务（Windows SCM / Linux systemd，`frl service install`）：Windows 侧内置 service dispatcher，`Start-Service` 不再报 1053，`packaging/windows-service.ps1`（NSSM）降级为兜底方案。**ADR-018（命令通道）目前只有设计稿、未实现**：`Hello`/`HelloAck` 的 `caps` 协商 + `Command`/`CommandResult`（type 10/11）+ **最多一次**语义 + 仅加密承载 + 客户端本地开关，不升 `PROTO_VER`；做任何「服务端要求客户端做事」的能力前先读 `docs/implementation-plan/14-command-channel.md`，落地顺序见其 §4（`caps` 可独立先行）。**会话 RTT 已落地**（比 ADR-018 早、且不依赖它）：服务端回完 `Pong` 后顺手发一个自己的 `Ping`，用本地单调时钟求差，客户端零改动；`/api/clients` 多 `rtt_ms`（同客户端多会话取最小）、`/api/sessions` 逐会话给值，UI 客户端列表与详情各有「延迟」一项，45s 无新采样即显示 `-`。这是**唯一**做周期化的链路指标；TTL / 跳数只做按需诊断，理由见 14 册 §2.5。**P1 稳定性首批已落地**（2026-12-13）：服务日志按大小轮转（32 MiB × 5）、隧道级并发上限（迁移 0002 `tunnels.max_conns`，闸门在 `admit()`）、日层流量自动清理（`traffic_day_days`，默认 400）、accept 任务崩溃自愈（`frl_tunnel_restarts_total`）、管理面访问日志（慢请求 `warn`）；S4（UDP 会话上限）核对为既有能力。剩余 S2/S7/S8/S9/S10/S11 需外部基础设施或长跑验证，排期见 `docs/next-steps.md` §3/§6。
 
 ## 二、仓库结构
 
@@ -21,7 +21,7 @@
 | `crates/service/` | 库 crate | 服务注册与管理：Windows SCM（注册/启停/状态 + 进程内 service dispatcher）与 Linux systemd（unit 生成 + systemctl）；服务模式日志初始化（`init_tracing`，落 `<exe 目录>/logs/<服务名>.log`）。两个二进制共用，业务逻辑不在这里 |
 | `crates/server/` | 二进制 `frl` | 服务端：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、`client_policy`/`security`/`auth`（安全）、`admin/`（REST + UI）、`store/`（sqlx 仓储） |
 | `crates/client/` | 二进制 `frlc` | 客户端：`config.rs`（`frlc.toml` 读取与自检）、`cli.rs`（连接计划与来源选择）、`supervisor.rs`（端点回退 / 重连退避）、`session/`（控制流 / 数据流 / 本地表） |
-| `migrations/` | sqlx 迁移 | **编译期内嵌**（`sqlx::migrate!`）；未发版前只有单一 `0001_init.sql`，发版后只增不改，见 4.2 |
+| `migrations/` | sqlx 迁移 | **编译期内嵌**（`sqlx::migrate!`）；`0001_init.sql` 自 2026-12-13 起**冻结**，之后一律新增（当前到 `0002_tunnel_max_conns.sql`），见 4.2 |
 | `packaging/` | 交付封装 | Dockerfile、systemd unit、Windows 服务脚本 |
 | `assets/brand/` | 品牌资产 | 图标 / 字标（SVG、PNG、ICO），UI 与打包共用 |
 | `docs/` | 全局文档 | 分层文档与变更记录，见第五、六节 |
@@ -39,7 +39,7 @@
 - **安装依赖**：无额外步骤（`cargo` 自带；toolchain 由 `rust-toolchain.toml` 锁定 stable + rustfmt + clippy）。
 - **构建（debug）**：`cargo build --all`
 - **构建（发布）**：`cargo build --release --all`（`profile.release` 已开 `lto = "thin"` + `strip`）
-- **运行测试**：`cargo test --all`（基线：302 passed / 6 ignored；按 crate 为 server 166、client 45、proto 52、service 9、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
+- **运行测试**：`cargo test --all`（基线：316 passed / 6 ignored；按 crate 为 server 176、client 45、proto 52、service 13、transport 30，另 transport 有 6 个 `#[ignore]` 压测用例）
 - **格式检查**：`cargo fmt --all -- --check`
 - **静态检查**：`cargo clippy --all-targets -- -D warnings`（必须 0 告警）
 - **全量门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all`
@@ -79,7 +79,7 @@
 ### 4.2 工作流与决策机制
 
 - **同步更新（强约束）**：任何代码或核心逻辑变更，**必须**在同一次任务中同步更新对应的**测试**、**文档**与**变更记录**。改 CLI 参数 / REST 字段 / 设置项时，UI 文案与文档示例同步改。
-- **迁移策略：发版前单一文件，发版后只增不改**：`0.1.0` 未对外发布，`migrations/` 只有一份 `0001_init.sql`（历史 0001~0014 已合并）；改 schema 时**直接改它**并删除旧开发库（`data/frl.db` 连同 `-wal` / `-shm`）重建，不要新增 0002+。首次对外发布后规则切换：已应用的迁移一个字节都不能动（sqlx 校验 checksum），改列名 / 改约束一律新增迁移。连迁移文件里的注释也不要改。旧库启动会被 `store::reject_legacy_schema` 拦下并给出处理方式。
+- **迁移策略：冻结后只增不改**：历史 0001~0014 已合并进 `0001_init.sql`；**从 2026-12-13（S3 引入 `0002_tunnel_max_conns.sql`）起冻结，`0002` 及其后一律只增不改**，`0001` 一个字节都不能动（sqlx 校验 checksum），改 schema 一律新增 `000N_*.sql`。连迁移文件里的注释也不要改。`store::reject_legacy_schema` 用「库里执行过的版本号是否有本二进制不认识的」判定合并前的旧库（那批库里留着 3~14），命中就拒绝启动并给处理方式；正常升级（1 → 2 → …）必须放行。
 - **延迟汇总决策**：
   - **常规/低风险问题**（命名、局部实现、常规边界处理）：按项目既有风格或行业最佳实践**直接处理**，在最终汇报里简述。
   - **高风险/阻塞性决策**（协议 wire 变更、迁移策略、模块边界调整、破坏对外命令 / REST 契约、需求歧义）：**暂缓该分支**，先完成无阻塞部分，结束时集中列出「待决策问题」。
@@ -90,7 +90,7 @@
 - **单元测试随模块内联**：Rust 单元测试需要访问私有项，因此一律放在 crate 内 `#[cfg(test)] mod tests`（服务端集中在 `crates/server/src/store/tests.rs` 等）。这是对「所有测试放 `tests/`」的本地化落地：**集成 / e2e / 压测脚本与产物**才必须放根目录 `tests/`，单元测试留在 crate 内但**不得污染源码目录**——用临时目录建库、结束时删除。
 - **零污染原则**：严禁在业务源码目录生成日志、`*.db`、截图或临时文件。手工 e2e 用仓库外临时目录（如 `%TEMP%/frl-e2e-*`）或 `tests/` 下一次性子目录；结束时 `Stop-Process frl, frlc` 并删除目录。
 - **端口约定**：管理面测试用 `18xxx`，接入点（ADR-015 后端口属于接入点，方式勾选挂在端点上）用 `18024` 一类的 `18xxx`，隧道公网端口 `100xx` 或自动分配，内网 echo/目标用 `19xxx`。避开生产默认值（管理面 8080、接入点 8024），避免与已运行实例冲突。
-- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 302 passed / 6 ignored，**不得降低**。
+- **回归必补**：修 Bug 必须补一条能复现该 Bug 的用例；新增功能必须有用例。当前基线 `cargo test --all` 为 316 passed / 6 ignored，**不得降低**。
 - **协议改动必补 proto 层用例**：非法帧长、未知 type、超版本、半包 / 粘包、超大 `ConfigSync`。
 - **管理面 UI 冒烟**：放 `tests/ui/`（Playwright，独立 `package.json`），用例自己拉起 `target/debug/frl`、用临时目录建库；改管理面按钮 id / 表单字段名 / REST 字段时同步改用例。CI 的 `ui` job 会跑，本地命令见第三节。
 - **e2e 口径**：以 `frl echo` + `frl bench` 校验一致性（例如 4 MB × 4 连接，字节校验一致才算通过），并在变更记录中写下端口、吞吐等实际数字。现成脚本：`tests/e2e/tcp-e2e.sh`（`CARRIER=wss` 可换接入方式，`KEEP=1` 留现场）、`tests/e2e/access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`tests/e2e/geo-e2e.sh`（国家黑白名单）、`tests/e2e/local-e2e.sh`（本机归属隧道）、`tests/e2e/guard-e2e.sh`（限速 / fail2ban / 客户端策略）、`tests/e2e/recovery-e2e.sh`（备份恢复 + 配置导入导出），步骤参考 `docs/milestone-acceptance.md`。
@@ -134,6 +134,7 @@
 | 部署手册（简化版） | `docs/deployment.md` | 单机自托管部署（Linux）：端口清单、systemd / 容器、管理面接入、备份升级回滚、排障对照表 |
 | 部署手册（Windows） | `docs/deployment-windows.md` | Windows 服务端 / 客户端：绝对路径陷阱、内置服务注册（`frl service install`，sc.exe 报 1053 的原因）、NSSM 兜底、防火墙、Windows 专属排障 |
 | 接入方式对比与选型 | `docs/transport-methods.md` | 六种接入方式（wss / tls / httpupgrade / quic / ws / tcp）的特性、横向对比、场景选型与客户端切换行为 |
+| 后续工作清单 | `docs/next-steps.md` | 按 P0–P3 排过序的待办（发布闭环、稳定性、功能路线、明确不做），含证据、成本与验收口径 |
 | 变更记录目录 | `docs/changes/` | 每日详细变更记录存放目录 |
 
 > **维护规则**：新增全局专项文档时，**必须**同步登记至上表。

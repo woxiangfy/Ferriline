@@ -1289,6 +1289,9 @@ async function renderClients() {
       carrierCell,
       `${esc(c.client_hostname || (c.local ? "本进程" : "未接入过"))}${c.client_version ? `<div class="sub">${esc(c.client_version)}</div>` : ""}`,
       `<span class="mono" title="${esc(c.last_peer || "最近一次成功接入的来源 IP")}">${esc(peerIp(c.last_peer) || "-")}</span>`,
+      c.local ? `<span class="hint">不适用</span>`
+        : c.rtt_ms == null ? `<span class="hint" title="在线后随首个心跳测出，15s 刷新一次">-</span>`
+        : `<span class="num" title="服务端实测往返延迟：控制面心跳旁路探测，15s 刷新一次">${c.rtt_ms} ms</span>`,
       c.local ? `<span class="hint">不适用</span>` : expired ? `<span class="tag err">已过期</span>` : c.token_expires_at ? ago(c.token_expires_at) : `<span class="hint">不限</span>`,
       `<button class="btn ghost sm" data-act="detail" data-id="${c.id}" title="查看该客户端的隧道与最近连接">隧道</button>
        ${c.local ? "" : `<button class="btn ghost sm" data-act="more" data-id="${c.id}" title="详情、策略与更多操作">详情</button>`}`,
@@ -1297,6 +1300,7 @@ async function renderClients() {
   const cols = [
     { label: "ID", hideMobile: true }, { label: "名称" }, { label: "状态" }, { label: "隧道" },
     { label: "接入方式", hideMobile: true }, { label: "主机 / 版本" }, { label: "IP 地址", hideMobile: true },
+    { label: "延迟", hideMobile: true },
     { label: "凭据到期" },
     { label: "操作", cls: "actions", noLabel: true },
   ];
@@ -1396,6 +1400,7 @@ async function renderClients() {
       body: `<dl class="kv">
           <dt>状态</dt><dd>${client.online ? '<span class="tag on">在线</span>' : client.enabled ? '<span class="tag off">离线</span>' : '<span class="tag warn">已停用</span>'}</dd>
           <dt>IP 地址</dt><dd><span class="mono" title="最近一次成功接入的来源地址（含端口）">${esc(client.last_peer || "-")}</span></dd>
+          <dt>延迟</dt><dd>${client.rtt_ms == null ? `<span class="hint">${client.online ? "尚未测到（等首个心跳，15s 内出数）" : "离线"}</span>` : `${client.rtt_ms} ms`}</dd>
           <dt>隧道数</dt><dd>${client.tunnels}</dd>
           <dt>主机</dt><dd>${esc(client.client_hostname || "-")}</dd>
           <dt>版本</dt><dd>${esc(client.client_version || "-")}</dd>
@@ -1739,6 +1744,7 @@ async function renderTunnels() {
     if (t.allow_countries) policy.push(`允许 ${briefList(t.allow_countries)}`);
     if (t.deny_countries) policy.push(`拒绝 ${briefList(t.deny_countries)}`);
     if (t.rate_kbps) policy.push(`限速 ${t.rate_kbps} KB/s`);
+    if (t.max_conns) policy.push(`并发上限 ${t.max_conns}`);
     if (t.proxy_proto && t.proxy_proto !== "none") policy.push(`PROXY ${t.proxy_proto}`);
     const addr = `${host}:${t.public_port}`;
     const drops = Object.entries(s.dropped_by_reason || {});
@@ -1826,6 +1832,8 @@ async function renderTunnels() {
               <input name="sni_host" placeholder="wiki.example.com" spellcheck="false" /></label>
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0 = 不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="0" /></label>
+            <label class="field"><span class="lbl">并发上限 <span class="tip">在途连接数，0 = 不限（UDP 用全局会话上限）</span></span>
+              <input name="max_conns" type="number" min="0" max="65535" value="0" /></label>
             <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
               <select name="proxy_proto"><option value="none">不注入</option><option value="v1">v1（文本）</option><option value="v2">v2（二进制）</option></select></label>
           </div>
@@ -1850,6 +1858,7 @@ async function renderTunnels() {
           allow_cidrs: rules.allow_cidrs || null, deny_cidrs: rules.deny_cidrs || null,
           allow_countries: rules.allow_countries || null, deny_countries: rules.deny_countries || null,
           rate_kbps: Number(fd.get("rate_kbps") || 0),
+          max_conns: Number(fd.get("max_conns") || 0),
           proxy_proto: String(fd.get("proxy_proto") || "none"),
         });
         await renderTunnels();
@@ -1950,6 +1959,8 @@ async function renderTunnels() {
               <input value="${esc(t.sni_host || "")}" disabled /></label>` : ""}
             <label class="field"><span class="lbl">限速 <span class="tip">KB/s，0=不限</span></span>
               <input name="rate_kbps" type="number" min="0" value="${Number(t.rate_kbps || 0)}" /></label>
+            <label class="field"><span class="lbl">并发上限 <span class="tip">在途连接数，0=不限（UDP 用全局会话上限）</span></span>
+              <input name="max_conns" type="number" min="0" max="65535" value="${Number(t.max_conns || 0)}" /></label>
             <label class="field"><span class="lbl">PROXY 协议 <span class="tip">目标监听需开启 proxy_protocol（UDP 不支持）</span></span>
               <select name="proxy_proto">
                 ${[["none", "不注入"], ["v1", "v1（文本）"], ["v2", "v2（二进制）"]].map(([v, l]) =>
@@ -2011,6 +2022,7 @@ async function renderTunnels() {
           allow_countries: rules.allow_countries,
           deny_countries: rules.deny_countries,
           rate_kbps: Number(fd.get("rate_kbps") || 0),
+          max_conns: Number(fd.get("max_conns") || 0),
           proxy_proto: String(fd.get("proxy_proto") || "none"),
         });
         closeLayer(); await renderTunnels(); ok("隧道已更新");
@@ -2564,7 +2576,9 @@ const SETTING_GROUPS = [
     { key: "traffic_minute_days", label: "分钟级流量保留", unit: "天", type: "number", placeholder: "默认 3",
       tip: "每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量" },
     { key: "traffic_hour_days", label: "小时级流量保留", unit: "天", type: "number", placeholder: "默认 60",
-      tip: "天级不自动清理，由 frl stats purge 手动维护" },
+      tip: "天级由服务端定时清理（默认保留 400 天），也可用 frl stats purge 立刻清一次" },
+    { key: "traffic_day_days", label: "天级流量保留", unit: "天", type: "number", placeholder: "默认 400",
+      tip: "天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉" },
     { key: "udp_session_idle_secs", label: "UDP 会话空闲回收", unit: "秒", type: "number", placeholder: "默认 60" },
     { key: "max_udp_sessions_per_tunnel", label: "每隧道 UDP 会话上限", type: "number", placeholder: "默认 8192" },
   ] },
@@ -2757,6 +2771,7 @@ function diffBundle(target, current) {
     if ((t.allow_countries || "") !== (now.allow_countries || "")) fields.push(`允许国家 ${now.allow_countries || "不限"} → ${t.allow_countries || "不限"}`);
     if ((t.deny_countries || "") !== (now.deny_countries || "")) fields.push(`拒绝国家 ${now.deny_countries || "无"} → ${t.deny_countries || "无"}`);
     if (Number(t.rate_kbps || 0) !== Number(now.rate_kbps || 0)) fields.push(`限速 ${now.rate_kbps || 0} → ${t.rate_kbps || 0} KB/s`);
+    if (Number(t.max_conns || 0) !== Number(now.max_conns || 0)) fields.push(`并发上限 ${now.max_conns || 0} → ${t.max_conns || 0}`);
     if ((t.proxy_proto || "none") !== (now.proxy_proto || "none")) fields.push(`PROXY ${now.proxy_proto || "none"} → ${t.proxy_proto || "none"}`);
     if (fields.length) out.changed.push({ key, fields });
   }

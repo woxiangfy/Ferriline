@@ -192,7 +192,7 @@ impl Store {
         Ok(removed)
     }
 
-    /// 日层没有自动清理：只由管理员显式调用
+    /// 立刻清理日层（`frl stats purge`；常规定时清理见 `traffic::prune_once`）
     pub async fn purge_traffic_day(&self, before_secs: i64) -> Result<u64> {
         self.prune_traffic_tier(TrafficTier::Day, before_secs).await
     }
