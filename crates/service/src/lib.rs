@@ -1,6 +1,6 @@
 //! 服务注册与管理（Windows SCM / Linux systemd）。
 //!
-//! 两个二进制共用这一层：`frl` 与 `frl-client` 只提供「服务名 + 启动参数」，注册、
+//! 两个二进制共用这一层：`frl` 与 `frlc` 只提供「服务名 + 启动参数」，注册、
 //! 启停、状态查询与 Windows 服务入口的细节都收在这里，避免两边各写一套后漂移。
 //!
 //! - **Windows**：注册为 SCM 服务。进程内实现 service dispatcher（`--run-as-service`），

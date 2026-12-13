@@ -1,0 +1,35 @@
+[Unit]
+Description=ferriline 客户端（读 frlc.toml：接入码 + 服务端地址）
+# 文档：仓库 docs/implementation-plan.md 与 docs/milestone-acceptance.md；公开后再补 Documentation= 指向正式站点
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 连接信息全部在 /etc/frlc/frlc.toml（模板：仓库根 frlc.toml.example）。
+# 接入码等同凭据：推荐在配置里用 token_file 指向一个 0600 文件，而不是把 token 内联。
+#   install -d -m 750 -o frlc -g frlc /etc/frlc
+#   install -m 600 -o frlc -g frlc /dev/null /etc/frlc/client.token
+#   echo 'frl1://...' > /etc/frlc/client.token
+# 改地址只需要编辑 frlc.toml 再 `systemctl restart frlc`，不用动这个 unit
+# （`frlc service install` 生成的那份同理，服务参数里只有 --config）。
+User=frlc
+Group=frlc
+EnvironmentFile=-/etc/frlc/client.env
+ExecStart=/usr/local/bin/frlc --config /etc/frlc/frlc.toml
+Restart=always
+RestartSec=5
+# 客户端只做出站连接，不需要任何能力
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+# Ferriline（frlc）客户端配置模板 —— 列出 frlc.toml 的全部可用键
+#
+# 用法：
+#   cp frlc.toml.example frlc.toml     # 放在 frlc / frlc.exe 旁边
+#   ./frlc --check-config              # 自检：打印实际读取的路径与展开后的承载，不建连
+#   ./frlc                             # 零参数启动
+#   ./frlc service install             # 注册为系统服务（服务参数只留 --config）
+#
+# 配置路径：`--config` 省略时读「可执行文件所在目录」的 frlc.toml（也认环境变量
+# FRLC_CONFIG）。放在别处（如 /etc/frlc）时必须显式 --config。
+#
+# 这里就是全部：客户端只描述「怎么连服务端」。隧道、目标端口、策略、限额全部在服务端
+# DB——这个文件里永远不该出现它们（多写一个键会因 deny_unknown_fields 直接启动失败）。
+#
+# 连接来源是**整块**的：命令行 --token / --server（或环境变量 FRL_TOKEN）一旦给出，
+# 下面所有 [[server]] 都被忽略；否则才按文件里的条目连接。临时排查继续用命令行即可：
+#   ./frlc --token "frl1://..." --server 1.2.3.4:8024
+
+[log]
+# trace | debug | info | warn | error（--log-level 可单次覆盖本项）
+level = "info"
+# text | json（json 便于 journald / 采集器按行解析）
+format = "text"
+
+# 一台服务器一个 [[server]]：顺序即启动顺序，彼此独立、互不影响。
+# 多台独立服务器就写多个 [[server]] 块——块内自洽，没有「按顺序配对」的坑。
+[[server]]
+# 日志标识（可选）：省略时用接入码里的客户端名称，再不行叫「服务器 N」
+name = "example"
+
+# 接入码：与 token_file 二选一（两个都写会启动失败）。
+# 推荐 token_file——凭据单独放 0600 文件，本配置文件就可以 0644。
+# 相对路径按**本文件所在目录**解析（不是进程 cwd：装成服务后 cwd 是 System32 / `/`）。
+#   token_file = "/etc/frlc/example.token"
+token = "frl1://…把服务端下发的一整条接入码粘在这里…"
+
+# 有序故障切换地址：第一个优先，坏了才切下一个，切走之后不主动切回。
+# 每个元素必须是**完整**的 host:port（这里没有「只写端口复用前一个 host」的简写），
+# 也不能用逗号分隔——多个候选就写多个元素。
+addresses = ["203.0.113.5:8024", "198.51.100.7:8443"]
+
+# 临时摘除而不删配置（缺省 true）
+#enabled = true
+
+# 调试用（裸 token，绕过接入码）：三项只在 token 是裸 token 时可用；
+# 写接入码时再给它们会直接报错——接入码里已经带了证书指纹、握手路径与方式集合。
+#pin = "sha256:…"
+#carrier = "tls"      # tls | wss | httpupgrade | quic | ws | tcp
+#path = "/ws/…"       # ws / wss / httpupgrade 必填

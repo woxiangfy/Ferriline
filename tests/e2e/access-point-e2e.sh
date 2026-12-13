@@ -11,7 +11,7 @@
 set -euo pipefail
 
 # Git Bash 的 MSYS 会把以 / 开头的参数（如 --path /ws/xxx）转成 Windows 路径再传给
-# 原生 exe，握手路径就会被改写成 PortableGit 目录。因此 frl-client 的调用一律用
+# 原生 exe，握手路径就会被改写成 PortableGit 目录。因此 frlc 的调用一律用
 # MSYS2_ARG_CONV_EXCL="*" 前缀**局部**禁用转换——不能全局 export：脚本里的 curl 是
 # Windows 原生版，依赖 MSYS 把 /dev/null、/d/... 这类参数转换成 Windows 路径
 # （全局禁用会导致 curl exit 23 / cookie jar 写不出来的静默失败）。
@@ -27,8 +27,8 @@ BYTES=${BYTES:-1048576}
 WAIT_SECS=${WAIT_SECS:-30}
 
 BIN="$ROOT/target/debug"
-if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frl-client.exe"
-elif [ -x "$BIN/frl" ]; then FRL="$BIN/frl"; FRLC="$BIN/frl-client"
+if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frlc.exe"
+elif [ -x "$BIN/frl" ]; then FRL="$BIN/frl"; FRLC="$BIN/frlc"
 else echo "未找到调试构建，请先 cargo build --all" >&2; exit 2
 fi
 

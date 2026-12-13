@@ -1,6 +1,6 @@
 # tests/e2e
 
-可重复执行的端到端冒烟。脚本只依赖已编译的 `target/debug/{frl,frl-client}`、`curl` 与 `python`，跑完自清理。
+可重复执行的端到端冒烟。脚本只依赖已编译的 `target/debug/{frl,frlc}`、`curl` 与 `python`，跑完自清理。
 建客户端与建隧道由 `lib/admin.sh` 走管理面 REST（CLI 已无 `client add` / `tunnel add`），
 所以脚本顺序固定为「起服务端 → 登录 → 建资源 → 起客户端」。
 
@@ -14,7 +14,7 @@
 | `config-e2e.sh` | 配置快照与回滚：变更即落快照、重复对齐不落、回滚精确恢复、管理员口令不参与回滚 |
 | `admin-tls-e2e.sh` | 管理面自签 TLS：只监听 HTTPS、Cookie 带 `Secure`、启动日志指纹与证书一致 |
 | `admin-path-e2e.sh` | 随机入口路径：前缀外直接断连（零字节）、前缀内语义不变、Cookie `Path` 收窄、重启后前缀稳定 |
-| `local-e2e.sh` | 本机归属隧道（「服务端自身」）：内置 `kind='local'` 行自动补齐且拒绝删除；TCP / UDP / 不可达三条隧道**不启动任何 `frl-client`** 即 `running`；`bench` 4 MiB × 2 与 `udp-bench` 2×40 校验；目标不可达连续两次后 `health=down` 并快速拒绝 |
+| `local-e2e.sh` | 本机归属隧道（「服务端自身」）：内置 `kind='local'` 行自动补齐且拒绝删除；TCP / UDP / 不可达三条隧道**不启动任何 `frlc`** 即 `running`；`bench` 4 MiB × 2 与 `udp-bench` 2×40 校验；目标不可达连续两次后 `health=down` 并快速拒绝 |
 | `guard-e2e.sh` | 三类防护闸门：隧道 `rate_kbps=256` 下 1 MiB 耗时 ≥ 2s 且慢于不限速隧道、`frl_bytes_*` 增量正确；fail2ban `fail_threshold=1` 时错 token 首次即封禁、封禁期内正确客户端连不上（`blocked_conns_total` 增长）、8s 后自动恢复；单客户端 `allowed_kinds=["udp"]` 后新建 tcp 隧道 422、已有 tcp 隧道数据流被客户端拒绝、udp 隧道 `udp-bench` 通过 |
 | `recovery-e2e.sh` | 灾备闭环：运行中 `db backup`（不停服）→ `db check` 备份 → 无 `--force` 恢复被拒 → 删 `frl.db` → `restore --force` → 重启后客户端 / 隧道 / 设置 / 接入点全回来、原接入码可用且 `bench` 校验一致；`config export` / `--dry-run` / `import` 按名字 upsert 且不删新增客户端；非 SQLite 文件 `db check` 必须失败 |
 

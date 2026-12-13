@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
     name = "frl",
     version,
     about = "ferriline 反向代理服务端",
-    after_help = "客户端是独立二进制 `frl-client`，零配置，只需一条接入码：\n  frl-client --token \"frl1://...\""
+    after_help = "客户端是独立二进制 `frlc`，零配置，只需一条接入码：\n  frlc --token \"frl1://...\""
 )]
 pub(super) struct Cli {
     /// 配置文件路径（默认：可执行文件所在目录的 frl.toml）
@@ -41,7 +41,7 @@ impl Cli {
 pub(super) enum Command {
     /// 启动服务端（默认命令）
     Server,
-    /// 客户端列表（登记与发码只在管理面；运行客户端请用独立二进制 frl-client）
+    /// 客户端列表（登记与发码只在管理面；运行客户端请用独立二进制 frlc）
     Client {
         #[command(subcommand)]
         action: ClientAction,

@@ -77,8 +77,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux 出两份，是同一台 runner 上的两个 target（不是跨架构交叉编译）：
+          # - gnu：动态链接宿主 glibc，运行最快、体积最小，但要求目标机 glibc ≥ 构建机；
+          # - musl：全静态，不吃宿主 glibc，老发行版（CentOS 7 / Ubuntu 20.04）也能直接跑。
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-latest
@@ -97,8 +103,32 @@ jobs:
           name: geoip
           path: geoip
 
+      # sqlx 的 bundled SQLite 与 rustls 用的 ring 都要编 C 代码：musl 目标必须用 musl-gcc，
+      # 否则 cc 会拿宿主 glibc 的 gcc 去产 C 目标文件，最终链接出的二进制一启动就炸。
+      - name: 安装 musl 工具链
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: 发布构建
-        run: cargo build --release --all --locked --target ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          fi
+          cargo build --release --all --locked --target "$TARGET"
+          # musl 包的意义就是「不依赖宿主 libc」：不是静态链接说明包是假的，直接挡住
+          if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+            out=$(file -b "target/$TARGET/release/frl")
+            echo "$out"
+            case "$out" in
+              *"statically linked"*) ;;
+              *) echo "::error::musl 产物不是静态链接，拒绝出包"; exit 1 ;;
+            esac
+          fi
 
       - name: 打包
         shell: bash
@@ -119,8 +149,8 @@ jobs:
           fi
 
           mkdir -p "$STAGE"
-          cp "$BIN/frl${SUFFIX}" "$BIN/frl-client${SUFFIX}" "$STAGE/"
-          cp README.md LICENSE "$STAGE/"
+          cp "$BIN/frl${SUFFIX}" "$BIN/frlc${SUFFIX}" "$STAGE/"
+          cp README.md LICENSE frl.toml.example frlc.toml.example "$STAGE/"
           mkdir -p "$STAGE/packaging"
           cp -r packaging/* "$STAGE/packaging/"
           # 内置数据目录：解压后直接 `./frl server` 就能用默认 data_dir=./data 加载
@@ -146,14 +176,25 @@ jobs:
           merge-multiple: true
 
       - name: 校验资产齐全
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          count=$(find dist -name '*.tar.gz' | wc -l)
-          if [ "$count" -ne 3 ]; then
-            echo "::error::期望 3 个平台产物，实际 $count 个"
-            find dist -type f
+          # 期望清单必须与上面 build.matrix 的 include 一一对应：加平台时两处一起改。
+          # 不用「数量等于 N」是因为少了一个时数不出来是谁；按名字点验能直接说缺哪个。
+          expected="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin"
+          missing=0
+          for t in $expected; do
+            if [ ! -f "dist/frl-${VERSION}-${t}.tar.gz" ]; then
+              echo "::error::缺少 frl-${VERSION}-${t}.tar.gz"
+              missing=1
+            fi
+          done
+          if [ "$missing" != "0" ]; then
+            find dist -type f | sort
             exit 1
           fi
+          find dist -name '*.tar.gz' -printf '%f\n' | sort
 
       - name: 生成校验和
         run: |

@@ -17,6 +17,30 @@
 
 ---
 
+## 0. 先选对包（gnu / musl）
+
+发版页有 4 份压缩包，Linux 占两份，区别只在「二进制链接哪套 C 运行时」：
+
+| 产物 | 链接方式 | 适用 |
+| --- | --- | --- |
+| `frl-<版本>-x86_64-unknown-linux-gnu.tar.gz` | 动态链接宿主 **glibc** | 现代发行版（Debian 13 / Ubuntu 24.04 / RHEL 9 及以上）。体积最小、运行最快 |
+| `frl-<版本>-x86_64-unknown-linux-musl.tar.gz` | **全静态**（自带 musl libc，不用宿主任何 .so） | 任意 x86_64 Linux：CentOS 7（glibc 2.17）、Debian 11/12、Ubuntu 20.04/22.04、Alpine、容器基础镜像 |
+
+判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）
+上构建，目标机低于该版本直接报 `GLIBC_2.39 not found`——这不是缺依赖，是包选错了。
+**拿不准就用 musl 包。**
+
+musl 包的两点差异，选之前先确认能接受：
+
+- **DNS 走 musl 内置解析器**：只读 `/etc/resolv.conf` 与 `/etc/hosts`，不加载 `nsswitch.conf`
+  里的模块——`nss-mdns`（`.local`）、LDAP / sssd、自定义 NSS 插件都不生效。
+  客户端 `--server` 填域名正常可解析；内网若靠 mDNS 或 sssd 找服务端，就改用 gnu 包。
+- 静态二进制体积大 2–3 MB，且 `LD_PRELOAD` 之类注入对它无效。
+
+本文下面所有命令对两份包**完全一样**（都假定已解压到当前目录）。
+
+---
+
 ## 1. 一分钟版
 
 ```bash
@@ -82,24 +106,42 @@ CLI 不再提供 `client add` / `tunnel add`：策略闸门与审计都只在管
 客户端机器上：
 
 ```bash
-install -m755 frl-client /usr/local/bin/frl-client
-useradd --system --home /nonexistent --shell /usr/sbin/nologin frl-client 2>/dev/null || true
-install -d -o frl-client -g frl-client -m 750 /etc/frl-client
-install -m 600 -o frl-client -g frl-client /dev/null /etc/frl-client/client.token
-echo 'frl1://…' > /etc/frl-client/client.token      # 粘贴上面拿到的接入码，属主不变
-# 注册为系统服务（接入码只写文件路径，不进命令行）
-frl-client service install --token-file /etc/frl-client/client.token --server 203.0.113.5:8024
-systemctl start frl-client
-frl-client service status
+install -m755 frlc /usr/local/bin/frlc
+useradd --system --home /nonexistent --shell /usr/sbin/nologin frlc 2>/dev/null || true
+install -d -o frlc -g frlc -m 750 /etc/frlc
+install -m 600 -o frlc -g frlc /dev/null /etc/frlc/client.token
+echo 'frl1://…' > /etc/frlc/client.token      # 粘贴上面拿到的接入码，属主不变
+install -m 640 -o root -g frlc frlc.toml.example /etc/frlc/frlc.toml
+$EDITOR /etc/frlc/frlc.toml                   # token_file 指向上面那个文件，addresses 填可达地址
+frlc --config /etc/frlc/frlc.toml --check-config   # 先自检：读的是哪个文件、展开成哪些承载
+frlc service install --config /etc/frlc/frlc.toml  # 服务参数只有 --config
+systemctl start frlc
+frlc service status
 ```
 
-> `--server` 写客户端实际可达的地址（NAT 后写公网 IP:端口），可逗号分隔多个候选。
-> 需要专用账户时改用 `packaging/frl-client.service` 手工装（它带 `User=frl-client`），
-> 并 `systemctl daemon-reload` 后启用。
+`/etc/frlc/frlc.toml` 的最小内容（多台服务器就多写几个 `[[server]]` 块）：
 
-> **token 文件的属主必须是 `frl-client` 本身**（`-o frl-client -g frl-client` + `600`）。  
-> 用 root 建一个 600 的文件，service 以 `frl-client` 身份运行时读不到，日志报  
+```toml
+[[server]]
+name = "prod"
+token_file = "/etc/frlc/client.token"
+addresses = ["203.0.113.5:8024", "203.0.113.5:8443"]   # 有序故障切换：只用第一个，坏了才切下一个
+```
+
+> `addresses` 写客户端实际可达的地址（NAT 后写公网 IP:端口）。每个元素必须是完整
+> `host:port`；配置文件里没有「只写端口复用前一个 host」的简写（那是命令行的省字写法）。
+> 需要专用账户时改用 `packaging/frlc.service` 手工装（它带 `User=frlc`），
+> 并 `systemctl daemon-reload` 后启用；那份 unit 的 `ExecStart` 同样是 `--config`。
+
+> **token 文件的属主必须是 `frlc` 本身**（`-o frlc -g frlc` + `600`）。  
+> 用 root 建一个 600 的文件，service 以 `frlc` 身份运行时读不到，日志报  
 > 「读取接入码文件失败: Permission denied」，而 unit 看起来完全正常。
+> `frlc.toml` 本身不含凭据，640 `root:frlc` 即可；只有把 token 内联进配置时才需要把
+> 配置本身也收紧到 600。
+
+> **改地址不用重装服务**：编辑 `frlc.toml` 后 `systemctl restart frlc` 即可。这正是
+> 从「`service install --token-file … --server …`」改成配置文件的原因——旧的安装方式
+> 把地址焊在 unit 里，改一个端口要改 unit 文件。
 
 看到隧道从 `stopped` 变 `running`，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
 
@@ -197,7 +239,7 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 ### 4.1 接入码怎么给
 
 管理面「客户端 → 新建」会输出一条 `frl1://…`，**只显示一次**（CLI 不再提供 `client add`）。  
-它内含 token（身份）、pin（服务端公钥指纹）、握手路径与允许方式，**不含地址**；客户端启动时用 `--server` 给出实际可达的 `ip:端口`（接入码绑定一台服务器，多台服务器各一条码）。它与 token 等同凭据：
+它内含 token（身份）、pin（服务端公钥指纹）、握手路径与允许方式，**不含地址**；客户端在 `frlc.toml` 的 `addresses`（或命令行 `--server`）里给出实际可达的 `ip:端口`（接入码绑定一台服务器，多台服务器各一条码、各一个 `[[server]]` 块）。它与 token 等同凭据：
 
 - 走加密 IM / 密码管理器传递，别贴群里、别进工单。
 - 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；  
@@ -207,14 +249,19 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 
 ### 4.2 别把 token 写进命令行
 
-`--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。用文件或环境变量：
+`--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。写进 `frlc.toml` 的
+`token_file`（指向一个 0600 文件）即可，`frlc.service` 已经按这个方式写好：
 
-```bash
-frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
-# 或 EnvironmentFile=/etc/frl-client/client.env（含 FRL_TOKEN=…）
+```toml
+# /etc/frlc/frlc.toml
+[[server]]
+token_file = "/etc/frlc/client.token"
+addresses = ["1.2.3.4:8024"]
 ```
 
-`frl-client.service` 已经按这个方式写好。文件属性两件事都要对：`600` **且**属主是 `frl-client`。
+文件属性两件事都要对：token 文件 `600` **且**属主是 `frlc`；`frlc.toml` 本身不含凭据，
+640 `root:frlc` 就够（把 token 内联进配置时才需要连配置文件一起收紧到 600）。
+临时排查也可以继续用命令行：`frlc --token-file /etc/frlc/client.token --server 1.2.3.4:8024`。
 
 ### 4.3 Windows
 
@@ -222,7 +269,7 @@ frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
 这里只提示三条最容易踩的：
 
 - **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用内置的
-  `frl service install` / `frl-client service install`（进程内 service dispatcher）；
+  `frl service install` / `frlc service install`（进程内 service dispatcher）；
   只有需要外部 stdout 轮转或旧版本二进制没有 `--run-as-service` 时，才用
   `packaging/windows-service.ps1`（NSSM 兜底）。
 - **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，
@@ -231,13 +278,16 @@ frl-client --token-file /etc/frl-client/client.token --server 1.2.3.4:8024
   隧道端口段全部要建入站规则。
 
 ```powershell
-.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+# 连接信息在 C:\frlc\frlc.toml（token_file 指向 client.token），服务参数只留 --config
+.\frlc.exe --config C:\frlc\frlc.toml --check-config
+.\frlc.exe service install --config C:\frlc\frlc.toml
 # NSSM 兜底（可选）：
-.\packaging\windows-service.ps1 -Action install -Name frl-client `
-  -Exe 'C:\frl-client\frl-client.exe' -Args '--token-file C:\frl-client\client.token'
+.\packaging\windows-service.ps1 -Action install -Name frlc `
+  -Exe 'C:\frlc\frlc.exe' -Args '--config C:\frlc\frlc.toml'
 ```
 
-token 文件只授管理员与 `SYSTEM`（`icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。
+token 文件只授管理员与 `SYSTEM`（`icacls C:\frlc\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。
+`frlc.toml` 里没有凭据（`token_file` 指向上面那个文件），不需要同样的 ACL 收紧。
 
 ---
 
@@ -245,7 +295,7 @@ token 文件只授管理员与 `SYSTEM`（`icacls C:\frl-client\client.token /in
 
 管理面「隧道 → 新建」的客户端下拉里有「**服务端自身（本机转发）**」。选它之后目标由
 **服务端进程自己连**（`127.0.0.1`、本机网段或服务端能到的任何地址都行），不经过任何
-`frl-client`——所以这类隧道在**没有任何客户端在线**时也能跑。
+`frlc`——所以这类隧道在**没有任何客户端在线**时也能跑。
 
 - 适用：服务端机器上还跑着 nginx / 数据库 / 别的内网服务，只想开一个公网端口给它。
 - 只有服务端侧策略生效：来源 ACL、国家黑白名单、限速、accept 速率照常；
@@ -390,7 +440,7 @@ frl geoip reload
 
 ### 让内网服务看到真实访客 IP（PROXY protocol）
 
-端口映射本身是四层透传，内网服务看到的来源 IP 是 **frl-client 的地址**。要让日志里出现真实访客 IP，
+端口映射本身是四层透传，内网服务看到的来源 IP 是 **frlc 的地址**。要让日志里出现真实访客 IP，
 给隧道开 PROXY 注入，并让内网目标监听接受这段前缀：
 
 隧道级开关 `proxy_proto` 取 `none`（默认）/ `v1`（文本）/ `v2`（二进制），仅 tcp、sni 有效。
@@ -399,7 +449,7 @@ frl geoip reload
 ```nginx
 server {
     listen 8080 proxy_protocol;      # 原来的 listen 8080
-    set_real_ip_from 10.0.0.5;       # frl-client 的地址，只信任它
+    set_real_ip_from 10.0.0.5;       # frlc 的地址，只信任它
     real_ip_header proxy_protocol;   # $remote_addr 变成真实 IP（不加则看 $proxy_protocol_addr）
 }
 ```
@@ -422,14 +472,14 @@ HAProxy 对应 `bind :8080 accept-proxy`。要点：
 | 客户端连不上，日志反复「换下一个候选」 | 接入点端口/防火墙；端点勾选了哪些方式（`frl endpoint list`）；`quic` 是否被 UDP 挡住                           |
 | 客户端日志出现「服务端证书指纹不匹配」 | 服务端换过证书/换过机器 → 重发接入码（这不是网络问题）                                                  |
 | 隧道一直 `stopped`      | 客户端不在线（`/api/sessions` 空）；或客户端没跑、token 失效                                      |
-| 隧道 `running` 但连上就断  | 目标端口写错/目标服务没起；`journalctl -u frl-client -f` 看客户端侧报错                            |
+| 隧道 `running` 但连上就断  | 目标端口写错/目标服务没起；`journalctl -u frlc -f` 看客户端侧报错                            |
 | 启动报「数据库完整性检查未通过」    | 从 `data_dir/backups/` 挑最近一份 `frl db restore`                                   |
 | 启动报端口占用             | 上一个实例没退干净：`ss -ltnp \| grep 8024`，或 systemd 的 `Restart=always` 在抢跑             |
 | TLS 握手随机失败          | 服务器时间漂移（`timedatectl`）；自签证书不校有效期，但签名与时钟仍相关                                     |
 | 配了国家名单后全被拒         | `frl geoip status` 看库是否加载；`allow` 模式下未知/私网外的来源本就拒绝，改用 `deny` 名单或补库                        |
 | 换库后规则没变           | 文件 mtime 未变（用 `cp` 而不是原地覆盖时注意）；`frl geoip reload` 校验，服务端 60s 内自动重载               |
 
-日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frl-client -f`；  
+日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frlc -f`；  
 需要结构化就用 `[log] format = "json"`。
 
 ---

@@ -2,7 +2,7 @@
 #
 # 首选方式已变成内置注册（不需要任何外部工具）：
 #   frl --config C:\frl\frl.toml service install
-#   frl-client service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+#   frlc service install                      # 读 frlc.exe 旁的 frlc.toml（或 --config 指定）
 # 二进制内置 service dispatcher，Start-Service 不再报 1053，日志写 <exe 目录>\logs\。
 #
 # 本脚本保留给这些场景：
@@ -14,7 +14,7 @@
 #
 # 安装（管理员 PowerShell）：
 #   .\windows-service.ps1 -Action install -Exe 'C:\frl\frl.exe' -Args '--config C:\frl\frl.toml server'
-#   .\windows-service.ps1 -Action install -Name frl-client -Exe 'C:\frl\frl-client.exe' -Args '--token-file C:\frl-client\client.token --server 1.2.3.4:8024'
+#   .\windows-service.ps1 -Action install -Name frlc -Exe 'C:\frl\frlc.exe' -Args '--config C:\frl\frlc.toml'
 # 卸载：
 #   .\windows-service.ps1 -Action uninstall -Name frl
 #
@@ -89,7 +89,7 @@ if (-not $nssm) {
 '@
 }
 
-if (-not $Exe) { throw '安装时必须提供 -Exe（frl.exe 或 frl-client.exe 的绝对路径）' }
+if (-not $Exe) { throw '安装时必须提供 -Exe（frl.exe 或 frlc.exe 的绝对路径）' }
 if (-not (Test-Path $Exe)) { throw "找不到可执行文件: $Exe" }
 $Exe = (Resolve-Path $Exe).Path
 $exeDir = Split-Path -Parent $Exe

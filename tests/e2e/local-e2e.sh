@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 「服务端自身」隧道端到端：隧道挂在内置的 local 客户端下，服务端直接连目标，
-# 全程不开任何 frl-client。
+# 全程不开任何 frlc。
 #
 # 断言：
 #   1. 首次启动自动补齐内置客户端（kind=local，名为 server-self），且不可删除；
@@ -192,4 +192,4 @@ for t in json.load(sys.stdin)['items']:
 ok "local-tcp total_streams/bytes_in/bytes_out = $STATS"
 
 echo
-echo "全部通过：本机归属隧道（TCP/UDP）在不启动任何 frl-client 的情况下可用"
+echo "全部通过：本机归属隧道（TCP/UDP）在不启动任何 frlc 的情况下可用"

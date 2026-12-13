@@ -4,7 +4,7 @@
 
 全流程约 15 分钟。只想要命令看第 1 节。
 
-先讲清一个前提：**`frl` 与 `frl-client` 内置了 Windows 服务入口**——`frl service install` 会把可执行文件注册进 SCM，由 SCM 拉起后进程自己向 SCM 报到，`Start-Service` 不会再报 1053。旧版本没有这个入口，只能用 NSSM 包一层；NSSM 现在只是兜底方案（§3.3）。
+先讲清一个前提：**`frl` 与 `frlc` 内置了 Windows 服务入口**——`frl service install` 会把可执行文件注册进 SCM，由 SCM 拉起后进程自己向 SCM 报到，`Start-Service` 不会再报 1053。旧版本没有这个入口，只能用 NSSM 包一层；NSSM 现在只是兜底方案（§3.3）。
 
 ---
 
@@ -45,7 +45,7 @@ New-NetFirewallRule -DisplayName 'frl 接入点 tcp' -Direction Inbound -Protoco
 New-NetFirewallRule -DisplayName 'frl 接入点 udp' -Direction Inbound -Protocol UDP -LocalPort 8024 -Action Allow
 New-NetFirewallRule -DisplayName 'frl 隧道端口'   -Direction Inbound -Protocol TCP -LocalPort 10000-20000 -Action Allow
 
-# 取管理面入口路径；客户端与映射都在管理面建（frl-client 只认接入码）
+# 取管理面入口路径；客户端与映射都在管理面建（frlc 只认接入码）
 .\frl.exe --config C:\frl\frl.toml admin path
 
 # 注册为服务并启动（服务名 frl；已存在时原地更新启动参数，不删除服务）
@@ -59,20 +59,33 @@ Start-Service frl
 ```powershell
 $V = '0.1.0'
 tar -xzf "frl-$V-x86_64-pc-windows-msvc.tar.gz"
-New-Item -ItemType Directory -Force C:\frl-client | Out-Null
-Copy-Item "frl-$V-x86_64-pc-windows-msvc\frl-client.exe" C:\frl-client\
+New-Item -ItemType Directory -Force C:\frlc | Out-Null
+Copy-Item "frl-$V-x86_64-pc-windows-msvc\frlc.exe" C:\frlc\
 
 # 接入码写文件：不要用 Set-Content -Encoding utf8（PowerShell 5.1 会写 UTF-8 BOM，
 # 客户端只 trim 不剥 BOM，会把接入码误判成裸 token，转而报「必须提供 --pin」）
-[IO.File]::WriteAllText('C:\frl-client\client.token', 'frl1://…')
+[IO.File]::WriteAllText('C:\frlc\client.token', 'frl1://…')
 # 只留 SYSTEM 读 + Administrators 读写；接入码等同凭据
-icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
+icacls C:\frlc\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
 
-cd C:\frl-client
-# 服务名 frl-client；接入码走 --token-file，不写进服务参数（sc qc 能看到）
-.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
-Start-Service frl-client
+cd C:\frlc
+# 连接信息全部在 frlc.toml（模板见压缩包里的 frlc.toml.example）
+[IO.File]::WriteAllText('C:\frlc\frlc.toml', @'
+[[server]]
+name = "prod"
+token_file = 'C:\frlc\client.token'
+addresses = ["1.2.3.4:8024", "1.2.3.4:8443"]
+'@)
+# 先自检：读的是哪个文件、接入码展开成哪些承载（token 已掩码）
+.\frlc.exe --config C:\frlc\frlc.toml --check-config
+# 服务名 frlc；参数里只有 --config，接入码与地址都不进服务参数（sc qc 看不到凭据）
+.\frlc.exe service install --config C:\frlc\frlc.toml
+Start-Service frlc
 ```
+
+> `addresses` 里每个元素必须是完整的 `host:port`（配置文件没有「只写端口」的简写）。
+> 改地址只要编辑 `frlc.toml` 再 `Restart-Service frlc`，不用重新 `service install`——
+> 这正是从「安装时用 `--token-file … --server …`」改成配置文件的目的。
 
 隧道从 `stopped` 变 `running` 后，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
 
@@ -101,7 +114,7 @@ tls_dir = C:\frl\data\tls
 
 ### 2.2 日志：服务模式下写文件
 
-以服务身份运行时 stdout 没有控制台可写：进程照样跑，但日志全丢，出问题零线索。所以**服务模式下 tracing 直接写文件**：`<exe 目录>\logs\frl.log`（客户端是 `frl-client.log`），与前台运行同样的格式、自动追加；启动早期就失败的情况也会往同一文件追加一行 `[service] …`。
+以服务身份运行时 stdout 没有控制台可写：进程照样跑，但日志全丢，出问题零线索。所以**服务模式下 tracing 直接写文件**：`<exe 目录>\logs\frl.log`（客户端是 `frlc.log`），与前台运行同样的格式、自动追加；启动早期就失败的情况也会往同一文件追加一行 `[service] …`。
 
 进程自己不做切割：需要轮转就用外部工具（或定期归档），NSSM 兜底方案里由 NSSM 按 10 MB 轮转。
 
@@ -139,11 +152,11 @@ cd C:\frl
 
 `--start-type auto|manual|disabled` 可控制启动类型：首次安装不写默认 `auto`，**服务已存在时不写则保持当前启动类型**。`--config` 同样可以省略（默认就是 exe 目录的 `frl.toml`，`service install` 会把生效路径写成绝对路径）。服务已存在时 `install` 走**原地更新**（停 → 改命令行/启动类型 → 恢复启动），不会丢失描述、依赖与失败恢复配置。
 
-客户端把 `frl` 换成 `frl-client`、安装时多给 `--token-file` / `--server`：
+客户端把 `frl` 换成 `frlc`，安装时**不需要额外参数**——连接信息在 `frlc.toml` 里（§3.1）：
 
 ```powershell
-cd C:\frl-client
-.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
+cd C:\frlc
+.\frlc.exe service install --config C:\frlc\frlc.toml
 ```
 
 ### 3.3 NSSM 兜底（旧方案）
@@ -187,7 +200,7 @@ Get-Service frl
 .\windows-service.ps1 -Action install -Exe C:\frl\frl.exe -Args '--config C:\frl\frl.toml server'
 ```
 
-脚本做的就是上面的 `nssm` 序列（外加建日志目录、校验 exe 存在、服务重名检查）。客户端把 `-Name` 换成 `frl-client`、`-Args` 换成 `--token-file …` 即可。
+脚本做的就是上面的 `nssm` 序列（外加建日志目录、校验 exe 存在、服务重名检查）。客户端把 `-Name` 换成 `frlc`、`-Args` 换成 `--config C:\frlc\frlc.toml` 即可。
 
 ### 3.4 停止与优雅退出
 
@@ -211,13 +224,15 @@ WinSW 备选：把 `WinSW-x64.exe` 改名为 `frl-service.exe`，同目录放 `f
 
 ### 4.1 接入码放文件，不放进命令行
 
-`--token` 会留在服务参数里（`sc qc frl-client`、事件日志都能看到），等同于把凭据明文贴在机器上。用 `--token-file`，并把文件 ACL 收紧。地址不进接入码，`--server` 仍需在参数里给出（它不是凭据）：
+`--token` 会出现在命令行（前台时 `Get-CimInstance Win32_Process`、shell history 都能看到），
+等同于把凭据明文贴在机器上。用 `frlc.toml` 的 `token_file`，并把 token 文件的 ACL 收紧：
 
 ```powershell
-icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
+icacls C:\frlc\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
 ```
 
-也支持环境变量 `FRL_TOKEN`，但同样会进服务配置，不如文件。
+服务模式下这点更彻底：服务参数里只有 `--config`（`sc qc frlc` 看不到任何凭据），
+`frlc.toml` 本身不含 token，640 权限即可。
 
 **写文件时避开 BOM**：客户端读文件只做 `trim()`，不剥 UTF-8 BOM。PowerShell 5.1 的 `Set-Content -Encoding utf8` 默认写 BOM，结果文件首字节变成 `EF BB BF`，`frl1://` 不再匹配 scheme、被当成裸 token，转而报「tls 承载必须提供 --pin」——完全指错方向（已实测）。用 `[IO.File]::WriteAllText`（.NET 默认无 BOM）、`Set-Content -Encoding ascii`（接入码是纯 ASCII）或 PowerShell 7 的 `utf8NoBOM`。
 
@@ -226,22 +241,24 @@ icacls C:\frl-client\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administ
 ### 4.2 装服务 / 前台排障
 
 ```powershell
-# 服务方式（服务名 frl-client，详见 §3.2）
-.\frl-client.exe service install --token-file C:\frl-client\client.token --server 1.2.3.4:8024
-Start-Service frl-client
+# 服务方式（服务名 frlc，详见 §3.2；参数里只有 --config）
+.\frlc.exe service install --config C:\frlc\frlc.toml
+Start-Service frlc
 
 # 前台跑（排障时用，Ctrl-C 退出，日志直接打屏幕）
-.\frl-client.exe --token-file C:\frl-client\client.token --server 1.2.3.4:8024 --log-level debug
+.\frlc.exe --config C:\frlc\frlc.toml --log-level debug
+# 想临时换一台服务器而不改配置文件：命令行来源会整块覆盖 [[server]]
+.\frlc.exe --token "frl1://…" --server 1.2.3.4:8024 --log-level debug
 ```
 
-服务模式下客户端日志写 `C:\frl-client\logs\frl-client.log`；前台运行只写 stdout。
+服务模式下客户端日志写 `C:\frlc\logs\frlc.log`；前台运行只写 stdout。
 
 ---
 
 ## 5. 日常运维
 
 ```powershell
-Get-Service frl, frl-client                                  # 状态
+Get-Service frl, frlc                                  # 状态
 .\frl.exe service status                                     # 状态 + 启动类型（只读）
 Restart-Service frl                                          # 重启（走 SCM 停止 → 优雅退出 → 启动）
 Get-Content C:\frl\logs\frl.log -Wait -Tail 50               # 跟日志

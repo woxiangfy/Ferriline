@@ -24,7 +24,7 @@ COPY assets ./assets
 # sqlx 用 bundled SQLite，无需系统库；rustls 也不需要 OpenSSL。
 # --locked：Cargo.lock 已入库，镜像内不允许重新解析依赖。
 RUN cargo build --release --all --locked \
-    && strip target/release/frl target/release/frl-client
+    && strip target/release/frl target/release/frlc
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.title="ferriline" \
@@ -39,7 +39,7 @@ RUN apt-get update \
     && chown -R frl:frl /var/lib/frl /etc/frl
 
 COPY --from=build /src/target/release/frl /usr/local/bin/frl
-COPY --from=build /src/target/release/frl-client /usr/local/bin/frl-client
+COPY --from=build /src/target/release/frlc /usr/local/bin/frlc
 # 品牌资源（只读）：容器内可取 SVG 作反向代理错误页、文档插图
 COPY --from=build /src/assets/brand /usr/share/ferriline/brand
 

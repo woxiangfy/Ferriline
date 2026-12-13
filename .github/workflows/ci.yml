@@ -59,8 +59,40 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then BIN=target/release/frl.exe; else BIN=target/release/frl; fi
           "$BIN" --version
-          if [ "$RUNNER_OS" = "Windows" ]; then C=target/release/frl-client.exe; else C=target/release/frl-client; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then C=target/release/frlc.exe; else C=target/release/frlc; fi
           "$C" --version
+
+  # 发行包里有一份 musl 全静态产物。bundled SQLite 与 ring 都要在 musl ABI 上重编 C 代码，
+  # 只在打 tag 时才发现链接失败代价太大——每次 push / PR 都验一遍「能链接 + 真的静态」。
+  musl:
+    name: 构建（x86_64-unknown-linux-musl）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+      - name: 安装 musl 工具链
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: 发布构建 + 静态链接断言
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release --all --locked --target x86_64-unknown-linux-musl
+          BIN=target/x86_64-unknown-linux-musl/release
+          out=$(file -b "$BIN/frl")
+          echo "$out"
+          case "$out" in
+            *"statically linked"*) ;;
+            *) echo "::error::musl 产物不是静态链接"; exit 1 ;;
+          esac
+          "$BIN/frl" --version
+          "$BIN/frlc" --version
 
   # 镜像此前只有 Dockerfile、从未真构建过：基础镜像 tag 漂移、漏 COPY、运行期缺库
   # 都会到发布才发现。这里在 ubuntu 上真构建 + 起容器打 /healthz。

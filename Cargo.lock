@@ -617,20 +617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "frl-client"
-version = "0.1.4"
-dependencies = [
- "anyhow",
- "clap",
- "frl-proto",
- "frl-service",
- "frl-transport",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "frl-proto"
 version = "0.1.4"
 dependencies = [
@@ -679,6 +665,22 @@ dependencies = [
  "tracing",
  "x509-parser",
  "yamux",
+]
+
+[[package]]
+name = "frlc"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "clap",
+ "frl-proto",
+ "frl-service",
+ "frl-transport",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

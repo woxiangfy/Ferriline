@@ -337,8 +337,8 @@ mod tests {
     #[test]
     fn unit_path_is_under_etc_systemd_system() {
         assert_eq!(
-            unit_path("frl-client"),
-            PathBuf::from("/etc/systemd/system/frl-client.service")
+            unit_path("frlc"),
+            PathBuf::from("/etc/systemd/system/frlc.service")
         );
     }
 }

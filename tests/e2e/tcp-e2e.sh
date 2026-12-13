@@ -31,8 +31,8 @@ PORT_TUNNEL=${PORT_TUNNEL:-10011}
 PORT_ECHO=${PORT_ECHO:-19011}
 
 BIN="$ROOT/target/debug"
-if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frl-client.exe"
-elif [ -x "$BIN/frl" ]; then FRL="$BIN/frl"; FRLC="$BIN/frl-client"
+if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frlc.exe"
+elif [ -x "$BIN/frl" ]; then FRL="$BIN/frl"; FRLC="$BIN/frlc"
 else echo "未找到调试构建，请先 cargo build --all" >&2; exit 2
 fi
 

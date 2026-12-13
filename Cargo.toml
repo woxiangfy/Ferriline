@@ -30,6 +30,9 @@ thiserror = "2.0.21"
 tokio = "1.54.1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "ring", "logging"] }
 tokio-util = "0.7.20"
+# 客户端与服务端各有一份 TOML 配置（frlc.toml / frl.toml），版本必须一致：
+# 两处各写一遍，升级时漏改一个就会出现「同一个文件两个解析器」的诡异差异
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
 

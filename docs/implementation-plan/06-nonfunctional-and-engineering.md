@@ -44,7 +44,7 @@
 │  │  └─ src/frameio.rs        # 控制帧读写
 │  ├─ service/                 # 服务注册与管理（Windows SCM / Linux systemd，两个二进制共用）
 │  ├─ server/                  # 二进制 frl（含 src/ui/index.html 内嵌管理页）
-│  └─ client/                  # 二进制 frl-client（session/{control,data,table}.rs）
+│  └─ client/                  # 二进制 frlc（session/{control,data,table}.rs）
 ├─ migrations/                 # sqlx 迁移（单一 0001_init.sql，编译期内嵌；发版后才改为只增不改）
 ├─ packaging/                  # Dockerfile、systemd unit、windows-service.ps1
 ├─ assets/brand/               # 图标 / 字标（UI 与打包共用）
@@ -60,7 +60,7 @@
 - `#![forbid(unsafe_code)]`（业务四个 crate 全开）；`crates/service` 为 `#![deny(unsafe_code)]`，仅 Windows 服务入口（`define_windows_service!` 宏展开）一处 `#[allow(unsafe_code)]`。
 - 服务注册：两个二进制都用 `frl service install` 注册自己（Windows 内置 SCM dispatcher，不再依赖 NSSM；Linux 生成 systemd unit 并调 systemctl）。
 - 开发环境：Windows 10/11 为日常开发与首轮验收；Linux 专属行为（splice、ulimit、systemd、fd 上限）通过 WSL2 与容器补验。
-- CI：`.github/workflows/gate.yml` 是可复用门禁（fmt / clippy / **ubuntu + windows** 双平台 `cargo test --all --locked` / MSRV `cargo check` / `bash -n` 校验 e2e 脚本），`ci.yml` 在 push / PR 上调用它，另跑三平台 release 构建与容器镜像冒烟（`docker build` + 起容器打 `/healthz`），`release.yml` 在 `v*` 标签时先过同一门禁再出包并生成 `SHA256SUMS`；`geoip.yml` 每周校验 DB-IP Lite 抓取（体积与署名文件）。
+- CI：`.github/workflows/gate.yml` 是可复用门禁（fmt / clippy / **ubuntu + windows** 双平台 `cargo test --all --locked` / MSRV `cargo check` / `bash -n` 校验 e2e 脚本），`ci.yml` 在 push / PR 上调用它，另跑三平台 release 构建、`x86_64-unknown-linux-musl` 静态构建（断言 `file` 报 `statically linked`）与容器镜像冒烟（`docker build` + 起容器打 `/healthz`），`release.yml` 在 `v*` 标签时先过同一门禁再出 4 份包——Linux 出 gnu（动态 glibc）与 musl（全静态）两份，Windows / macOS 各一份——并生成 `SHA256SUMS`；musl 需 `musl-tools` + `CC_x86_64_unknown_linux_musl=musl-gcc`（bundled SQLite 与 ring 要编 C 代码）。选包口径见 `docs/deployment.md` 第 0 节。`geoip.yml` 每周校验 DB-IP Lite 抓取（体积与署名文件）。
 - MSRV：`[workspace.package] rust-version = 1.94`（下限来自 `sqlx 0.9.1`），各 crate 用 `rust-version.workspace = true` 继承；CI 用 1.94 toolchain 跑 `cargo check --all --locked`，避免「声明与实际语法脱节」。
 - 合并门禁：PR 上跑 `tcp-e2e.sh`（`tls`）、`sni-e2e.sh` 与管理面 Playwright 冒烟（`tests/ui`）；`e2e.yml` 每日 UTC 18:00 跑全量（tls/wss/httpupgrade/quic 四种承载 + 9 个专项场景各自独立 job，含限速 / fail2ban / 客户端策略与灾备闭环），手动触发可指定承载与并发数。
 - 端口约定：管理面 8080；接入点 8024（ADR-015：单端点默认同时勾 TCP 族 tls/wss/httpupgrade 与 quic，同端口号 TCP+UDP 双 socket）；e2e 统一用 18xxx 段。

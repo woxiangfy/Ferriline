@@ -8,7 +8,7 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 - **六种接入方式**：`tls` / `wss` / `httpupgrade` / `quic` 默认勾选，`tcp` / `ws` 明文默认关闭、需显式勾选；同一端口按握手内容协商。
 - **TCP / UDP / SNI**：普通端口映射之外，`sni` 隧道可在同一个 443 上按域名分流；只读 ClientHello，不终结 TLS（证书与密钥仍在客户端）。不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
 - **能上生产的细节**：隧道级来源 ACL、每方向限速、目标健康检查、配置快照与回滚；管理面可选自签 TLS 与随机入口路径。
-- **单二进制**：服务端 `frl` 内含管理面 UI、自签证书、echo/bench 自测工具；客户端 `frl-client`。
+- **单二进制**：服务端 `frl` 内含管理面 UI、自签证书、echo/bench 自测工具；客户端 `frlc`。
 
 ## 快速开始
 
@@ -48,14 +48,32 @@ cp frl.toml.example frl.toml
 
 ### 4. 在目标机器上跑客户端
 
-```bash
-./frl-client --token "frl1://…" --server 1.2.3.4:8024
-# 或从文件/环境变量读取，避免进 shell history
-./frl-client --token-file ./token.txt --server 1.2.3.4:8024
-export FRL_TOKEN="frl1://…" && ./frl-client --server 1.2.3.4:8024
+客户端读 `frlc.toml`（默认与 `frlc` 可执行文件同目录，模板见 [frlc.toml.example](frlc.toml.example)）：
+把接入码与地址写进配置后，`./frlc` 一条命令即可启动，`./frlc service install` 也不需要任何参数。
+
+```toml
+# frlc.toml —— 一台服务器一个 [[server]]，多台就写多个块
+[[server]]
+name = "home-nas"
+token_file = "/etc/frlc/home-nas.token"     # 推荐：凭据单独 0600 文件
+addresses = ["203.0.113.5:8024", "198.51.100.7:8443"]   # 有序故障切换候选
 ```
 
-`--server` 必须给：接入码只含 token/pin/路径/方式，不含地址（公网 IP 与 NAT 端口映射由部署者决定）。同一服务器的多个入口可用逗号分隔，如 `--server 1.2.3.4:8024,8025`，客户端按顺序作为故障切换候选：平时只用第一个，故障或不稳定才切下一个。
+```bash
+./frlc --check-config        # 自检：打印读取的配置文件与展开后的承载，不建连
+./frlc                       # 零参数启动
+./frlc service install       # 注册为系统服务（服务参数只留 --config）
+```
+
+临时排查仍可用命令行（**整块**覆盖配置文件里的服务器）：
+
+```bash
+./frlc --token "frl1://…" --server 1.2.3.4:8024
+./frlc --token-file ./token.txt --server 1.2.3.4:8024
+export FRL_TOKEN="frl1://…" && ./frlc --server 1.2.3.4:8024
+```
+
+地址必须给：接入码只含 token/pin/路径/方式，不含地址（公网 IP 与 NAT 端口映射由部署者决定）。同一服务器的多个入口按顺序作为故障切换候选：平时只用第一个，故障或不稳定才切下一个。命令行写法是 `--server 1.2.3.4:8024,8025`（只写端口复用前一个 host），配置文件里则拆成 `addresses` 的多个元素。
 
 隧道状态从 `stopped` 变为 `running` 后，访问 `服务端IP:10000` 即等于访问客户端的 `127.0.0.1:22`。
 
@@ -82,7 +100,7 @@ export FRL_TOKEN="frl1://…" && ./frl-client --server 1.2.3.4:8024
 **[Windows 部署](docs/deployment-windows.md)**。两个二进制都能把自己注册成系统服务
 （Windows SCM / Linux systemd，`frl service install`），Windows 不再必须依赖 NSSM。`packaging/` 下提供：
 
-- `frl.service` / `frl-client.service`：systemd unit 模板（账户 `frl` / `frl-client`）。
+- `frl.service` / `frlc.service`：systemd unit 模板（账户 `frl` / `frlc`）。
 - `Dockerfile`：多阶段构建，运行镜像只含二进制与配置。
 - `windows-service.ps1`：NSSM 兜底方案（内置注册不适用时用，stdout 重定向 + 轮转，停止走 Ctrl-C）。
 
@@ -101,7 +119,7 @@ docker build -f packaging/Dockerfile -t frl:0.1.0 .
 要求 Rust 1.94+（`rust-toolchain.toml` 已锁定 stable + rustfmt + clippy；1.94 是 `sqlx 0.9` 声明的最低版本）。
 
 ```bash
-cargo build --release --all      # target/release/frl、target/release/frl-client
+cargo build --release --all      # target/release/frl、target/release/frlc
 cargo test --all                 # 单测
 tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接入方式）
 (cd tests/ui && npm ci && npx playwright install --with-deps chromium && npx playwright test)  # 管理面 UI 冒烟
@@ -111,7 +129,11 @@ CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+wi
 `ci.yml` 在 push / PR 上调用它，另加三平台构建与容器镜像 `/healthz` 冒烟；`e2e.yml` 在 PR 上跑最小子集
 （`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
-打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 Linux / Windows / macOS 压缩包与 `SHA256SUMS`。
+打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 4 份压缩包与 `SHA256SUMS`：
+Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好，要求目标机 glibc 不低于构建机）
+与 `x86_64-unknown-linux-musl`（全静态，CentOS 7 / Ubuntu 20.04 这类老发行版直接能跑）；
+另有 `x86_64-pc-windows-msvc` 与 `aarch64-apple-darwin`。选哪个见
+[`docs/deployment.md`](docs/deployment.md)。
 
 ## 仓库结构
 
@@ -121,7 +143,7 @@ CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+wi
 | `crates/transport` | 六种承载 + yamux / QUIC 多流会话 |
 | `crates/service` | 服务注册与管理（Windows SCM / Linux systemd），两个二进制共用 |
 | `crates/server` | 服务端 `frl`：控制面、数据面、管理面、存储 |
-| `crates/client` | 客户端 `frl-client` |
+| `crates/client` | 客户端 `frlc` |
 | `migrations/` | sqlx 迁移，编译期内嵌；未发版前只有单一 `0001_init.sql` |
 | `packaging/` | systemd unit 模板 / Dockerfile / NSSM 兜底脚本 |
 | `docs/` | 设计、验收、审查与变更记录 |

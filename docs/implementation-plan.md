@@ -10,7 +10,7 @@
 | 分册 | 内容 | 何时读 |
 | --- | --- | --- |
 | [00-overview.md](implementation-plan/00-overview.md) | 定位、目标与非目标、与 nps / frp / sing-box 的对标结论 | 接手项目时先读 |
-| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~016 全部理由 | 改动前确认约束来源 |
+| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~017 全部理由 | 改动前确认约束来源 |
 | [02-protocol.md](implementation-plan/02-protocol.md) | 分层、帧格式、消息集、错误码、承载一致性契约 | 改协议 / 加承载前必读 |
 | [03-server-design.md](implementation-plan/03-server-design.md) | 模块划分、端口分配、隧道 supervisor、管理面与数据模型 | 改服务端前必读 |
 | [04-client-design.md](implementation-plan/04-client-design.md) | 零配置接入码、端点回退、重连与本地目标校验 | 改客户端前必读 |
@@ -21,6 +21,7 @@
 | [09-revisions-m5-m8.md](implementation-plan/09-revisions-m5-m8.md) | M5–M8 实现补充与 M8 后全面审查结论 | 查现状与遗留问题 |
 | [10-tier2-design.md](implementation-plan/10-tier2-design.md) | 第二梯队（0.2 之后）五项能力的设计：多客户端主备、承载择优、配置回滚、管理面自签 TLS、管理面随机入口路径 | 排 0.2 之后的工作时读（C/D/E 已实现，A/B 待做） |
 | [11-geo-ip-acl.md](implementation-plan/11-geo-ip-acl.md) | 第三梯队：**数据面**来源 IP 国家黑白名单（per-tunnel）、本地库选型、失败语义与验收；接入面 Geo 暂不做 | 排 Geo / 来源治理工作时读（已实施） |
+| [12-client-config-and-rename.md](implementation-plan/12-client-config-and-rename.md) | 客户端配置化（`frlc.toml`）+ 二进制改名（`frl-client` → `frlc`）：来源优先级、`service install` 零参数、改名影响面与实施顺序 | 动客户端启动参数 / 服务安装流程前读（已实施，ADR-017） |
 
 ## 阅读顺序建议
 
@@ -28,5 +29,6 @@
 2. 再看与手头任务相关的设计分册（`02`~`05`）。
 3. `08` / `09` 是「实现修订」的历史轨迹（哪一轮改了什么、为什么）；**设计分册已于 2026-12-09 按代码实测回写**（UI 方案、心跳方向、承载重启语义、指标与 API 清单等），两者若仍有出入，以代码为准并顺手修正 `08`/`09` 之外的正文。
 4. `10` / `11` 是梯队设计：`10` 的 C/D/E 已实现、A/B 待做；`11` 的数据面 Geo 能力已实现（本地库 + per-tunnel 国家黑白名单）。
+5. `12` 是客户端配置化与改名的实现记录：`frl-client` → `frlc`、`frlc.toml` 默认配置、`service install` 零参数（ADR-017）。
 
 相关文档：[里程碑验收手册](milestone-acceptance.md)、[全面审查报告](full-review.md)、[M8 压测结果](stress-test-m8.txt)。

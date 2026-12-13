@@ -38,7 +38,7 @@ tokio-util.workspace = true
 # 管理面要在 hyper 的 service 层拦截「前缀之外的请求」（直接断连而不是回 404），
 # 需要直接驱动 axum Router（tower::Service）；`util` 只为 `ServiceExt::oneshot`
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
-toml = "1.2.3"
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

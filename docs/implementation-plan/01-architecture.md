@@ -1,4 +1,4 @@
-# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~016）
+# 方案与实施计划 · 总体架构与关键设计决策（ADR-001~017）
 
 > 本文件是 [方案与实施计划](../implementation-plan.md)（v4）的分册；正文按章节拆出，并随实现修订回写，与代码不符时以代码为准。
 
@@ -28,13 +28,13 @@ flowchart LR
   end
 
   subgraph A["客户端 A（内网主机）"]
-    AG1["frl-client<br/>--token frl1://…"]
+    AG1["frlc<br/>--token frl1://…"]
     T1[("127.0.0.1:22")]
     AG1 --> T1
   end
 
   subgraph B["客户端 B（内网主机）"]
-    AG2["frl-client"]
+    AG2["frlc"]
     T2[("127.0.0.1:3306")]
     AG2 --> T2
   end
@@ -50,7 +50,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-  participant A as frl-client
+  participant A as frlc
   participant S as Ferriline 服务端
 
   A->>A: 解析接入码（token + 路径 + 方式 + SPKI pin）+ `--server` 地址
@@ -200,5 +200,22 @@ ADR-015 之后仍有两个问题：① 路径挂在每个接入点上，客户�
 wire 影响：接入码 v3 payload 变为扁平 `p` / `m`；`PROTO_VER`、帧、`Hello` / `HelloAck`、流头不变。服务端 `bridge_endpoints.path` 删除（迁移 0011），`bridge_path` 进入 settings 快照。
 
 落地状态（2026-12-10）：迁移 0011、扁平 v3 编解码、`settings.bridge_path`、客户端地址监督器与切换策略单测、管理面 `/api/endpoints/rotate-path`、CLI `frl endpoint rotate-path` 全部完成；门禁 164 passed / 6 ignored，PowerShell 冒烟覆盖「不可达首地址约 3s 自动切到下一地址」与「双服务器各 wss+quic 两条会话，8MB 校验一致」。
+
+**ADR-017 客户端配置化（`frlc.toml`）与二进制改名 `frlc`**
+
+存在两处不一致：① 客户端只有命令行——`--token-file … --server …` 在 `service install` 时被抄进 SCM 参数 / systemd unit，改一个地址要重装服务；服务端却早就是「exe 旁 `frl.toml` + `--config` + `--check-config`」；② `frl-client` 与 `frl` 不成组，脚本里的变量其实早已叫 `FRLC`。
+
+1. **默认配置 `frlc.toml` 在 exe 目录**：`--config` → `FRLC_CONFIG` → 可执行文件目录，与服务端 `frl.toml` 的「exe 目录 + `--config` 覆盖」同一套规则（客户端多一层环境变量；服务端没有配置路径的变量，只有 `FRL_*` 覆盖具体配置项）。文件不存在**不算错误**（可能走命令行或 `FRL_TOKEN`）；「三条来源都没有」的报错必须同时给出三条出路。配置里的相对路径（`token_file`）按**配置文件所在目录**解析，不按进程 cwd。
+2. **`[[server]]` 数组表**：一台服务器一个块（`name` / `token` 与 `token_file` 互斥 / `addresses` / `enabled`），顺序即启动顺序。数组表天然保序，取代「重复 `--token` 与 `--server` 按顺序配对」这条最容易错、错了也不报错的约定。文件里的地址必须写全 `host:port`——命令行「只写端口复用前一个 host」是省字技巧，不进文件。
+3. **来源整块选择**：命令行 / `FRL_TOKEN` 一旦提供接入码，文件里的 `[[server]]` 全部忽略（日志级别、格式仍按字段覆盖）。逐字段合并会造出「token 来自 A、地址来自 B」这种组合。
+4. **`service install` 只写 `--config`**，并在安装前解析一遍配置（不合法直接拒绝安装）：token 不再进服务参数，也不会再出现「服务装好了但每次启动都失败」。
+5. **改名 `frl-client` → `frlc`**：包名 / bin / 服务名 / unit 名 / 日志名 / 配置名一并改，目录仍 `crates/client`（与 `crates/server` → 包名 `frl` 完全对称）；不出兼容别名（0.1.x 未发布，一次改净）。服务端不改 `frls`：`frl` 同时是项目名与 `frl.toml` / `frl1://` / `frl.db` 的前缀。
+6. **负向约束**：配置文件只描述「怎么连」。隧道、目标端口、策略、限额一律留在服务端 DB——客户端一旦能写映射就会变成第二套策略面。不做配置热重载（客户端重启只影响自己），也不支持用环境变量表达多台服务器。
+
+理由：客户端的真实痛点是「没有持久化的默认值」，不是「参数太多」。所以文件是持久默认、命令行是本次覆盖，两者都留——七个 e2e 脚本与临时排查全靠命令行，一行都不用改。
+
+代价：`frl.toml` 与 `frlc.toml` 只差一个字母，靠 `--check-config` 首行打印实际路径、以及两条「文件不存在」报错互相指名来区分；改名会让文档与脚本一次性失效（未发布，一次改净更省事）。
+
+落地状态（2026-12-13）：`crates/client/src/config.rs`、`--config` / `--check-config`、`FRLC_CONFIG`、`frlc.toml.example`、`service install` 只写 `--config`、改名（Cargo / 服务名 / unit / Dockerfile / NSSM 脚本 / 7 个 e2e / 当前行为文档）全部完成；门禁 287 passed / 6 ignored（客户端 25 → 45 条），`tcp-e2e.sh` 通过。详见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
 
 ---

@@ -289,7 +289,7 @@ async fn family_loop(
                     "协议版本与当前服务端不兼容，本机客户端需要升级: {message}"
                 );
                 tracing::error!(
-                    "重试不会自愈（不是网络或凭据问题）；请把 frl-client 换成与服务端同一大版本后重启"
+                    "重试不会自愈（不是网络或凭据问题）；请把 frlc 换成与服务端同一大版本后重启"
                 );
                 sleep_cancellable(INCOMPATIBLE_BACKOFF, &cancel).await;
             }

@@ -827,7 +827,7 @@ function showPageActions({ label, saveText = "保存", onSave, onDiscard, saveDi
 }
 function showInviteInModal(form, invite, name, serverHint, { allowAgain = true } = {}) {
   const target = serverHint || "<服务器IP>:<端口>";
-  const cmd = `frl-client --token "${invite}" --server ${target}`;
+  const cmd = `frlc --token "${invite}" --server ${target}`;
   const body = form.querySelector(".sheet-body");
   body.innerHTML = `
     <div class="notice warn" style="margin-bottom:14px">${svg("warn")}<div>
@@ -840,9 +840,11 @@ function showInviteInModal(form, invite, name, serverHint, { allowAgain = true }
     <label class="field"><span class="lbl">在客户端机器上执行</span>
       <div class="invite"><code>${esc(cmd)}</code>
         <button type="button" class="btn ghost sm" data-copy-cmd>复制</button></div></label>
-    <p class="hint" style="margin:12px 0 0">接入码不含地址；若服务器有多个入口，用逗号按优先级排列（如
-      <span class="mono">host:8024,8443</span>），并换成客户端实际可达的公网 IP / 端口映射。
-      客户端平时只用第一个，第一个故障或不稳定时才切下一个，切走后不主动切回。</p>
+    <p class="hint" style="margin:12px 0 0">接入码不含地址。临时启动用上面的命令行：多个入口按优先级用逗号排列（如
+      <span class="mono">host:8024,8443</span>），换成客户端实际可达的公网 IP / 端口映射，平时只用第一个，故障或不稳定才切下一个。
+      长期运行请写进客户端机器的 <span class="mono">frlc.toml</span>（<span class="mono">[[server]]</span> 里放
+      <span class="mono">token</span> 或 <span class="mono">token_file</span> 与 <span class="mono">addresses</span>），
+      之后 <span class="mono">frlc</span> 零参数启动、<span class="mono">frlc service install</span> 也不用带参数。</p>
     <p class="sheet-error" data-err></p>`;
   body.querySelector("[data-copy-invite]").onclick = () => copyText(invite);
   body.querySelector("[data-copy-cmd]").onclick = () => copyText(cmd);
