@@ -120,13 +120,15 @@ jobs:
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --release --all --locked --target "$TARGET"
-          # musl 包的意义就是「不依赖宿主 libc」：不是静态链接说明包是假的，直接挡住
+          # musl 包的意义就是「不依赖宿主 libc」：动态链接说明包是假的，直接挡住。
+          # 注意 musl 默认产出 static-pie，`file` 报「static-pie linked」，不是「statically linked」。
           if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
             out=$(file -b "target/$TARGET/release/frl")
             echo "$out"
             case "$out" in
-              *"statically linked"*) ;;
-              *) echo "::error::musl 产物不是静态链接，拒绝出包"; exit 1 ;;
+              *"dynamically linked"*) echo "::error::musl 产物是动态链接，拒绝出包"; exit 1 ;;
+              *"static-pie linked"* | *"statically linked"*) ;;
+              *) echo "::error::无法确认是静态链接，拒绝出包: $out"; exit 1 ;;
             esac
           fi
 

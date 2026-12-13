@@ -85,11 +85,15 @@ jobs:
           set -euo pipefail
           cargo build --release --all --locked --target x86_64-unknown-linux-musl
           BIN=target/x86_64-unknown-linux-musl/release
+          # musl 目标默认产出 static-pie（可重定位的静态可执行文件，**没有**程序解释器），
+          # `file` 对它的描述是「static-pie linked」而不是「statically linked」——只匹配后者
+          # 会把正确的产物判成失败。判定口径：绝不出现 dynamically linked，且必须是两种静态形式之一。
           out=$(file -b "$BIN/frl")
           echo "$out"
           case "$out" in
-            *"statically linked"*) ;;
-            *) echo "::error::musl 产物不是静态链接"; exit 1 ;;
+            *"dynamically linked"*) echo "::error::musl 产物是动态链接（仍依赖宿主 libc）"; exit 1 ;;
+            *"static-pie linked"* | *"statically linked"*) ;;
+            *) echo "::error::无法确认是静态链接: $out"; exit 1 ;;
           esac
           "$BIN/frl" --version
           "$BIN/frlc" --version

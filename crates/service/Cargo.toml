@@ -8,13 +8,15 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-tokio-util.workspace = true
 # 服务模式下两个二进制共用同一套日志初始化（`init_tracing`），避免各写一份后漂移
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 # 只在 Windows 目标上参与编译：SCM 的服务注册/管理与进程内 service dispatcher
 [target.'cfg(windows)'.dependencies]
+# `CancellationToken` 只用在 Windows 侧的 service dispatcher：放在这里才不会让
+# Linux 构建报「unused dependency」（cargo 的 manifest lint 按目标平台算）
+tokio-util.workspace = true
 windows-service = "0.8.1"
 # 只用 ERROR_* 错误码做分支判断，不需要 Win32_System_Services 那一揽子声明
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
