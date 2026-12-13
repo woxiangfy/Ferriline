@@ -824,8 +824,8 @@ impl Store {
         {
             return Ok(false);
         }
-        if patch.touches_limits() && !self.set_tunnel_max_conns(id, patch.max_conns).await? {
-            return Ok(false);
+        if patch.touches_limits() {
+            return self.set_tunnel_max_conns(id, patch.max_conns).await;
         }
         Ok(true)
     }
