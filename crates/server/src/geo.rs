@@ -143,63 +143,203 @@ fn parse_list(text: &str) -> Result<Vec<Country>> {
         .collect::<Result<Vec<_>>>()
 }
 
-/// 单条隧道的国家规则；`deny` 优先，`allow` 为空表示不限
+/// 国家码全集（两位大写字母：26×26 = 676）压成的比特集
+///
+/// 判定从「≤250 次逐元素比较」变成两次位测试，合成本身只是一串 `|` 与 `&`。
+/// 704 位（11 个 `u64`）留了余量：即便将来放宽到三位码也不用改布局。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CountrySet([u64; Self::WORDS]);
+
+impl CountrySet {
+    const WORDS: usize = 11;
+    const BITS: usize = 676;
+
+    fn slot(country: Country) -> (usize, u64) {
+        // `Country` 构造时已校验为两位大写 ASCII，索引必然落在 0..676
+        let index = (country.0[0] - b'A') as usize * 26 + (country.0[1] - b'A') as usize;
+        debug_assert!(index < Self::BITS);
+        (index / 64, 1u64 << (index % 64))
+    }
+
+    fn insert(&mut self, country: Country) {
+        let (word, bit) = Self::slot(country);
+        self.0[word] |= bit;
+    }
+
+    pub fn contains(&self, country: Country) -> bool {
+        let (word, bit) = Self::slot(country);
+        self.0[word] & bit != 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        let mut out = self;
+        for (slot, add) in out.0.iter_mut().zip(other.0) {
+            *slot |= add;
+        }
+        out
+    }
+
+    pub fn intersection(self, other: Self) -> Self {
+        let mut out = self;
+        for (slot, keep) in out.0.iter_mut().zip(other.0) {
+            *slot &= keep;
+        }
+        out
+    }
+
+    fn of(codes: &[Country]) -> Self {
+        let mut set = Self::default();
+        for code in codes {
+            set.insert(*code);
+        }
+        set
+    }
+}
+
+/// 一次库查询的结论：国家 / 本地特殊地址 / 未知公网
+///
+/// 全局与隧道两级规则共享同一个结论——「查一次库、判两次位」是这次改造的硬要求，
+/// 两级各查一次会把库查询翻倍（见设计文档 D4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Country(Country),
+    /// 私网 / 回环 / 链路本地 / CGNAT / ULA，且库里没有覆盖
+    Local,
+    /// 公网，但库里查不到
+    Unknown,
+}
+
+impl Class {
+    /// 日志与 UI 用的短标签
+    pub fn label(self) -> String {
+        match self {
+            Self::Country(code) => code.to_string(),
+            Self::Local => "local".to_string(),
+            Self::Unknown => "unknown".to_string(),
+        }
+    }
+}
+
+/// 编译后的国家规则：`deny` 优先，`allow` 为空表示不限
+///
+/// `parse` 之后不再分配；热路径只做位测试。`allow_empty` 必须与 `allow.is_empty()`
+/// 区分开：两级合成本身会产生「交集为空」的 `allow`，那表示**拒绝一切**而不是不限。
 #[derive(Debug, Clone)]
-pub struct CountryRule {
-    allow: Vec<Country>,
-    deny: Vec<Country>,
-    open: bool,
+pub struct CompiledRule {
+    allow: CountrySet,
+    deny: CountrySet,
+    /// `true` 表示没有允许名单（不限）；`false` 且 `allow` 为空 = 全部拒绝
+    allow_empty: bool,
     deny_all: bool,
 }
 
-impl CountryRule {
+impl CompiledRule {
     pub fn parse(allow: &str, deny: &str) -> Result<Self> {
         let allow = parse_list(allow)?;
         let deny = parse_list(deny)?;
         Ok(Self {
-            open: allow.is_empty() && deny.is_empty(),
+            allow: CountrySet::of(&allow),
+            deny: CountrySet::of(&deny),
+            allow_empty: allow.is_empty(),
             deny_all: false,
-            allow,
-            deny,
         })
     }
 
     /// 规则解析失败时的兜底：拒绝一切
     pub fn deny_all() -> Self {
         Self {
-            allow: Vec::new(),
-            deny: Vec::new(),
-            open: false,
+            allow: CountrySet::default(),
+            deny: CountrySet::default(),
+            allow_empty: true,
             deny_all: true,
         }
     }
 
-    /// 判定来源地址：
-    ///
-    /// - `deny` 命中即拒绝；
-    /// - `allow` 为空放行；
-    /// - 查表为空时：私网/回环等特殊地址放行，未知公网在 allow 模式下拒绝。
-    pub fn permits(&self, ip: IpAddr, geo: &GeoStore) -> bool {
+    /// 未启用（两列都空）：调用方可以在此直接放行，不必查库
+    pub fn is_open(&self) -> bool {
+        !self.deny_all && self.allow_empty && self.deny.is_empty()
+    }
+
+    /// 单条规则的判定；`Local` 只在 allow 模式下享受豁免
+    pub fn decide(&self, class: Class) -> bool {
         if self.deny_all {
             return false;
         }
-        if self.open {
-            return true;
-        }
-        let country = geo.lookup(ip);
-        if let Some(country) = country
-            && self.deny.contains(&country)
+        if let Class::Country(code) = class
+            && self.deny.contains(code)
         {
             return false;
         }
-        if self.allow.is_empty() {
+        if self.allow_empty {
             return true;
         }
-        match country {
-            Some(country) => self.allow.contains(&country),
-            None => is_local_or_special(ip),
+        match class {
+            Class::Country(code) => self.allow.contains(code),
+            Class::Local => true,
+            Class::Unknown => false,
         }
     }
+
+    /// 被拒原因（只用于日志，拒绝路径才调用）
+    pub fn deny_cause(&self, class: Class) -> &'static str {
+        if self.deny_all {
+            return "规则非法，已按拒绝一切处理";
+        }
+        if let Class::Country(code) = class
+            && self.deny.contains(code)
+        {
+            return "在拒绝名单内";
+        }
+        match class {
+            Class::Unknown => "国家未知，允许名单模式下按拒绝处理",
+            _ => "不在允许名单内",
+        }
+    }
+
+    /// 来源地址判定（查库 + 位测试）
+    ///
+    /// 生产路径直接用 [`GeoStore::classify`] + [`Self::decide`]（两级共享一次分类），
+    /// 这个便捷封装只给单测用。
+    #[cfg(test)]
+    pub fn permits(&self, ip: IpAddr, geo: &GeoStore) -> bool {
+        self.decide(geo.classify(ip))
+    }
+
+    /// 两级合成：`deny` 并集 + `allow` 交集，隧道只能收窄、不能放宽
+    ///
+    /// 等价于 `global.decide(class) && own.decide(class)`（单测穷举钉住）。
+    /// 一侧 allow 为空时取另一侧；两侧都空才等价于「不限」。
+    pub fn compose(global: &Self, own: &Self) -> Self {
+        let allow = match (global.allow_empty, own.allow_empty) {
+            (true, true) => CountrySet::default(),
+            (true, false) => own.allow,
+            (false, true) => global.allow,
+            (false, false) => global.allow.intersection(own.allow),
+        };
+        Self {
+            allow,
+            deny: global.deny.union(own.deny),
+            allow_empty: global.allow_empty && own.allow_empty,
+            deny_all: global.deny_all || own.deny_all,
+        }
+    }
+}
+
+/// 两份 allow 名单是否「都非空且没有交集」（写入时的黄条告警依据）
+///
+/// 这种隧道在 AND 语义下会拒绝所有公网来源：写入不阻断（逐批收紧的中间态很常见），
+/// 但必须让管理员看见，否则就是「配了却不生效」的经典谜题。
+pub fn allow_disjoint(global: &str, tunnel: &str) -> Result<bool> {
+    let global = CompiledRule::parse(global, "")?;
+    let tunnel = CompiledRule::parse(tunnel, "")?;
+    if global.allow_empty || tunnel.allow_empty {
+        return Ok(false);
+    }
+    Ok(global.allow.intersection(tunnel.allow).is_empty())
 }
 
 /// 私网 / 回环 / 链路本地 / CGNAT / ULA：Geo 库通常没有这些条目，
@@ -290,6 +430,7 @@ impl GeoIndex {
         })
     }
 
+    /// 查单个地址的国家（未加载/查不到返回 `None`）
     pub fn lookup(&self, ip: IpAddr) -> Option<Country> {
         match normalize_ip(ip) {
             IpAddr::V4(v4) => lookup_range(&self.v4, u32::from(v4)),
@@ -510,13 +651,39 @@ impl GeoStore {
             .unwrap_or(false)
     }
 
+    /// 查单个地址的国家（未加载/查不到返回 `None`）
+    ///
+    /// 数据面走 [`Self::classify`]（还区分私网与未知公网）；这里保留给测试与诊断用。
+    #[cfg(test)]
     pub fn lookup(&self, ip: IpAddr) -> Option<Country> {
         // 锁中毒也继续用最后一份快照：deny 模式下返回 `None` 等于静默放行，不能这么失效
-        let index = {
+        let state = self.state.read().unwrap_or_else(|err| err.into_inner());
+        state.index.as_deref()?.lookup(ip)
+    }
+
+    /// 一次分类：`Country` / `Local` / `Unknown`
+    ///
+    /// 热路径专用。这里**不克隆** `Arc<GeoIndex>`（改造前每包两次原子增减），
+    /// 读锁覆盖二分期间即可——写侧只有库热重载那一次。
+    pub fn classify(&self, ip: IpAddr) -> Class {
+        let country = {
             let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-            state.index.clone()?
+            match state.index.as_deref() {
+                Some(index) => index.lookup(ip),
+                None => None,
+            }
         };
-        index.lookup(ip)
+        match country {
+            Some(code) => Class::Country(code),
+            None if is_local_or_special(ip) => Class::Local,
+            None => Class::Unknown,
+        }
+    }
+
+    /// 库快照代际：每成功加载一次 +1（状态展示用；上层如有按 IP 的缓存须以它为键之一）
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
     }
 
     /// 加载（或重载）库文件；成功后整体替换快照，失败保留上一份
@@ -753,7 +920,7 @@ mod tests {
             Some("QQ".to_string())
         );
         // 这类码不可能出现在用户名单里：名单走严格 ISO 校验
-        assert!(CountryRule::parse("QQ", "").is_err());
+        assert!(CompiledRule::parse("QQ", "").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -809,7 +976,7 @@ mod tests {
         );
 
         // allow+deny：deny 优先
-        let rule = CountryRule::parse("CN", "XK").unwrap();
+        let rule = CompiledRule::parse("CN", "XK").unwrap();
         assert!(rule.permits("203.0.113.9".parse().unwrap(), &store));
         assert!(!rule.permits("10.0.0.1".parse().unwrap(), &store));
         // 未知公网在 allow 模式下拒绝
@@ -818,12 +985,12 @@ mod tests {
         assert!(rule.permits("192.168.1.9".parse().unwrap(), &store));
 
         // 只 deny：未知公开放行，命中拒绝
-        let rule = CountryRule::parse("", "XK").unwrap();
+        let rule = CompiledRule::parse("", "XK").unwrap();
         assert!(rule.permits("192.0.2.9".parse().unwrap(), &store));
         assert!(!rule.permits("10.0.0.1".parse().unwrap(), &store));
 
         // 只 allow：未知公网拒绝，私网放行
-        let rule = CountryRule::parse("CN", "").unwrap();
+        let rule = CompiledRule::parse("CN", "").unwrap();
         assert!(!rule.permits("192.0.2.9".parse().unwrap(), &store));
         assert!(rule.permits("192.168.1.9".parse().unwrap(), &store));
 
@@ -838,7 +1005,7 @@ mod tests {
     #[test]
     fn deny_all_fallback_closes_everything() {
         let (store, dir) = store_with("203.0.113.0,203.0.113.255,CN\n", "");
-        let rule = CountryRule::deny_all();
+        let rule = CompiledRule::deny_all();
         assert!(!rule.permits("203.0.113.9".parse().unwrap(), &store));
         assert!(!rule.permits("192.168.1.9".parse().unwrap(), &store));
         let _ = std::fs::remove_dir_all(dir);
@@ -937,5 +1104,169 @@ mod tests {
         let mut sink = Vec::new();
         let err = std::io::Read::read_to_end(&mut reader, &mut sink).expect_err("超过上限必须报错");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn country_set_covers_whole_alphabet() {
+        let mut set = CountrySet::default();
+        assert!(set.is_empty());
+        // `AA` / `ZZ` 不在 ISO 列表里（只有库文件允许这种未收录码），正好用来
+        // 钉住「比特集索引覆盖整个 26×26 空间」且不越界
+        let code = |text: &str| Country::parse_library(text).unwrap();
+        for text in ["AA", "ZZ", "CN", "XK"] {
+            set.insert(code(text));
+        }
+        for text in ["AA", "ZZ", "CN", "XK"] {
+            assert!(set.contains(code(text)), "{text} 未落位");
+        }
+        assert!(!set.contains(code("US")));
+        assert_eq!(set, set.union(CountrySet::default()), "并上空集不变");
+        assert!(
+            set.intersection(CountrySet::of(&[code("US")])).is_empty(),
+            "无交集必须为空集"
+        );
+    }
+
+    /// 4×4 组合矩阵：行 = 全局，列 = 隧道
+    fn combos() -> Vec<(CompiledRule, CompiledRule, &'static str)> {
+        let none = |text: &str| CompiledRule::parse(text, "").unwrap();
+        let deny = |text: &str| CompiledRule::parse("", text).unwrap();
+        let both = |allow: &str, deny_text: &str| CompiledRule::parse(allow, deny_text).unwrap();
+        vec![
+            (none(""), none(""), "空 × 空"),
+            (none(""), deny("RU"), "空 × 仅 deny"),
+            (none(""), none("US"), "空 × 仅 allow"),
+            (none(""), both("US", "RU"), "空 × 两者"),
+            (deny("RU"), none(""), "仅 deny × 空"),
+            (deny("RU"), deny("JP"), "仅 deny × 仅 deny"),
+            (deny("RU"), none("CN"), "仅 deny × 仅 allow"),
+            (deny("RU"), both("CN", "JP"), "仅 deny × 两者"),
+            (none("CN"), none(""), "仅 allow × 空"),
+            (none("CN"), deny("JP"), "仅 allow × 仅 deny"),
+            (none("CN"), none("US"), "仅 allow × 仅 allow（交集空）"),
+            (none("CN"), both("CN", "JP"), "仅 allow × 两者"),
+            (both("CN", "RU"), none(""), "两者 × 空"),
+            (both("CN", "RU"), deny("JP"), "两者 × 仅 deny"),
+            (both("CN", "RU"), none("HK"), "两者 × 仅 allow"),
+            (both("CN", "RU"), both("CN", "JP"), "两者 × 两者"),
+        ]
+    }
+
+    #[test]
+    fn composition_is_logical_and_everywhere() {
+        let samples = [
+            Class::Country(Country::parse("CN").unwrap()),
+            Class::Country(Country::parse("HK").unwrap()),
+            Class::Country(Country::parse("US").unwrap()),
+            Class::Country(Country::parse("JP").unwrap()),
+            Class::Country(Country::parse("RU").unwrap()),
+            // 库里可能出现 ISO 未收录的两位码，判定不得因此 panic 或越界
+            Class::Country(Country::parse_library("ZZ").unwrap()),
+            Class::Local,
+            Class::Unknown,
+        ];
+        for (global, tunnel, label) in combos() {
+            let composed = CompiledRule::compose(&global, &tunnel);
+            for class in samples {
+                assert_eq!(
+                    composed.decide(class),
+                    global.decide(class) && tunnel.decide(class),
+                    "{label} 在 {class:?} 上偏离了「全局 ∧ 隧道」"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_allow_intersection_rejects_everything() {
+        // 全局只允许 CN、隧道只允许 US：交集为空，语义是「全拒」而不是「不限」
+        let composed = CompiledRule::compose(
+            &CompiledRule::parse("CN", "").unwrap(),
+            &CompiledRule::parse("US", "").unwrap(),
+        );
+        assert!(!composed.is_open(), "交集为空不能退化成「未启用」");
+        for class in [
+            Class::Country(Country::parse("CN").unwrap()),
+            Class::Country(Country::parse("US").unwrap()),
+            Class::Unknown,
+        ] {
+            assert!(!composed.decide(class), "{class:?} 应被拒绝");
+        }
+        // 私网/回环不受 allow 收窄影响：本地访问不能被全局策略一起拒掉
+        assert!(composed.decide(Class::Local));
+        // 同为「不限」才是真未启用
+        let open = CompiledRule::compose(
+            &CompiledRule::parse("", "").unwrap(),
+            &CompiledRule::parse("", "").unwrap(),
+        );
+        assert!(open.is_open());
+    }
+
+    #[test]
+    fn deny_all_is_infectious() {
+        let composed = CompiledRule::compose(
+            &CompiledRule::deny_all(),
+            &CompiledRule::parse("", "").unwrap(),
+        );
+        assert!(!composed.decide(Class::Local));
+        assert!(!composed.is_open());
+        let composed = CompiledRule::compose(
+            &CompiledRule::parse("", "").unwrap(),
+            &CompiledRule::deny_all(),
+        );
+        assert!(!composed.decide(Class::Country(Country::parse("CN").unwrap())));
+    }
+
+    #[test]
+    fn composition_narrows_but_never_widens() {
+        // 全局 deny RU：隧道 allow RU 也不生效
+        let composed = CompiledRule::compose(
+            &CompiledRule::parse("", "RU").unwrap(),
+            &CompiledRule::parse("RU", "").unwrap(),
+        );
+        assert!(!composed.decide(Class::Country(Country::parse("RU").unwrap())));
+        // 全局 allow CN：隧道放 US 无效
+        let composed = CompiledRule::compose(
+            &CompiledRule::parse("CN", "").unwrap(),
+            &CompiledRule::parse("", "").unwrap(),
+        );
+        assert!(!composed.decide(Class::Country(Country::parse("US").unwrap())));
+        assert!(composed.decide(Class::Country(Country::parse("CN").unwrap())));
+    }
+
+    #[test]
+    fn classify_distinguishes_local_and_unknown() {
+        let (store, dir) = store_with("203.0.113.0,203.0.113.255,CN\n", "");
+        assert_eq!(
+            store.classify("203.0.113.9".parse().unwrap()),
+            Class::Country(Country::parse("CN").unwrap())
+        );
+        assert_eq!(store.classify("192.168.1.9".parse().unwrap()), Class::Local);
+        assert_eq!(store.classify("192.0.2.9".parse().unwrap()), Class::Unknown);
+
+        let before = store.generation();
+        store.load().unwrap();
+        assert_eq!(store.generation(), before + 1, "每次成功加载代际 +1");
+
+        // 库未加载时：私网仍是 Local，公网一律 Unknown（fail-closed 依赖这个结论）
+        let empty = GeoStore::new(temp_dir("no-lib"));
+        assert_eq!(empty.classify("10.1.2.3".parse().unwrap()), Class::Local);
+        assert_eq!(
+            empty.classify("203.0.113.9".parse().unwrap()),
+            Class::Unknown
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn allow_disjoint_only_flags_real_conflicts() {
+        assert!(allow_disjoint("CN", "US").unwrap());
+        assert!(!allow_disjoint("CN", "CN,HK").unwrap());
+        assert!(!allow_disjoint("CN", "").unwrap(), "隧道不限时不算冲突");
+        assert!(!allow_disjoint("", "US").unwrap(), "全局不限时不算冲突");
+        assert!(
+            allow_disjoint("CN", "QQ").is_err(),
+            "非法码必须报错而不是静默"
+        );
     }
 }

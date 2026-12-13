@@ -1604,7 +1604,7 @@ const RULE_META = {
     label: "国家 / 地区限制",
     placeholders: { allow: "CN\nHK\nJP", deny: "RU\nKP" },
     hints: {
-      none: "不按国家/地区限制。",
+      none: "本条隧道不额外限制（仍受「安全策略 → 来源与国家」的全局名单约束）。",
       allow: "只有名单内的国家/地区可以访问。填 ISO 3166-1 两位码，每行一个；服务端需先在 data_dir/geoip/ 放好国家库，否则国家名单无法保存。",
       deny: "名单内的国家/地区会被拒绝，其余放行。填 ISO 3166-1 两位码，每行一个。",
     },
@@ -1625,7 +1625,9 @@ function ruleEditor(kind, allow, deny) {
     ? `<div class="rule-chips" data-chips>${COMMON_COUNTRIES.map(([code, name]) =>
         `<button type="button" data-code="${code}" title="${esc(name)}">${code}</button>`).join("")}</div>`
     : "";
-  return `<div class="rule-block" data-rule="${kind}">
+  // 两侧的原始值都挂在块上：编辑器一次只显示一侧，但「看不见的那一侧」必须原样带着走，
+  // 否则模式切走/保存一次就把它当成空串提交了（见 wireRules 里的 store）
+  return `<div class="rule-block" data-rule="${kind}" data-allow="${esc(allow || "")}" data-deny="${esc(deny || "")}">
       <div class="rule-head"><b>${meta.label}</b><span class="spacer"></span>
         <div class="seg" data-mode>${[["none", "不限"], ["allow", "仅允许"], ["deny", "拒绝"]].map(([v, l]) =>
           `<button type="button" data-mode-value="${v}" class="${mode === v ? "active" : ""}">${l}</button>`).join("")}</div></div>
@@ -1644,17 +1646,27 @@ function wireRules(root) {
     const text = block.querySelector("[data-rule-text]");
     const hint = block.querySelector("[data-rule-hint]");
     const buttons = [...block.querySelectorAll("[data-mode-value]")];
+    // 允许与拒绝是两列，但编辑器只有一个文本框：两列的值都留在 store 里，
+    // 切模式时把那一列回填，`_read()` 也只取回显中的那一列。
+    // 只记当前模式的话，「全局同时配了允许与拒绝」时打开页面再保存 —— 看不见的那列
+    // 会被当成空串提交，等于静默删掉一条正在生效的安全策略。
+    const store = { allow: block.dataset.allow || "", deny: block.dataset.deny || "" };
     let mode = (buttons.find((b) => b.classList.contains("active")) || buttons[0]).dataset.modeValue;
+    const commit = () => {
+      if (mode !== "none") store[mode] = text.value;
+    };
     const paint = () => {
       text.hidden = mode === "none";
+      // 切回「不限」清空文本，避免下次切回来看到旧值却以为仍在生效
+      text.value = mode === "none" ? "" : listLines(store[mode] || "");
       text.placeholder = meta.placeholders[mode === "deny" ? "deny" : "allow"];
       hint.textContent = meta.hints[mode];
     };
     buttons.forEach((btn) => btn.onclick = () => {
+      // 先把当前这一列写回 store，再切模式，否则「改完不切走」的那次输入会丢
+      commit();
       mode = btn.dataset.modeValue;
       buttons.forEach((b) => b.classList.toggle("active", b === btn));
-      // 切回「不限」就清掉文本，避免下次切回来看到旧值却以为仍在生效
-      if (mode === "none") text.value = "";
       paint();
       if (chips) refreshChips();
     });
@@ -1677,11 +1689,17 @@ function wireRules(root) {
     }
     paint();
     block._read = () => {
-      const value = mode === "none" ? "" : parseList(text.value, meta.upper).join(",");
-      if (mode === "allow" && !value) {
+      commit();
+      // 当前模式取文本框，另一侧取 store 里保存的原值：两列都如实回传，
+      // 「只改了这一列」不会顺手把另一列清空
+      const read = (target) =>
+        mode === "none" ? "" : parseList(target === mode ? text.value : store[target] || "", meta.upper).join(",");
+      const allow = read("allow");
+      const deny = read("deny");
+      if (mode === "allow" && !allow) {
         throw apiError(`${meta.label}选择了「仅允许」，但没有填写任何内容`, "invalid", 422);
       }
-      return { allow: mode === "allow" ? value : "", deny: mode === "deny" ? value : "" };
+      return { allow, deny };
     };
   });
 }
@@ -2274,6 +2292,25 @@ async function renderSecurity() {
       </div>
     </div>`;
 
+  const bothSides = Boolean(
+    (saved.effective.allow_countries || "").trim() && (saved.effective.deny_countries || "").trim(),
+  );
+  /** 来源与国家：一对键（allow/deny），单独渲染，不套「一字段一键」的通用模型 */
+  const geoSection = () => `<div class="section">
+        <div class="section-head"><h2>来源与国家</h2>
+          <span class="desc">全局是下限，隧道只能更严</span></div>
+        <div class="form-card">
+          ${ruleEditor("countries", saved.effective.allow_countries || "", saved.effective.deny_countries || "")}
+          <div class="pol-warn" data-geo-warn>${bothSides
+            ? "当前全局同时配置了「仅允许」与「拒绝」两列：这个编辑器一次只显示一列，切换模式可查看另一列；保存不会改动未显示的那一列。"
+            : ""}</div>
+          <p class="hint" style="margin-top:8px">
+            留空 = 不按国家/地区限制；写法与隧道里的同名规则一致（ISO 3166-1 两位码，逗号或换行分隔）。
+            全局与隧道同时配置时：拒绝名单取<b>并集</b>、允许名单取<b>交集</b>——隧道永远不能放宽全局。
+            只影响新连接与后续 UDP 包，存量 TCP 连接不会重判。</p>
+        </div>
+      </div>`;
+
   document.getElementById("page").innerHTML = `
     <div class="notice info">${svg("info")}<div>
       <b>三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。</b>本页每一项都可以「继承基线」或「写死覆盖」；
@@ -2293,9 +2330,15 @@ async function renderSecurity() {
             <span class="spacer"></span><span class="pol-group-count" data-count="${g.key}"></span></div>
           <div class="form-card">${g.fields.map(row).join("")}</div>
         </div>`).join("")}
+      ${geoSection()}
     </form>`;
 
   const form = document.getElementById("security-form");
+  wireRules(form);
+  // 国家名单的模式切换与快捷码都只改 DOM，不触发 `input`：手动接一次同步
+  form
+    .querySelectorAll('[data-rule="countries"] button')
+    .forEach((btn) => btn.addEventListener("click", () => sync()));
   const setControl = (f, value) => {
     const el = form.querySelector(`[name="${f.key}"]`);
     if (!el) return;
@@ -2348,6 +2391,21 @@ async function renderSecurity() {
       const n = g.fields.filter((f) => !draft[f.key].inherits).length;
       el.textContent = n ? `${n} 项覆盖` : "";
     });
+
+    // 国家名单是一对键，且「清空」必须显式发空串（null = 不修改）
+    const geoBlock = form.querySelector('[data-rule="countries"]');
+    if (geoBlock) {
+      let pair = { allow: "", deny: "" };
+      try {
+        pair = geoBlock._read();
+      } catch (err) {
+        invalid.push("国家 / 地区限制");
+      }
+      const savedAllow = String(saved.effective.allow_countries || "");
+      const savedDeny = String(saved.effective.deny_countries || "");
+      if (pair.allow !== savedAllow) patch.allow_countries = pair.allow;
+      if (pair.deny !== savedDeny) patch.deny_countries = pair.deny;
+    }
 
     const pending = Object.keys(patch).length + resets.length;
     // 改了就浮到顶栏：不挡内容，也不会滚出视野后找不到保存
@@ -2416,7 +2474,11 @@ async function renderSecurity() {
     const el = e.target;
     const key = el.name;
     const f = fields.find((x) => x.key === key);
-    if (!f) return;
+    if (!f) {
+      // 国家名单不走「一字段一键」，改动同样要浮出顶栏的「待保存」
+      if (el.closest('[data-rule="countries"]')) sync();
+      return;
+    }
     const value = readControl(f);
     // 改回与基线相同的值时回到「继承」，避免产生一个没意义的覆盖
     if (String(value) === String(baselineOf(sel, key))) {
@@ -2469,7 +2531,12 @@ async function renderSecurity() {
     setBusy(btn, true, "保存");
     try {
       const next = await api("PATCH", "/api/security", body);
-      ok(`策略已保存（预设 ${next.preset}）`, "已清空 fail2ban 状态，新策略立即生效");
+      if (next.warnings && next.warnings.length) {
+        // 不阻断保存：交集为空是逐批收紧的常见中间态，但必须让人看见
+        toast(`策略已保存（预设 ${next.preset}，有告警）`, "info", next.warnings.join("；"));
+      } else {
+        ok(`策略已保存（预设 ${next.preset}）`, "已清空 fail2ban 状态，新策略立即生效");
+      }
       await renderSecurity();
     } catch (err) { fail("保存失败", err.message); }
     finally { setBusy(btn, false); }

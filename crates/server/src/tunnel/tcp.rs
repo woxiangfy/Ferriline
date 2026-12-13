@@ -119,9 +119,33 @@ pub(super) async fn accept_loop(
     tracing::info!(tunnel_id = ctx.tunnel_id, "隧道监听已停止");
 }
 
-/// 接入决策：来源 ACL → 目标健康 → accept 限速
+/// 一道闸门的结论
 ///
-/// 三条必须放在同一个函数里，因为**监听不一定归单条隧道所有**：SNI 分流端口由路由表
+/// 国家拒绝要带出「全局还是隧道拦的、来源属于哪个国家/地区」，所以不能只返回
+/// [`DropReason`]——那会把归因与日志需要的两个事实一起丢掉，拒绝路径再想拿回来
+/// 就得重算一遍规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gate {
+    Acl,
+    Geo(super::policy::CountryGate),
+    TargetDown,
+    RateLimit,
+}
+
+impl Gate {
+    pub(super) fn reason(self) -> DropReason {
+        match self {
+            Self::Acl => DropReason::Acl,
+            Self::Geo(_) => DropReason::Geo,
+            Self::TargetDown => DropReason::TargetDown,
+            Self::RateLimit => DropReason::RateLimit,
+        }
+    }
+}
+
+/// 接入决策：来源 ACL → 国家名单 → 目标健康 → accept 限速
+///
+/// 四道必须放在同一个函数里，因为**监听不一定归单条隧道所有**：SNI 分流端口由路由表
 /// 共享，连接在 `sni::handle` 里直接进入 `forward`，根本走不到 per-tunnel 的 accept
 /// 循环。初版把三道闸门写在 accept 循环里，结果 SNI 隧道的 ACL、accept 限速与
 /// 健康摘除全部静默失效（复审 R1）——配置看着生效，实际谁都能连。
@@ -130,41 +154,45 @@ pub(super) async fn accept_loop(
 /// 挡在限速之外；目标已判死时同样不消耗配额。限速只统计真正会进入转发的连接。
 pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
-    let Some(reason) = gate(per_sec, &ctx.rate, &ctx.policy, &ctx.health, &ctx.geo, peer) else {
+    let Some(gate) = gate(
+        per_sec,
+        &ctx.rate,
+        &ctx.policy,
+        &ctx.health,
+        &ctx.geo,
+        &ctx.security,
+        peer,
+    ) else {
         return true;
     };
-    ctx.counters.drop_inc(reason);
-    match reason {
-        DropReason::Acl => tracing::debug!(
+    ctx.counters.drop_inc(gate.reason());
+    match gate {
+        Gate::Acl => tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
             "来源地址不在隧道允许范围，已拒绝"
         ),
-        DropReason::Geo => {
-            crate::metrics::geo_denied_inc();
-            tracing::debug!(
-                tunnel_id = ctx.tunnel_id,
-                %peer,
-                "来源国家不在隧道允许范围，已拒绝"
-            );
-        }
-        DropReason::TargetDown => tracing::debug!(
+        // 国家拒绝的日志在 `note_country_denied` 里按 60s 窗口节流（含全局/隧道归属），
+        // 这里不再逐连接打一行：扫描流量下那就是个日志放大器
+        Gate::Geo(verdict) => ctx
+            .policy
+            .note_country_denied(ctx.tunnel_id, peer, &verdict),
+        Gate::TargetDown => tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
             "目标不可用，已快速拒绝连接"
         ),
-        DropReason::RateLimit => tracing::warn!(
+        Gate::RateLimit => tracing::warn!(
             tunnel_id = ctx.tunnel_id,
             %peer,
             per_sec,
             "公网 accept 速率超限，已丢弃连接"
         ),
-        _ => {}
     }
     false
 }
 
-/// 三道闸门的纯判定；`None` 表示放行
+/// 四道闸门的纯判定；`None` 表示放行
 ///
 /// 抽出来是为了让单测能钉住顺序：ACL/Geo/健康拒绝后，accept 限速的令牌必须原样保留。
 fn gate(
@@ -173,25 +201,27 @@ fn gate(
     policy: &SourcePolicy,
     health: &super::health::HealthCell,
     geo: &crate::geo::GeoStore,
+    security: &Security,
     peer: SocketAddr,
-) -> Option<DropReason> {
+) -> Option<Gate> {
     // 来源白/黑名单：不匹配就直接断开。放在限速之前，被拒来源不消耗配额。
     if !policy.permits(peer.ip()) {
         // 直接丢弃即可：不写流头，客户端侧不会为此建流
-        return Some(DropReason::Acl);
+        return Some(Gate::Acl);
     }
-    // 国家名单：两列为空时不查表，只有配置了才走 Geo 库
-    if !policy.permits_country(peer.ip(), geo) {
-        return Some(DropReason::Geo);
+    // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库
+    let verdict = policy.country_gate(peer.ip(), geo, security.global_geo());
+    if verdict != super::policy::CountryGate::Allow {
+        return Some(Gate::Geo(verdict));
     }
     // 目标已被客户端判定不可达：握手照收再立刻断开，用户侧表现为「秒失败」
     // 而不是等到超时。这里读的是最近一次上报的聚合值，过期会自动回到 unknown。
     if health.is_down() {
-        return Some(DropReason::TargetDown);
+        return Some(Gate::TargetDown);
     }
     // 每隧道 accept 限速：只统计通过来源与健康检查的连接（挡扫描与放大）
     if !rate.allow(per_sec) {
-        return Some(DropReason::RateLimit);
+        return Some(Gate::RateLimit);
     }
     None
 }
@@ -317,6 +347,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use crate::geo::GeoStore;
+    use crate::security::{Patch, Preset, Security};
     use crate::tunnel::health::{HEALTH_DOWN, HEALTH_UP, HealthCell};
     use crate::tunnel::{AcceptRate, SourcePolicy};
 
@@ -330,6 +361,21 @@ mod tests {
         cell
     }
 
+    /// 默认安全策略（全局国家名单为空，等价未启用）
+    fn security() -> Security {
+        security_with("", "")
+    }
+
+    /// 带全局国家名单的安全策略
+    fn security_with(allow: &str, deny: &str) -> Security {
+        let settings = crate::security::Settings {
+            allow_countries: allow.to_string(),
+            deny_countries: deny.to_string(),
+            ..Preset::Balanced.baseline()
+        };
+        Security::new(Preset::Balanced, settings, Patch::default(), false, false)
+    }
+
     fn empty_geo() -> GeoStore {
         GeoStore::new(
             std::env::temp_dir().join(format!("frl-geo-tcp-empty-{}", std::process::id())),
@@ -340,22 +386,49 @@ mod tests {
     #[test]
     fn acl_denial_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = SourcePolicy::new("10.0.0.0/8", "", "", "", 0, "none");
+        let global = crate::security::GlobalGeo::open();
+        let policy = SourcePolicy::new(&global, "10.0.0.0/8", "", "", "", 0, "none");
         let health = healthy();
         let geo = empty_geo();
 
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("203.0.113.9")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security(),
+                peer("203.0.113.9")
+            )
+            .map(Gate::reason),
             Some(DropReason::Acl)
         );
         // 唯一的一个令牌仍在：允许的来源第一次通过
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("10.1.2.3")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security(),
+                peer("10.1.2.3")
+            ),
             None
         );
         // 第二次才被限速
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("10.1.2.3")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security(),
+                peer("10.1.2.3")
+            )
+            .map(Gate::reason),
             Some(DropReason::RateLimit)
         );
     }
@@ -364,19 +437,37 @@ mod tests {
     #[test]
     fn target_down_does_not_consume_accept_rate() {
         let rate = AcceptRate::new();
-        let policy = SourcePolicy::new("", "", "", "", 0, "none");
+        let global = crate::security::GlobalGeo::open();
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
         let health = HealthCell::default();
         health.apply(HEALTH_DOWN);
         let geo = empty_geo();
 
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("203.0.113.9")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security(),
+                peer("203.0.113.9")
+            )
+            .map(Gate::reason),
             Some(DropReason::TargetDown)
         );
         // 健康恢复后第一次仍能通过，说明上一轮没有消耗令牌
         health.apply(HEALTH_UP);
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("203.0.113.9")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security(),
+                peer("203.0.113.9")
+            ),
             None
         );
     }
@@ -396,29 +487,99 @@ mod tests {
         geo.load().expect("加载测试库");
 
         let rate = AcceptRate::new();
-        let policy = SourcePolicy::new("", "", "", "XK", 0, "none");
+        let security = security_with("", "");
+        let policy = SourcePolicy::new(security.global_geo(), "", "", "", "XK", 0, "none");
         let health = healthy();
 
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("127.0.0.1")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security,
+                peer("127.0.0.1")
+            )
+            .map(Gate::reason),
             Some(DropReason::Geo)
         );
         // 私网未知来源放行，且没有消耗唯一令牌
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("10.1.2.3")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security,
+                peer("10.1.2.3")
+            ),
             None
         );
         assert_eq!(
-            gate(1, &rate, &policy, &health, &geo, peer("10.1.2.3")),
+            gate(
+                1,
+                &rate,
+                &policy,
+                &health,
+                &geo,
+                &security,
+                peer("10.1.2.3")
+            )
+            .map(Gate::reason),
             Some(DropReason::RateLimit)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// R1 回归（数据面视角）：隧道不限制，但全局配了 deny 时必须拦下来
+    ///
+    /// v1 的快路径会在这里放行——「配置看着生效、实际一条都不拦」。
+    #[test]
+    fn global_deny_blocks_tunnel_without_rules() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "frl-geo-tcp-global-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        std::fs::write(dir.join("country-v4.csv"), "203.0.113.0,203.0.113.255,XK\n")
+            .expect("写测试库");
+        let geo = GeoStore::new(dir.clone());
+        geo.load().expect("加载测试库");
+
+        let rate = AcceptRate::new();
+        let security = security_with("", "XK");
+        let policy = SourcePolicy::new(security.global_geo(), "", "", "", "", 0, "none");
+        let health = healthy();
+
+        let denied = gate(
+            1,
+            &rate,
+            &policy,
+            &health,
+            &geo,
+            &security,
+            peer("203.0.113.9"),
+        );
+        assert_eq!(denied.map(Gate::reason), Some(DropReason::Geo));
+        match denied {
+            Some(Gate::Geo(super::super::policy::CountryGate::Deny { scope, class })) => {
+                assert_eq!(scope, super::super::policy::DenyScope::Global);
+                assert_eq!(class.label(), "XK");
+            }
+            other => panic!("全局 deny 的归属不对: {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 热更新要如实上报「策略变了」：调用方据此落配置快照，漏报会让回滚丢字段
     #[test]
     fn policy_apply_reports_every_change() {
-        let policy = SourcePolicy::new("", "", "", "", 0, "none");
+        let global = crate::security::GlobalGeo::open();
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
         assert!(!policy.apply("", "", "", "", 0, "none"), "无变化不应上报");
         assert!(
             policy.apply("", "", "CN", "", 0, "none"),

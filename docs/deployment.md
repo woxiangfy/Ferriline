@@ -396,6 +396,14 @@ frl config import --in frl-config.json --dry-run
 隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，
 不联网、不调用外部 API。
 
+国家名单有**两级**：安全策略页的「来源与国家」是全局名单（对所有隧道生效，是合规下限），
+隧道自己的名单只能在它基础上**收窄**（拒绝取并集、允许取交集）。只想整机对中国大陆开放时，
+只配全局一份即可，不必逐条隧道填。
+
+> **两份文件都要放**：只放 `country-v4.csv` 时，所有 IPv6 访客都会因为「国家未知」被
+> 允许名单拒掉——这在日志里表现为 `country=unknown`，很容易误判成策略写错。
+> `frl geoip status` 在 `v6_rows=0` 且配了名单时会直接告警。
+
 **发行包已内置** `data/geoip/country-v4.csv.gz` / `country-v6.csv.gz`（落盘约 4.7 MB，
 解压后约 32 MB）。解压后在包目录直接 `./frl server` 就会按默认 `data_dir=./data` 加载；
 systemd / Docker 部署把整个 `data/geoip/` 复制到实际 `data_dir/geoip/` 即可。

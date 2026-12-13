@@ -16,6 +16,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::geo::CompiledRule;
 use crate::store::Store;
 
 mod abuse;
@@ -39,8 +40,8 @@ macro_rules! security_overrides {
         impl Patch {
             /// 应用到基线（字段级覆盖）
             pub fn apply_to(&self, mut settings: Settings) -> Settings {
-                $(if let Some(value) = self.$field {
-                    settings.$field = value;
+                $(if let Some(value) = self.$field.as_ref() {
+                    settings.$field = value.clone();
                 })+
                 settings
             }
@@ -53,8 +54,8 @@ macro_rules! security_overrides {
                 if let Some(value) = incoming.preset {
                     self.preset = Some(value);
                 }
-                $(if let Some(value) = incoming.$field {
-                    self.$field = Some(value);
+                $(if let Some(value) = incoming.$field.as_ref() {
+                    self.$field = Some(value.clone());
                 })+
             }
 
@@ -135,6 +136,9 @@ impl Preset {
                 block_secs: 600,
                 decoy_response: Decoy::Nginx404,
                 probe_rate_per_min: 60,
+                // 来源国家名单的基线一律为空：预设是容量/限流口径，国家是来源口径
+                allow_countries: String::new(),
+                deny_countries: String::new(),
             },
             Self::Balanced => Settings {
                 max_clients: 500,
@@ -152,6 +156,9 @@ impl Preset {
                 block_secs: 600,
                 decoy_response: Decoy::Nginx404,
                 probe_rate_per_min: 60,
+                // 来源国家名单的基线一律为空：预设是容量/限流口径，国家是来源口径
+                allow_countries: String::new(),
+                deny_countries: String::new(),
             },
             Self::Compat => Settings {
                 max_clients: 500,
@@ -169,6 +176,8 @@ impl Preset {
                 block_secs: 600,
                 decoy_response: Decoy::Unauthorized,
                 probe_rate_per_min: 0,
+                allow_countries: String::new(),
+                deny_countries: String::new(),
             },
         }
     }
@@ -226,6 +235,13 @@ pub struct Settings {
     pub decoy_response: Decoy,
     /// 每个 IP 每分钟允许的探测（未完成鉴权的建连）次数，0 = 关闭
     pub probe_rate_per_min: u32,
+    /// 全局允许来源国家（ISO 3166-1 两位码，逗号分隔）；空 = 不限
+    ///
+    /// 与隧道同名字段**逐字同构**，但语义是「下限」：合成规则 = deny 并集 + allow 交集，
+    /// 隧道只能收窄、永远不能放宽（见 `docs/implementation-plan/13-global-geo-acl.md`）。
+    pub allow_countries: String,
+    /// 全局拒绝来源国家；空 = 不限。`deny` 优先于两侧的 allow
+    pub deny_countries: String,
 }
 
 /// 局部覆盖（DB 存的就是它的 JSON；`None` 表示沿用基线）
@@ -248,6 +264,8 @@ pub struct Patch {
     pub block_secs: Option<u32>,
     pub decoy_response: Option<Decoy>,
     pub probe_rate_per_min: Option<u32>,
+    pub allow_countries: Option<String>,
+    pub deny_countries: Option<String>,
 }
 
 security_overrides!(
@@ -266,6 +284,8 @@ security_overrides!(
     block_secs,
     decoy_response,
     probe_rate_per_min,
+    allow_countries,
+    deny_countries,
 );
 
 /// 生效配置（含 TOML 项，供 UI 展示「哪些改不了」）
@@ -480,9 +500,84 @@ pub async fn load_from_db(store: &Store) -> Result<(Preset, Settings, Patch)> {
     Ok((preset, settings, patch))
 }
 
+/// 全局来源国家规则（带代际的持有者）
+///
+/// 每条隧道的 `SourcePolicy` 都缓存一份「全局 ∧ 隧道」的合成结果，靠代际判断是否需要
+/// 重算：全局改一次，N 条隧道各自重编译一次，热路径只剩两次原子读。
+///
+/// 写入顺序是硬约束：**先写规则、再递增代际**。读侧固定「先读代际、后读规则」，
+/// 这样最坏只是多重编译一次（下一次代际比对自愈），不会把旧规则永久钉在新代际上。
+pub struct GlobalGeo {
+    generation: AtomicU64,
+    rule: RwLock<Arc<CompiledRule>>,
+}
+
+impl GlobalGeo {
+    /// 未配置的默认句柄（测试，以及只有隧道级名单的部署）
+    pub fn open() -> Self {
+        Self {
+            generation: AtomicU64::new(1),
+            rule: RwLock::new(Arc::new(empty_rule())),
+        }
+    }
+
+    /// 按名单构造（测试与 `Security::new` 共用同一条编译路径）
+    pub fn configured(allow: &str, deny: &str) -> Self {
+        let geo = Self::open();
+        geo.replace(compile_rule(allow, deny));
+        geo
+    }
+
+    fn from_settings(settings: &Settings) -> Self {
+        Self::configured(&settings.allow_countries, &settings.deny_countries)
+    }
+
+    /// 当前代际；读侧先取它，再取 `rule()`
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 当前规则快照（拒绝路径做归属时需要）
+    pub fn rule(&self) -> Arc<CompiledRule> {
+        Arc::clone(&self.rule.read().unwrap_or_else(|err| err.into_inner()))
+    }
+
+    /// 换规则并推进代际；顺序不可颠倒（读侧「先代际后规则」依赖它）
+    pub(crate) fn replace(&self, rule: CompiledRule) {
+        *self.rule.write().unwrap_or_else(|err| err.into_inner()) = Arc::new(rule);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// 编译全局名单；解析失败按「拒绝一切」兜底并留一条 error
+///
+/// 运行期兜底而不是塞进 [`Settings::validate`]：后者失败会让 `load_from_db` 整体回落到
+/// 预设基线，一个手改的错码就会把全局名单连同其它已收紧字段一起静默清空（等于放宽）。
+fn compile_rule(allow: &str, deny: &str) -> CompiledRule {
+    match CompiledRule::parse(allow, deny) {
+        Ok(rule) => rule,
+        Err(err) => {
+            tracing::error!(
+                allow_countries = allow,
+                deny_countries = deny,
+                %err,
+                "全局来源国家名单无法解析，已按「拒绝所有来源」处理"
+            );
+            CompiledRule::deny_all()
+        }
+    }
+}
+
+/// 空名单的编译结果（不可能失败，避免 `open()` 里出现 `unwrap`）
+fn empty_rule() -> CompiledRule {
+    CompiledRule::parse("", "").unwrap_or_else(|_| CompiledRule::deny_all())
+}
+
 /// 运行时策略持有者：读多写少，热更新时整体替换
 pub struct Security {
     loaded: RwLock<Arc<Loaded>>,
+    /// 全局来源国家规则（与 `loaded.settings` 一起热更新）
+    global_geo: GlobalGeo,
     abuse: AbuseGuard,
     /// 因封禁而拒绝的连接数
     blocked_conns: AtomicU64,
@@ -499,6 +594,7 @@ impl Security {
         plaintext: bool,
     ) -> Self {
         Self {
+            global_geo: GlobalGeo::from_settings(&settings),
             loaded: RwLock::new(Arc::new(Loaded {
                 preset,
                 settings,
@@ -535,6 +631,11 @@ impl Security {
     pub async fn reload(&self, store: &Store) -> Result<Arc<Loaded>> {
         let (preset, settings, overrides) = load_from_db(store).await?;
         let old = self.current();
+        // 全局国家规则跟着 `settings` 一起换：代际 +1，各隧道在下一次判定时惰性重编译
+        self.global_geo.replace(compile_rule(
+            &settings.allow_countries,
+            &settings.deny_countries,
+        ));
         let next = Arc::new(Loaded {
             preset,
             settings,
@@ -545,6 +646,11 @@ impl Security {
         *self.loaded.write().unwrap_or_else(|err| err.into_inner()) = Arc::clone(&next);
         self.abuse.clear();
         Ok(next)
+    }
+
+    /// 全局来源国家规则句柄（数据面判定与指标共用）
+    pub fn global_geo(&self) -> &GlobalGeo {
+        &self.global_geo
     }
 
     pub fn abuse(&self) -> &AbuseGuard {
@@ -755,5 +861,37 @@ mod tests {
                 "Settings 字段 {key} 不在覆盖清单里"
             );
         }
+    }
+
+    /// 全局国家规则随 `Security` 构造载入，并在重载时推进代际
+    #[test]
+    fn global_geo_tracks_settings_and_generation() {
+        let settings = Settings {
+            allow_countries: "cn,hk".to_string(),
+            deny_countries: String::new(),
+            ..Preset::Balanced.baseline()
+        };
+        let security = Security::new(Preset::Balanced, settings, Patch::default(), false, false);
+        let geo = security.global_geo();
+        let first = geo.generation();
+        let code = crate::geo::Class::Country(crate::geo::Country::parse("CN").unwrap());
+        assert!(geo.rule().decide(code), "CN 应在允许名单内");
+
+        geo.replace(crate::geo::CompiledRule::parse("", "CN").unwrap());
+        assert_eq!(geo.generation(), first + 1, "换规则必须推进代际");
+        assert!(!geo.rule().decide(code), "CN 现在在拒绝名单内");
+    }
+
+    /// 非法名单不能让服务端起不来，也不能放宽：编译失败按「拒绝一切」兜底
+    #[test]
+    fn broken_global_list_falls_closed() {
+        let settings = Settings {
+            allow_countries: "China".to_string(),
+            ..Preset::Balanced.baseline()
+        };
+        let security = Security::new(Preset::Balanced, settings, Patch::default(), false, false);
+        let geo = security.global_geo();
+        assert!(!geo.rule().is_open(), "非法名单不能被当成「未启用」");
+        assert!(!geo.rule().decide(crate::geo::Class::Unknown));
     }
 }

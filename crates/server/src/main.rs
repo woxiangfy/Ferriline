@@ -301,13 +301,32 @@ async fn run_server(
         tracing::warn!("管理面尚未设置管理员口令：执行 frl admin set-password 后即可登录 UI");
     }
 
-    // 数据面国家黑白名单：本地库，只在「有隧道配置了名单」时强制可用
+    // 数据面国家黑白名单：本地库，只在「全局或任一隧道配了名单」时强制可用
     let geo = Arc::new(geo::GeoStore::new(config.geoip_dir()));
-    let geo_configured = store
-        .tunnels()
-        .await?
-        .iter()
-        .any(|row| !row.allow_countries.is_empty() || !row.deny_countries.is_empty());
+    // 用**原始字符串**判断，不看编译结果：非法名单会被编译成 deny_all，
+    // 那时反而更需要库，按编译结果判会得到「不拦」的反向结论
+    let global_allow = {
+        let loaded = security.current();
+        loaded.settings.allow_countries.clone()
+    };
+    let global_deny = {
+        let loaded = security.current();
+        loaded.settings.deny_countries.clone()
+    };
+    if !global_allow.trim().is_empty() || !global_deny.trim().is_empty() {
+        tracing::info!(
+            allow = %global_allow,
+            deny = %global_deny,
+            "全局来源国家名单已启用（隧道名单只能在此基础上收窄）"
+        );
+    }
+    let geo_configured = !global_allow.trim().is_empty()
+        || !global_deny.trim().is_empty()
+        || store
+            .tunnels()
+            .await?
+            .iter()
+            .any(|row| !row.allow_countries.is_empty() || !row.deny_countries.is_empty());
     let geo_load = {
         let geo = Arc::clone(&geo);
         tokio::task::spawn_blocking(move || geo.load())

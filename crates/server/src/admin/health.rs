@@ -177,9 +177,22 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     );
     counter(
         &mut out,
+        "frl_geo_global_denied_total",
+        "被全局来源国家名单拒绝的连接/包数（与 geo_denied_total 之差为隧道名单拦下的）",
+        crate::metrics::geo_global_denied_total().to_string(),
+    );
+    counter(
+        &mut out,
         "frl_geo_load_errors_total",
         "GeoIP 库加载/重载失败次数（失败保留上一份快照）",
         crate::metrics::geo_load_errors_total().to_string(),
+    );
+    // 全局规则代际：改完名单后确认「是否已在数据面生效」的唯一客观依据
+    gauge(
+        &mut out,
+        "frl_geo_rule_generation",
+        "全局来源国家规则代际（每次策略重载 +1）",
+        state.security.global_geo().generation().to_string(),
     );
     // GeoIP 状态来自进程内快照：库缺失时 `frl_geo_db_ok=0`，但数据面按「未配置即放行」继续
     let geo = state.tunnels.geo().status();
@@ -309,6 +322,10 @@ pub(super) async fn metrics_json(State(state): State<AdminState>) -> impl IntoRe
             "stale": geo.stale,
             "generation": geo.generation,
             "denied_total": crate::metrics::geo_denied_total(),
+            "global_denied_total": crate::metrics::geo_global_denied_total(),
+            "rule_generation": state.security.global_geo().generation(),
+            "allow_countries": state.security.current().settings.allow_countries.clone(),
+            "deny_countries": state.security.current().settings.deny_countries.clone(),
         },
     });
     (StatusCode::OK, Json(body))

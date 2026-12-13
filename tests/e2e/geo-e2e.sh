@@ -24,6 +24,7 @@ PORT_TCP_ALLOW=${PORT_TCP_ALLOW:-10022}
 PORT_TCP_OTHER=${PORT_TCP_OTHER:-10023}
 PORT_UDP_DENY=${PORT_UDP_DENY:-10024}
 PORT_UDP_ALLOW=${PORT_UDP_ALLOW:-10025}
+PORT_TCP_OPEN=${PORT_TCP_OPEN:-10026}
 
 BIN="$ROOT/target/debug"
 if [ -x "$BIN/frl.exe" ]; then FRL="$BIN/frl.exe"; FRLC="$BIN/frlc.exe"
@@ -213,6 +214,94 @@ case "$metrics" in
 esac
 ok "指标就绪（db_ok / rows / denied_total）"
 
+
+step "全局名单：与隧道两级合成（AND，隧道只能更严）"
+# 一条完全不配国家规则的隧道：专门用来验证「全局对未配置的隧道也生效」
+create_tunnel geo-a tcp-open tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP_OPEN" \
+  >"$LOGS/tunnel-open.log" 2>&1 || die "新增无国家规则隧道失败：$(cat "$LOGS/tunnel-open.log")"
+deadline=$((SECONDS + WAIT_SECS))
+while :; do
+  case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+    *"frl_tunnels_running 6"*) break ;;
+  esac
+  [ "$SECONDS" -lt "$deadline" ] || die "第 6 条隧道未在 ${WAIT_SECS}s 内 running"
+  sleep 0.3
+done
+if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_OPEN" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-open.log" 2>&1; then
+  die "未配置国家规则的隧道被误拒：$(tail -n 5 "$LOGS/bench-open.log")"
+fi
+ok "隧道无规则 → 全局也空，正常转发"
+
+# ① 全局 deny XK：对本机来源（库标为 XK）生效，且必须记日志与全局归因指标
+resp=$(api PATCH /api/security '{"deny_countries":"XK"}')
+case "$resp" in
+  *'"deny_countries":"XK"'*) ;;
+  *) die "写入全局 deny_countries 失败：$resp" ;;
+esac
+if "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_OPEN" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-open-global.log" 2>&1; then
+  die "全局 deny_countries=XK 未拦住无规则隧道（快路径越过了代际？）"
+fi
+ok "全局 deny → 无规则隧道被拒（R1：配置不再被快路径跳过）"
+if ! grep -q '来源国家被拒绝' "$LOGS/server.log"; then
+  die "被拦截的来源没有写日志：$(grep -c . "$LOGS/server.log") 行里找不到「来源国家被拒绝」"
+fi
+ok "拒绝事件已记日志（含国家与归属）"
+metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+case "$metrics" in
+  *"frl_geo_global_denied_total 0"*) die "全局拒绝没有计入 frl_geo_global_denied_total" ;;
+  *"frl_geo_global_denied_total"*) ;;
+  *) die "/metrics 缺 frl_geo_global_denied_total" ;;
+esac
+ok "全局拒绝单独计数（frl_geo_global_denied_total）"
+
+# ② 隧道 allow XK + 全局 deny XK：deny 取并集，隧道放不开
+if "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_ALLOW" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-allow-global-deny.log" 2>&1; then
+  die "隧道 allow_countries=XK 绕过了全局 deny_countries=XK"
+fi
+ok "隧道 allow 无法放宽全局 deny"
+# 清空全局 deny：同一隧道立即恢复（热生效，不需要重启）
+api PATCH /api/security '{"deny_countries":""}' >"$LOGS/patch-clear-deny.log" 2>&1 \
+  || die "清空全局 deny 失败"
+if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_ALLOW" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-allow-restored.log" 2>&1; then
+  die "清空全局名单后隧道未恢复：$(tail -n 5 "$LOGS/bench-allow-restored.log")"
+fi
+ok "清空全局 → 隧道规则立即接管（热生效）"
+
+# ③ 全局 allow XK：无规则隧道继承放行
+api PATCH /api/security '{"allow_countries":"XK"}' >"$LOGS/patch-allow.log" 2>&1 \
+  || die "写入全局 allow_countries 失败"
+if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_OPEN" --bytes 65536 --conns 2 \
+     >"$LOGS/bench-open-allow.log" 2>&1; then
+  die "全局 allow_countries=XK 误拒了本机来源：$(tail -n 5 "$LOGS/bench-open-allow.log")"
+fi
+ok "全局 allow → 无规则隧道继承放行"
+
+# ④ allow 交集为空：写入返回 warnings（不阻断），运行期全拒
+resp=$(api PATCH /api/security '{"allow_countries":"CN"}')
+case "$resp" in
+  *'"warnings"'*) ;;
+  *) die "全局 allow=CN 与隧道 allow=XK 交集为空，但没有告警：$resp" ;;
+esac
+ok "交集为空 → 写入成功并带 warnings"
+if "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_ALLOW" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-intersect.log" 2>&1; then
+  die "全局 allow=CN + 隧道 allow=XK 交集为空，仍然放行了"
+fi
+ok "交集为空 → 运行期全拒（fail-closed）"
+
+# 恢复：后续「库缺失必须拒绝启动」依赖的是隧道本身的名单，全局清空即可
+api PATCH /api/security '{"allow_countries":"","deny_countries":""}' >"$LOGS/patch-reset.log" 2>&1 \
+  || die "清空全局名单失败"
+if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_OPEN" --bytes 4096 --conns 1 \
+     >"$LOGS/bench-open-final.log" 2>&1; then
+  die "清空全局名单后无规则隧道未恢复"
+fi
+ok "全局名单清空 → 回到「不按国家限制」"
+
 step "失败语义：库缺失时拒绝启动"
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
@@ -239,4 +328,4 @@ set -e
 grep -q '无法解析' "$LOGS/geoip-reload-bad.log" || die "未报出解析错误：$(cat "$LOGS/geoip-reload-bad.log")"
 ok "损坏库 → reload 非零退出并报出解析错误"
 
-step "通过（端口 $PORT_CARRIER/$PORT_TCP_DENY-$PORT_UDP_ALLOW/$PORT_ECHO）"
+step "通过（端口 $PORT_CARRIER/$PORT_TCP_DENY-$PORT_TCP_OPEN/$PORT_UDP_ALLOW/$PORT_ECHO）"

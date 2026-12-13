@@ -131,6 +131,7 @@ impl Supervisor {
                     }
                     None => {
                         let policy = Arc::new(SourcePolicy::new(
+                            self.security.global_geo(),
                             &row.allow_cidrs,
                             &row.deny_cidrs,
                             &row.allow_countries,

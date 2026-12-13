@@ -5,17 +5,116 @@
 //!
 //! 刻意做成「可原地更新」而不是随监听重建：改一条 CIDR 就断掉在途连接没有任何
 //! 道理，而重建监听还要冒一次 bind 失败的风险。
+//!
+//! 国家名单是**两级**的：全局（安全策略）是下限，隧道只能收窄。合成结果按全局规则的
+//! 代际缓存，热路径只有两次原子读 + 一次查库 + 一到两次位测试，见
+//! `docs/implementation-plan/13-global-geo-acl.md`。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::RwLock as StdRwLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
-/// 隧道级运行期策略：来源过滤与限速
+use crate::geo::{Class, CompiledRule, GeoStore};
+use crate::security::GlobalGeo;
+
+/// 拒绝日志的汇总窗口：同一隧道一个窗口最多 1 条 warn + 1 条汇总
+///
+/// 一条被拒连接打一行日志，等于给扫描者一个日志放大器（几十万行把有用的记录冲掉，
+/// 还会拖慢日志落盘）。首条立刻可见，之后按窗口汇总，既答得出「谁在被拒」，
+/// 也答得出「一共拒了多少」。
+const DENY_LOG_WINDOW_MS: i64 = 60_000;
+
+/// 拒绝是哪一级规则做的（日志与指标归因）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenyScope {
+    Global,
+    Tunnel,
+}
+
+impl DenyScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Tunnel => "tunnel",
+        }
+    }
+}
+
+/// 国家判定的结论
+///
+/// 带出 `scope` 与 `class` 是为了让拒绝路径能记日志、记指标，而不必再算一遍规则：
+/// 只返回 `bool` 的话，「谁拦的」和「什么国家」都丢了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountryGate {
+    Allow,
+    Deny { scope: DenyScope, class: Class },
+}
+
+/// 拒绝日志的节流状态：无锁快路径，只有真正要输出时才动一次 CAS
+#[derive(Default)]
+struct DenyLog {
+    /// 上次输出之后又累计了多少次（下一个窗口的汇总数）
+    pending: AtomicU64,
+    /// 下次允许输出的时刻（ms），0 = 还没输出过（首次）
+    next_at: AtomicI64,
+}
+
+/// 这一次拒绝要不要打日志
+enum DenyNote {
+    /// 窗口内，只累计
+    Skip,
+    /// 首次（或上一个窗口早已结束后的第一条）：完整 warn
+    First,
+    /// 窗口汇总：另有 `suppressed` 条被合并进来
+    Summary { suppressed: u64 },
+}
+
+impl DenyLog {
+    fn note(&self, now: i64) -> DenyNote {
+        let _pending = self.pending.fetch_add(1, Ordering::Relaxed);
+        let next = self.next_at.load(Ordering::Relaxed);
+        if next != 0 && now < next {
+            return DenyNote::Skip;
+        }
+        // CAS 抢占输出权：并发下只有一个线程打日志，其余照常累计
+        if self
+            .next_at
+            .compare_exchange(
+                next,
+                now.saturating_add(DENY_LOG_WINDOW_MS),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return DenyNote::Skip;
+        }
+        // 本次这一条单独算，不重复计入「被合并」的数
+        let suppressed = self.pending.swap(0, Ordering::Relaxed).saturating_sub(1);
+        if next == 0 {
+            DenyNote::First
+        } else {
+            DenyNote::Summary { suppressed }
+        }
+    }
+}
+
+/// 隧道级运行期策略：来源过滤、国家名单与限速
 pub(crate) struct SourcePolicy {
     acl: StdMutex<Option<crate::acl::Acl>>,
     raw: StdMutex<(String, String)>,
-    countries: StdMutex<crate::geo::CountryRule>,
+    /// 隧道自身规则（`apply` 时整体替换）
+    own: StdRwLock<Arc<CompiledRule>>,
+    /// 「全局 ∧ 隧道」的合成结果
+    effective: StdRwLock<Arc<CompiledRule>>,
+    /// 合成时用的全局代际；0 = 待重算
+    stamp: AtomicU64,
+    /// 合成结果是否未启用（快路径）；**必须在代际比对之后读**
+    gate_open: AtomicBool,
     raw_countries: StdMutex<(String, String)>,
+    deny_log: DenyLog,
     /// 每方向限速（字节/秒），0 = 不限
     rate_bps: AtomicU64,
     /// PROXY protocol 注入模式（`ProxyMode` 的 u8 值）
@@ -24,6 +123,7 @@ pub(crate) struct SourcePolicy {
 
 impl SourcePolicy {
     pub(crate) fn new(
+        global: &GlobalGeo,
         allow: &str,
         deny: &str,
         allow_countries: &str,
@@ -31,11 +131,17 @@ impl SourcePolicy {
         rate_kbps: i64,
         proxy_proto: &str,
     ) -> Self {
+        let own = Arc::new(parse_countries_or_deny(allow_countries, deny_countries));
+        let (effective, stamp) = compose(global, &own);
         Self {
             acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
             raw: StdMutex::new((allow.to_string(), deny.to_string())),
-            countries: StdMutex::new(parse_countries_or_deny(allow_countries, deny_countries)),
+            gate_open: AtomicBool::new(effective.is_open()),
+            effective: StdRwLock::new(effective),
+            own: StdRwLock::new(own),
+            stamp: AtomicU64::new(stamp),
             raw_countries: StdMutex::new((allow_countries.to_string(), deny_countries.to_string())),
+            deny_log: DenyLog::default(),
             rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
             proxy: AtomicU8::new(parse_proxy_mode(proxy_proto).as_u8()),
         }
@@ -56,15 +162,97 @@ impl SourcePolicy {
         }
     }
 
-    /// 国家黑白名单；两列都空时直接放行，不查 Geo 库
+    /// 国家判定：全局 ∧ 隧道，一次查库
     ///
-    /// 这里**不克隆规则**：UDP 每个包都会走一遍，克隆两个 `Vec` 等于给高 pps 场景
-    /// 加一份无谓的分配。锁只覆盖纯内存判定，写侧（配置变更）极少，不会成为热点。
-    pub(crate) fn permits_country(&self, ip: IpAddr, geo: &crate::geo::GeoStore) -> bool {
-        self.countries
-            .lock()
+    /// 顺序是硬约束：**先比代际、再读 `gate_open`**。反过来写的话，「两级原本都空
+    /// （open = true）→ 管理员配了全局名单」之后快路径会永远先返回放行，配置看着
+    /// 生效、实际一条都不拦（v1 的原样错误）。
+    pub(crate) fn country_gate(
+        &self,
+        ip: IpAddr,
+        geo: &GeoStore,
+        global: &GlobalGeo,
+    ) -> CountryGate {
+        if self.stamp.load(Ordering::Acquire) != global.generation() {
+            self.rebuild(global);
+        }
+        if self.gate_open.load(Ordering::Acquire) {
+            return CountryGate::Allow;
+        }
+        let class = geo.classify(ip);
+        let allowed = self
+            .effective
+            .read()
             .unwrap_or_else(|err| err.into_inner())
-            .permits(ip, geo)
+            .decide(class);
+        if allowed {
+            return CountryGate::Allow;
+        }
+        // 归属只在拒绝路径上再求一次全局规则：位测试纳秒级，拒绝洪水也不成瓶颈
+        let scope = if global.rule().decide(class) {
+            DenyScope::Tunnel
+        } else {
+            DenyScope::Global
+        };
+        CountryGate::Deny { scope, class }
+    }
+
+    /// 记一次国家拒绝：指标 + 节流日志（TCP 与 UDP 共用，口径一致）
+    pub(crate) fn note_country_denied(&self, tunnel_id: i64, peer: SocketAddr, gate: &CountryGate) {
+        crate::metrics::geo_denied_inc();
+        let CountryGate::Deny { scope, class } = *gate else {
+            return;
+        };
+        if scope == DenyScope::Global {
+            crate::metrics::geo_global_denied_inc();
+        }
+        let cause = self
+            .effective
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .deny_cause(class);
+        let now = crate::store::now_ms();
+        match self.deny_log.note(now) {
+            DenyNote::Skip => {}
+            DenyNote::First => tracing::warn!(
+                tunnel_id,
+                %peer,
+                country = %class.label(),
+                scope = %scope.as_str(),
+                cause = %cause,
+                "来源国家被拒绝（首次；同一隧道每 60s 汇总一次）"
+            ),
+            DenyNote::Summary { suppressed } => tracing::info!(
+                tunnel_id,
+                country = %class.label(),
+                scope = %scope.as_str(),
+                cause = %cause,
+                suppressed,
+                %peer,
+                "来源国家拒绝汇总（上一窗口）"
+            ),
+        }
+    }
+
+    /// 按全局代际重编译合成规则
+    ///
+    /// 读序固定「先代际、后规则」：反过来会把**旧规则钉在新代际上**，此后代际一致、
+    /// 永不纠正。写序固定 `effective → gate_open → stamp`：`stamp` 是读者判断
+    /// 「能不能用这份合成结果」的唯一依据，必须最后落；`gate_open` 若晚于 `stamp`
+    /// 写入，读者可能拿新代际配上旧的 `open = true`，直接放行一切。
+    fn rebuild(&self, global: &GlobalGeo) {
+        let generation = global.generation();
+        let global_rule = global.rule();
+        let next = {
+            let own = self.own.read().unwrap_or_else(|err| err.into_inner());
+            Arc::new(CompiledRule::compose(&global_rule, &own))
+        };
+        *self
+            .effective
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Arc::clone(&next);
+        self.gate_open.store(next.is_open(), Ordering::Release);
+        self.stamp.store(generation, Ordering::Release);
     }
 
     pub(crate) fn rate_bps(&self) -> Option<u64> {
@@ -119,15 +307,27 @@ impl SourcePolicy {
             if raw.0 == allow_countries && raw.1 == deny_countries {
                 false
             } else {
-                *self.countries.lock().unwrap_or_else(|err| err.into_inner()) =
-                    parse_countries_or_deny(allow_countries, deny_countries);
+                *self.own.write().unwrap_or_else(|err| err.into_inner()) =
+                    Arc::new(parse_countries_or_deny(allow_countries, deny_countries));
                 *raw = (allow_countries.to_string(), deny_countries.to_string());
+                // 自身规则变了：把代际标记成「待重算」，下一次判定时合成
+                self.stamp.store(0, Ordering::Release);
                 true
             }
         };
 
         rate_changed || acl_changed || geo_changed || proxy_changed
     }
+}
+
+/// 先读全局代际、再读全局规则，合成出隧道生效规则
+fn compose(global: &GlobalGeo, own: &Arc<CompiledRule>) -> (Arc<CompiledRule>, u64) {
+    let generation = global.generation();
+    let global_rule = global.rule();
+    (
+        Arc::new(CompiledRule::compose(&global_rule, own)),
+        generation,
+    )
 }
 
 /// 解析来源规则；解析失败一律退化成「全部拒绝」并打错误日志
@@ -146,8 +346,8 @@ fn parse_acl_or_deny(allow: &str, deny: &str) -> crate::acl::Acl {
 }
 
 /// 国家规则的兜底与 CIDR 一致：解析失败按「拒绝一切」处理
-fn parse_countries_or_deny(allow: &str, deny: &str) -> crate::geo::CountryRule {
-    match crate::geo::CountryRule::parse(allow, deny) {
+fn parse_countries_or_deny(allow: &str, deny: &str) -> CompiledRule {
+    match CompiledRule::parse(allow, deny) {
         Ok(rule) => rule,
         Err(err) => {
             tracing::error!(
@@ -156,7 +356,7 @@ fn parse_countries_or_deny(allow: &str, deny: &str) -> crate::geo::CountryRule {
                 %err,
                 "来源国家规则无法解析，已按「拒绝所有来源」处理"
             );
-            crate::geo::CountryRule::deny_all()
+            CompiledRule::deny_all()
         }
     }
 }
@@ -173,5 +373,118 @@ fn parse_proxy_mode(value: &str) -> frl_proto::stream::ProxyMode {
             tracing::error!(proxy_proto = value, "PROXY 模式非法，已按「不注入」处理");
             frl_proto::stream::ProxyMode::None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    fn temp_geo(tag: &str, rows: &str) -> (GeoStore, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "frl-geo-policy-{}-{}-{}",
+            std::process::id(),
+            tag,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        std::fs::write(dir.join("country-v4.csv"), rows).expect("写测试库");
+        let geo = GeoStore::new(dir.clone());
+        geo.load().expect("加载测试库");
+        (geo, dir)
+    }
+
+    /// R1 回归：两级原本都空（open=true）→ 写入全局 deny → 首个连接必须被拒
+    #[test]
+    fn open_shortcut_must_not_skip_generation() {
+        let (geo, dir) = temp_geo("open", "203.0.113.0,203.0.113.255,XK\n");
+        let global = GlobalGeo::configured("", "");
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(policy.country_gate(peer, &geo, &global), CountryGate::Allow);
+
+        // 管理员写入全局 deny：代际 +1，快路径必须失效
+        global.replace(CompiledRule::parse("", "XK").unwrap());
+        match policy.country_gate(peer, &geo, &global) {
+            CountryGate::Deny { scope, class } => {
+                assert_eq!(scope, DenyScope::Global, "必须归因到全局规则");
+                assert_eq!(class.label(), "XK");
+            }
+            other => panic!("全局 deny 未生效: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 隧道自身规则变化也要立即生效（`apply` 把代际标记成待重算）
+    #[test]
+    fn tunnel_rule_change_takes_effect() {
+        let (geo, dir) = temp_geo("apply", "203.0.113.0,203.0.113.255,XK\n");
+        let global = GlobalGeo::configured("", "");
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(policy.country_gate(peer, &geo, &global), CountryGate::Allow);
+
+        assert!(policy.apply("", "", "", "XK", 0, "none"));
+        match policy.country_gate(peer, &geo, &global) {
+            CountryGate::Deny { scope, .. } => assert_eq!(scope, DenyScope::Tunnel),
+            other => panic!("隧道 deny 未生效: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 全局 allow 与隧道 allow 交集为空 → 全拒，不能退化成「不限」
+    #[test]
+    fn empty_allow_intersection_rejects_everything() {
+        let (geo, dir) = temp_geo(
+            "intersect",
+            "203.0.113.0,203.0.113.255,CN\n198.51.100.0,198.51.100.255,US\n",
+        );
+        let global = GlobalGeo::configured("CN", "");
+        let policy = SourcePolicy::new(&global, "", "", "US", "", 0, "none");
+        // 全局放行的 CN 也被隧道收窄掉了；归属记为隧道——全局单独判定是放行的，
+        // 是隧道这条 allow 把交集收成了空集
+        assert!(matches!(
+            policy.country_gate("203.0.113.9".parse().unwrap(), &geo, &global),
+            CountryGate::Deny {
+                scope: DenyScope::Tunnel,
+                ..
+            }
+        ));
+        // 私网仍放行：本地访问不被误伤
+        assert_eq!(
+            policy.country_gate("192.168.1.9".parse().unwrap(), &geo, &global),
+            CountryGate::Allow
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 日志节流：首条 warn，其后按窗口汇总，窗口内不重复刷
+    #[test]
+    fn deny_log_emits_first_then_summarizes() {
+        let log = DenyLog::default();
+        assert!(matches!(log.note(1_000), DenyNote::First));
+        for _ in 0..3 {
+            assert!(matches!(log.note(1_100), DenyNote::Skip));
+        }
+        match log.note(70_000) {
+            DenyNote::Summary { suppressed } => assert_eq!(suppressed, 3),
+            _ => panic!("窗口到点必须输出汇总"),
+        }
+        assert!(matches!(log.note(70_001), DenyNote::Skip));
+    }
+
+    /// 同一时刻多个线程同时到点：只有一个能拿到输出权（不刷屏）
+    #[test]
+    fn deny_log_cas_allows_one_output_per_window() {
+        let log = DenyLog::default();
+        assert!(matches!(log.note(1_000), DenyNote::First));
+        let a = log.note(61_000);
+        let b = log.note(61_000);
+        assert!(matches!(a, DenyNote::Summary { .. }));
+        assert!(matches!(b, DenyNote::Skip));
     }
 }

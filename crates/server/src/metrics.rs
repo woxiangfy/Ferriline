@@ -15,6 +15,7 @@ static BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static CONNLOG_DROPPED: AtomicU64 = AtomicU64::new(0);
 static GEO_DENIED: AtomicU64 = AtomicU64::new(0);
+static GEO_GLOBAL_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_LOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// 数据面累计流量（进程级，只会递增）
@@ -69,6 +70,18 @@ pub fn geo_denied_inc() {
 
 pub fn geo_denied_total() -> u64 {
     GEO_DENIED.load(Ordering::Relaxed)
+}
+
+/// 被**全局**名单拒绝的次数（与总量之差即隧道名单拦下的）
+///
+/// 只留单一丢弃原因 `geo` 的话，线上分不清「全局合规下限在起作用」还是「某条隧道
+/// 收得太紧」——前者要去调策略、后者要去调那条隧道，处置完全不同。
+pub fn geo_global_denied_inc() {
+    GEO_GLOBAL_DENIED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn geo_global_denied_total() -> u64 {
+    GEO_GLOBAL_DENIED.load(Ordering::Relaxed)
 }
 
 /// GeoIP 库加载/重载失败次数（失败时保留上一份快照，但要能被告警看到）

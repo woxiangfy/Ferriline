@@ -109,6 +109,11 @@ pub(super) async fn rollback(
         .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
     // 让 supervisor 收敛：监听重建、在线客户端拿到新配置
     state.tunnels.notify_as(&session.user);
+    // 安全策略（含全局来源国家名单）也在快照里：不重载的话，库里回滚了、
+    // 进程内还是旧规则——「回滚了但没生效」是最难查的一类问题。
+    if let Err(err) = state.security.reload(&state.store).await {
+        tracing::warn!(error = %err, "回滚后重载安全策略失败，请再保存一次安全策略");
+    }
     audit_op(
         &state,
         &session,

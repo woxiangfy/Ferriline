@@ -126,14 +126,15 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
             );
             continue;
         }
-        if !ctx.policy.permits_country(peer.ip(), &ctx.geo) {
+        // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库。
+        // 与 TCP 走同一个判定入口，日志与指标口径也一致（含全局/隧道归属）。
+        let verdict = ctx
+            .policy
+            .country_gate(peer.ip(), &ctx.geo, ctx.security.global_geo());
+        if verdict != crate::tunnel::CountryGate::Allow {
             ctx.counters.drop_inc(DropReason::Geo);
-            crate::metrics::geo_denied_inc();
-            tracing::debug!(
-                tunnel_id = ctx.tunnel_id,
-                %peer,
-                "来源国家不在隧道允许范围，UDP 包已丢弃"
-            );
+            ctx.policy
+                .note_country_denied(ctx.tunnel_id, peer, &verdict);
             continue;
         }
         let payload = &buf[..len];

@@ -287,7 +287,7 @@ CIDR/Geo 拒绝的来源继续消耗 `accept_rate_per_tunnel`，持续扫描可�
 | D3 | 私网/未知语义 | 私网「查表为空则放行」，未知公网 allow 拒 / deny 放 |
 | D4 | 库不可用时写入 | 直接 `422`；启动时已配置则启动失败 |
 | D5 | ACL 与限速顺序 | 来源检查在前；`rate_limit` 只统计通过来源与健康检查的连接（已有用例） |
-| D6 | 全局数据面默认名单 | 本期不做；需要时单独立项，不与 per-tunnel 混在一起 |
+| D6 | 全局数据面默认名单 | **已实施（2026-12-13）**：进 `settings.security`，与隧道两级合成（deny 并集 / allow 交集，隧道只能更严），见 [13-global-geo-acl.md](13-global-geo-acl.md) |
 | D7 | 反代/CDN | 本期明确不支持；需要时单独立项 PROXY protocol v2 |
 
 ## 13. 风险与对策

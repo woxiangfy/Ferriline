@@ -22,6 +22,7 @@
 | [10-tier2-design.md](implementation-plan/10-tier2-design.md) | 第二梯队（0.2 之后）五项能力的设计：多客户端主备、承载择优、配置回滚、管理面自签 TLS、管理面随机入口路径 | 排 0.2 之后的工作时读（C/D/E 已实现，A/B 待做） |
 | [11-geo-ip-acl.md](implementation-plan/11-geo-ip-acl.md) | 第三梯队：**数据面**来源 IP 国家黑白名单（per-tunnel）、本地库选型、失败语义与验收；接入面 Geo 暂不做 | 排 Geo / 来源治理工作时读（已实施） |
 | [12-client-config-and-rename.md](implementation-plan/12-client-config-and-rename.md) | 客户端配置化（`frlc.toml`）+ 二进制改名（`frl-client` → `frlc`）：来源优先级、`service install` 零参数、改名影响面与实施顺序 | 动客户端启动参数 / 服务安装流程前读（已实施，ADR-017） |
+| [13-global-geo-acl.md](implementation-plan/13-global-geo-acl.md) | 第四梯队：全局 + 隧道两级的来源国家黑白名单（AND 合成、比特集与代际缓存、拒绝日志节流、交集为空的告警口径） | 动国家名单 / 数据面准入顺序 / 被拒可观测性前读（已实施） |
 
 ## 阅读顺序建议
 

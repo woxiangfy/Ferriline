@@ -450,6 +450,7 @@ impl Supervisor {
             let counters = Arc::new(TunnelCounters::default());
             let rate = Arc::new(AcceptRate::new());
             let policy = Arc::new(SourcePolicy::new(
+                self.security.global_geo(),
                 &row.allow_cidrs,
                 &row.deny_cidrs,
                 &row.allow_countries,
@@ -624,5 +625,5 @@ use tcp::{TunnelCtx, accept_loop, bind_listener};
 
 pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};
-pub(crate) use policy::SourcePolicy;
+pub(crate) use policy::{CountryGate, SourcePolicy};
 pub(crate) use tcp::ActiveGuard;

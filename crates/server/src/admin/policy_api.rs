@@ -93,6 +93,66 @@ pub(super) async fn patch_security(
         .validate()
         .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
 
+    // 国家名单：写法与隧道逐字同构（逗号分隔、小写归一、去重、≤250 项）。
+    // 归一化针对**合并后**的值——只校验本次提交的话，「历史值是小写、这次没动它」
+    // 会原样落库，UI 与库里两份写法各说各话。
+    // 刻意不放进 `Settings::validate()`：那里失败会让 `load_from_db` 整体回落到预设
+    // 基线，一个手改的错码就会把全局名单连同其它已收紧字段一起静默清空（等于放宽）。
+    let allow = crate::geo::normalize_list(&settings.allow_countries)
+        .map_err(|err| ApiError::Unprocessable(format!("allow_countries: {err}")))?;
+    let deny = crate::geo::normalize_list(&settings.deny_countries)
+        .map_err(|err| ApiError::Unprocessable(format!("deny_countries: {err}")))?;
+    if merged_patch
+        .allow_countries
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        merged_patch.allow_countries = Some(allow.clone());
+    }
+    if merged_patch
+        .deny_countries
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        merged_patch.deny_countries = Some(deny.clone());
+    }
+    // 配了名单却没有库：数据面会 fail-closed 到「全拒」，必须在写入这一步就挡住。
+    // `ensure_geo_ready` 会先尝试加载一次，所以「文件刚放好、还没热重载」也能一次成功。
+    if !allow.is_empty() || !deny.is_empty() {
+        state.tunnels.ensure_geo_ready().await.map_err(|err| {
+            ApiError::Unprocessable(format!(
+                "GeoIP 库不可用，无法保存国家名单：{err:#}（把 country-v4.csv(.gz) / \
+                 country-v6.csv(.gz) 放进 data_dir/geoip/ 后执行 frl geoip reload）"
+            ))
+        })?;
+    }
+    // 交集为空不阻断：全局是逐批收紧的对象，「先设全局、再逐条调隧道」时中间态很常见，
+    // 422 会逼人先放宽全局（更危险）。运行期仍是 fail-closed，不会误放行。
+    let mut warnings = Vec::new();
+    if !allow.is_empty() {
+        let mut conflicts = Vec::new();
+        for row in state.store.tunnels().await? {
+            if row.allow_countries.trim().is_empty() {
+                continue;
+            }
+            if crate::geo::allow_disjoint(&allow, &row.allow_countries).unwrap_or(false) {
+                conflicts.push(format!("#{} {}", row.id, row.name));
+            }
+        }
+        if !conflicts.is_empty() {
+            let shown = conflicts.iter().take(5).cloned().collect::<Vec<_>>();
+            warnings.push(format!(
+                "全局仅允许 {allow}，这些隧道的允许名单与它没有交集，将拒绝所有公网来源：{}{}",
+                shown.join("、"),
+                if conflicts.len() > shown.len() {
+                    format!(" 等 {} 条", conflicts.len())
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
+
     let text =
         serde_json::to_string(&merged_patch).map_err(|err| ApiError::Internal(err.to_string()))?;
     state
@@ -108,10 +168,20 @@ pub(super) async fn patch_security(
         "security.update",
         Some(format!("preset:{}", preset.as_str())),
         Some(format!(
-            "max_streams_per_client={} fail_threshold={} decoy={}{}",
+            "max_streams_per_client={} fail_threshold={} decoy={} allow_countries={} deny_countries={}{}",
             loaded.settings.max_streams_per_client,
             loaded.settings.fail_threshold,
             loaded.settings.decoy_response.as_str(),
+            if loaded.settings.allow_countries.is_empty() {
+                "-"
+            } else {
+                &loaded.settings.allow_countries
+            },
+            if loaded.settings.deny_countries.is_empty() {
+                "-"
+            } else {
+                &loaded.settings.deny_countries
+            },
             if reset_keys.is_empty() {
                 String::new()
             } else {
@@ -121,7 +191,13 @@ pub(super) async fn patch_security(
     )
     .await;
 
-    Ok(Json(loaded.to_json()))
+    let mut body = loaded.to_json();
+    if !warnings.is_empty()
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("warnings".to_string(), serde_json::json!(warnings));
+    }
+    Ok(Json(body))
 }
 
 pub(super) async fn get_client_policy(
