@@ -1,5 +1,9 @@
 name: E2E
 
+# 三种触发，范围不同（由 plan job 决定，见下）：
+#   - pull_request：最小子集（tls 基础转发 + SNI/ACL/健康检查），只改无关文件时按 paths 跳过；
+#   - schedule：每日全量（4 种常用承载 + 7 个专项场景）；
+#   - workflow_dispatch：手动指定承载，专项场景全跑。
 on:
   workflow_dispatch:
     inputs:
@@ -13,50 +17,150 @@ on:
         description: 并发连接数
         required: false
         default: "4"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "migrations/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/e2e/**"
+      - "tests/ui/**"
+      - ".github/workflows/e2e.yml"
+      - ".github/workflows/gate.yml"
+  schedule:
+    # UTC 18:00 = 北京时间次日 02:00
+    - cron: "0 18 * * *"
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  e2e:
-    name: 端到端（${{ inputs.carrier }}）
+  plan:
+    name: 规划本次范围
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    outputs:
+      carriers: ${{ steps.plan.outputs.carriers }}
+      scenarios: ${{ steps.plan.outputs.scenarios }}
+    steps:
+      - id: plan
+        name: 按事件类型选承载与场景
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_CARRIER: ${{ inputs.carrier }}
+        run: |
+          set -euo pipefail
+          # 与承载无关的专项场景；每条对应 tests/e2e 下的一个脚本
+          ALL='[{"name":"SNI 分流 + ACL + 健康检查","script":"sni-e2e.sh"},{"name":"配置快照与回滚","script":"config-e2e.sh"},{"name":"管理面自签 TLS","script":"admin-tls-e2e.sh"},{"name":"管理面随机入口","script":"admin-path-e2e.sh"},{"name":"Geo 国家黑白名单","script":"geo-e2e.sh"},{"name":"接入点多方式与热重建","script":"access-point-e2e.sh"},{"name":"本机归属隧道","script":"local-e2e.sh"},{"name":"限速 / fail2ban / 客户端策略","script":"guard-e2e.sh"},{"name":"灾备闭环（备份 / 恢复 / 配置导入导出）","script":"recovery-e2e.sh"}]'
+          SNI='{"name":"SNI 分流 + ACL + 健康检查","script":"sni-e2e.sh"}'
+          case "$EVENT" in
+            pull_request)
+              carriers='["tls"]'
+              scenarios="[${SNI}]"
+              ;;
+            workflow_dispatch)
+              carriers="[\"${INPUT_CARRIER:-tls}\"]"
+              scenarios="$ALL"
+              ;;
+            *)
+              # 每日全量：裸 tls 与明文 ws/tcp 是调试方式，不放进定时矩阵
+              carriers='["tls","wss","httpupgrade","quic"]'
+              scenarios="$ALL"
+              ;;
+          esac
+          echo "carriers=${carriers}" >> "$GITHUB_OUTPUT"
+          echo "scenarios=${scenarios}" >> "$GITHUB_OUTPUT"
+          echo "本次承载：${carriers}"
+          echo "本次场景：${scenarios}"
+
+  forward:
+    name: 基础转发（${{ matrix.carrier }}）
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        carrier: ${{ fromJSON(needs.plan.outputs.carriers) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-
       - name: 构建（e2e 用调试构建，脚本按 target/debug 取二进制）
-        run: cargo build --all
-
-      - name: 运行 e2e（基础转发）
+        run: cargo build --all --locked
+      - name: e2e（基础转发）
         env:
-          CARRIER: ${{ inputs.carrier }}
-          CONNS: ${{ inputs.conns }}
+          CARRIER: ${{ matrix.carrier }}
+          CONNS: ${{ inputs.conns || '4' }}
         run: bash tests/e2e/tcp-e2e.sh
-
-      # SNI 分流 / 隧道 ACL / 健康探测的验收，与承载无关，固定跑 tls
-      - name: 运行 e2e（SNI 分流 + ACL + 健康检查）
-        run: bash tests/e2e/sni-e2e.sh
-
-      # 配置快照与回滚（C）：快照判重、精确恢复、回滚的回滚、审计
-      - name: 运行 e2e（配置快照与回滚）
-        run: bash tests/e2e/config-e2e.sh
-
-      # 管理面自签 TLS（D）：只监听 HTTPS、Cookie Secure、指纹可核对
-      - name: 运行 e2e（管理面自签 TLS）
-        run: bash tests/e2e/admin-tls-e2e.sh
-
-      # 管理面随机入口（E）：无任何例外、前缀内语义不变、前缀可重置
-      - name: 运行 e2e（管理面随机入口）
-        run: bash tests/e2e/admin-path-e2e.sh
-
-      # 数据面国家黑白名单（Geo）：判定语义、指标、库缺失/损坏的失败语义
-      - name: 运行 e2e（Geo 国家黑白名单）
-        run: bash tests/e2e/geo-e2e.sh
-
       - name: 失败时上传日志
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-logs
+          name: e2e-logs-forward-${{ matrix.carrier }}
           path: tests/e2e/out/
+          if-no-files-found: ignore
+
+  # 每个脚本一个 job：一个场景失败不再跳过其余场景，一次运行能看全部失败点。
+  scenarios:
+    name: e2e（${{ matrix.name }}）
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.scenarios) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建（e2e 用调试构建，脚本按 target/debug 取二进制）
+        run: cargo build --all --locked
+      - name: 运行 ${{ matrix.script }}
+        run: bash "tests/e2e/${{ matrix.script }}"
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-${{ matrix.script }}
+          path: tests/e2e/out/
+          if-no-files-found: ignore
+
+  # 管理面是单文件内嵌 HTML，没有前端构建链，也没有任何浏览器级用例：
+  # 表单字段改名、按钮 id 变动、接口字段改结构都只能靠人点。这里用 Playwright 跑最小闭环。
+  ui:
+    name: 管理面 UI 冒烟（Playwright）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建（UI 用例拉起 target/debug/frl）
+        run: cargo build --all --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+      - name: 安装 Playwright 与 Chromium
+        working-directory: tests/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: 运行 UI 用例
+        working-directory: tests/ui
+        run: npx playwright test
+      - name: 失败时上传现场
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-results
+          path: |
+            tests/ui/test-results/
+            tests/ui/playwright-report/
           if-no-files-found: ignore

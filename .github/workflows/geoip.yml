@@ -1,0 +1,43 @@
+name: GeoIP 库校验
+
+# DB-IP Lite 每月更新一次；发版时才抓取意味着「当月地址还没发布」要等到出包当天才发现。
+# 这里每周跑一次抓取 + 产物校验，提前暴露上游 404 / 格式变化 / 体积异常。
+on:
+  schedule:
+    # 每周一 UTC 03:00（北京时间 11:00）
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: geoip
+  cancel-in-progress: true
+
+jobs:
+  fetch:
+    name: 抓取并校验 DB-IP Lite
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: 下载并拆分（当月，未发布自动回退上月）
+        shell: pwsh
+        run: ./packaging/fetch-geoip.ps1 -Out geoip
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('country-v4.csv.gz', 'country-v6.csv.gz')) {
+            $path = Join-Path geoip $name
+            if (-not (Test-Path $path)) { throw "缺少 $name" }
+            $size = (Get-Item $path).Length
+            # DB-IP Lite 的 gzip 产物正常在数 MB 量级；明显偏小说明下载被截断或源已变更
+            if ($size -lt 100KB) { throw "$name 体积异常：$size 字节" }
+            "$name = $([math]::Round($size / 1MB, 2)) MiB"
+          }
+          if (-not (Test-Path (Join-Path geoip 'NOTICE.txt'))) { throw "缺少 NOTICE.txt（CC BY 4.0 署名）" }
+          "GeoIP 产物校验通过"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geoip-latest
+          path: geoip
+          if-no-files-found: error

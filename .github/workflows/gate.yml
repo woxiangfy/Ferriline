@@ -1,0 +1,65 @@
+name: Gate
+
+# 可复用的门禁：ci.yml 与 release.yml 都 `uses` 它。
+# 抽出来的唯一原因是 release 也必须过同一道门禁——否则给一个 fmt / clippy / test
+# 红的提交打 tag，照样能出包。
+on:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: 静态检查（fmt / clippy / 脚本语法）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      # e2e 脚本只有手动跑时才暴露语法错误，这里用 bash -n 把成本压到接近 0
+      - name: e2e 脚本语法（bash -n）
+        run: |
+          set -euo pipefail
+          for f in tests/e2e/*.sh tests/e2e/lib/*.sh; do
+            bash -n "$f"
+            echo "ok  - $f"
+          done
+
+  test:
+    name: 测试（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows 是首选开发平台，且 crates/service 的 SCM 代码只在 cfg(windows) 下编译，
+        # 只跑 ubuntu 等于这部分从未执行过。
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --all --locked
+
+  msrv:
+    name: MSRV（Cargo.toml 的 rust-version）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # 版本号与 Cargo.toml 的 rust-version 保持一致；用 +toolchain 显式指定，
+      # 因为仓库的 rust-toolchain.toml 写的是 stable，会盖掉安装的默认 toolchain。
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: cargo check（1.94）
+        run: cargo +1.94 check --all --locked

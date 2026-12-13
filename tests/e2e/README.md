@@ -15,6 +15,14 @@
 | `admin-tls-e2e.sh` | 管理面自签 TLS：只监听 HTTPS、Cookie 带 `Secure`、启动日志指纹与证书一致 |
 | `admin-path-e2e.sh` | 随机入口路径：前缀外直接断连（零字节）、前缀内语义不变、Cookie `Path` 收窄、重启后前缀稳定 |
 | `local-e2e.sh` | 本机归属隧道（「服务端自身」）：内置 `kind='local'` 行自动补齐且拒绝删除；TCP / UDP / 不可达三条隧道**不启动任何 `frl-client`** 即 `running`；`bench` 4 MiB × 2 与 `udp-bench` 2×40 校验；目标不可达连续两次后 `health=down` 并快速拒绝 |
+| `guard-e2e.sh` | 三类防护闸门：隧道 `rate_kbps=256` 下 1 MiB 耗时 ≥ 2s 且慢于不限速隧道、`frl_bytes_*` 增量正确；fail2ban `fail_threshold=1` 时错 token 首次即封禁、封禁期内正确客户端连不上（`blocked_conns_total` 增长）、8s 后自动恢复；单客户端 `allowed_kinds=["udp"]` 后新建 tcp 隧道 422、已有 tcp 隧道数据流被客户端拒绝、udp 隧道 `udp-bench` 通过 |
+| `recovery-e2e.sh` | 灾备闭环：运行中 `db backup`（不停服）→ `db check` 备份 → 无 `--force` 恢复被拒 → 删 `frl.db` → `restore --force` → 重启后客户端 / 隧道 / 设置 / 接入点全回来、原接入码可用且 `bench` 校验一致；`config export` / `--dry-run` / `import` 按名字 upsert 且不删新增客户端；非 SQLite 文件 `db check` 必须失败 |
+
+以上脚本全部接入 `.github/workflows/e2e.yml`，且每个脚本独占一个 job（一个失败不跳过其余）：
+
+- **PR**：`tcp-e2e.sh`（仅 `tls`）+ `sni-e2e.sh` + 管理面 UI 冒烟（`tests/ui`，Playwright）；只改文档等无关文件时由 `paths` 过滤跳过。
+- **每日 UTC 18:00**：`tcp-e2e.sh` 跑 `tls` / `wss` / `httpupgrade` / `quic` 四种承载，九个专项脚本全跑。
+- **手动**：可指定六种承载之一与并发数，专项脚本全跑。
 
 ```bash
 cargo build --all                     # 脚本用 debug 构建
@@ -25,6 +33,9 @@ tests/e2e/config-e2e.sh               # 配置快照与回滚
 tests/e2e/admin-tls-e2e.sh            # 管理面自签 TLS
 tests/e2e/admin-path-e2e.sh           # 管理面随机入口路径
 tests/e2e/local-e2e.sh                # 本机归属隧道（服务端自身，无客户端），端口 18481/10022-10024/19022-19023
+tests/e2e/guard-e2e.sh                # 限速 / fail2ban / 客户端策略，端口 18085/18035/10035-10038/19035-19036
+tests/e2e/recovery-e2e.sh             # 备份恢复 + 配置导入导出，端口 18086/18036/10039/19039
+(cd tests/ui && npx playwright test)   # 管理面 UI 冒烟（先 npm ci + 安装 Chromium），端口 18087
 CARRIER=wss tests/e2e/tcp-e2e.sh      # 换承载：tls | tcp | ws | wss | httpupgrade | quic
 CARRIER=httpupgrade KEEP=1 tests/e2e/tcp-e2e.sh   # 保留现场（临时库与日志）
 BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压

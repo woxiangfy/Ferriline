@@ -14,21 +14,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 门禁本体在 gate.yml（workflow_call）：release.yml 复用同一份，避免两套口径。
   gate:
-    name: 门禁（fmt / clippy / test）
+    name: 门禁
+    uses: ./.github/workflows/gate.yml
+
+  hygiene:
+    name: 仓库卫生
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test --all
       - name: GeoIP 打包脚本语法
         shell: pwsh
         run: |
@@ -58,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 发布构建
-        run: cargo build --release --all
+        run: cargo build --release --all --locked
       - name: 冒烟（二进制能启动并打印版本）
         shell: bash
         run: |
@@ -66,3 +61,46 @@ jobs:
           "$BIN" --version
           if [ "$RUNNER_OS" = "Windows" ]; then C=target/release/frl-client.exe; else C=target/release/frl-client; fi
           "$C" --version
+
+  # 镜像此前只有 Dockerfile、从未真构建过：基础镜像 tag 漂移、漏 COPY、运行期缺库
+  # 都会到发布才发现。这里在 ubuntu 上真构建 + 起容器打 /healthz。
+  docker:
+    name: 容器镜像冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: 构建镜像
+        run: docker build -f packaging/Dockerfile -t frl:ci .
+      - name: 运行镜像并检查 /healthz
+        run: |
+          set -euo pipefail
+          CFG="$RUNNER_TEMP/frl.toml"
+          cat > "$CFG" <<'EOF'
+          data_dir = "/var/lib/frl/data"
+
+          [admin]
+          bind = "0.0.0.0:8080"
+          path = "/"
+
+          [log]
+          level = "info"
+          EOF
+          # 镜像里没有配置文件时会用默认值（管理面只监听 127.0.0.1），所以显式挂一份
+          docker run --rm -v "$CFG:/etc/frl/frl.toml:ro" frl:ci --version
+          docker run -d --name frl-ci -p 18090:8080 -v "$CFG:/etc/frl/frl.toml:ro" frl:ci
+          cleanup() { docker logs frl-ci || true; docker rm -f frl-ci || true; }
+          ok=0
+          for _ in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz || true)
+            if [ "$code" = "200" ]; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then
+            echo "容器 /healthz 未在 60s 内就绪"
+            cleanup
+            exit 1
+          fi
+          echo "容器 /healthz 200"
+          docker rm -f frl-ci
+

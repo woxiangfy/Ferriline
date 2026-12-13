@@ -13,15 +13,18 @@
 # - 管理面默认只监听 127.0.0.1:8080，需要远程访问时用 `-p 127.0.0.1:8080:8080` 再走 SSH 隧道；
 # - 完整部署步骤见仓库 docs/deployment.md。
 
-FROM rust:1-slim AS build
+# 构建阶段固定到 MSRV（Cargo.toml `rust-version`）对应的镜像标签，避免 :1-slim 漂移
+FROM rust:1.94-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 # 品牌资源会随镜像发布（/usr/share/ferriline/brand），也供 include_str 之外的用途
 COPY assets ./assets
-# sqlx 用 bundled SQLite，无需系统库；rustls 也不需要 OpenSSL
-RUN cargo build --release --all && strip target/release/frl target/release/frl-client
+# sqlx 用 bundled SQLite，无需系统库；rustls 也不需要 OpenSSL。
+# --locked：Cargo.lock 已入库，镜像内不允许重新解析依赖。
+RUN cargo build --release --all --locked \
+    && strip target/release/frl target/release/frl-client
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.title="ferriline" \

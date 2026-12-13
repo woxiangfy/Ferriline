@@ -1,0 +1,11 @@
+{
+  "name": "frl-ui-e2e",
+  "private": true,
+  "description": "管理面单文件 UI 的浏览器级冒烟（Playwright），不参与 Rust 构建",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.1"
+  }
+}

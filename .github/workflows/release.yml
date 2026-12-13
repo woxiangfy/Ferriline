@@ -20,6 +20,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 发版必须过与 CI 同一道门禁：能出包就说明 fmt / clippy / 测试 / MSRV 都是绿的
+  gate:
+    name: 门禁
+    uses: ./.github/workflows/gate.yml
+
   version:
     name: 解析版本
     runs-on: ubuntu-latest
@@ -67,7 +72,7 @@ jobs:
 
   build:
     name: 构建 ${{ matrix.target }}
-    needs: [version, geoip]
+    needs: [version, geoip, gate]
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +98,7 @@ jobs:
           path: geoip
 
       - name: 发布构建
-        run: cargo build --release --all --target ${{ matrix.target }}
+        run: cargo build --release --all --locked --target ${{ matrix.target }}
 
       - name: 打包
         shell: bash
@@ -150,10 +155,19 @@ jobs:
             exit 1
           fi
 
+      - name: 生成校验和
+        run: |
+          set -euo pipefail
+          cd dist
+          # 资产名固定为 frl-<version>-<target>.tar.gz；校验和与压缩包同目录，发布时一起上传
+          sha256sum *.tar.gz | tee SHA256SUMS
+
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: ${{ needs.version.outputs.tag }}
-          files: dist/*.tar.gz
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true

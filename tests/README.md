@@ -6,7 +6,8 @@
 
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
-| e2e 脚本 | `tests/e2e/` | `tcp-e2e.sh`（单方式 + 单隧道 + 字节校验 + 鉴权边界）、`access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`geo-e2e.sh`（国家黑白名单）、`config-e2e.sh`（快照与回滚）、`admin-path-e2e.sh` / `admin-tls-e2e.sh`（管理面入口与 TLS），用法见该目录 README |
+| e2e 脚本 | `tests/e2e/` | `tcp-e2e.sh`（单方式 + 单隧道 + 字节校验 + 鉴权边界）、`access-point-e2e.sh`（单端口多方式 + 同端口 UDP quic + 多会话 + 热重建）、`geo-e2e.sh`（国家黑白名单）、`config-e2e.sh`（快照与回滚）、`admin-path-e2e.sh` / `admin-tls-e2e.sh`（管理面入口与 TLS）、`local-e2e.sh`（本机归属隧道）、`guard-e2e.sh`（限速 / fail2ban / 客户端策略）、`recovery-e2e.sh`（备份恢复 + 配置导入导出），用法见该目录 README |
+| 管理面 UI 冒烟 | `tests/ui/` | Playwright 用例（登录 → 建客户端 → 建隧道 → 删除）；自己拉起 `target/debug/frl`，`npm ci` 后 `npx playwright test` |
 | 压测脚本 | `tests/bench/` | 调用 `frl bench` / `frl udp-bench` 的封装（待补） |
 | 运行产物 | `tests/**/out/`、`tests/**/.tmp/` | 临时库、日志、下载文件；**不入库**（已 gitignore） |
 

@@ -12,6 +12,12 @@
 .e2e-tmp/
 .screenshots/
 
+# Playwright（tests/ui）：只提交 package.json 与 lock，不提交依赖与运行产物
+/tests/ui/node_modules/
+/tests/ui/.browsers/
+/tests/ui/test-results/
+/tests/ui/playwright-report/
+
 # 工具与系统文件
 .workbuddy/
 .DS_Store

@@ -98,16 +98,20 @@ docker build -f packaging/Dockerfile -t frl:0.1.0 .
 
 ## 从源码构建
 
-要求 Rust 1.85+（`rust-toolchain.toml` 已锁定 stable + rustfmt + clippy）。
+要求 Rust 1.94+（`rust-toolchain.toml` 已锁定 stable + rustfmt + clippy；1.94 是 `sqlx 0.9` 声明的最低版本）。
 
 ```bash
 cargo build --release --all      # target/release/frl、target/release/frl-client
 cargo test --all                 # 单测
 tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接入方式）
+(cd tests/ui && npm ci && npx playwright install --with-deps chromium && npx playwright test)  # 管理面 UI 冒烟
 ```
 
-CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
-打 `v*` 标签触发 `.github/workflows/release.yml` 产出 Linux / Windows / macOS 压缩包。
+CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
+`ci.yml` 在 push / PR 上调用它，另加三平台构建与容器镜像 `/healthz` 冒烟；`e2e.yml` 在 PR 上跑最小子集
+（`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
+`geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
+打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 Linux / Windows / macOS 压缩包与 `SHA256SUMS`。
 
 ## 仓库结构
 
@@ -121,7 +125,7 @@ CI 见 `.github/workflows/ci.yml`（fmt / clippy / test + 三平台构建），
 | `migrations/` | sqlx 迁移，编译期内嵌；未发版前只有单一 `0001_init.sql` |
 | `packaging/` | systemd unit 模板 / Dockerfile / NSSM 兜底脚本 |
 | `docs/` | 设计、验收、审查与变更记录 |
-| `tests/` | 集成 / e2e / 压测脚本 |
+| `tests/` | 集成 / e2e / 压测脚本；`tests/ui` 是管理面 Playwright 冒烟 |
 
 ## 文档
 
