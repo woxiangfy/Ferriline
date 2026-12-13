@@ -119,9 +119,25 @@ pub fn resolve_prefix(config: &crate::config::Config) -> Result<String> {
     }
 }
 
-/// 生成 22 字符的随机前缀（base64url，天然满足 [`validate_prefix`] 的字符集）
+/// 生成 22 字符的随机前缀
+///
+/// 生成结果必须能过 [`validate_prefix`]：base64url 的首字符可以是 `-`，而校验明确拒绝
+/// 前导 `-`（会被当成命令行开关）。这类前缀生成时看不出问题，**下次启动**才炸
+/// （`data/admin.path` 里的前缀不合法，服务端直接起不来），所以这里重新抽而不是放宽校验。
 fn generate_prefix() -> String {
-    auth::random_secret().chars().take(PREFIX_CHARS).collect()
+    const MAX_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        let token: String = auth::random_secret().chars().take(PREFIX_CHARS).collect();
+        if validate_prefix(&token).is_ok() {
+            return token;
+        }
+    }
+    // 连撞多次（前导 `-` 或保留字开头）时的兜底：换成必然合法的字母开头
+    let rest: String = auth::random_secret()
+        .chars()
+        .take(PREFIX_CHARS - 1)
+        .collect();
+    format!("k{rest}")
 }
 
 fn restrict_permissions(path: &std::path::Path) -> Result<()> {
@@ -611,6 +627,20 @@ mod tests {
         assert!(!inside_prefix("/abc", "/abcd/healthz"));
         assert!(!inside_prefix("/abc", "/"));
         assert!(!inside_prefix("/abc", "/api/clients"));
+    }
+
+    /// 自动生成的前缀必须能过自己的校验
+    ///
+    /// 回归：base64url 的首字符可能是 `-`，生成时照写进 `data/admin.path`，
+    /// 下一次启动 `validate_prefix` 拒绝（「不能以 `-` 开头」），服务端起不来。
+    #[test]
+    fn generated_prefix_always_passes_validation() {
+        for _ in 0..2_000 {
+            let token = generate_prefix();
+            assert_eq!(token.len(), PREFIX_CHARS, "长度应为 22：{token}");
+            validate_prefix(&token)
+                .unwrap_or_else(|err| panic!("生成的前缀 {token} 未通过校验: {err}"));
+        }
     }
 
     /// 前缀之外的请求：连接被关掉，读到的字节必须是 0

@@ -186,6 +186,7 @@ while :; do
   sleep 0.3
 done
 ok "客户端上线，8 条隧道 running（含 3 条 sni、2 条 udp）"
+wait_client_tunnels "$LOGS/client.log" 8 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 
 # 后续 SNI 断言靠它发 ClientHello：缺了会表现为「计数一直是 0」，先给个明确报错
 command -v openssl >/dev/null 2>&1 || die "缺少 openssl（sni 分流验收要用它发 ClientHello）"

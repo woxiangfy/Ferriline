@@ -175,6 +175,7 @@ case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
   *) die "隧道未 running" ;;
 esac
 ok "客户端上线、隧道 running"
+wait_client_tunnels "$LOGS/client.log" 1 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 
 step "数据面：$BYTES 字节 × $CONNS 连接，按字节校验"
 if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns "$CONNS" \

@@ -144,6 +144,7 @@ until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
+wait_client_tunnels "$LOGS/client.log" 1 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 "$FRL" bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns 1 >"$LOGS/bench-before.log" 2>&1 \
   || die "恢复前 bench 失败：$(tail -n 10 "$LOGS/bench-before.log")"
 grep -q '校验一致' "$LOGS/bench-before.log" || die "恢复前字节校验不一致"
@@ -208,6 +209,7 @@ until [ "$(metric frl_clients_online)" = "1" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "恢复后客户端未上线（token 哈希可能没恢复）：$(tail -n 20 "$LOGS/client-after.log")"
   sleep 0.3
 done
+wait_client_tunnels "$LOGS/client-after.log" 1 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 "$FRL" bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns 1 >"$LOGS/bench-after.log" 2>&1 \
   || die "恢复后 bench 失败：$(tail -n 10 "$LOGS/bench-after.log")"
 grep -q '校验一致' "$LOGS/bench-after.log" || die "恢复后字节校验不一致"

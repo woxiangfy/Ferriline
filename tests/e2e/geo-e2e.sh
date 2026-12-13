@@ -164,6 +164,7 @@ while :; do
   sleep 0.3
 done
 ok "客户端上线、5 条隧道 running"
+wait_client_tunnels "$LOGS/client.log" 5 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 
 step "TCP：deny 命中拒绝 / allow 命中放行 / 未命中拒绝"
 if "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_DENY" --bytes 4096 --conns 1 \

@@ -142,6 +142,7 @@ try_carrier() {
     sleep 0.2
   done
   ok "$carrier 会话在线"
+  wait_client_tunnels "$LOGS/client-$carrier.log" 1 || die "$carrier 客户端未应用隧道表"
 
   if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns 1 \
        >"$LOGS/bench-$carrier.log" 2>&1; then
@@ -197,6 +198,7 @@ while [ "$(metric frl_sessions_online)" != "2" ]; do
 done
 [ "$(metric frl_clients_online)" = "1" ] || die "在线客户端数应为 1（会话 2 条按客户端去重）"
 ok "两条会话并行在线（客户端 1，会话 2）"
+wait_client_tunnels "$LOGS/client-multi.log" 1 || die "多会话客户端未应用隧道表"
 
 # 选路策略：非法值 422，合法值热生效（改完立刻写日志，不用重启）
 status() {

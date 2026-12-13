@@ -68,6 +68,25 @@ create_client() {
   printf '%s' "$invite"
 }
 
+# 等客户端把服务端下发的隧道表落到本地（客户端日志「本地隧道表已更新 tunnels=N」）
+#
+# 服务端指标里的「在线」只代表会话已注册，配置同步是随后的异步步骤。不等这一行，
+# 紧跟其后的 bench / udp-bench 有概率撞上客户端侧「未知隧道（配置可能尚未同步）」，
+# 表现为公网连接被立刻断开（Broken pipe），CI 上偶发、本地很难复现。
+# 取日志里**最后一条**更新记录的条数，要求 ≥ 期望值（不要求精确相等，避免多一条少一条就误报）。
+# 用法：wait_client_tunnels <client.log> [最少条数]
+wait_client_tunnels() {
+  local log=$1 min=${2:-1} deadline=$((SECONDS + ${WAIT_SECS:-30})) n
+  until n=$(grep -o '本地隧道表已更新 tunnels=[0-9]*' "$log" 2>/dev/null \
+      | tail -n 1 | grep -o '[0-9]*$') && [ -n "$n" ] && [ "$n" -ge "$min" ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "客户端未在 ${WAIT_SECS:-30}s 内应用隧道表（期望 ≥${min} 条）：$(tail -n 20 "$log" 2>/dev/null)" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
 # 建隧道：create_tunnel <client> <name> <kind> <host:port> [public_port] [extra_json]
 # extra_json 是逗号分隔的 `"key":value` 片段（如 '"sni_host":"a.example.com"'）
 create_tunnel() {

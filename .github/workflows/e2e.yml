@@ -2,7 +2,7 @@ name: E2E
 
 # 三种触发，范围不同（由 plan job 决定，见下）：
 #   - pull_request：最小子集（tls 基础转发 + SNI/ACL/健康检查），只改无关文件时按 paths 跳过；
-#   - schedule：每日全量（4 种常用承载 + 7 个专项场景）；
+#   - schedule：每日全量（4 种常用承载 + 9 个专项场景）；
 #   - workflow_dispatch：手动指定承载，专项场景全跑。
 on:
   workflow_dispatch:

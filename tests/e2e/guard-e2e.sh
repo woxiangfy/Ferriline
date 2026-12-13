@@ -141,11 +141,19 @@ step "启动客户端并等待隧道 running"
 CLIENT_PID=$!
 PIDS+=($CLIENT_PID)
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(metric frl_tunnels_running)" = "2" ]; do
-  [ "$SECONDS" -lt "$deadline" ] || die "隧道未在 ${WAIT_SECS}s 内 running：$(tail -n 20 "$LOGS/client.log")"
+while :; do
+  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  # 两个条件都要：隧道监听起来比「会话注册」更早，只等 running 会抢跑——
+  # 紧跟着的 bench 会因「没有在线会话」被断开（CI 上表现为 Broken pipe）
+  ready=0
+  case "$metrics" in *"frl_clients_online 1"*) ready=$((ready + 1)) ;; esac
+  case "$metrics" in *"frl_tunnels_running 2"*) ready=$((ready + 1)) ;; esac
+  [ "$ready" -eq 2 ] && break
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端或两条隧道未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
-ok "两条隧道 running"
+ok "客户端上线，两条隧道 running"
+wait_client_tunnels "$LOGS/client.log" 2 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 
 step "限速：$BYTES 字节 × 1 连接，限速隧道必须慢于不限速隧道"
 BEFORE=$(( $(metric frl_bytes_in_total) + 0 ))
@@ -288,6 +296,7 @@ until [ "$(metric frl_clients_online)" = "1" ]; do
   sleep 0.3
 done
 ok "策略客户端已上线"
+wait_client_tunnels "$LOGS/client-policy.log" 1 || die "策略客户端未应用隧道表"
 
 step "已存在的 tcp 隧道：数据流被客户端拒绝"
 if "$FRL" bench --addr "127.0.0.1:$PORT_T_POLICY_TCP" --bytes 65536 --conns 1 \

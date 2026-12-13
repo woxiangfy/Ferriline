@@ -59,3 +59,4 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
 - `access-point-e2e.sh` / `guard-e2e.sh` / `recovery-e2e.sh` 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以这几个脚本比 `tcp-e2e.sh` 慢 20–40s。
 - 在线判定一律用 `frl_clients_online`（按客户端去重），不要用 `frl_sessions_online`：同一客户端会并行持有 tcp 族与 udp 族两条会话（ADR-014），等「会话 = 1」会永久不满足或只撞上几毫秒的窗口。
+- 「在线」≠「配置已生效」：服务端会话注册完还会异步下发配置，客户端没落地前会把数据流关掉（`未知隧道（配置可能尚未同步）`）。任何 `bench` / `udp-bench` / 分流计数之前都要先 `wait_client_tunnels <client.log> <最少条数>`，否则偶发 `Broken pipe`。
