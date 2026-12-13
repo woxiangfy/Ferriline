@@ -152,6 +152,8 @@ cd C:\frl
 
 `--start-type auto|manual|disabled` 可控制启动类型：首次安装不写默认 `auto`，**服务已存在时不写则保持当前启动类型**。`--config` 同样可以省略（默认就是 exe 目录的 `frl.toml`，`service install` 会把生效路径写成绝对路径）。服务已存在时 `install` 走**原地更新**（停 → 改命令行/启动类型 → 恢复启动），不会丢失描述、依赖与失败恢复配置。
 
+`service status` **不需要管理员**：它只读状态与配置（`QUERY_STATUS` 与 `QUERY_CONFIG` 对已认证用户开放），普通 PowerShell 里也能看到名称、状态与启动类型。其余子命令（`install` / `uninstall` / `start` / `stop` / `restart`）改的是服务本身，必须提权。
+
 客户端把 `frl` 换成 `frlc`，安装时**不需要额外参数**——连接信息在 `frlc.toml` 里（§3.1）：
 
 ```powershell

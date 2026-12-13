@@ -597,33 +597,69 @@ fn restart(spec: &ServiceSpec) -> Result<()> {
 
 fn status(spec: &ServiceSpec) -> Result<()> {
     let manager = connect(ServiceManagerAccess::CONNECT)?;
-    // 只要求 QUERY_STATUS：默认安全描述符对已认证用户开放它，而 QUERY_CONFIG 通常只有
-    // 管理员有。status 是最常被非提权用户执行的命令，不能做成「必须管理员」。
-    let Some(service) = open(&manager, spec, ServiceAccess::QUERY_STATUS)? else {
+    // 启动类型来自 `QueryServiceConfig`，它校验的是**句柄**上的 SERVICE_QUERY_CONFIG
+    // 权限——句柄开好之后再补是无效的。默认服务安全描述符对已认证用户
+    // （INTERACTIVE / SERVICE）本来就开放了这一位，所以非提权用户读得到启动类型；
+    // 原先句柄只按 QUERY_STATUS 打开，等于把这项能力白丢了。
+    let (service, config_readable) = open_for_status(&manager, spec)?;
+    let Some(service) = service else {
         println!("服务状态: 未安装");
         return Ok(());
     };
     let snapshot = service
         .query_status()
         .map_err(|err| anyhow!("查询服务状态失败: {}", describe(&err)))?;
+    let config = match config_readable.then(|| service.query_config()) {
+        Some(Ok(config)) => Some(config),
+        // 只有安全描述符被收紧到「仅 QUERY_STATUS」才会走到这里：不当成命令失败
+        Some(Err(err)) => {
+            eprintln!("[WARN] 读取服务配置失败: {}", describe(&err));
+            None
+        }
+        None => None,
+    };
     println!("服务名称: {}", spec.name);
-    match service.query_config() {
-        Ok(config) => {
-            println!("显示名称: {}", config.display_name.to_string_lossy());
-            println!("服务状态: {}", state_label(snapshot.current_state));
-            println!("启动类型: {}", start_type_label(config.start_type));
+    println!(
+        "显示名称: {}",
+        match &config {
+            Some(config) => config.display_name.to_string_lossy().into_owned(),
+            None => spec.display_name.to_string(),
         }
-        // 非管理员：状态能看，启动类型看不到——不要把整条命令变成失败
-        Err(err) => {
-            println!("显示名称: {}", spec.display_name);
-            println!("服务状态: {}", state_label(snapshot.current_state));
-            println!(
-                "启动类型: 未知（读取启动类型需要管理员权限: {}）",
-                describe(&err)
-            );
-        }
+    );
+    println!("服务状态: {}", state_label(snapshot.current_state));
+    match config {
+        Some(config) => println!("启动类型: {}", start_type_label(config.start_type)),
+        None => println!(
+            "启动类型: 未知（该服务的安全描述符只对管理员开放配置读取；用管理员 PowerShell 执行可看到）"
+        ),
     }
     Ok(())
+}
+
+/// 打开服务供 `status` 使用：返回 `(服务, 是否有权读配置)`
+///
+/// 未安装返回 `(None, _)`；安全描述符被收紧到只授 `QUERY_STATUS` 时降级为
+/// `(Some(_), false)`——状态照常显示，只有启动类型标成未知。
+fn open_for_status(
+    manager: &ServiceManager,
+    spec: &ServiceSpec,
+) -> Result<(Option<Service>, bool)> {
+    let wanted = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG;
+    match manager.open_service(spec.name, wanted) {
+        Ok(service) => Ok((Some(service), true)),
+        Err(WindowsError::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+        {
+            Ok((None, false))
+        }
+        Err(err) if is_access_denied(&err) => {
+            match manager.open_service(spec.name, ServiceAccess::QUERY_STATUS) {
+                Ok(service) => Ok((Some(service), false)),
+                Err(err) => Err(open_error(spec, err)),
+            }
+        }
+        Err(err) => Err(open_error(spec, err)),
+    }
 }
 
 /// 停止并轮询等待到 STOPPED
