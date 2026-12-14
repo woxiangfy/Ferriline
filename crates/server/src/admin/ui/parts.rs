@@ -11,13 +11,97 @@ use super::node::{Node, text};
 pub fn table(columns: Value, empty: Option<&str>) -> Node {
     let mut node = Node::new("table").props(json!({
         "columns": columns,
-        "density": "comfortable",
+        // 经典页的表格是密排的；comfortable 的行高在 1440 宽下会把十列挤到横向滚动
+        "density": "compact",
         "pagination": false,
     }));
     if let Some(empty) = empty {
         node = node.prop("emptyText", empty);
     }
     node
+}
+
+/// 带本地筛选区的只读表格（`query-table` 的本地模式）
+///
+/// 与 [`table`] 的差别只有一处：多一个 `content.filter` 插槽。字段名 `keywords` 是关键字
+/// （内核对整行所有字符串值做包含匹配），其余字段名按行字段做包含 / 等值匹配
+/// （1.9.4 `bK`）；数据不过百条，过滤全在前端做，不给后端加查询参数。
+/// `fillHeight: false` 必须显式写——它默认让表格撑满内容区并自带滚动，卡片里会变形。
+pub fn filter_table(columns: Value, empty: Option<&str>, filter: Vec<Node>) -> Node {
+    let mut node = Node::new("query-table").props(json!({
+        "columns": columns,
+        "density": "compact",
+        "pagination": false,
+        "fillHeight": false,
+        "filterActionsLayout": "inline",
+        "queryText": "搜索",
+        "resetText": "清空",
+    }));
+    if let Some(empty) = empty {
+        node = node.prop("emptyText", empty);
+    }
+    if !filter.is_empty() {
+        node = node.content(
+            "filter",
+            [Node::new("flex")
+                .prop("gap", 12)
+                .prop("align", "center")
+                .prop("wrap", true)
+                .body(filter)],
+        );
+    }
+    node
+}
+
+/// 筛选区里的关键字输入框
+pub fn keyword_field(placeholder: &str) -> Node {
+    Node::new("input-text")
+        .prop("name", "keywords")
+        .prop("placeholder", placeholder)
+        // 图标名要带 `mdi-` 前缀：内核把名字原样当类名用（渲染成 `class="magnify mdi"`），
+        // 少了前缀就没有字形——按钮还在、图标是空的
+        .prop("prependInnerIcon", "mdi-magnify")
+        .prop("density", "compact")
+        .prop("clearable", true)
+        .prop("hideDetails", true)
+        .style(json!({ "minWidth": "260px" }))
+}
+
+/// 筛选区里的下拉（按行字段等值筛；`clearable` 清空即不过滤）
+pub fn filter_select(name: &str, label: &str, items: Value) -> Node {
+    Node::new("select")
+        .prop("name", name)
+        .prop("label", label)
+        .prop("items", items)
+        .prop("density", "compact")
+        .prop("clearable", true)
+        .prop("hideDetails", true)
+        .style(json!({ "minWidth": "150px" }))
+}
+
+/// 筛选区里的下拉，选项来自接口（`itemTitle` / `itemValue` 指到响应行的字段上）
+pub fn filter_select_of(
+    name: &str,
+    label: &str,
+    url: &str,
+    item_title: &str,
+    item_value: &str,
+) -> Node {
+    filter_select(name, label, Value::String(url.to_string()))
+        .prop("itemTitle", item_title)
+        .prop("itemValue", item_value)
+}
+
+/// 筛选区里的文本框（按行字段做包含匹配；清空即不过滤）
+pub fn filter_text(name: &str, label: &str, placeholder: &str) -> Node {
+    Node::new("input-text")
+        .prop("name", name)
+        .prop("label", label)
+        .prop("placeholder", placeholder)
+        .prop("density", "compact")
+        .prop("clearable", true)
+        .prop("hideDetails", true)
+        .style(json!({ "minWidth": "180px" }))
 }
 
 /// 等宽文本（监听地址、动作名这类结构化字符串）
@@ -29,6 +113,75 @@ pub fn mono(expr: &str) -> Value {
             "whiteSpace": "nowrap",
         }))
         .build()
+}
+
+/// 定宽截断的单元格文本
+///
+/// 表格是自动布局：列宽只是建议值，列一多浏览器会把内容列压到「最小内容宽」——
+/// 能换行的文本于是被逐字竖排（流量、来源限制那几列曾经各占 40px 高）。
+/// 给内容一个 `maxWidth` + 省略号，列的最小内容宽就等于这个值，列宽才真正可控。
+pub fn clip(expr: &str, max_px: u32) -> Value {
+    text(expr)
+        .prop("truncate", true)
+        .style(json!({ "maxWidth": format!("{max_px}px") }))
+        .build()
+}
+
+/// [`clip`] 的等宽版（地址、长标识）
+pub fn clip_mono(expr: &str, max_px: u32) -> Value {
+    text(expr)
+        .prop("truncate", true)
+        .style(json!({
+            "maxWidth": format!("{max_px}px"),
+            "fontFamily": "ui-monospace, SFMono-Regular, Menlo, monospace",
+        }))
+        .build()
+}
+
+/// [`clip`] 的小字副行版
+pub fn clip_muted(expr: &str, max_px: u32) -> Value {
+    text(expr)
+        .prop("size", "small")
+        .prop("truncate", true)
+        .style(json!({ "maxWidth": format!("{max_px}px"), "opacity": 0.7 }))
+        .build()
+}
+
+/// [`clip_muted`] 的条件版：空值不占一行（与 [`muted_if`] 同理）
+pub fn clip_muted_if(expr: &str, max_px: u32, cond: &str) -> Value {
+    text(expr)
+        .prop("size", "small")
+        .prop("truncate", true)
+        .style(json!({ "maxWidth": format!("{max_px}px"), "opacity": 0.7 }))
+        .visible_on(cond)
+        .build()
+}
+
+/// 带宽度上限的单元格堆叠（主行 + 副行都按同一宽度截断）
+pub fn stack_w(items: Vec<Value>, max_px: u32) -> Value {
+    Node::new("flex")
+        .prop("direction", "column")
+        .prop("gap", 0)
+        .style(json!({ "maxWidth": format!("{max_px}px"), "overflow": "hidden" }))
+        .body(items.into_iter().map(Node::from).collect::<Vec<_>>())
+        .build()
+}
+
+/// 状态色点 + 文案（经典页的 `tag` 样式，比整块 chip 安静）
+pub fn status(value_expr: &str, mapping: Value) -> Value {
+    Node::new("status")
+        .prop("text", value_expr)
+        .prop("mapping", mapping)
+        .build()
+}
+
+/// 只读键值表（抽屉里的「这台机器是什么」）
+pub fn property(items: Value) -> Node {
+    Node::new("property")
+        .prop("items", items)
+        .prop("density", "compact")
+        // 「主机 / 版本」这类四字标签在 96px 下会折行
+        .prop("labelWidth", 108)
 }
 
 /// 小字副行（表格单元格里的第二行）
@@ -126,27 +279,62 @@ pub fn row_actions(items: Vec<Node>) -> Node {
         .body(items)
 }
 
+/// 抽屉里的操作按钮：描边小按钮，一行放得下多个
+///
+/// 行内按钮一旦超过三个，表格的「操作」列就会把数据列挤扁——所以超过三个的一律收进
+/// 「管理」抽屉，在抽屉里用这个按钮排开（与经典页 `openClientActions` 同构）。
+pub fn tile_button(text_expr: &str, chain: Value) -> Node {
+    Node::new("button")
+        .prop("text", text_expr)
+        .prop("variant", "outlined")
+        .prop("size", "small")
+        .on("click", json!({ "actions": chain }))
+}
+
+/// 抽屉里的一排操作按钮
+pub fn tile_actions(items: Vec<Node>) -> Node {
+    Node::new("flex")
+        .prop("gap", 8)
+        .prop("align", "center")
+        .prop("wrap", true)
+        .body(items)
+}
+
 /// 贴边抽屉图层（动作对象，不是节点）
 ///
 /// 图层参数写在动作 `props` 里，内容插槽 `{ body, footer }` 写在动作顶层——这一层嵌套
 /// 很容易写反，所以固定由这里生成。
 pub fn drawer(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("drawer", title, data, body, footer)
+    drawer_w(title, 460, data, body, footer)
+}
+
+/// 指定宽度的抽屉（放表格的抽屉要更宽，否则列会被挤成竖排）
+pub fn drawer_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
+    layer("drawer", title, width, data, body, footer)
 }
 
 /// 居中弹窗图层（动作对象）
 pub fn dialog(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("dialog", title, data, body, footer)
+    dialog_w(title, 520, data, body, footer)
 }
 
-fn layer(kind: &str, title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    let mut props = json!({ "title": title });
+/// 指定宽度的弹窗
+pub fn dialog_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
+    layer("dialog", title, width, data, body, footer)
+}
+
+fn layer(
+    kind: &str,
+    title: &str,
+    width: u32,
+    data: Value,
+    body: Vec<Node>,
+    footer: Vec<Node>,
+) -> Value {
+    let mut props = json!({ "title": title, "width": width });
     if kind == "drawer" {
         // 抽屉默认从右边滑出：编辑表单竖向排列，宽度够放两列网格
         props["placement"] = json!("right");
-        props["width"] = json!(460);
-    } else {
-        props["width"] = json!(520);
     }
     if !data.is_null() {
         props["data"] = data;
@@ -208,6 +396,32 @@ pub fn dismiss_layers(layers: usize) -> Value {
         "type": "parallel",
         "props": { "actions": actions },
     })
+}
+
+/// 把所有带 `hint` 的字段的 `persistentHint` 打开
+///
+/// 1.9.4 的文本族字段（input-text / number / select / textarea）只在**聚焦**时显示 hint，
+/// 而经典页的 `field-hint` 是常显的。说明文字藏着等于没写（「留空 = 不限」「0 = 不限速」
+/// 这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
+/// 各写一遍。只认带 `type` 的节点：表格列、`property` 条目这类非节点对象不会有 `hint`。
+pub fn show_hints(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let has_hint = map.get("type").is_some()
+                && map
+                    .get("props")
+                    .and_then(Value::as_object)
+                    .is_some_and(|props| props.get("hint").is_some_and(|hint| !hint.is_null()));
+            if has_hint && let Some(Value::Object(props)) = map.get_mut("props") {
+                props.insert("persistentHint".to_string(), Value::Bool(true));
+            }
+            for (_, child) in map.iter_mut() {
+                show_hints(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(show_hints),
+        _ => {}
+    }
 }
 
 /// 等宽长文本块（接入码这类不可换行就不能读的字符串）

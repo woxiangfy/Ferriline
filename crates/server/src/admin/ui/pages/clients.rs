@@ -21,8 +21,10 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    button, chain_button, chip, close, code_block, confirm, dialog, dismiss, dismiss_layers,
-    drawer, half, mono, muted_if, row_actions, row_button, stack, table,
+    button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
+    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, filter_select, filter_table, filter_text,
+    half, keyword_field, mono, muted_if, property, row_actions, row_button, stack_w, status,
+    tile_actions, tile_button,
 };
 
 /// 与旧页同频：在线状态与 RTT 都是 15s 刷新一次
@@ -33,71 +35,74 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "id",
             "label": "ID",
-            "width": 70,
+            "width": 56,
             "body": mono("${'#' + record.id}")
         },
         {
             "key": "name",
             "label": "名称",
-            "width": 180,
-            "body": stack(vec![
-                text("${record.local ? '服务端自身' : record.name}").build(),
+            "width": 170,
+            "body": stack_w(vec![
+                clip("${record.local ? '服务端自身' : record.name}", 154),
                 // 内置归属不显示备注：名称 + 「服务端直连目标」已说清楚（与经典界面同口径）。
                 // 这一条是用户明确要求过的，别「顺手」加回来。
-                muted_if("${record.remark}", "${!record.local && record.remark}"),
-            ]),
+                clip_muted_if("${record.remark}", 154, "${!record.local && record.remark}"),
+            ], 154),
         },
         {
             "key": "status",
             "label": "状态",
-            "width": 100,
-            "filterable": true,
-            // `mapping` 同时干两件事：给筛选漏斗提供候选值，给非 body 场景兜底文案
+            "width": 96,
+            // `mapping` 给导出等非 body 场景兜底文案；行内显示走 `status`（色点 + 文案）
             "mapping": { "local": "内置", "online": "在线", "offline": "离线", "disabled": "已停用" },
-            "body": chip(
-                "${record.status === 'local' ? '内置' : (record.status === 'online' ? '在线' : (record.status === 'offline' ? '离线' : '已停用'))}",
-                "${record.status === 'local' ? 'info' : (record.status === 'online' ? 'success' : (record.status === 'offline' ? 'medium' : 'warning'))}",
-            ),
+            "body": status("${record.status}", json!({
+                "local": { "text": "内置", "color": "info" },
+                "online": { "text": "在线", "color": "success" },
+                "offline": { "text": "离线", "color": "secondary" },
+                "disabled": { "text": "已停用", "color": "warning" }
+            })),
         },
         {
             "key": "tunnels",
             "label": "隧道",
-            "width": 70,
+            // 表头两个字也要放得下：窄列的表头会被折成两行（实测 58px 折行）
+            "width": 72,
             "align": "end",
             "body": text("${fmtNum(record.tunnels)}").build(),
         },
         {
             "key": "carriers",
             "label": "接入方式",
-            "body": mono("${record.local ? '服务端直连目标' : methodList(record.carriers, record.last_carrier)}"),
+            "width": 170,
+            "body": clip_mono("${record.local ? '服务端直连目标' : (methodList(record.carriers, record.last_carrier) || '未接入过')}", 154),
         },
         {
             "key": "client_hostname",
             "label": "主机 / 版本",
-            "width": 150,
-            "body": stack(vec![
-                text("${record.client_hostname || (record.local ? '本进程' : '未接入过')}").build(),
-                muted_if("${record.client_version}", "${record.client_version}"),
-            ]),
+            "width": 130,
+            "body": stack_w(vec![
+                clip("${record.client_hostname || (record.local ? '本进程' : '未接入过')}", 114),
+                clip_muted_if("${record.client_version}", 114, "${record.client_version}"),
+            ], 114),
         },
         {
             "key": "last_peer",
             "label": "IP 地址",
-            "width": 150,
-            "body": mono("${peerIp(record.last_peer) || '-'}"),
+            "width": 116,
+            "body": clip_mono("${peerIp(record.last_peer) || '-'}", 100),
         },
         {
             "key": "rtt_ms",
             "label": "延迟",
-            "width": 90,
+            "width": 76,
             "align": "end",
             "body": text("${record.rtt_ms ? record.rtt_ms + ' ms' : '-'}").build(),
         },
         {
             "key": "token_expires_at",
             "label": "凭据到期",
-            "width": 110,
-            "body": text("${record.local ? '不适用' : (record.token_expires_at ? ago(record.token_expires_at) : '不限')}").build(),
+            "width": 92,
+            "body": clip("${record.local ? '不适用' : (record.token_expires_at ? ago(record.token_expires_at) : '不限')}", 76),
         }
     ]);
 
@@ -107,16 +112,33 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "autoRefresh": REFRESH_MS,
         }))
         .body([Node::new("card")
-            .prop("title", "客户端")
+            .prop("title", "客户端列表")
             .prop("subtitle", "${clientsSummary(items)}")
-            .body([table(columns, Some("还没有登记任何客户端"))
-                .prop("items", "${items}")
-                .prop("rowKey", "id")
-                .content("rowActions", [row_actions_cell(ctx)])
-                .test_id("clients-table")])
-            // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）
-            .content("actions", [create_button(ctx)])
+            .body([filter_table(
+                columns,
+                Some("还没有登记任何客户端"),
+                vec![
+                    keyword_field("搜索名称、ID、主机或 IP"),
+                    filter_select(
+                        "status",
+                        "状态",
+                        json!([
+                            { "label": "在线", "value": "online" },
+                            { "label": "离线", "value": "offline" },
+                            { "label": "已停用", "value": "disabled" },
+                            { "label": "内置", "value": "local" },
+                        ]),
+                    ),
+                ],
+            )
+            .prop("items", "${items}")
+            .prop("rowKey", "id")
+            .content("rowActions", [row_actions_cell(ctx)])
+            .test_id("clients-table")])
             .test_id("clients-card")])
+        // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）。
+        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片的同名插槽会落到卡片底部。
+        .content("actions", [create_button(ctx)])
         .build()
 }
 
@@ -133,8 +155,9 @@ fn create_button(ctx: &UiCtx) -> Node {
 /// 再开接入码弹窗」走不通。顺序反过来是稳的：表单提交链发出请求 → 叠开接入码弹窗，
 /// 接入码弹窗的「完成」用 `dismiss_layers(2)` 同步关两层并刷新（`parts` 里有内核依据）。
 fn create_dialog(ctx: &UiCtx) -> Value {
-    dialog(
+    dialog_w(
         "新建客户端",
+        600,
         // 判重清单来自列表接口（`names`）：随弹窗作用域带进表单的字段规则
         json!({ "taken": "${names}" }),
         vec![create_form(ctx)],
@@ -212,123 +235,192 @@ fn create_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 行操作：详情 / 编辑 / 策略 / 重新签发 / 踢下线 / 停用或启用 / 删除
+/// 行操作只有两个：「隧道」与「管理」
 ///
-/// 内置「服务端自身」没有凭据、也不能停用删除，所以凭据类操作都按 `record.local` 收起来
-/// ——这与经典界面 `openClientActions` 的判断同源，只是在 Schema 里用 `visibleOn` 表达。
-/// 「详情」对内置归属也有意义（看它名下的隧道），是唯一不设 `visibleOn` 的按钮。
+/// 上一版把七个动作平铺在行内，「操作」列吃掉近 500px，数据列被挤成竖排（16 册 §19.1）。
+/// 现在与经典页 `openClientActions` 同构：详情进抽屉，其余动作收进「管理」抽屉。
+/// 「隧道」对内置归属也有意义（看它名下的隧道），是唯一不设 `visibleOn` 的按钮。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
-        row_button("详情", json!([detail_action(ctx)])),
-        row_button("编辑", json!([edit_action(ctx)])).visible_on("${!record.local}"),
-        row_button("策略", json!([policy_action(ctx)])).visible_on("${!record.local}"),
-        row_button(
+        row_button("隧道", json!([detail_action(ctx)])),
+        row_button("管理", json!([manage_action(ctx)])),
+    ])
+}
+
+/// 「管理」抽屉：键值表（这是什么）+ 一排操作按钮（能对它做什么）
+///
+/// 动作按钮的收尾一律是 [`dismiss`]（关掉本抽屉并刷新）；会再叠一层的动作（编辑 / 策略 /
+/// 重新签发）在**那一层**收尾时关两层（[`dismiss_layers`]）——图层栈空了多关一层是无害的。
+fn manage_action(ctx: &UiCtx) -> Value {
+    drawer_w(
+        "管理客户端",
+        520,
+        json!({ "record": "${record}" }),
+        vec![
+            property(json!([
+                { "key": "id", "label": "ID", "content": "${'#' + record.id}", "copyable": true },
+                {
+                    "key": "status",
+                    "label": "状态",
+                    "content": status("${record.status}", json!({
+                        "local": { "text": "内置", "color": "info" },
+                        "online": { "text": "在线", "color": "success" },
+                        "offline": { "text": "离线", "color": "secondary" },
+                        "disabled": { "text": "已停用", "color": "warning" }
+                    }))
+                },
+                { "key": "tunnels", "label": "隧道", "content": "${fmtNum(record.tunnels)} 条" },
+                {
+                    "key": "carriers",
+                    "label": "接入方式",
+                    "content": "${record.local ? '服务端直连目标' : (methodList(record.carriers, record.last_carrier) || '未接入过')}",
+                    "span": 2
+                },
+                {
+                    "key": "host",
+                    "label": "主机 / 版本",
+                    "content": "${(record.client_hostname || (record.local ? '本进程' : '未接入过')) + (record.client_version ? ' · ' + record.client_version : '')}",
+                    "span": 2
+                },
+                { "key": "peer", "label": "IP 地址", "content": "${peerIp(record.last_peer) || '-'}" },
+                { "key": "rtt", "label": "延迟", "content": "${record.rtt_ms ? record.rtt_ms + ' ms' : '-'}" },
+                {
+                    "key": "token",
+                    "label": "凭据到期",
+                    "content": "${record.local ? '不适用' : (record.token_expires_at ? ago(record.token_expires_at) : '不限')}",
+                    "span": 2
+                },
+                { "key": "remark", "label": "备注", "content": "${record.remark || '-'}", "span": 2 },
+            ])),
+            Node::new("divider"),
+            Node::new("text")
+                .prop("text", "操作")
+                .prop("size", "small")
+                .prop("color", "secondary"),
+            tile_actions(vec![
+                tile_button("编辑", json!([edit_action(ctx)])),
+                tile_button("策略", json!([policy_action(ctx)])),
+                tile_button("重新签发", reenroll_chain(ctx)),
+                tile_button("踢下线", kick_chain(ctx)).visible_on("${record.online}"),
+                tile_button("停用", disable_chain(ctx)).visible_on("${record.enabled}"),
+                tile_button("启用", enable_chain(ctx)).visible_on("${!record.enabled}"),
+                tile_button("删除", delete_chain(ctx)).prop("color", "error"),
+            ])
+            .visible_on("${!record.local}"),
+            // 内置归属没有凭据、不能改：把原因写出来，而不是只留一个空抽屉
+            Node::new("alert")
+                .prop("type", "info")
+                .prop("variant", "tonal")
+                .prop("density", "compact")
+                .prop(
+                    "text",
+                    "内置归属「服务端自身」：它的隧道直连本机目标，不经过任何客户端，也没有接入码；不能改名、停用或删除。",
+                )
+                .visible_on("${record.local}"),
+        ],
+        vec![],
+    )
+}
+
+/// 重新签发接入码：确认 → 轮换 → 接入码弹窗（叠在「管理」抽屉上面）
+fn reenroll_chain(ctx: &UiCtx) -> Value {
+    json!([
+        // 库里只有 token 哈希：取码 = 轮换，旧码进入宽限期。必须先说清后果，
+        // 否则「点开看看」就换掉了一个正在用的凭据
+        confirm(
+            "重新签发接入码？",
+            "服务端只保存哈希，接入码无法回看：签发即轮换，旧码在宽限期内仍可用、\
+             过期后失效；新码只在弹窗里显示这一次。",
             "重新签发",
-            json!([
-                // 库里只有 token 哈希：取码 = 轮换，旧码进入宽限期。必须先说清后果，
-                // 否则「点开看看」就换掉了一个正在用的凭据
-                confirm(
-                    "重新签发接入码？",
-                    "服务端只保存哈希，接入码无法回看：签发即轮换，旧码在宽限期内仍可用、\
-                     过期后失效；新码只在弹窗里显示这一次。",
-                    "重新签发",
-                    "warning",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": { "method": "GET", "url": ctx.url("/api/clients/${record.id}/enroll") },
-                        "assign": "issued",
-                        "messages": { "success": "已签发新接入码" },
-                    },
-                },
-                invite_dialog("新的接入码", "${record.name}", 1),
-            ]),
-        )
-        .visible_on("${!record.local}"),
-        row_button(
+            "warning",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": { "method": "GET", "url": ctx.url("/api/clients/${record.id}/enroll") },
+                "assign": "issued",
+                "messages": { "success": "已签发新接入码" },
+            },
+        },
+        invite_dialog("新的接入码", "${record.name}", 2),
+    ])
+}
+
+fn kick_chain(ctx: &UiCtx) -> Value {
+    json!([
+        confirm(
+            "踢下线？",
+            "该客户端的在线会话立即断开；客户端会按自己的重连策略自动重连。",
             "踢下线",
-            json!([
-                confirm(
-                    "踢下线？",
-                    "该客户端的在线会话立即断开；客户端会按自己的重连策略自动重连。",
-                    "踢下线",
-                    "warning",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": { "method": "POST", "url": ctx.url("/api/clients/${record.id}/kick") },
-                        "messages": { "success": "已踢下线" },
-                    },
-                },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .visible_on("${!record.local && record.online}"),
-        row_button(
+            "warning",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": { "method": "POST", "url": ctx.url("/api/clients/${record.id}/kick") },
+                "messages": { "success": "已踢下线" },
+            },
+        },
+        dismiss(),
+    ])
+}
+
+fn disable_chain(ctx: &UiCtx) -> Value {
+    json!([
+        confirm(
+            "停用这台客户端？",
+            "在线会话会被立即断开；隧道保留，重新启用后客户端重连即恢复。",
             "停用",
-            json!([
-                confirm(
-                    "停用这台客户端？",
-                    "在线会话会被立即断开；隧道保留，重新启用后客户端重连即恢复。",
-                    "停用",
-                    "warning",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": {
-                            "method": "PATCH",
-                            "url": ctx.url("/api/clients/${record.id}"),
-                            "data": { "enabled": false },
-                        },
-                        "messages": { "success": "已停用" },
-                    },
+            "warning",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "PATCH",
+                    "url": ctx.url("/api/clients/${record.id}"),
+                    "data": { "enabled": false },
                 },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .visible_on("${!record.local && record.enabled}"),
-        row_button(
-            "启用",
-            json!([
-                {
-                    "type": "request",
-                    "props": {
-                        "api": {
-                            "method": "PATCH",
-                            "url": ctx.url("/api/clients/${record.id}"),
-                            "data": { "enabled": true },
-                        },
-                        "messages": { "success": "已启用" },
-                    },
+                "messages": { "success": "已停用" },
+            },
+        },
+        dismiss(),
+    ])
+}
+
+fn enable_chain(ctx: &UiCtx) -> Value {
+    json!([
+        {
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "PATCH",
+                    "url": ctx.url("/api/clients/${record.id}"),
+                    "data": { "enabled": true },
                 },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .visible_on("${!record.local && !record.enabled}"),
-        row_button(
+                "messages": { "success": "已启用" },
+            },
+        },
+        dismiss(),
+    ])
+}
+
+fn delete_chain(ctx: &UiCtx) -> Value {
+    json!([
+        confirm(
+            "删除这台客户端？",
+            "它的隧道会一起删除，已接入的会话立即断开。服务端只保存 token 哈希，删除后无法恢复。",
             "删除",
-            json!([
-                confirm(
-                    "删除这台客户端？",
-                    "它的隧道会一起删除，已接入的会话立即断开。服务端只保存 token 哈希，删除后无法恢复。",
-                    "删除",
-                    "error",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": { "method": "DELETE", "url": ctx.url("/api/clients/${record.id}") },
-                        "messages": { "success": "已删除" },
-                    },
-                },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .prop("color", "error")
-        .visible_on("${!record.local}"),
+            "error",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": { "method": "DELETE", "url": ctx.url("/api/clients/${record.id}") },
+                "messages": { "success": "已删除" },
+            },
+        },
+        dismiss(),
     ])
 }
 
@@ -339,8 +431,9 @@ fn edit_action(ctx: &UiCtx) -> Value {
         json!({ "record": "${record}", "taken": "${names}", "original": "${record.name}" }),
         vec![
             Node::new("form")
-                // 行作用域里的 record 直接当初始值
-                .prop("initialValues", "${record}")
+                // 行作用域里的 record 当初始值：走节点级 `data`——内核 Form 对
+                // `initialValues` 做**原始值**的 `typeof == 'object'` 检查，字符串表达式会被跳过
+                .data(json!("${record}"))
                 .prop(
                     "api",
                     json!({
@@ -370,7 +463,8 @@ fn edit_action(ctx: &UiCtx) -> Value {
                             .action(json!({ "type": "submit" })),
                     ],
                 )
-                .prop("onSuccess", json!([dismiss()])),
+                // 本抽屉叠在「管理」抽屉上面：保存后两层一起关（多关一层无害）
+                .prop("onSuccess", json!([dismiss_layers(2)])),
         ],
         vec![],
     )
@@ -384,15 +478,16 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 名单类字段初值是数组、编辑后变字符串，两种形状服务端都收（见
 /// `client_policy::normalize_form_json`）。
 fn policy_action(ctx: &UiCtx) -> Value {
-    drawer(
+    drawer_w(
         "编辑策略",
+        560,
         json!({ "record": "${record}" }),
         vec![
             Node::new("card")
                 .prop("title", "客户端策略")
                 .prop(
                     "subtitle",
-                    "留空 = 不限制；只能比全局安全策略更严。保存 IP 白名单变更会断开该客户端当前会话",
+                    "留空 = 不限制；只能比全局安全策略更严。改 IP 白名单会断开当前会话",
                 )
                 .source_with(json!({
                     "url": ctx.url("/api/clients/${record.id}/policy"),
@@ -500,75 +595,88 @@ fn policy_form(ctx: &UiCtx) -> Node {
                             "messages": { "success": "策略已保存" },
                         },
                     },
-                    dismiss(),
+                    // 本抽屉叠在「管理」抽屉上面：保存后两层一起关
+                    dismiss_layers(2),
                 ],
             }),
         )
 }
 
-/// 该客户端的隧道：详情抽屉
+/// 该客户端的隧道：抽屉里的本地筛选表
 ///
-/// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，
-/// 「客户端」列开表头漏斗按名称筛——与列筛选是同一个内核能力，不需要新接口。
+/// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，用
+/// `query-table` 的本地筛选把「客户端」预填成这台机器——与列筛选是同一个内核能力，
+/// 不需要新接口；清空该字段就能看全部。
 fn detail_action(ctx: &UiCtx) -> Value {
     let columns = json!([
         {
             "key": "name",
             "label": "隧道",
-            "body": stack(vec![
-                text("${record.name}").build(),
-                muted_if("${record.target}", "${record.target}"),
-            ]),
+            "width": 170,
+            "body": stack_w(vec![
+                clip("${record.name}", 154),
+                clip_muted_if("${record.target}", 154, "${record.target}"),
+            ], 154),
         },
         {
             "key": "client_name",
             "label": "客户端",
-            "width": 130,
-            "filterable": true,
+            "width": 120,
+            "body": clip("${record.client_name}", 104),
         },
         {
             "key": "kind",
             "label": "协议",
-            "width": 70,
+            "width": 64,
             "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
         },
         {
             "key": "public_addr",
             "label": "公网地址",
-            "width": 160,
-            "body": mono("${record.public_addr}"),
+            "width": 150,
+            "body": clip_mono("${record.public_addr}", 134),
         },
         {
             "key": "state",
             "label": "状态",
             "width": 100,
-            "filterable": true,
             "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
-            "body": chip(
-                "${record.state === 'running' ? '运行中' : (record.state === 'error' ? '错误' : (record.state === 'stopped' ? '已停止' : '已禁用'))}",
-                "${record.state === 'running' ? 'success' : (record.state === 'error' ? 'error' : 'medium')}",
-            ),
+            "body": status("${record.state}", json!({
+                "running": { "text": "运行中", "color": "success" },
+                "stopped": { "text": "已停止", "color": "secondary" },
+                "error": { "text": "错误", "color": "error" },
+                "disabled": { "text": "已禁用", "color": "warning" }
+            })),
         },
     ]);
-    drawer(
-        "客户端详情",
+    drawer_w(
+        "客户端隧道",
+        760,
         json!({ "record": "${record}" }),
         vec![
             Node::new("card")
-                .prop("title", "该客户端的隧道")
                 .prop(
-                    "subtitle",
-                    "用「客户端」「状态」列的漏斗筛选；先选中行再点「详情」看到的即这台机器",
+                    "title",
+                    "${record.local ? '服务端自身' : record.name} 的隧道",
                 )
+                .prop("subtitle", "默认只显示这台机器；清空「客户端」可看全部")
                 .source_with(json!({
                     "url": ctx.url("/api/tunnels"),
                     "autoRefresh": 10_000,
                 }))
-                .body([table(columns, Some("还没有任何隧道"))
-                    .prop("items", "${items}")
-                    .prop("rowKey", "id")
-                    .prop("density", "compact")
-                    .test_id("clients-detail-tunnels")]),
+                .body([filter_table(
+                    columns,
+                    Some("还没有任何隧道"),
+                    vec![
+                        keyword_field("搜索隧道名、地址或目标"),
+                        filter_text("client_name", "客户端", "清空 = 全部"),
+                    ],
+                )
+                .prop("items", "${items}")
+                .prop("rowKey", "id")
+                // 查询条件初始值：只显示这台机器（`client_name` 与 `/api/clients` 的 `name` 同值）
+                .prop("data", json!({ "client_name": "${record.name}" }))
+                .test_id("clients-detail-tunnels")]),
         ],
         vec![],
     )
@@ -668,7 +776,7 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是列表卡片
+    /// 表格节点：`body[0]` 是列表卡片，卡片里第一个子节点是筛选表
     fn table_node(schema: &Value) -> &Value {
         &schema["body"][0]["body"][0]
     }
@@ -687,14 +795,34 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：卡片页头动作的第一个
+    /// 新建按钮：页头动作（`page.content.actions`）的第一个
+    ///
+    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
     fn create_button(schema: &Value) -> &Value {
-        &schema["body"][0]["content"]["actions"][0]
+        assert!(
+            schema["body"][0]["content"].get("actions").is_none(),
+            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
+        );
+        &schema["content"]["actions"][0]
     }
 
     /// 新建表单：新建弹窗 body 里的第一个节点
     fn create_form(schema: &Value) -> Value {
         chain(create_button(schema))[0]["content"]["body"][0].clone()
+    }
+
+    /// 「管理」抽屉里的操作按钮（按文案找）
+    fn manage_button(schema: &Value, label: &str) -> Value {
+        let manage = &chain(&row_buttons(schema)[1])[0];
+        assert_eq!(manage["type"], "drawer");
+        manage["content"]["body"]
+            .as_array()
+            .expect("管理抽屉有正文")
+            .iter()
+            .flat_map(|node| node["body"].as_array().into_iter().flatten())
+            .find(|button| button["props"]["text"] == label)
+            .unwrap_or_else(|| panic!("管理抽屉里没有「{label}」按钮"))
+            .clone()
     }
 
     #[test]
@@ -774,26 +902,30 @@ mod tests {
         );
     }
 
+    /// 列表自带本地筛选：关键字 + 状态下拉（上一版只有表头漏斗，没有搜索框）
     #[test]
-    fn row_actions_hide_on_builtin_and_never_put_action_in_props() {
-        let buttons = row_buttons(&schema());
+    fn list_is_a_filter_table_with_keyword_and_status() {
+        let schema = schema();
+        let table = table_node(&schema);
+        assert_eq!(table["type"], "query-table");
+        // 本地模式：数据来自页面 source，卡片里不填高度
+        assert_eq!(table["props"]["items"], "${items}");
+        assert_eq!(table["props"]["fillHeight"], false);
+        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
+        assert!(filter.contains("\"name\":\"keywords\""), "缺关键字搜索框");
+        assert!(filter.contains("\"name\":\"status\""), "缺状态筛选");
+    }
+
+    /// 行内只有两个按钮；其余动作在「管理」抽屉里，内置归属看不到它们
+    #[test]
+    fn row_actions_are_two_buttons_and_the_rest_live_in_the_manage_drawer() {
+        let schema = schema();
+        let buttons = row_buttons(&schema);
         let labels: Vec<&str> = buttons
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            labels,
-            vec![
-                "详情",
-                "编辑",
-                "策略",
-                "重新签发",
-                "踢下线",
-                "停用",
-                "启用",
-                "删除"
-            ]
-        );
+        assert_eq!(labels, vec!["隧道", "管理"]);
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(
@@ -807,44 +939,46 @@ mod tests {
                 button["props"]["text"]
             );
         }
-        // 「详情」对内置归属也有意义，是唯一没有 visibleOn 的按钮；
-        // 其余都要按内置归属收敛
-        for button in &buttons[1..] {
-            let gate = button["visibleOn"]
-                .as_str()
-                .expect("凭据类行操作都要有 visibleOn");
+        // 「隧道」对内置归属也有意义，是唯一没有 visibleOn 的按钮
+        assert!(buttons[0].get("visibleOn").is_none());
+
+        let manage = &chain(&buttons[1])[0];
+        assert_eq!(manage["type"], "drawer");
+        let text = serde_json::to_string(manage).unwrap();
+        for label in ["编辑", "策略", "重新签发", "踢下线", "停用", "启用", "删除"]
+        {
             assert!(
-                gate.contains("record.local"),
-                "行操作没按内置归属收敛：{gate}"
+                text.contains(&format!("\"text\":\"{label}\"")),
+                "管理抽屉缺「{label}」"
             );
         }
-        // 踢下线只对在线的机器出现
-        assert!(
-            buttons[4]["visibleOn"]
-                .as_str()
-                .unwrap()
-                .contains("record.online")
+        // 操作区对内置归属整体隐藏，并给出原因
+        let actions_row = manage["content"]["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["type"] == "flex")
+            .expect("管理抽屉里有一排操作按钮");
+        assert_eq!(actions_row["visibleOn"], "${!record.local}");
+        // 踢下线只对在线的机器出现；停用 / 启用互斥
+        assert_eq!(
+            manage_button(&schema, "踢下线")["visibleOn"],
+            "${record.online}"
         );
-        // 停用 / 启用互斥：一条看 enabled，另一条看 !enabled
-        assert!(
-            buttons[5]["visibleOn"]
-                .as_str()
-                .unwrap()
-                .contains("record.enabled")
+        assert_eq!(
+            manage_button(&schema, "停用")["visibleOn"],
+            "${record.enabled}"
         );
-        assert!(
-            buttons[6]["visibleOn"]
-                .as_str()
-                .unwrap()
-                .contains("!record.enabled")
+        assert_eq!(
+            manage_button(&schema, "启用")["visibleOn"],
+            "${!record.enabled}"
         );
     }
 
     /// 问题 2 的回归锚：重新签发必须先确认，不能点了就换码
     #[test]
     fn reissue_requires_confirmation_before_rotating() {
-        let buttons = row_buttons(&schema());
-        let chain = chain(&buttons[3]);
+        let chain = chain(&manage_button(&schema(), "重新签发"));
         assert_eq!(chain[0]["type"], "confirm");
         assert_eq!(chain[0]["props"]["color"], "warning");
         assert!(
@@ -863,25 +997,24 @@ mod tests {
         assert_eq!(chain[2]["type"], "dialog");
     }
 
-    /// 踢下线：确认 → POST kick → 刷新
+    /// 踢下线：确认 → POST kick → 关「管理」抽屉并刷新
     #[test]
     fn kick_is_confirmed_and_hits_the_kick_endpoint() {
-        let buttons = row_buttons(&schema());
-        let chain = chain(&buttons[4]);
+        let chain = chain(&manage_button(&schema(), "踢下线"));
         assert_eq!(chain[0]["type"], "confirm");
         assert_eq!(chain[1]["props"]["api"]["method"], "POST");
         assert_eq!(
             chain[1]["props"]["api"]["url"],
             "/api/clients/${record.id}/kick"
         );
-        assert_eq!(chain[2]["type"], "refreshPage");
+        assert_eq!(chain[2]["type"], "parallel");
     }
 
     #[test]
     fn mutations_hit_rest_and_refresh_afterwards() {
-        let buttons = row_buttons(&schema());
-        // 删除：先确认再请求，最后整页刷新（列表只有一个数据源）
-        let delete = chain(&buttons[7]);
+        let schema = schema();
+        // 删除：先确认再请求，最后关抽屉 + 整页刷新（列表只有一个数据源）
+        let delete = chain(&manage_button(&schema, "删除"));
         assert_eq!(delete[0]["type"], "confirm");
         assert_eq!(delete[0]["props"]["color"], "error");
         assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
@@ -889,31 +1022,29 @@ mod tests {
             delete[1]["props"]["api"]["url"],
             "/api/clients/${record.id}"
         );
-        assert_eq!(delete[2]["type"], "refreshPage");
+        assert_eq!(delete[2]["type"], "parallel");
         // 停用也要确认（会踢掉在线会话）
-        let disable = chain(&buttons[5]);
+        let disable = chain(&manage_button(&schema, "停用"));
         assert_eq!(disable[0]["type"], "confirm");
         assert_eq!(disable[1]["props"]["api"]["data"]["enabled"], false);
-        // 编辑走抽屉表单，成功后「关图层 + 刷新」必须并发（串行会被 close 截断）
-        let edit = &chain(&buttons[1])[0];
+        // 编辑走抽屉表单，初值走节点级 data（initialValues 不接受字符串表达式）；
+        // 它叠在「管理」抽屉上面，所以成功后关两层
+        let edit = &chain(&manage_button(&schema, "编辑"))[0];
         assert_eq!(edit["type"], "drawer");
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
-        assert_eq!(form["props"]["initialValues"], "${record}");
-        assert_eq!(
-            form["props"]["onSuccess"][0]["props"]["actions"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(form["data"], "${record}");
+        assert!(form["props"].get("initialValues").is_none());
+        let closing = form["props"]["onSuccess"][0]["props"]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(closing.len(), 3, "2 层关闭 + 刷新");
     }
 
-    /// 单机策略：全量上送（PUT 是整体替换语义，dirty values 会静默清空名单）
+    /// 单机策略：全量上送（PUT 是整体替换语义，只发 dirty 会静默清空名单）
     #[test]
     fn policy_form_submits_all_fields_via_event_mode() {
-        let buttons = row_buttons(&schema());
-        let action = &chain(&buttons[2])[0];
+        let action = &chain(&manage_button(&schema(), "策略"))[0];
         assert_eq!(action["type"], "drawer");
         let card = &action["content"]["body"][0];
         assert_eq!(card["source"]["url"], "/api/clients/${record.id}/policy");
@@ -940,7 +1071,8 @@ mod tests {
                 "策略表单缺 {required}：{names:?}"
             );
         }
-        let submit = &form["onEvent"]["submit"]["actions"].as_array().unwrap()[0];
+        let submit_chain = form["onEvent"]["submit"]["actions"].as_array().unwrap();
+        let submit = &submit_chain[0];
         assert_eq!(submit["props"]["api"]["method"], "PUT");
         assert_eq!(
             submit["props"]["api"]["url"],
@@ -948,33 +1080,31 @@ mod tests {
         );
         // 全量上送：values 是完整的字段集合，不是 dirty diff
         assert_eq!(submit["props"]["api"]["data"], "${values}");
-        // 收尾关抽屉 + 刷新
-        let closing = &form["onEvent"]["submit"]["actions"].as_array().unwrap()[1];
+        // 收尾：关两层（策略抽屉 + 管理抽屉）+ 刷新
+        let closing = &submit_chain[1];
         assert_eq!(closing["type"], "parallel");
+        assert_eq!(closing["props"]["actions"].as_array().unwrap().len(), 3);
     }
 
-    /// 详情抽屉：全量隧道表 + 客户端列漏斗（本轮拍板：不加 client_id 查询参数）
+    /// 隧道抽屉：全量隧道表 + 预填「客户端」筛选（本轮拍板：不加 client_id 查询参数）
     #[test]
-    fn detail_drawer_filters_by_column_not_by_query_param() {
-        let buttons = row_buttons(&schema());
-        let action = &chain(&buttons[0])[0];
+    fn detail_drawer_prefills_the_client_filter_instead_of_a_query_param() {
+        let action = &chain(&row_buttons(&schema())[0])[0];
         assert_eq!(action["type"], "drawer");
         let card = &action["content"]["body"][0];
         let url = card["source"]["url"].as_str().unwrap();
         assert_eq!(url, "/api/tunnels");
         let table = &card["body"][0];
-        let columns = table["props"]["columns"].as_array().unwrap();
-        let client_col = columns
-            .iter()
-            .find(|c| c["key"] == "client_name")
-            .expect("客户端列存在");
-        assert_eq!(client_col["filterable"], true);
+        assert_eq!(table["type"], "query-table");
+        assert_eq!(table["props"]["data"]["client_name"], "${record.name}");
+        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
+        assert!(filter.contains("client_name"), "筛选区缺「客户端」字段");
     }
 
     #[test]
     fn invite_dialog_shows_code_once_and_can_copy_it() {
-        let buttons = row_buttons(&schema());
-        let dialog = &chain(&buttons[3])[2];
+        let chain = chain(&manage_button(&schema(), "重新签发"));
+        let dialog = &chain[2];
         assert_eq!(dialog["type"], "dialog");
         // 接入码由动作作用域带进图层，不在 Schema 里留字面量
         assert_eq!(dialog["props"]["data"]["code"], "${issued.invite}");
@@ -983,13 +1113,14 @@ mod tests {
         let footer = dialog["content"]["footer"].as_array().unwrap();
         assert_eq!(footer[1]["action"]["type"], "copy");
         assert_eq!(footer[1]["action"]["props"]["text"], "${code}");
-        // 行按钮场景只关 1 层（新建场景由提交链里的副本关 2 层）
+        // 它叠在「管理」抽屉上面：完成后关两层
         let finish = &footer[0]["onEvent"]["click"]["actions"][0];
         assert_eq!(finish["type"], "parallel");
         let actions = finish["props"]["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 2, "1 层关闭 + 刷新");
+        assert_eq!(actions.len(), 3, "2 层关闭 + 刷新");
         assert_eq!(actions[0]["type"], "close");
-        assert_eq!(actions[1]["type"], "refreshPage");
+        assert_eq!(actions[1]["type"], "close");
+        assert_eq!(actions[2]["type"], "refreshPage");
     }
 
     /// 新建场景的接入码弹窗要关两层（新建弹窗 + 接入码弹窗）

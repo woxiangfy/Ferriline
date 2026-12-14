@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, chip, close, confirm, dialog, dismiss, drawer, half, mono, muted, row_actions,
-    row_button, stack, table,
+    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half,
+    row_actions, row_button, stack_w, status, table,
 };
 
 /// 接入点变化由管理面写接口触发，页面本身低频；30s 只用来兜住 CLI 改动
@@ -24,56 +24,65 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "name",
             "label": "名称",
-            "body": stack(vec![
-                mono("${record.name}"),
-                muted("${record.active_listen ? '实际监听 ' + record.active_listen : '尚未监听'}"),
-            ]),
+            "width": 200,
+            "body": stack_w(vec![
+                clip_mono("${record.name}", 184),
+                clip_muted("${record.active_listen ? '实际监听 ' + record.active_listen : '尚未监听'}", 184),
+            ], 184),
         },
         {
             "key": "listen",
             "label": "监听地址",
-            "width": 200,
-            "body": mono("${record.listen}"),
+            "width": 180,
+            "body": clip_mono("${record.listen}", 164),
         },
         {
             "key": "methods",
             "label": "接入方式",
+            // 宽度写足：表格是自动布局，没给宽度的那一列会和「操作」列平分剩余空间
+            // （实测「操作」被撑到 387px），按钮被拉得老远
+            "width": 420,
             "body": text("${methodList(record.methods, '') || '-'}").build(),
         },
         {
             "key": "status",
             "label": "状态",
             "width": 110,
-            "filterable": true,
             "mapping": { "running": "生效中", "stopped": "未监听", "disabled": "已停用" },
-            "body": chip(
-                "${record.status === 'running' ? '生效中' : (record.status === 'stopped' ? '未监听' : '已停用')}",
-                "${record.status === 'running' ? 'success' : (record.status === 'stopped' ? 'warning' : 'medium')}",
-            ),
+            "body": status("${record.status}", json!({
+                "running": { "text": "生效中", "color": "success" },
+                "stopped": { "text": "未监听", "color": "warning" },
+                "disabled": { "text": "已停用", "color": "secondary" }
+            })),
         }
     ]);
 
     let body = vec![
+        // 与旧页同一条警示：重建监听会断开该端口上的在线会话（16 册 §19.3）
         Node::new("alert")
-            .prop("type", "info")
+            .prop("type", "warning")
             .prop("variant", "tonal")
+            .prop("density", "compact")
             .prop(
                 "text",
-                "一个接入点 = 一个监听端口 + 它允许的接入方式。所有接入点共用同一条握手路径，接入码里写的是方式并集。增删改保存后立即重建监听，不需重启。",
+                "保存后立即重建监听，不需重启；改动监听地址或接入方式会断开该端口上的在线会话\
+                 （客户端会自行重连到其余接入点），所以建议先加新接入点、再停旧的。",
             )
             .test_id("endpoints-note"),
         Node::new("card")
-            .prop("title", "接入点")
-            .prop("subtitle", "${endpointsSummary(items)}")
-            .body([table(columns, Some("还没有接入点，服务端不会接受任何客户端接入"))
-                .prop("items", "${items}")
-                .prop("rowKey", "id")
-                .content("rowActions", [row_actions_cell(ctx)])])
-            .content(
-                "actions",
-                [create_button(ctx), reload_button(ctx), rotate_path_button(ctx)],
+            .prop("title", "接入点列表")
+            .prop(
+                "subtitle",
+                "一个接入点 = 一个监听端口 + 它允许的接入方式；${endpointsSummary(items)}",
             )
-            .test_id("endpoints-table"),
+            .body([
+                table(columns, Some("还没有接入点，服务端不会接受任何客户端接入"))
+                    .prop("items", "${items}")
+                    .prop("rowKey", "id")
+                    .content("rowActions", [row_actions_cell(ctx)])
+                    .test_id("endpoints-table"),
+            ])
+            .test_id("endpoints-card"),
     ];
 
     Node::new("page")
@@ -82,6 +91,16 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "autoRefresh": REFRESH_MS,
         }))
         .body(body)
+        // 页头动作：新增 / 重载 / 换握手路径。必须挂在 `page` 的 `content.actions` 上——
+        // 挂在卡片的同名插槽会落到卡片底部。
+        .content(
+            "actions",
+            [
+                create_button(ctx),
+                reload_button(ctx),
+                rotate_path_button(ctx),
+            ],
+        )
         .build()
 }
 
@@ -231,7 +250,9 @@ fn edit_action(ctx: &UiCtx) -> Value {
         json!({ "record": "${record}" }),
         vec![
             Node::new("form")
-                .prop("initialValues", "${record}")
+                // 行作用域里的 record 当初始值：走节点级 `data`——内核 Form 对
+                // `initialValues` 做**原始值**的 `typeof == 'object'` 检查，字符串表达式会被跳过
+                .data(json!("${record}"))
                 .prop(
                     "api",
                     json!({
@@ -324,7 +345,8 @@ fn reload_button(ctx: &UiCtx) -> Node {
         ]),
     )
     .prop("variant", "outlined")
-    .prop("prependIcon", "mdi-refresh")
+    // 图标必须在 vendor 的图标子集里（`budding-icons.css` 只带了 83 个字形）
+    .prop("prependIcon", "mdi-cached")
 }
 
 /// 换服务器级握手路径：会让已发出的接入码失效，必须确认
@@ -351,7 +373,7 @@ fn rotate_path_button(ctx: &UiCtx) -> Node {
         ]),
     )
     .prop("variant", "text")
-    .prop("prependIcon", "mdi-key")
+    .prop("prependIcon", "mdi-lock-outline")
 }
 
 #[cfg(test)]
@@ -380,9 +402,15 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：卡片页头动作的第一个
+    /// 新建按钮：页头动作（`page.content.actions`）的第一个
+    ///
+    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
     fn create_button(schema: &Value) -> &Value {
-        &schema["body"][1]["content"]["actions"][0]
+        assert!(
+            schema["body"][1]["content"].get("actions").is_none(),
+            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
+        );
+        &schema["content"]["actions"][0]
     }
 
     fn create_form(schema: &Value) -> Value {
@@ -426,7 +454,9 @@ mod tests {
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/endpoints/${record.id}");
-        assert_eq!(form["props"]["initialValues"], "${record}");
+        // 初值走节点级 data（内核 Form 的 initialValues 不接受字符串表达式）
+        assert_eq!(form["data"], "${record}");
+        assert!(form["props"].get("initialValues").is_none());
         let names: Vec<&str> = form["body"]
             .as_array()
             .unwrap()
@@ -465,10 +495,8 @@ mod tests {
     #[test]
     fn rotate_path_is_confirmed_because_invites_die() {
         let schema = schema();
-        // 页头动作挂在卡片上（`content.actions`）：新建 / 重载 / 换握手路径
-        let actions = schema["body"][1]["content"]["actions"]
-            .as_array()
-            .expect("卡片有页头动作");
+        // 页头动作挂在 `page` 上（`content.actions`）：新增 / 重载 / 换握手路径
+        let actions = schema["content"]["actions"].as_array().expect("页头有动作");
         assert_eq!(actions.len(), 3);
         // 重载：直接请求 + 刷新，不需要确认
         assert_eq!(actions[1]["props"]["text"], "重载监听");

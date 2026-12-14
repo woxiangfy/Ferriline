@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{chip, mono, muted, table};
+use super::super::parts::{
+    chip, clip_mono, clip_muted_if, filter_table, keyword_field, mono, muted, stack_w,
+};
 
 /// 与旧页一致：10s 自动刷新
 const REFRESH_MS: u64 = 10_000;
@@ -42,7 +44,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "remote",
             "label": "来源",
-            "body": mono("${record.remote}"),
+            "width": 170,
+            "body": clip_mono("${record.remote}", 154),
         },
         {
             "key": "bytes_in",
@@ -61,14 +64,14 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "result",
             "label": "结果",
-            "width": 130,
-            "filterable": true,
-            // 候选来自 mapping：三档文案与筛选值一一对应
+            "width": 200,
+            // 三档文案与筛选值一一对应（筛选在上面的 radio 里，这里只管导出兜底）
             "mapping": { "ok": "正常", "error": "失败", "denied": "拒绝" },
-            "body": chip(
-                "${logResultText(record)}",
-                "${logResultColor(record)}",
-            ),
+            "body": stack_w(vec![
+                chip("${logResultText(record)}", "${logResultColor(record)}"),
+                // 失败 / 拒绝的原因放副行（旧版结果列里就是原因文本本身）
+                clip_muted_if("${record.error || ''}", 184, "${record.error}"),
+            ], 184),
         }
     ]);
 
@@ -80,14 +83,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 Node::from(filter_bar().build()),
                 Node::from(tunnel_filter(ctx).build()),
                 Node::from(muted(throttle_hint())),
-                table(columns, Some("还没有连接记录"))
-                    .prop("items", "${items}")
-                    .prop("pagination", true)
-                    .prop("perPage", 25)
-                    .prop("perPageOptions", json!([25, 50, 100]))
-                    // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
-                    .prop("exportable", true)
-                    .prop("exportName", "connections.csv"),
+                filter_table(
+                    columns,
+                    Some("还没有连接记录"),
+                    vec![keyword_field("搜索来源 IP、隧道或错误")],
+                )
+                .prop("items", "${items}")
+                .prop("pagination", true)
+                .prop("perPage", 25)
+                .prop("perPageOptions", json!([25, 50, 100]))
+                // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
+                .prop("exportable", true)
+                .prop("exportName", "connections.csv"),
             ])
             .test_id("logs-table"),
     ];
@@ -220,12 +227,19 @@ mod tests {
         let schema = schema();
         // 卡片 body：[radio, 隧道下拉, 提示, 表格]
         let table = &schema["body"][0]["body"][3];
+        // 本地关键字搜索（旧版工具栏的搜索框）：整行字符串包含匹配
+        assert_eq!(table["type"], "query-table");
+        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
+        assert!(filter.contains("\"name\":\"keywords\""), "缺关键字搜索框");
         let columns = table["props"]["columns"].as_array().unwrap();
         let result = columns
             .iter()
             .find(|c| c["key"] == "result")
             .expect("结果列存在");
         assert_eq!(result["mapping"]["denied"], "拒绝");
+        // 失败 / 拒绝的原因在结果列的副行里（与旧版一致）
+        let stack = result["body"]["body"].as_array().unwrap();
+        assert_eq!(stack.len(), 2, "结果列要有原因副行");
         // 表格要可导出（旧页口径：CSV 与页面同列）
         assert_eq!(table["props"]["exportable"], true);
     }

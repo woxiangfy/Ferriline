@@ -22,6 +22,7 @@
 (function () {
   var base = "__FRL_BASE__";
   var root = document.getElementById("root");
+  var session = null;
 
   function fail(message) {
     root.textContent = "管理面加载失败：" + message;
@@ -154,6 +155,30 @@
     var secs = Number(step);
     var stepText = secs < 3600 ? Math.round(secs / 60) + " 分钟" : Math.round(secs / 3600) + " 小时";
     return name + "桶 · 每 " + stepText + " 一个点";
+  }
+
+  /** 曲线窗口内的合计与峰值（脚注用）；`empty` 让页面决定要不要换成空状态文案 */
+  function trafficTotals(points) {
+    var pts = Array.isArray(points) ? points : [];
+    var totalIn = 0;
+    var totalOut = 0;
+    var peak = 0;
+    pts.forEach(function (p) {
+      var vin = Number(p.bytes_in || 0);
+      var vout = Number(p.bytes_out || 0);
+      totalIn += vin;
+      totalOut += vout;
+      if (vin > peak) peak = vin;
+      if (vout > peak) peak = vout;
+    });
+    return { totalIn: totalIn, totalOut: totalOut, peak: peak, empty: totalIn + totalOut === 0 };
+  }
+
+  /** 图下脚注：曲线只能看形状，量级看这一行（旧页同口径） */
+  function trafficFoot(points) {
+    var t = trafficTotals(points);
+    return "入向合计 " + fmtBytes(t.totalIn) + " · 出向合计 " + fmtBytes(t.totalOut) +
+      " · 单桶峰值 " + fmtBytes(t.peak);
   }
 
   // ---- 展示层格式化（只做「把已有字段拼成人话」，不取数、不做业务判断） ----
@@ -306,6 +331,48 @@
   function logResultColor(r) {
     return { ok: "success", error: "error", denied: "warning" }[r.result] || "success";
   }
+
+  /** 管理面入口的绝对地址（侧栏「复制入口」用）：base 是相对前缀，这里补上站点源 */
+  function entryUrl(path) {
+    var suffix = path === undefined || path === null ? "" : String(path);
+    return location.origin + base + suffix;
+  }
+
+  /**
+   * 深色主题：与经典页同一套色板（`index.html` 的 `:root`），两套界面观感一致。
+   *
+   * `themeMode: "dark"` 同时喂内核主题服务与 Vuetify 底座——弹窗 / 抽屉 / 下拉这些
+   * teleport 到 body 的浮层也在壳子树之外，只靠 admin 节点的 theme 令牌盖不到。
+   */
+  var theme = {
+    themeMode: "dark",
+    background: "#0b0f14",
+    surface: "#11161d",
+    primary: "#4c8dff",
+    secondary: "#94a3b8",
+    error: "#f85149",
+    warning: "#d29922",
+    info: "#4c8dff",
+    success: "#3fb950",
+    dark: {
+      "background": "#0b0f14",
+      "surface": "#11161d",
+      "surface-bright": "#1a222c",
+      "surface-light": "#151c25",
+      "surface-variant": "#1f2937",
+      "on-surface": "#e8eef5",
+      "on-background": "#e8eef5",
+      "on-surface-variant": "#94a3b8",
+      "primary": "#4c8dff",
+      "on-primary": "#ffffff",
+      "secondary": "#94a3b8",
+      "error": "#f85149",
+      "warning": "#d29922",
+      "info": "#4c8dff",
+      "success": "#3fb950"
+    }
+  };
+
   /**
    * 四态筛选 + 隧道筛选 → 服务端查询参数（15 册 §5.3）。
    *
@@ -330,6 +397,8 @@
     ago: ago,
     trafficOption: trafficOption,
     trafficCaption: trafficCaption,
+    trafficTotals: trafficTotals,
+    trafficFoot: trafficFoot,
     fmtTime: fmtTime,
     methodLabel: methodLabel,
     methodList: methodList,
@@ -351,7 +420,8 @@
     nextRunsText: nextRunsText,
     logResultText: logResultText,
     logResultColor: logResultColor,
-    logFilterQuery: logFilterQuery
+    logFilterQuery: logFilterQuery,
+    entryUrl: entryUrl
   };
 
   var actions = {
@@ -388,6 +458,7 @@
     })
     .then(function (me) {
       if (!me) return null;
+      session = me;
       // ---- 2) 先取外壳 Schema（结构来自 HTTP），再 embed 这个对象 ----
       // 注意：`{ type: 'page', src }` 这种「页面根自行拉取」的写法在 1.9.4 里不被接受
       // （校验器报「未注册的顶层属性 src」），所以由宿主 fetch 一次再交给 embed。
@@ -409,6 +480,10 @@
         routerMode: "hash",
         routerBase: base,
         documentTitle: "{title} · Ferriline",
+        theme: theme,
+        // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部，
+        // 页面 Schema 不依赖它（页面数据一律走各自的 source）
+        data: { user: session && session.user ? session.user : "", base: base },
         // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
         packs: {
           echarts: {

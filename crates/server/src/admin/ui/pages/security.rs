@@ -168,7 +168,14 @@ fn policy_card(ctx: &UiCtx, key: &str, title: &str, subtitle: &str, fields: Vec<
         .body([Node::new("form")
             .prop("layout", "grid")
             .prop("columns", 2)
-            .prop("initialValues", "${effective}")
+            // 初值 = 生效值，两步缺一不可（16 册 §19.2）：
+            // 1. `visibleOn`：页面 source 是异步的，表单在数据到达前就 setup 的话，字段会把
+            //    「空」写进表单值，之后作用域里再有同名键也读不回来了——门控到数据到达才渲染；
+            // 2. `dataExp`：内核 Form 的 `data` / `initialValues` 只在 setup 取一次快照且
+            //    `initialValues` 不接受字符串表达式，所以让作用域层按值求值并入节点作用域，
+            //    字段再按「数据域同名标识符」回退拿到初值。
+            .visible_on("${effective !== undefined}")
+            .data_exp(json!("${effective}"))
             .prop(
                 "api",
                 json!({ "method": "PATCH", "url": ctx.url("/api/security") }),
@@ -370,7 +377,13 @@ mod tests {
             assert_eq!(form["props"]["api"]["method"], "PATCH", "{key}");
             assert_eq!(form["props"]["api"]["url"], "/api/security", "{key}");
             // 初值就是生效值；提交全量字段，「改回基线值 = 继承」由服务端归一化承担
-            assert_eq!(form["props"]["initialValues"], "${effective}", "{key}");
+            assert_eq!(form["dataExp"], "${effective}", "{key}");
+            // 数据到达前不渲染表单，否则字段会把「空」写进表单值
+            assert_eq!(form["visibleOn"], "${effective !== undefined}", "{key}");
+            assert!(
+                form["props"].get("initialValues").is_none(),
+                "initialValues 不接受字符串表达式：{key}"
+            );
         }
     }
 

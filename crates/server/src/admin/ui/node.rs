@@ -100,6 +100,23 @@ impl Node {
         self
     }
 
+    /// 节点级 `dataExp`：表达式**按值求值**后并入节点作用域
+    ///
+    /// 与 [`Self::data`] 的分工（1.9.4 内核 `deriveScope`）：
+    ///
+    /// - `data` 是原样键值对，字符串不会被求值。但 Form 组件自己会再求值一次
+    ///   `schema.data` 当时刻的快照当**初始值**——只在图层这类「数据同步可得」的场景成立；
+    /// - `dataExp` 由内核作用域层求值并**响应式**地并入节点作用域，页面级 source 的数据
+    ///   晚到也能补上：表单字段的值回退链第一级就是「数据域同名标识符」。
+    ///
+    /// 所以：弹窗 / 抽屉里的表单用 `data`；页面里依赖异步 source 的表单用 `dataExp`。
+    pub fn data_exp(mut self, value: Value) -> Self {
+        if let Value::Object(map) = &mut self.0 {
+            map.insert("dataExp".to_string(), value);
+        }
+        self
+    }
+
     /// 事件动作：`onEvent: { click: [...] }`
     pub fn on(mut self, event: &str, actions: Value) -> Self {
         if let Value::Object(map) = &mut self.0 {

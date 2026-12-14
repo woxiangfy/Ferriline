@@ -1,8 +1,9 @@
 //! 设置页：公网主机、端口区间、日志保留、数据面选路、管理员用户名与口令。
 //!
 //! 分组的边界照旧页的左侧导航（公网与端口 / 日志与 UDP / 数据面 / 管理面 / 修改口令），
-//! 但这里每张卡片是一张独立表单：`PATCH /api/settings` 只收**改动过的项**，一张卡一个保存
-//! 按钮，就不会出现「改了口令却把端口区间一起提交」这种事。
+//! 但这里每张卡片是一张独立表单：一张卡一个保存按钮，`PATCH /api/settings` 只带上这张卡里
+//! 改动过的键（实测内核 Form 的 api 模式只发 dirty 值，空表单提交体是 `{}`），就不会出现
+//! 「改了口令却把端口区间一起提交」这种事。
 //!
 //! 数值项用 `input-text type=number` 而不是 `number` 组件：`/api/settings` 返回的值本来就是
 //! 字符串（库里存的就是文本），`number` 组件会把初值按数字解析，遇到未设置的项会先变成 `0`
@@ -22,12 +23,14 @@ pub fn schema(ctx: &UiCtx) -> Value {
         Node::new("alert")
             .prop("type", "info")
             .prop("variant", "tonal")
+            .prop("density", "compact")
             .prop(
                 "text",
-                "输入框显示的是当前生效值；只有改动过的项才会提交，留空表示恢复默认。端口区间与日志保留有取值范围校验。",
+                "输入框里是已保存的值（端口区间两栏是当前生效值）；留空表示用默认值，清空后保存即恢复默认。\
+                 每张卡片单独保存，只提交改动过的项，端口区间与日志保留有取值范围校验。",
             )
             .test_id("settings-note"),
-        card(
+        card_with(
             ctx,
             "公网与端口",
             "接入码里的地址提示与自动分配的端口区间",
@@ -44,10 +47,19 @@ pub fn schema(ctx: &UiCtx) -> Value {
                     .prop("hint", "逗号分隔，自动分配时会跳过这些端口"),
                 number_field("port_range_start", "端口区间起点", "默认 10000").prop(
                     "hint",
-                    "为空时取区间默认值；改动只影响之后自动分配的隧道",
+                    "当前生效值，默认 10000；不能留空，改动只影响之后自动分配的隧道",
                 ),
-                number_field("port_range_end", "端口区间终点", "默认 20000"),
+                number_field("port_range_end", "端口区间终点", "默认 20000")
+                    .prop("hint", "当前生效值，默认 20000；不能留空"),
             ],
+            // 端口区间两栏显示**当前生效值**（经典页同口径）：`items` 里只有显式设过的项，
+            // 没设过就为空，看不出区间实际是多少。`&` 是内核的展开键：把 items 整块并进
+            // 节点作用域后，再用两行把生效值覆盖上去。
+            json!({
+                "&": "${items}",
+                "port_range_start": "${items.port_range_start || (port_range ? port_range.start : '')}",
+                "port_range_end": "${items.port_range_end || (port_range ? port_range.end : '')}",
+            }),
         )
         .test_id("settings-net"),
         card(
@@ -56,16 +68,19 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "连接记录的存储边界与 UDP 会话回收",
             vec![
                 number_field("log_retention_days", "连接日志保留（天）", "默认 3")
-                    .prop("hint", "体积由连接速率决定，高频部署建议 1–3 天"),
+                    .prop("hint", "默认 3；体积由连接速率决定，高频部署建议 1–3 天"),
                 number_field("log_max_rows", "连接日志行数上限", "默认 2000000")
-                    .prop("hint", "0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
+                    .prop("hint", "默认 2000000；0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
                 number_field("traffic_minute_days", "分钟级流量保留（天）", "默认 3")
-                    .prop("hint", "每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
-                number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60"),
+                    .prop("hint", "默认 3；每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
+                number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60")
+                    .prop("hint", "默认 60"),
                 number_field("traffic_day_days", "天级流量保留（天）", "默认 400")
-                    .prop("hint", "天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
-                number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60"),
-                number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192"),
+                    .prop("hint", "默认 400；天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
+                number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60")
+                    .prop("hint", "默认 60"),
+                number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192")
+                    .prop("hint", "默认 8192"),
                 // 15 册 §5.3：全局开关，值是字符串（库里存文本，validate 只认 0/1）
                 Node::new("select")
                     .prop("name", "log_denied_connections")
@@ -152,13 +167,23 @@ pub fn schema(ctx: &UiCtx) -> Value {
 
 /// 一张设置卡片：表单的初值就是 `/api/settings` 的 `items`（库里显式设过的项）
 fn card(ctx: &UiCtx, title: &str, subtitle: &str, fields: Vec<Node>) -> Node {
+    card_with(ctx, title, subtitle, fields, json!("${items}"))
+}
+
+/// [`card`] 的自定义初值版（端口区间那张卡要把生效值一并并进来）
+fn card_with(ctx: &UiCtx, title: &str, subtitle: &str, fields: Vec<Node>, data_exp: Value) -> Node {
     Node::new("card")
         .prop("title", title)
         .prop("subtitle", subtitle)
         .body([Node::new("form")
             .prop("layout", "grid")
             .prop("columns", 2)
-            .prop("initialValues", "${items}")
+            // 初值 = 列表接口给的 items（没显式设过的项留空、由服务端取默认），两步缺一不可
+            // （16 册 §19.2）：`visibleOn` 门控到数据到达才渲染（表单在数据到达前 setup 的话，
+            // 字段会把「空」写进表单值，之后作用域里再有同名键也读不回来）；`dataExp` 让作用域层
+            // 按值求值并入节点作用域，字段按「数据域同名标识符」回退拿到初值
+            .visible_on("${items !== undefined}")
+            .data_exp(data_exp)
             .prop(
                 "api",
                 json!({ "method": "PATCH", "url": ctx.url("/api/settings") }),
@@ -317,7 +342,30 @@ mod tests {
             assert_eq!(form["props"]["api"]["method"], "PATCH", "{key}");
             assert_eq!(form["props"]["api"]["url"], "/api/settings", "{key}");
             // 初值就是列表接口给的 items：没显式设过的项留空，由服务端取默认
-            assert_eq!(form["props"]["initialValues"], "${items}", "{key}");
+            if key == "settings-net" {
+                // 端口区间那张卡多并两行生效值（`&` 展开 items 后覆盖）
+                assert_eq!(form["dataExp"]["&"], "${items}", "{key}");
+                assert!(
+                    form["dataExp"]["port_range_start"]
+                        .as_str()
+                        .is_some_and(|exp| exp.contains("port_range.start")),
+                    "端口区间起点要显示生效值：{key}"
+                );
+                assert!(
+                    form["dataExp"]["port_range_end"]
+                        .as_str()
+                        .is_some_and(|exp| exp.contains("port_range.end")),
+                    "端口区间终点要显示生效值：{key}"
+                );
+            } else {
+                assert_eq!(form["dataExp"], "${items}", "{key}");
+            }
+            // 数据到达前不渲染表单，否则字段会把「空」写进表单值
+            assert_eq!(form["visibleOn"], "${items !== undefined}", "{key}");
+            assert!(
+                form["props"].get("initialValues").is_none(),
+                "initialValues 不接受字符串表达式：{key}"
+            );
         }
     }
 

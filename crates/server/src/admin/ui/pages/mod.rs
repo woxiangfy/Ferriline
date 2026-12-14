@@ -35,7 +35,7 @@ pub fn registered() -> Vec<&'static str> {
 
 /// 按 key 生成页面 Schema；未知 key 返回 `None`（→ 404）
 pub fn schema(ctx: &UiCtx, key: &str) -> Option<Value> {
-    match key {
+    let mut schema = match key {
         // 占位页要带目标页，由 query 决定，单独走 `placeholder::schema`
         "placeholder" => None,
         "overview" => Some(overview::schema(ctx)),
@@ -48,5 +48,8 @@ pub fn schema(ctx: &UiCtx, key: &str) -> Option<Value> {
         "settings" => Some(settings::schema(ctx)),
         "security" => Some(security::schema(ctx)),
         _ => None,
-    }
+    }?;
+    // 表单说明统一常显（内核默认只在聚焦时显示），在出口做一次
+    super::parts::show_hints(&mut schema);
+    Some(schema)
 }

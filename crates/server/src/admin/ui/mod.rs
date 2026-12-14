@@ -50,20 +50,38 @@ pub(super) fn asset_router() -> Router<AdminState> {
 
 // ---------------------------------------------------------------- Schema
 
-/// 外壳：admin 壳 + 品牌 + 出口。菜单 / 页签 / 面包屑都由路由表投影，壳里不写第二份。
+/// 外壳：admin 壳 + 品牌 + 出口。菜单 / 面包屑都由路由表投影，壳里不写第二份。
+///
+/// 三处与经典页对齐（16 册 §19）：顶栏「刷新 / 当前用户 / 退出」、侧栏底部「版本 + 入口 +
+/// 复制」、不再有页签条——侧栏已经是完整导航，页签条只是把它重复一遍并吃掉一截高度。
 fn shell_schema_value(ctx: &UiCtx) -> Value {
     Node::new("page")
         .body([Node::new("admin")
             .prop("brandTitle", "Ferriline")
             .prop("minHeight", "100vh")
             .prop("breadcrumbs", true)
+            .prop("tabsMode", "single")
+            // 壳子树用经典页的色板（宿主主题已是深色，这里只把侧栏 / 顶栏底色压到同一档）
+            .prop(
+                "theme",
+                json!({
+                    "menu": { "background": "#11161d", "on": "#94a3b8", "accent": "#4c8dff" }
+                }),
+            )
             .content(
                 "actions",
                 [
-                    // 版本放顶栏：侧栏底部太窄，长文本会折行挤掉「折叠菜单」
+                    Node::new("button")
+                        .prop("text", "刷新")
+                        .prop("prependIcon", "mdi-cached")
+                        .prop("variant", "text")
+                        .prop("size", "small")
+                        .action(json!({ "type": "refreshPage" }))
+                        .test_id("refresh"),
                     Node::new("text")
-                        .prop("text", format!("v{}", ctx.version))
-                        .prop("size", "small"),
+                        .prop("text", "${user}")
+                        .prop("size", "small")
+                        .prop("color", "secondary"),
                     Node::new("button")
                         .prop("text", "退出")
                         .prop("variant", "text")
@@ -75,7 +93,54 @@ fn shell_schema_value(ctx: &UiCtx) -> Value {
                         .test_id("logout"),
                 ],
             )
-            .content("tabs", [Node::new("page-tabs")])
+            .content(
+                "footer",
+                [Node::new("flex")
+                    .prop("direction", "column")
+                    .prop("gap", 2)
+                    .body([
+                        Node::new("flex")
+                            .prop("align", "center")
+                            .prop("gap", 6)
+                            .body([
+                                Node::new("text")
+                                    .prop("text", "版本")
+                                    .prop("size", "small")
+                                    .prop("color", "secondary"),
+                                Node::new("text")
+                                    .prop("text", format!("v{}", ctx.version))
+                                    .prop("size", "small"),
+                            ]),
+                        Node::new("flex")
+                            .prop("align", "center")
+                            .prop("gap", 6)
+                            .body([
+                                Node::new("text")
+                                    .prop("text", "入口")
+                                    .prop("size", "small")
+                                    .prop("color", "secondary"),
+                                Node::new("text")
+                                    .prop("text", "${base === '' ? '/' : base + '/'}")
+                                    .prop("size", "small"),
+                                // 图标按钮没有文字，标题挂在 tooltip 上（x-small + compact 只有 15px，看不见）
+                                Node::new("tooltip").prop("text", "复制入口地址").content(
+                                    "body",
+                                    [Node::new("button")
+                                        .prop("icon", "mdi-content-copy")
+                                        .prop("variant", "text")
+                                        .prop("size", "small")
+                                        .action(json!({
+                                            "type": "copy",
+                                            "props": {
+                                                "text": "${entryUrl('')}",
+                                                "message": "已复制入口地址",
+                                            },
+                                        }))
+                                        .test_id("copy-entry")],
+                                ),
+                            ]),
+                    ])],
+            )
             .content("body", [Node::new("outlet")])])
         .build()
 }
@@ -263,9 +328,14 @@ mod tests {
         assert_eq!(admin["type"], "admin");
         assert_eq!(admin["props"]["brandTitle"], "Ferriline");
         assert_eq!(admin["content"]["body"][0]["type"], "outlet");
-        assert_eq!(admin["content"]["tabs"][0]["type"], "page-tabs");
-        // 顶栏：版本号 + 退出（版本在前）
-        assert_eq!(admin["content"]["actions"][1]["testId"], "logout");
+        // 页签条整块不渲染（侧栏已经是完整导航）
+        assert_eq!(admin["props"]["tabsMode"], "single");
+        assert!(admin["content"].get("tabs").is_none());
+        // 顶栏：刷新 / 用户 / 退出；侧栏底部：版本 + 入口 + 复制
+        assert_eq!(admin["content"]["actions"][0]["testId"], "refresh");
+        assert_eq!(admin["content"]["actions"][2]["testId"], "logout");
+        let footer = admin["content"]["footer"][0].to_string();
+        assert!(footer.contains("copy-entry"), "侧栏底部缺复制入口按钮");
     }
 
     #[test]
@@ -357,6 +427,47 @@ mod tests {
                     "{key} 里塞了行数据（{needle}）；数据必须走 source"
                 );
             }
+        }
+    }
+
+    /// 带 `hint` 的字段必须常显说明（内核默认只在聚焦时显示）
+    ///
+    /// 经典页的 `field-hint` 是常显的；藏起来的说明等于没写——「留空 = 不限」「0 = 不限速」
+    /// 这类约束不看说明就一定会填错，所以用测试盯住出口那一层 `show_hints`。
+    #[test]
+    fn every_hint_is_persistent() {
+        let ctx = UiCtx::new("");
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).unwrap();
+            assert_hints_persistent(&schema, key);
+        }
+    }
+
+    fn assert_hints_persistent(node: &Value, key: &str) {
+        match node {
+            Value::Object(map) => {
+                if map.contains_key("type")
+                    && map
+                        .get("props")
+                        .and_then(Value::as_object)
+                        .is_some_and(|props| props.contains_key("hint"))
+                {
+                    assert_eq!(
+                        node["props"]["persistentHint"], true,
+                        "{key} 里有 hint 没常显：{}",
+                        node["props"]["hint"]
+                    );
+                }
+                for child in map.values() {
+                    assert_hints_persistent(child, key);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    assert_hints_persistent(child, key);
+                }
+            }
+            _ => {}
         }
     }
 

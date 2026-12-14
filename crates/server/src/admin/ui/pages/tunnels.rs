@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, chip, close, confirm, dialog, dismiss, drawer, half, mono, muted, muted_if,
-    row_actions, row_button, stack, table,
+    chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm, dialog_w,
+    dismiss, dismiss_layers, drawer_w, filter_select, filter_select_of, filter_table, half,
+    keyword_field, mono, muted_if, property, row_actions, row_button, stack, stack_w, status,
+    table, tile_actions, tile_button,
 };
 
 /// 与总览同频：`/api/tunnels` 的 stats 由服务端实时拼装，5s 足够
@@ -27,172 +29,255 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "name",
             "label": "隧道",
-            "width": 170,
-            "body": stack(vec![
-                text("${record.name}").build(),
-                muted("${tunnelSub(record)}"),
-            ]),
+            "width": 176,
+            "body": stack_w(vec![
+                clip("${record.name}", 160),
+                clip_muted("${tunnelSub(record)}", 160),
+                // 定时摘要并进名称列：单开一列会把「流量 / 连接」挤成竖排（16 册 §19.1）
+                clip_muted_if("${'定时 ' + scheduleSummary(record)}", 160, "${record.schedule_count > 0}"),
+            ], 160),
         },
         {
             "key": "kind",
             "label": "协议",
             "width": 72,
-            "filterable": true,
             "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
         },
         {
             "key": "public_addr",
             "label": "公网地址",
-            "width": 170,
-            "body": mono("${record.public_addr}"),
+            "width": 150,
+            "body": clip_mono("${record.public_addr}", 134),
         },
         {
             "key": "target",
             "label": "目标",
-            "width": 170,
-            "body": mono("${record.target}"),
+            "width": 150,
+            "body": clip_mono("${record.target}", 134),
         },
         {
             "key": "state",
             "label": "状态",
             "width": 110,
-            "filterable": true,
             "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
-            "body": stack(vec![
-                chip(
-                    "${record.state === 'running' ? '运行中' : (record.state === 'error' ? '错误' : (record.state === 'stopped' ? '已停止' : '已禁用'))}",
-                    "${record.state === 'running' ? 'success' : (record.state === 'error' ? 'error' : 'medium')}",
-                ),
-                muted("${tunnelHint(record)}"),
-            ]),
+            "body": stack_w(vec![
+                status("${record.state}", json!({
+                    "running": { "text": "运行中", "color": "success" },
+                    "stopped": { "text": "已停止", "color": "secondary" },
+                    "error": { "text": "错误", "color": "error" },
+                    "disabled": { "text": "已禁用", "color": "warning" }
+                })),
+                clip_muted_if("${tunnelHint(record)}", 96, "${tunnelHint(record)}"),
+            ], 96),
         },
         {
             "key": "stats",
             "label": "流量 / 连接",
-            "width": 160,
-            "body": stack(vec![
-                text("${trafficPair(record)}").build(),
-                muted("${connSummary(record)}"),
-                muted("${dropSummary(record)}"),
-            ]),
-        },
-        {
-            "key": "schedules",
-            "label": "定时",
-            "width": 160,
-            "body": muted("${scheduleSummary(record)}"),
+            "width": 150,
+            "body": stack_w(vec![
+                clip("${trafficPair(record)}", 134),
+                clip_muted("${connSummary(record)}", 134),
+                clip_muted_if("${dropSummary(record)}", 134, "${dropSummary(record)}"),
+            ], 134),
         },
         {
             "key": "policy",
             "label": "来源限制",
-            "body": mono("${tunnelPolicy(record) || '不限'}"),
+            "width": 150,
+            // 规则摘要常常比列宽长：截断 + 悬停看全文
+            "body": Node::new("tooltip")
+                .prop("text", "${tunnelPolicy(record) || '不限'}")
+                .prop("maxWidth", 360)
+                .content("body", [Node::from(clip_mono("${tunnelPolicy(record) || '不限'}", 134))])
+                .build(),
         }
     ]);
-
-    let body = vec![
-        Node::new("card")
-            .prop("title", "隧道")
-            .prop("subtitle", "${tunnelsSummary(items)}")
-            .body([table(columns, Some("还没有隧道"))
-                .prop("items", "${items}")
-                .prop("rowKey", "id")
-                // 六列文字多，comfortable 会把每列压到换行；compact 才装得下
-                .prop("density", "compact")
-                .content("rowActions", [row_actions_cell(ctx)])])
-            // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）
-            .content("actions", [create_button(ctx)])
-            .test_id("tunnels-table"),
-    ];
 
     Node::new("page")
         .source_with(json!({
             "url": ctx.url("/api/tunnels"),
             "autoRefresh": REFRESH_MS,
         }))
-        .body(body)
+        .body([Node::new("card")
+            .prop("title", "隧道列表")
+            .prop("subtitle", "${tunnelsSummary(items)}")
+            .body([filter_table(
+                columns,
+                Some("还没有隧道"),
+                vec![
+                    keyword_field("搜索名称、地址、目标或客户端"),
+                    filter_select(
+                        "state",
+                        "状态",
+                        json!([
+                            { "label": "运行中", "value": "running" },
+                            { "label": "已停止", "value": "stopped" },
+                            { "label": "错误", "value": "error" },
+                            { "label": "已禁用", "value": "disabled" },
+                        ]),
+                    ),
+                    filter_select(
+                        "kind",
+                        "协议",
+                        json!([
+                            { "label": "TCP", "value": "tcp" },
+                            { "label": "UDP", "value": "udp" },
+                            { "label": "SNI", "value": "sni" },
+                        ]),
+                    ),
+                    filter_select_of(
+                        "client_name",
+                        "客户端",
+                        &ctx.url("/api/clients"),
+                        "name",
+                        "name",
+                    ),
+                ],
+            )
+            .prop("items", "${items}")
+            .prop("rowKey", "id")
+            .content("rowActions", [row_actions_cell(ctx)])
+            .test_id("tunnels-table")])
+            .test_id("tunnels-card")])
+        // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）。
+        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片上会落到卡片底部。
+        .content("actions", [create_button(ctx)])
         .build()
 }
 
-/// 行操作：编辑 / 复制地址 / 连接 / 定时 / 停用或启用 / 删除
+/// 行操作只有两个：「连接」与「管理」
+///
+/// 上一版七个动作平铺在行内，「操作」列把数据列挤成竖排（16 册 §19.1）。现在与经典页
+/// `openTunnelActions` 同构：连接记录进抽屉，其余动作收进「管理」抽屉。
+fn row_actions_cell(ctx: &UiCtx) -> Node {
+    row_actions(vec![
+        // 最近连接的抽屉（15 册 §5.3）：单隧道视图，正常与拒绝一起看
+        row_button("连接", json!([connections_action(ctx)])),
+        row_button("管理", json!([manage_action(ctx)])),
+    ])
+}
+
+/// 「管理」抽屉：键值表（这条隧道是什么）+ 一排操作按钮（能对它做什么）
 ///
 /// 停用是「保留配置、停止监听」，删除是「释放端口、连接中断」，两件事的误点成本差一个量级，
 /// 所以停用也要二次确认，但文案写明「配置保留、可再启用」。
-fn row_actions_cell(ctx: &UiCtx) -> Node {
-    row_actions(vec![
-        row_button("编辑", json!([edit_action(ctx)])),
-        row_button(
-            "复制地址",
-            json!([{
-                "type": "copy",
-                "props": { "text": "${record.public_addr}", "message": "公网地址已复制" },
-            }]),
-        ),
-        // 最近连接的抽屉（15 册 §5.3）：单隧道视图，正常与拒绝一起看
-        row_button("连接", json!([connections_action(ctx)])),
-        // 定时规则的抽屉（17 册 §8）：列表、新增、编辑都在抽屉里完成
-        row_button("定时", json!([super::tunnel_schedules::drawer_action(ctx)])),
-        row_button(
+fn manage_action(ctx: &UiCtx) -> Value {
+    drawer_w(
+        "管理隧道",
+        520,
+        json!({ "record": "${record}" }),
+        vec![
+            property(json!([
+                { "key": "id", "label": "ID", "content": "${'#' + record.id}", "copyable": true },
+                {
+                    "key": "kind",
+                    "label": "协议",
+                    "content": "${record.kind === 'sni' ? 'SNI' : (record.kind === 'udp' ? 'UDP' : 'TCP')}"
+                },
+                {
+                    "key": "state",
+                    "label": "状态",
+                    "content": status("${record.state}", json!({
+                        "running": { "text": "运行中", "color": "success" },
+                        "stopped": { "text": "已停止", "color": "secondary" },
+                        "error": { "text": "错误", "color": "error" },
+                        "disabled": { "text": "已禁用", "color": "warning" }
+                    }))
+                },
+                { "key": "public", "label": "公网地址", "content": "${record.public_addr}", "copyable": true },
+                { "key": "target", "label": "目标", "content": "${record.target}", "copyable": true },
+                { "key": "client", "label": "客户端", "content": "${tunnelSub(record)}", "span": 2 },
+                { "key": "traffic", "label": "流量", "content": "${trafficPair(record)}" },
+                { "key": "conns", "label": "连接", "content": "${connSummary(record)}" },
+                { "key": "drops", "label": "丢弃", "content": "${dropSummary(record) || '-'}", "span": 2 },
+                { "key": "policy", "label": "来源限制", "content": "${tunnelPolicy(record) || '不限'}", "span": 2 },
+                { "key": "schedule", "label": "定时", "content": "${scheduleSummary(record)}", "span": 2 },
+                { "key": "error", "label": "最近错误", "content": "${record.last_error || '-'}", "span": 2 },
+            ])),
+            Node::new("divider"),
+            Node::new("text")
+                .prop("text", "操作")
+                .prop("size", "small")
+                .prop("color", "secondary"),
+            tile_actions(vec![
+                tile_button("编辑", json!([edit_action(ctx)])),
+                tile_button(
+                    "复制地址",
+                    json!([{
+                        "type": "copy",
+                        "props": { "text": "${record.public_addr}", "message": "公网地址已复制" },
+                    }]),
+                ),
+                // 定时规则的抽屉（17 册 §8）：列表、新增、编辑都在抽屉里完成
+                tile_button(
+                    "定时规则",
+                    json!([super::tunnel_schedules::drawer_action(ctx)]),
+                ),
+                tile_button("停用", disable_chain(ctx)).visible_on("${record.enabled}"),
+                tile_button("启用", enable_chain(ctx)).visible_on("${!record.enabled}"),
+                tile_button("删除", delete_chain(ctx)).prop("color", "error"),
+            ]),
+        ],
+        vec![],
+    )
+}
+
+fn disable_chain(ctx: &UiCtx) -> Value {
+    json!([
+        confirm(
+            "停用这条隧道？",
+            "公网端口会停止监听，正在转发的连接立即中断；配置保留，重新启用即恢复。",
             "停用",
-            json!([
-                confirm(
-                    "停用这条隧道？",
-                    "公网端口会停止监听，正在转发的连接立即中断；配置保留，重新启用即恢复。",
-                    "停用",
-                    "warning",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": {
-                            "method": "PATCH",
-                            "url": ctx.url("/api/tunnels/${record.id}"),
-                            "data": { "enabled": false },
-                        },
-                        "messages": { "success": "已停用" },
-                    },
+            "warning",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "PATCH",
+                    "url": ctx.url("/api/tunnels/${record.id}"),
+                    "data": { "enabled": false },
                 },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .visible_on("${record.enabled}"),
-        row_button(
-            "启用",
-            json!([
-                {
-                    "type": "request",
-                    "props": {
-                        "api": {
-                            "method": "PATCH",
-                            "url": ctx.url("/api/tunnels/${record.id}"),
-                            "data": { "enabled": true },
-                        },
-                        "messages": { "success": "已启用" },
-                    },
+                "messages": { "success": "已停用" },
+            },
+        },
+        dismiss(),
+    ])
+}
+
+fn enable_chain(ctx: &UiCtx) -> Value {
+    json!([
+        {
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "PATCH",
+                    "url": ctx.url("/api/tunnels/${record.id}"),
+                    "data": { "enabled": true },
                 },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .visible_on("${!record.enabled}"),
-        row_button(
+                "messages": { "success": "已启用" },
+            },
+        },
+        dismiss(),
+    ])
+}
+
+fn delete_chain(ctx: &UiCtx) -> Value {
+    json!([
+        confirm(
+            "删除这条隧道？",
+            "公网端口立即释放，正在转发的连接会中断；此操作不可撤销。",
             "删除",
-            json!([
-                confirm(
-                    "删除这条隧道？",
-                    "公网端口立即释放，正在转发的连接会中断；此操作不可撤销。",
-                    "删除",
-                    "error",
-                ),
-                {
-                    "type": "request",
-                    "props": {
-                        "api": { "method": "DELETE", "url": ctx.url("/api/tunnels/${record.id}") },
-                        "messages": { "success": "已删除" },
-                    },
-                },
-                { "type": "refreshPage" },
-            ]),
-        )
-        .prop("color", "error"),
+            "error",
+        ),
+        {
+            "type": "request",
+            "props": {
+                "api": { "method": "DELETE", "url": ctx.url("/api/tunnels/${record.id}") },
+                "messages": { "success": "已删除" },
+            },
+        },
+        dismiss(),
     ])
 }
 
@@ -208,7 +293,8 @@ fn create_button(ctx: &UiCtx) -> Node {
 /// 客户端下拉的选项直接取 `/api/clients`（`items` 支持「选项数组或接口地址」两种写法，
 /// 表达式不在其中），字段名 `name` / `id` 用 `itemTitle` / `itemValue` 指过去。
 fn create_dialog(ctx: &UiCtx) -> Value {
-    dialog("新建隧道", json!({}), vec![create_form(ctx)], vec![])
+    // 两列网格 + 常显说明：520 宽时每列只有 240px，说明一律折两行、字段挤成一团
+    dialog_w("新建隧道", 720, json!({}), vec![create_form(ctx)], vec![])
 }
 
 /// 新建表单：公网端口留空自动分配；SNI / 来源限制 / 限速都在同一张表单里
@@ -272,15 +358,17 @@ fn create_form(ctx: &UiCtx) -> Node {
 /// 协议与 SNI 主机名不在表单里：`PATCH /api/tunnels/{id}` 根本不接受这两个字段
 /// （协议变了要重建监听，SNI 是分流键）。与其放一个改不动的输入框，不如不显示。
 fn edit_action(ctx: &UiCtx) -> Value {
-    drawer(
+    drawer_w(
         "编辑隧道",
+        600,
         json!({ "record": "${record}" }),
         vec![
             Node::new("form")
                 .prop("layout", "grid")
                 .prop("columns", 2)
-                // 行作用域里的 record 直接当初始值
-                .prop("initialValues", "${record}")
+                // 行作用域里的 record 当初始值：走节点级 `data`——内核 Form 对
+                // `initialValues` 做**原始值**的 `typeof == 'object'` 检查，字符串表达式会被跳过
+                .data(json!("${record}"))
                 .prop(
                     "api",
                     json!({
@@ -334,7 +422,8 @@ fn edit_action(ctx: &UiCtx) -> Value {
                             .action(json!({ "type": "submit" })),
                     ],
                 )
-                .prop("onSuccess", json!([dismiss()])),
+                // 本抽屉叠在「管理」抽屉上面：保存后两层一起关（多关一层无害）
+                .prop("onSuccess", json!([dismiss_layers(2)])),
         ],
         vec![],
     )
@@ -345,13 +434,14 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 请求带 `tunnel_id`（服务端下推给 SQL）、**不带 `stage`**——单隧道视图要同时看到
 /// 正常与拒绝，拒绝行由 `result` 三档标签区分，完整原因在结果的副行里。
 fn connections_action(ctx: &UiCtx) -> Value {
-    drawer(
+    drawer_w(
         "最近连接",
+        720,
         json!({ "record": "${record}" }),
         vec![
             Node::new("card")
                 .prop("title", "最近连接")
-                .prop("subtitle", "${record.name}")
+                .prop("subtitle", "${record.name} · 入=用户→目标，出=目标→用户")
                 .source_with(json!({
                     "url": ctx.url("/api/logs/connections?tunnel_id=${record.id}&limit=200"),
                     "autoRefresh": CONNECTIONS_REFRESH_MS,
@@ -605,7 +695,7 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是列表卡片
+    /// 表格节点：`body[0]` 是列表卡片，卡片里第一个子节点是筛选表
     fn table_node(schema: &Value) -> &Value {
         &schema["body"][0]["body"][0]
     }
@@ -624,13 +714,33 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：卡片页头动作的第一个
+    /// 新建按钮：页头动作（`page.content.actions`）的第一个
+    ///
+    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
     fn create_button(schema: &Value) -> &Value {
-        &schema["body"][0]["content"]["actions"][0]
+        assert!(
+            schema["body"][0]["content"].get("actions").is_none(),
+            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
+        );
+        &schema["content"]["actions"][0]
     }
 
     fn create_form(schema: &Value) -> Value {
         chain(create_button(schema))[0]["content"]["body"][0].clone()
+    }
+
+    /// 「管理」抽屉里的操作按钮（按文案找）
+    fn manage_button(schema: &Value, label: &str) -> Value {
+        let manage = &chain(&row_buttons(schema)[1])[0];
+        assert_eq!(manage["type"], "drawer");
+        manage["content"]["body"]
+            .as_array()
+            .expect("管理抽屉有正文")
+            .iter()
+            .flat_map(|node| node["body"].as_array().into_iter().flatten())
+            .find(|button| button["props"]["text"] == label)
+            .unwrap_or_else(|| panic!("管理抽屉里没有「{label}」按钮"))
+            .clone()
     }
 
     /// 表单字段名清单（两层 grid 都拍平）
@@ -735,15 +845,35 @@ mod tests {
         assert_eq!(sni["visibleOn"], "${values.kind === 'sni'}");
     }
 
+    /// 列表自带本地筛选：关键字 + 状态 / 协议 / 客户端（上一版只有表头漏斗，没有搜索框）
+    #[test]
+    fn list_is_a_filter_table_with_keyword_and_three_selects() {
+        let schema = schema();
+        let table = table_node(&schema);
+        assert_eq!(table["type"], "query-table");
+        assert_eq!(table["props"]["items"], "${items}");
+        assert_eq!(table["props"]["fillHeight"], false);
+        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
+        for field in ["keywords", "state", "kind", "client_name"] {
+            assert!(
+                filter.contains(&format!("\"name\":\"{field}\"")),
+                "筛选区缺 {field}"
+            );
+        }
+        // 客户端下拉的选项来自接口（表达式不在 `items` 的可选形态里）
+        assert!(filter.contains("\"items\":\"/api/clients\""));
+    }
+
     #[test]
     fn edit_drawer_patches_and_never_sends_readonly_kind() {
-        let buttons = row_buttons(&schema());
-        let edit = &chain(&buttons[0])[0];
+        let edit = &chain(&manage_button(&schema(), "编辑"))[0];
         assert_eq!(edit["type"], "drawer");
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/tunnels/${record.id}");
-        assert_eq!(form["props"]["initialValues"], "${record}");
+        // 初值走节点级 data（内核 Form 的 initialValues 不接受字符串表达式）
+        assert_eq!(form["data"], "${record}");
+        assert!(form["props"].get("initialValues").is_none());
         // 协议与 SNI 都是创建时定死的：编辑表单里没有 kind，SNI 只读展示
         let names = field_names(form);
         assert!(!names.contains(&"kind".to_string()), "编辑表单不该带协议");
@@ -752,15 +882,20 @@ mod tests {
             names.contains(&"log_denied".to_string()),
             "编辑表单要能改拒绝入表"
         );
-        // 收尾必须并发（close 会截断动作链）
-        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
+        // 它叠在「管理」抽屉上面：收尾并发关两层 + 刷新
+        let closing = form["props"]["onSuccess"][0]["props"]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(closing.len(), 3);
+        assert_eq!(closing[0]["type"], "close");
+        assert_eq!(closing[2]["type"], "refreshPage");
     }
 
     /// 「连接」抽屉：source 带 tunnel_id、不带 stage（15 册 §5.3）
     #[test]
     fn connections_drawer_filters_by_tunnel_only() {
-        let buttons = row_buttons(&schema());
-        let connections = &chain(&buttons[2])[0];
+        let schema = schema();
+        let connections = &chain(&row_buttons(&schema)[0])[0];
         assert_eq!(connections["type"], "drawer");
         assert_eq!(connections["props"]["data"]["record"], "${record}");
         let card = &connections["content"]["body"][0];
@@ -787,45 +922,47 @@ mod tests {
     }
 
     #[test]
-    fn row_actions_toggle_enabled_and_confirm_delete() {
-        let buttons = row_buttons(&schema());
+    fn row_actions_are_two_buttons_and_the_rest_live_in_the_manage_drawer() {
+        let schema = schema();
+        let buttons = row_buttons(&schema);
         let labels: Vec<&str> = buttons
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            labels,
-            vec!["编辑", "复制地址", "连接", "定时", "停用", "启用", "删除"]
-        );
+        assert_eq!(labels, vec!["连接", "管理"]);
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(button["props"].get("action").is_none(), "action 不进 props");
         }
         // 「复制地址」是单步 copy 动作（旧版公网地址旁的复制按钮）
-        assert_eq!(chain(&buttons[1])[0]["type"], "copy");
+        let copy = chain(&manage_button(&schema, "复制地址"));
+        assert_eq!(copy[0]["type"], "copy");
+        assert_eq!(copy[0]["props"]["text"], "${record.public_addr}");
+        // 「定时规则」打开规则抽屉
         assert_eq!(
-            chain(&buttons[1])[0]["props"]["text"],
-            "${record.public_addr}"
+            chain(&manage_button(&schema, "定时规则"))[0]["type"],
+            "drawer"
         );
-        // 「定时」打开规则抽屉
-        assert_eq!(chain(&buttons[3])[0]["type"], "drawer");
-        // 停用与启用互斥，且停用前要确认
-        assert_eq!(buttons[4]["visibleOn"], "${record.enabled}");
-        assert_eq!(chain(&buttons[4])[0]["type"], "confirm");
-        assert_eq!(
-            chain(&buttons[4])[1]["props"]["api"]["data"]["enabled"],
-            false
-        );
-        assert_eq!(buttons[5]["visibleOn"], "${!record.enabled}");
-        assert_eq!(chain(&buttons[5])[0]["type"], "request");
-        assert_eq!(chain(&buttons[5])[1]["type"], "refreshPage");
-        // 删除：确认（红色）→ DELETE → 刷新
-        let delete = chain(&buttons[6]);
+        // 停用与启用互斥，且停用前要确认；收尾关「管理」抽屉并刷新
+        let disable = manage_button(&schema, "停用");
+        assert_eq!(disable["visibleOn"], "${record.enabled}");
+        let disable_chain = chain(&disable);
+        assert_eq!(disable_chain[0]["type"], "confirm");
+        assert_eq!(disable_chain[1]["props"]["api"]["data"]["enabled"], false);
+        assert_eq!(disable_chain[2]["type"], "parallel");
+        let enable = manage_button(&schema, "启用");
+        assert_eq!(enable["visibleOn"], "${!record.enabled}");
+        let enable_chain = chain(&enable);
+        assert_eq!(enable_chain[0]["type"], "request");
+        assert_eq!(enable_chain[1]["type"], "parallel");
+        // 删除：确认（红色）→ DELETE → 关抽屉 + 刷新
+        let delete = chain(&manage_button(&schema, "删除"));
         assert_eq!(delete[0]["props"]["color"], "error");
         assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
         assert_eq!(
             delete[1]["props"]["api"]["url"],
             "/api/tunnels/${record.id}"
         );
+        assert_eq!(delete[2]["type"], "parallel");
     }
 }

@@ -73,20 +73,34 @@ pub fn schema(ctx: &UiCtx) -> Value {
         ),
     ]));
 
-    // 近 24 小时流量：数据走聚合接口，绘图交给 echarts Pack（option 由宿主 helper 生成）
+    // 近 24 小时流量：数据走聚合接口，绘图交给 echarts Pack（option 由宿主 helper 生成）。
+    // source 挂在卡片上（不是图表上）：脚注与空状态文案也要读同一份 `items`
     body.push(
         Node::new("card")
             .prop("title", "近 24 小时流量")
             .prop("subtitle", "${trafficCaption(from, to, step, tier)}")
-            .body([Node::new("chart")
-                .source_with(json!({
-                    "url": ctx.url("/api/stats/traffic?max_points=480"),
-                    "autoRefresh": 60_000,
-                }))
-                .prop("height", 200)
-                .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
-                .prop("option", "${trafficOption(items, from, to, step)}")
-                .test_id("overview-traffic")]),
+            .source_with(json!({
+                "url": ctx.url("/api/stats/traffic?max_points=480"),
+                "autoRefresh": 60_000,
+            }))
+            .body([
+                Node::new("chart")
+                    .prop("height", 200)
+                    .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
+                    .prop("option", "${trafficOption(items, from, to, step)}")
+                    .test_id("overview-traffic"),
+                // 合计与峰值：曲线只能看形状，具体量级看这一行（与旧页图下脚注同口径）
+                Node::new("text")
+                    .prop("text", "${trafficFoot(items)}")
+                    .prop("size", "small")
+                    .prop("color", "secondary")
+                    .visible_on("${!trafficTotals(items).empty}"),
+                Node::new("text")
+                    .prop("text", "近 24 小时没有流量；还没有连接过隧道")
+                    .prop("size", "small")
+                    .prop("color", "secondary")
+                    .visible_on("${trafficTotals(items).empty}"),
+            ]),
     );
 
     // 接入点：`/api/overview` 已带 `endpoints`，不再单开一次请求
@@ -109,7 +123,9 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 Some("没有启用中的接入点，客户端无处接入"),
             )
             .prop("items", "${endpoints}")
-            .test_id("overview-endpoints")]),
+            .test_id("overview-endpoints")])
+            // 卡片动作区在卡片底部：旧页的「管理 →」在标题行右侧，这里只能落在底部
+            .content("actions", [more_link("管理接入点", "/endpoints")]),
     );
 
     // 最近操作：审计接口单独取数（总览不塞进 overview 响应，保持 REST 各自单纯）
@@ -127,7 +143,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 Some("还没有操作记录"),
             )
             .source(ctx.url("/api/audit?limit=6"))
-            .test_id("overview-audit")]),
+            .test_id("overview-audit")])
+            .content("actions", [more_link("全部审计", "/audit")]),
     );
 
     // 不再写 page 的 `title` / `subtitle`：壳的顶栏已经显示路由标题与副标题，
@@ -148,4 +165,14 @@ fn stat(title: &str, value: &str, desc: &str) -> Node {
         text(value).style(json!({ "fontSize": "24px", "fontWeight": 600, "lineHeight": 1.25 })),
         text(desc).prop("size", "small"),
     ])
+}
+
+/// 卡片底部的「去处理」链接（旧页在标题行右侧；卡片的动作区只能放底部）
+fn more_link(label: &str, path: &str) -> Node {
+    Node::new("button")
+        .prop("text", label)
+        .prop("appendIcon", "mdi-chevron-right")
+        .prop("variant", "text")
+        .prop("size", "small")
+        .action(json!({ "type": "navigate", "props": { "path": path } }))
 }

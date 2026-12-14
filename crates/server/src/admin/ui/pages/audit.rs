@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{mono, table};
+use super::super::parts::{clip, clip_mono, filter_table, keyword_field, mono};
 
 /// 旧页 300 条、前端分页 25
 const LIMIT: i64 = 300;
@@ -26,15 +26,16 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "action",
             "label": "动作",
-            "width": 160,
-            // 动作是天然的单值字段，漏斗候选取当前行去重值即可
+            "width": 170,
+            // 动作是天然的单值字段：列漏斗保留（旧版是「动作」下拉，这里等值筛选）
             "filterable": true,
-            "body": mono("${record.action}"),
+            "body": clip_mono("${record.action}", 154),
         },
         {
             "key": "target",
             "label": "对象",
-            "body": text("${record.target || '-'}").build(),
+            "width": 200,
+            "body": clip("${record.target || '-'}", 184),
         },
         {
             "key": "detail",
@@ -44,22 +45,26 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "ip",
             "label": "来源 IP",
-            "width": 150,
-            "body": mono("${peerIp(record.ip) || '-'}"),
+            "width": 130,
+            "body": clip_mono("${peerIp(record.ip) || '-'}", 114),
         }
     ]);
 
     let body = vec![
         Node::new("card")
-            .prop("title", "审计")
+            .prop("title", "审计记录")
             .prop("subtitle", "${auditSummary(items)}")
-            .body([table(columns, Some("还没有审计记录"))
-                .prop("items", "${items}")
-                .prop("pagination", true)
-                .prop("perPage", 25)
-                .prop("perPageOptions", json!([25, 50, 100]))
-                .prop("exportable", true)
-                .prop("exportName", "audit.csv")])
+            .body([filter_table(
+                columns,
+                Some("还没有审计记录"),
+                vec![keyword_field("搜索操作者、动作、对象或详情")],
+            )
+            .prop("items", "${items}")
+            .prop("pagination", true)
+            .prop("perPage", 25)
+            .prop("perPageOptions", json!([25, 50, 100]))
+            .prop("exportable", true)
+            .prop("exportName", "audit.csv")])
             .test_id("audit-table"),
     ];
 

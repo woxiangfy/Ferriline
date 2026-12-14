@@ -104,7 +104,7 @@ test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ pag
   await expect(page.getByTestId("overview-audit")).toContainText("auth.login");
 });
 
-test("客户端页：列筛选真的收敛行（表头漏斗 → 选「离线」→ 搜索）", async ({ page }) => {
+test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」→ 搜索）", async ({ page }) => {
   await page.goto(`http://127.0.0.1:${PORT}/`);
   await page.fill("#login-user", "admin");
   await page.fill("#login-pass", PASSWORD);
@@ -119,14 +119,22 @@ test("客户端页：列筛选真的收敛行（表头漏斗 → 选「离线」
   await expect(table).toContainText("服务端自身");
   await expect(table).toContainText("e2e-filter");
 
-  await table.getByRole("button", { name: "筛选" }).click();
+  // 筛选区是表单式的：选完要按「搜索」才应用
+  await table.locator(".v-select .v-field").first().click();
   const overlay = page.locator(".v-overlay-container").last();
-  await expect(overlay).toContainText("内置");
+  await expect(overlay).toContainText("在线");
   await expect(overlay).toContainText("离线");
   await overlay.getByText("离线", { exact: true }).click();
-  // 表头筛选是表单式的：选完要按「搜索」才应用
-  await overlay.getByRole("button", { name: "搜索" }).click();
+  await table.getByRole("button", { name: "搜索", exact: true }).click();
 
+  await expect(table).not.toContainText("服务端自身");
+  await expect(table).toContainText("e2e-filter");
+
+  // 关键字搜索：整行字符串包含匹配（搜 ID / 备注 / 主机都走这一条）
+  await table.getByRole("button", { name: "清空", exact: true }).click();
+  await expect(table).toContainText("服务端自身");
+  await table.getByPlaceholder("搜索名称、ID、主机或 IP").fill("e2e-filter");
+  await table.getByRole("button", { name: "搜索", exact: true }).click();
   await expect(table).not.toContainText("服务端自身");
   await expect(table).toContainText("e2e-filter");
 });
@@ -227,43 +235,60 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   await expect(table).toContainText("e2e-write");
 
   // 2.5) 重新签发必须先确认（接入码取码即轮换，直接点就换码曾是线上事故）：
+  //      行内只有「隧道 / 管理」两个按钮，动作在「管理」抽屉里
   //      确认框出现 → 取消 → 不发任何 /enroll 请求
   const row = () => table.locator("tbody tr", { hasText: "e2e-write" });
+  const manage = async () => {
+    await row().getByRole("button", { name: "管理", exact: true }).click();
+    const drawer = page.getByRole("dialog").last();
+    await expect(drawer).toContainText("管理客户端");
+    return drawer;
+  };
   const enrolls: string[] = [];
   page.on("request", (r) => {
     if (r.url().includes("/enroll")) enrolls.push(r.url());
   });
-  await row().getByRole("button", { name: "重新签发", exact: true }).click();
+  let drawer = await manage();
+  await drawer.getByRole("button", { name: "重新签发", exact: true }).click();
   const reissue = page.getByRole("alertdialog");
   await expect(reissue).toContainText("无法回看");
   await reissue.getByRole("button", { name: "取消", exact: true }).click();
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
   expect(enrolls).toEqual([]);
+  // 取消确认框后回到「管理」抽屉；按 Esc 关掉它
+  await expect(page.getByRole("dialog").last()).toContainText("管理客户端");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  // 3) 停用：确认框 → PATCH → 整页刷新（状态变「已停用」，按钮变「启用」）
-  await row().getByRole("button", { name: "停用", exact: true }).click();
+  // 3) 停用：确认框 → PATCH → 关「管理」抽屉并整页刷新（状态变「已停用」）
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "停用", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("停用这台客户端？");
   await confirm.getByRole("button", { name: "停用", exact: true }).click();
   await expect(row()).toContainText("已停用");
-  await expect(row().getByRole("button", { name: "启用", exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  // 4) 改名：抽屉带出原值，保存后列表跟着变
-  await row().getByRole("button", { name: "编辑", exact: true }).click();
+  // 4) 改名：编辑抽屉叠在「管理」抽屉上面，带出原值，保存后两层一起关、列表跟着变
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
   const edit = page.getByRole("dialog").last();
   await expect(edit.getByLabel("名称")).toHaveValue("e2e-write");
   await edit.getByLabel("名称").fill("e2e-write-2");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(table).toContainText("e2e-write-2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
   // 5) 删除：确认后行消失（隧道随外键级联，提示里写清楚了）
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-write-2" });
-  await renamed().getByRole("button", { name: "删除", exact: true }).click();
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "删除", exact: true }).click();
   const drop = page.getByRole("alertdialog");
   await expect(drop).toContainText("删除这台客户端？");
   await drop.getByRole("button", { name: "删除", exact: true }).click();
   await expect(table).not.toContainText("e2e-write-2");
   await expect(table).toContainText("服务端自身");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 // P2 第二刀：隧道页的写操作（新建 → 编辑 → 停用 → 删除）。
@@ -280,8 +305,10 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await expect(table).toContainText("还没有隧道");
 
   // 1) 新建：页头按钮 → 弹窗 → 客户端下拉（远程选项）→ 填目标 → 创建
+  //    页面筛选区也有 .v-select，必须把定位限定在弹窗里
   await page.getByRole("button", { name: "新建隧道", exact: true }).click();
-  await page.locator(".v-select .v-field").first().click();
+  const create = page.getByRole("dialog").last();
+  await create.locator(".v-select .v-field").first().click();
   await expect(page.locator(".v-overlay-container .v-list-item").first()).toBeVisible();
   await page.locator(".v-overlay-container .v-list-item").first().click();
   await page.getByLabel("隧道名称").fill("e2e-ssh");
@@ -293,32 +320,44 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await expect(row()).toContainText("127.0.0.1:22");
   await expect(row()).toContainText("运行中");
 
-  // 2) 编辑：抽屉带出原值；只改名称，保存后列表刷新
-  await row().getByRole("button", { name: "编辑", exact: true }).click();
-  const drawer = page.getByRole("dialog").last();
-  await expect(drawer.getByLabel("名称")).toHaveValue("e2e-ssh");
+  // 行内只有「连接 / 管理」两个按钮，动作在「管理」抽屉里
+  const manage = async () => {
+    await row().getByRole("button", { name: "管理", exact: true }).click();
+    const drawer = page.getByRole("dialog").last();
+    await expect(drawer).toContainText("管理隧道");
+    return drawer;
+  };
+
+  // 2) 编辑：抽屉叠在「管理」抽屉上面，带出原值；只改名称，保存后两层一起关、列表刷新
+  let drawer = await manage();
+  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
+  const edit = page.getByRole("dialog").last();
+  await expect(edit.getByLabel("名称")).toHaveValue("e2e-ssh");
   // 协议是创建时定死的：编辑表单里没有「协议」字段
-  await expect(drawer.getByText("协议", { exact: true })).toHaveCount(0);
-  await drawer.getByLabel("名称").fill("e2e-ssh-2");
-  await drawer.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(edit.getByText("协议", { exact: true })).toHaveCount(0);
+  await edit.getByLabel("名称").fill("e2e-ssh-2");
+  await edit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(table).toContainText("e2e-ssh-2");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  // 3) 停用：确认框 → 状态变「已停止 / 已禁用」，按钮变「启用」
+  // 3) 停用：确认框 → 状态变「已停止 / 已禁用」，「管理」抽屉里按钮变「启用」
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-ssh-2" });
-  await renamed().getByRole("button", { name: "停用", exact: true }).click();
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "停用", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("停用这条隧道？");
   await confirm.getByRole("button", { name: "停用", exact: true }).click();
   await expect(renamed()).toContainText("已停止");
-  await expect(renamed().getByRole("button", { name: "启用", exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
   // 4) 删除：确认后行消失
-  await renamed().getByRole("button", { name: "删除", exact: true }).click();
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "删除", exact: true }).click();
   const drop = page.getByRole("alertdialog");
   await expect(drop).toContainText("删除这条隧道？");
   await drop.getByRole("button", { name: "删除", exact: true }).click();
   await expect(table).toContainText("还没有隧道");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 // P2 第三刀：接入点的增删改与手动重载。
@@ -374,7 +413,8 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
   await expect(table).toContainText("default");
 
   // 5) 重载监听：不确认直接请求，成功提示说明失败项看状态列
-  await table.getByRole("button", { name: "重载监听" }).click();
+  //    （页头动作挂在 page 上，不在表格的 testId 子树里）
+  await page.getByRole("button", { name: "重载监听" }).click();
   await expect(page.getByText("已按当前配置重建监听")).toBeVisible();
 });
 
@@ -487,4 +527,62 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   await expect(
     page.getByText(/保存失败：取值越界，或 strict 预设下只能收紧/).first(),
   ).toBeVisible();
+});
+
+// 配置快照：差异预览（服务端算好给行）+ 回滚（确认后精确恢复）。
+// 放在最后一条：回滚会改配置，前面的用例不受影响。
+test("配置快照：差异预览与回滚", async ({ page }) => {
+  await page.goto(`http://127.0.0.1:${PORT}/`);
+  await page.fill("#login-user", "admin");
+  await page.fill("#login-pass", PASSWORD);
+  await page.click("#login-btn");
+  await expect(page.getByText("近 24 小时流量")).toBeVisible();
+
+  // 不依赖前面的用例留下多少快照：自己造两次设置变更（每次变更留一份快照）
+  for (const days of ["7", "9"]) {
+    await page.request.patch(`http://127.0.0.1:${PORT}/api/settings`, {
+      data: { log_retention_days: days },
+    });
+  }
+  await page.goto(`http://127.0.0.1:${PORT}/#/snapshots`);
+  const table = page.getByTestId("snapshots-table");
+  const rows = table.locator("tbody tr");
+  await expect(rows.first()).toContainText("查看差异");
+
+  // 当前版本没有回滚按钮（回滚到自己等于没回滚）
+  await expect(rows.first()).toContainText("当前");
+  await expect(rows.first().getByRole("button", { name: "回滚", exact: true })).toHaveCount(0);
+
+  // 差异预览：抽屉里的表来自 /api/config/snapshots/{rev}/diff
+  await rows.first().getByRole("button", { name: "查看差异", exact: true }).click();
+  const drawer = page.getByRole("dialog").last();
+  await expect(drawer).toContainText("回滚到 #");
+  await expect(drawer.getByTestId("snapshot-diff-table")).toBeVisible();
+  const currentRevision = (
+    await (await page.request.get(`http://127.0.0.1:${PORT}/api/config/snapshots?limit=1`)).json()
+  ).items[0].revision;
+  const diff = await (
+    await page.request.get(
+      `http://127.0.0.1:${PORT}/api/config/snapshots/${currentRevision}/diff`,
+    )
+  ).json();
+  expect(Array.isArray(diff.items)).toBe(true);
+  expect(diff.revision).toBe(currentRevision);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 回滚到最早的一版：确认 → POST → 提示 + 新快照（回滚本身也留一份快照）
+  const latestRevision = async () =>
+    (await (await page.request.get(`http://127.0.0.1:${PORT}/api/config/snapshots?limit=1`)).json())
+      .items[0].revision;
+  const before = await latestRevision();
+  // 回滚按钮在「非当前版本」的行上；行数多于一条时才回滚
+  expect(await rows.count(), "快照列表至少两条").toBeGreaterThan(1);
+  await rows.last().getByRole("button", { name: "回滚", exact: true }).click();
+  const confirm = page.getByRole("alertdialog");
+  await expect(confirm).toContainText("回滚到这一版？");
+  await confirm.getByRole("button", { name: "回滚", exact: true }).click();
+  await expect(page.getByText(/已回滚到 #/).first()).toBeVisible();
+  const after = await latestRevision();
+  expect(after).toBeGreaterThan(before);
 });
