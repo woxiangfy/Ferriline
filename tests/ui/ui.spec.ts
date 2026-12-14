@@ -61,14 +61,16 @@ test.afterAll(async () => {
 });
 
 test("登录 → 建客户端 → 建隧道 → 列表出现 → 删除", async ({ page }) => {
-  await page.goto("/");
+  // 本段验的是经典页（`[admin] ui` 默认已是 sdui，`/` 交给新外壳）：直达 /legacy，
+  // 不经 `/` 的话会被 SDUI 外壳弹到 /legacy?next=1、登录后又被送回 `/`，流程断在半路
+  await page.goto("/legacy");
   await page.fill("#login-user", "admin");
   await page.fill("#login-pass", PASSWORD);
   await page.click("#login-btn");
   await expect(page.locator("#tabs")).toContainText("客户端");
 
   // 新建客户端：弹窗创建后原地展示一次性接入码
-  await page.goto("/#/clients");
+  await page.goto("/legacy#/clients");
   await page.click("#client-new");
   await page.fill('input[name="name"]', "ui-a");
   await page.getByRole("button", { name: "创建并生成接入码" }).click();
@@ -79,7 +81,7 @@ test("登录 → 建客户端 → 建隧道 → 列表出现 → 删除", async 
   await expect(page.locator("tbody")).toContainText("ui-a");
 
   // 新建隧道：客户端选 ui-a，公网端口固定，便于断言
-  await page.goto("/#/tunnels");
+  await page.goto("/legacy#/tunnels");
   await page.click("#tunnel-new");
   await page.locator('select[name="client_id"]').selectOption({ label: "ui-a" });
   await page.fill('input[name="name"]', "ui-t1");
@@ -95,7 +97,7 @@ test("登录 → 建客户端 → 建隧道 → 列表出现 → 删除", async 
   await expect(page.locator("tbody")).not.toContainText("ui-t1");
 
   // 删除客户端：详情抽屉 → 删除客户端 → 确认
-  await page.goto("/#/clients");
+  await page.goto("/legacy#/clients");
   await page.locator("tr", { hasText: "ui-a" }).getByRole("button", { name: "详情" }).click();
   await page.getByRole("button", { name: "删除客户端" }).click();
   await page.getByRole("button", { name: "删除", exact: true }).click();

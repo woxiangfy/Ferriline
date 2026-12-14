@@ -115,8 +115,11 @@ step "前缀内：页面与健康检查"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/")
 [ "$code" = "200" ] || die "前缀内 / 期望 200，实际 $code"
 html=$(body "http://127.0.0.1:$PORT_ADMIN/$P/")
+# `/` 交给哪个外壳由 `[admin] ui` 决定（默认 sdui）：外壳无关地断言「前缀已注入」——
+# 两个外壳共用 `__FRL_BASE__` 占位符，注入后分别是 `var base = "/$P"`（SDUI）与
+# `const BASE = "/$P"`（classic）；`href="/$P/..."` 因为引号后还有内容不会误匹配。
 case "$html" in
-  *"const BASE = \"/$P\""*) : ;;
+  *"= \"/$P\""*) : ;;
   *) die "页面没有注入 BASE 前缀（前端会打到根路径上）" ;;
 esac
 ok "页面 200 且已注入 BASE=/$P"

@@ -1,18 +1,18 @@
 //! CLI 辅助函数单测（目标解析、基准填充、时间格式化）。
 
 use super::*;
-use crate::timefmt::{civil_from_days, format_ms};
-
-#[test]
-fn civil_calendar_matches_known_dates() {
-    assert_eq!(civil_from_days(0), (1970, 1, 1));
-    assert_eq!(civil_from_days(19_000), (2022, 1, 8));
-}
+use crate::timefmt::format_ms;
 
 #[test]
 fn format_ms_renders_utc() {
     assert_eq!(format_ms(0), "1970-01-01 00:00:00Z");
     assert_eq!(format_ms(86_400_000), "1970-01-02 00:00:00Z");
+}
+
+#[test]
+fn format_ms_before_epoch() {
+    // 旧的手写实现因整除截断把负时间戳错报为 1970-01-01；改用 chrono 后锁住正确行为
+    assert_eq!(format_ms(-1), "1969-12-31 23:59:59Z");
 }
 
 #[test]
