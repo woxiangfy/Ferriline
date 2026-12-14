@@ -10,6 +10,7 @@
 //! 调用方必须把解析错误当成拒绝接入处理。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::security::{Preset, Settings};
 
@@ -114,6 +115,47 @@ impl ClientPolicy {
     }
 }
 
+/// 管理面表单直出的宽容归一化（`PUT /api/clients/{id}/policy` 专用）。
+///
+/// SDUI 策略表单的名单字段是文本域：初值是数组（GET 给的），用户一编辑就变成
+/// 「逗号连接的字符串」；`max_streams` 数字框也可能交出字符串。经典界面恒发
+/// 数组与数字，两种形状都收，行为不变——真正的格式校验仍由 [`ClientPolicy::validate`]
+/// 负责，这里只做形状转换，不做语义判断。
+pub fn normalize_form_json(mut body: Value) -> Value {
+    const LIST_KEYS: [&str; 4] = [
+        "allowed_carriers",
+        "allowed_kinds",
+        "ip_allowlist",
+        "target_allowlist",
+    ];
+    if let Some(map) = body.as_object_mut() {
+        for key in LIST_KEYS {
+            if let Some(Value::String(text)) = map.get(key) {
+                let items: Vec<String> = text
+                    .split([',', ';', '\n', '\r', '\t', ' '])
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                map.insert(
+                    key.to_string(),
+                    Value::Array(items.into_iter().map(Value::String).collect()),
+                );
+            }
+            // 空串也转成空数组：显式清空名单（空 = 不限制）要能表达出来
+            if let Some(Value::Null) = map.get(key) {
+                map.insert(key.to_string(), Value::Array(Vec::new()));
+            }
+        }
+        if let Some(Value::String(text)) = map.get("max_streams")
+            && let Ok(value) = text.trim().parse::<u32>()
+        {
+            map.insert("max_streams".to_string(), Value::from(value));
+        }
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +191,39 @@ mod tests {
     #[test]
     fn invalid_json_is_error_not_fallback() {
         assert!(ClientPolicy::parse("not-json").is_err());
+    }
+
+    /// SDUI 表单直出的形状：编辑过的名单变逗号字符串、数字框交字符串——归一化后
+    /// 与经典界面发的形状完全一致
+    #[test]
+    fn form_json_normalizes_strings_to_arrays_and_numbers() {
+        let body = normalize_form_json(serde_json::json!({
+            "allowed_carriers": "wss, tls",
+            "allowed_kinds": ["tcp"],
+            "ip_allowlist": "192.168.1.0/24\n10.0.0.8",
+            "target_allowlist": "",
+            "max_streams": "128"
+        }));
+        let policy: ClientPolicy = serde_json::from_value(body).expect("归一化后必须能反序列化");
+        assert_eq!(policy.allowed_carriers, vec!["wss", "tls"]);
+        assert_eq!(policy.allowed_kinds, vec!["tcp"]);
+        assert_eq!(policy.ip_allowlist, vec!["192.168.1.0/24", "10.0.0.8"]);
+        assert!(policy.target_allowlist.is_empty(), "空串 = 显式清空名单");
+        assert_eq!(policy.max_streams, 128);
+    }
+
+    /// 经典界面的形状（数组 + 数字）必须原样通过，归一化对它是恒等变换
+    #[test]
+    fn form_json_keeps_arrays_and_numbers_untouched() {
+        let body = normalize_form_json(serde_json::json!({
+            "allowed_carriers": ["tls"],
+            "ip_allowlist": ["10.0.0.0/8"],
+            "max_streams": 64
+        }));
+        let policy: ClientPolicy = serde_json::from_value(body).expect("数组与数字不该被改动");
+        assert_eq!(policy.allowed_carriers, vec!["tls"]);
+        assert_eq!(policy.ip_allowlist, vec!["10.0.0.0/8"]);
+        assert_eq!(policy.max_streams, 64);
     }
 
     #[test]

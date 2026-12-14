@@ -1,13 +1,19 @@
 //! 客户端页：接入身份、凭据与单机策略。
 //!
-//! P1 只有列表；P2 起写操作也搬过来：新建（含接入码展示与复制）、改名 / 备注、启停、删除、
-//! 重新签发接入码。Schema 只描述形状，数据仍然来自 `/api/clients`——写操作走同一个 REST，
-//! 不新增接口，因此两套界面的行为不会分叉。
+//! 与旧版（经典页）逐项对齐后的形态：
 //!
-//! 写操作的三条约定（16 册 §15）：
+//! - **所有新增都是弹窗**：新建客户端走页头按钮 → `dialog` 表单 → 创建成功后在弹窗上叠
+//!   接入码弹窗（`dismiss_layers(2)` 一次关两层并刷新，见 `parts::dismiss_layers`）；
+//! - **重新签发接入码必须先确认**：服务端只存 token 哈希，取码 = 轮换，旧码进入宽限期——
+//!   直接点击就换码曾被用户当成「查看接入码」，误操作成本太高，确认框写清后果；
+//! - 补齐旧版能力：首次接入时限 / 凭据有效期、踢下线、单机策略（接入方式 / 隧道类型 /
+//!   IP 白名单 / 目标白名单 / 并发流）、该客户端的隧道（用表头漏斗按客户端筛选，
+//!   不给 `/api/tunnels` 加参数）。
+//!
+//! 写操作的三条约定（16 册 §15）仍然成立：
 //!
 //! 1. `action` 是**节点级**能力，不进 `props`（见 [`super::super::node::Node::action`]）；
-//! 2. 成功后一律 `refreshPage`：页面 `source` 是唯一数据来源，不手工往表里塞行；
+//! 2. 成功后一律刷新：页面 `source` 是唯一数据来源，不手工往表里塞行；
 //! 3. 破坏性操作先 `confirm`，取消即中止整条链（不需要写 `onError`）。
 
 use serde_json::{Value, json};
@@ -15,8 +21,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    button, chip, close, code_block, confirm, dialog, dismiss, drawer, mono, muted_if, row_actions,
-    row_button, stack, table,
+    button, chain_button, chip, close, code_block, confirm, dialog, dismiss, dismiss_layers,
+    drawer, half, mono, muted_if, row_actions, row_button, stack, table,
 };
 
 /// 与旧页同频：在线状态与 RTT 都是 15s 刷新一次
@@ -95,14 +101,12 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
-    let body = vec![
-        // 折叠卡：`items` 是节点级字段（写进 props 不生效），所以整块直接给 JSON
-        Node::from(json!({
-            "type": "collapse",
-            "items": [{ "key": "new", "title": "新建客户端", "body": [create_form(ctx).build()] }],
-            "testId": "clients-create",
-        })),
-        Node::new("card")
+    Node::new("page")
+        .source_with(json!({
+            "url": ctx.url("/api/clients"),
+            "autoRefresh": REFRESH_MS,
+        }))
+        .body([Node::new("card")
             .prop("title", "客户端")
             .prop("subtitle", "${clientsSummary(items)}")
             .body([table(columns, Some("还没有登记任何客户端"))
@@ -110,27 +114,126 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 .prop("rowKey", "id")
                 .content("rowActions", [row_actions_cell(ctx)])
                 .test_id("clients-table")])
-            .test_id("clients-card"),
-    ];
-
-    Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/clients"),
-            "autoRefresh": REFRESH_MS,
-        }))
-        .body(body)
+            // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）
+            .content("actions", [create_button(ctx)])
+            .test_id("clients-card")])
         .build()
 }
 
-/// 行操作：接入码 / 编辑 / 停用或启用 / 删除
+/// 新建入口：页头按钮 → 弹窗表单
+fn create_button(ctx: &UiCtx) -> Node {
+    chain_button("新建客户端", json!([create_dialog(ctx)]))
+        .prop("prependIcon", "mdi-plus")
+        .test_id("clients-create")
+}
+
+/// 新建弹窗：创建成功后接入码弹窗**叠在同一层栈上**
 ///
-/// 内置「服务端自身」没有凭据、也不能停用删除，所以整排按钮都按 `record.local` 收起来——
-/// 这与经典界面 `openClientActions` 的判断同源，只是在 Schema 里用 `visibleOn` 表达。
+/// 不提前关弹窗的原因（16 册 §15.2-2 实测）：`close` 会截断所在动作链，「先关弹窗
+/// 再开接入码弹窗」走不通。顺序反过来是稳的：表单提交链发出请求 → 叠开接入码弹窗，
+/// 接入码弹窗的「完成」用 `dismiss_layers(2)` 同步关两层并刷新（`parts` 里有内核依据）。
+fn create_dialog(ctx: &UiCtx) -> Value {
+    dialog(
+        "新建客户端",
+        // 判重清单来自列表接口（`names`）：随弹窗作用域带进表单的字段规则
+        json!({ "taken": "${names}" }),
+        vec![create_form(ctx)],
+        vec![],
+    )
+}
+
+/// 新建表单：名称 + 两个时效 + 备注（与旧版字段对齐）
+///
+/// 事件模式：提交交给我们编排，才能把响应里的接入码拿出来展示。
+fn create_form(ctx: &UiCtx) -> Node {
+    Node::new("form")
+        // 事件模式：提交交给我们编排，才能把响应里的接入码拿出来展示
+        .prop("submitMode", "event")
+        .prop("actionsAlign", "end")
+        .body([
+            name_field(),
+            half(
+                Node::new("number")
+                    .prop("name", "enroll_ttl_hours")
+                    .prop("label", "首次接入时限（小时）")
+                    .prop("min", 0)
+                    .prop("defaultValue", 0)
+                    .prop("hint", "超时仍未接入则接入码作废；0 = 不限"),
+            ),
+            half(
+                Node::new("number")
+                    .prop("name", "token_ttl_days")
+                    .prop("label", "凭据有效期（天）")
+                    .prop("min", 0)
+                    .prop("defaultValue", 0)
+                    .prop("hint", "到期后客户端无法再接入；0 = 不限"),
+            ),
+            remark_field(),
+        ])
+        .content(
+            "actions",
+            [
+                Node::new("button")
+                    .prop("text", "创建并生成接入码")
+                    .prop("color", "primary")
+                    .action(json!({ "type": "submit" })),
+                Node::new("button")
+                    .prop("text", "取消")
+                    .prop("variant", "outlined")
+                    .action(close()),
+            ],
+        )
+        .on(
+            "submit",
+            json!({
+                "actions": [
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "POST",
+                                "url": ctx.url("/api/clients"),
+                                // 提交事件的作用域里只有 `values`（表单字段集合），没有单独的 ${name}
+                                "data": "${values}",
+                            },
+                            // 接入码只在响应里出现一次：先落到动作作用域，再交给弹窗
+                            "assign": "issued",
+                            "messages": {
+                                "success": "客户端已创建",
+                                // 内核拿不到 4xx 的响应体，讲清常见原因比一句「操作失败」有用
+                                "error": "创建失败：名称重复、数量达上限或没有可用的接入点",
+                            },
+                        },
+                    },
+                    // 叠开接入码弹窗（弹窗上面再叠一层）；完成后一次关两层
+                    invite_dialog("接入码", "${issued.client.name}", 2),
+                ],
+            }),
+        )
+}
+
+/// 行操作：详情 / 编辑 / 策略 / 重新签发 / 踢下线 / 停用或启用 / 删除
+///
+/// 内置「服务端自身」没有凭据、也不能停用删除，所以凭据类操作都按 `record.local` 收起来
+/// ——这与经典界面 `openClientActions` 的判断同源，只是在 Schema 里用 `visibleOn` 表达。
+/// 「详情」对内置归属也有意义（看它名下的隧道），是唯一不设 `visibleOn` 的按钮。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
+        row_button("详情", json!([detail_action(ctx)])),
+        row_button("编辑", json!([edit_action(ctx)])).visible_on("${!record.local}"),
+        row_button("策略", json!([policy_action(ctx)])).visible_on("${!record.local}"),
         row_button(
-            "接入码",
+            "重新签发",
             json!([
+                // 库里只有 token 哈希：取码 = 轮换，旧码进入宽限期。必须先说清后果，
+                // 否则「点开看看」就换掉了一个正在用的凭据
+                confirm(
+                    "重新签发接入码？",
+                    "服务端只保存哈希，接入码无法回看：签发即轮换，旧码在宽限期内仍可用、\
+                     过期后失效；新码只在弹窗里显示这一次。",
+                    "重新签发",
+                    "warning",
+                ),
                 {
                     "type": "request",
                     "props": {
@@ -139,11 +242,30 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
                         "messages": { "success": "已签发新接入码" },
                     },
                 },
-                invite_dialog("接入码", "${record.name}"),
+                invite_dialog("新的接入码", "${record.name}", 1),
             ]),
         )
         .visible_on("${!record.local}"),
-        row_button("编辑", json!([edit_action(ctx)])).visible_on("${!record.local}"),
+        row_button(
+            "踢下线",
+            json!([
+                confirm(
+                    "踢下线？",
+                    "该客户端的在线会话立即断开；客户端会按自己的重连策略自动重连。",
+                    "踢下线",
+                    "warning",
+                ),
+                {
+                    "type": "request",
+                    "props": {
+                        "api": { "method": "POST", "url": ctx.url("/api/clients/${record.id}/kick") },
+                        "messages": { "success": "已踢下线" },
+                    },
+                },
+                { "type": "refreshPage" },
+            ]),
+        )
+        .visible_on("${!record.local && record.online}"),
         row_button(
             "停用",
             json!([
@@ -210,60 +332,6 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 新建：内联折叠卡里的表单（不占图层）
-///
-/// 为什么不用抽屉：创建成功后要把接入码显示出来，而 `assign` 只在动作链里可见，
-/// 只能再开一个弹窗；可 `close` 一旦执行就会收掉整条链，没法「先关弹窗再关抽屉」。
-/// 表单内联 + 单个弹窗是这套能力下唯一干净的组合——收尾只剩一次 `close`。
-fn create_form(ctx: &UiCtx) -> Node {
-    Node::new("form")
-        // 判重清单来自列表接口（`names`），放在表单作用域里给字段规则读
-        .data_exp("taken", json!("${names}"))
-        // 事件模式：提交交给我们编排，才能把响应里的接入码拿出来展示
-        .prop("submitMode", "event")
-        .prop("actionsAlign", "end")
-        .body([name_field(), remark_field()])
-        .content(
-            "actions",
-            [
-                Node::new("button")
-                    .prop("text", "创建")
-                    .prop("color", "primary")
-                    .action(json!({ "type": "submit" })),
-                Node::new("button")
-                    .prop("text", "重置")
-                    .prop("variant", "outlined")
-                    .action(json!({ "type": "reset" })),
-            ],
-        )
-        .on(
-            "submit",
-            json!({
-                "actions": [
-                    {
-                        "type": "request",
-                        "props": {
-                            "api": {
-                                "method": "POST",
-                                "url": ctx.url("/api/clients"),
-                                // 提交事件的作用域里只有 `values`（表单字段集合），没有单独的 ${name}
-                                "data": "${values}",
-                            },
-                            // 接入码只在响应里出现一次：先落到动作作用域，再交给弹窗
-                            "assign": "issued",
-                            "messages": {
-                                "success": "客户端已创建",
-                                // 内核拿不到 4xx 的响应体，讲清常见原因比一句「操作失败」有用
-                                "error": "创建失败：名称重复、数量达上限或没有可用的接入点",
-                            },
-                        },
-                    },
-                    invite_dialog("接入码", "${issued.client.name}"),
-                ],
-            }),
-        )
-}
-
 /// 编辑：只改名称与备注，启停走行上的按钮（两件事分开，误点成本不同）
 fn edit_action(ctx: &UiCtx) -> Value {
     drawer(
@@ -308,8 +376,208 @@ fn edit_action(ctx: &UiCtx) -> Value {
     )
 }
 
-/// 接入码弹窗：行上的「重新签发」用它（新建走抽屉内的两态切换，不需要多一层）
-fn invite_dialog(title: &str, client_expr: &str) -> Value {
+/// 单机策略：接入方式 / 隧道类型 / IP 白名单 / 目标白名单 / 并发流（与旧版同字段）
+///
+/// `PUT /api/clients/{id}/policy` 是**整体替换**语义：缺的字段按空值落库（空 = 不限制，
+/// 等于放宽）。内核的 api 模式只发 dirty values（16 册 §16.2-9），会让没动过的白名单
+/// 被静默清空——所以这里必须走事件模式、`data: "${values}"` 全量上送。
+/// 名单类字段初值是数组、编辑后变字符串，两种形状服务端都收（见
+/// `client_policy::normalize_form_json`）。
+fn policy_action(ctx: &UiCtx) -> Value {
+    drawer(
+        "编辑策略",
+        json!({ "record": "${record}" }),
+        vec![
+            Node::new("card")
+                .prop("title", "客户端策略")
+                .prop(
+                    "subtitle",
+                    "留空 = 不限制；只能比全局安全策略更严。保存 IP 白名单变更会断开该客户端当前会话",
+                )
+                .source_with(json!({
+                    "url": ctx.url("/api/clients/${record.id}/policy"),
+                }))
+                .body([policy_form(ctx)]),
+        ],
+        vec![],
+    )
+}
+
+fn policy_form(ctx: &UiCtx) -> Node {
+    Node::new("form")
+        // GET 响应里的 `policy` 就是初值：数组字段给多选、名单给文本域（数组会被
+        // 文本域显示成逗号连接，编辑后变字符串——两种形状服务端都接受）。
+        // 注意必须走节点级 `data`：内核 Form 对 `initialValues` 做**原始值**的
+        // `typeof == 'object'` 检查，字符串表达式会被直接跳过（读 1.9.4 源码核实）
+        .data(json!("${policy}"))
+        .prop("submitMode", "event")
+        .prop("actionsAlign", "end")
+        .body([
+            half(
+                Node::new("select")
+                    .prop("name", "allowed_carriers")
+                    .prop("label", "允许的接入方式")
+                    .prop("multiple", true)
+                    .prop("chips", true)
+                    .prop("closableChips", true)
+                    .prop(
+                        "items",
+                        json!([
+                            { "label": "WSS", "value": "wss" },
+                            { "label": "TLS", "value": "tls" },
+                            { "label": "HTTP 升级", "value": "httpupgrade" },
+                            { "label": "QUIC", "value": "quic" },
+                            { "label": "明文 WS", "value": "ws" },
+                            { "label": "明文 TCP", "value": "tcp" },
+                        ]),
+                    )
+                    .prop("hint", "全不选 = 不限制"),
+            ),
+            half(
+                Node::new("select")
+                    .prop("name", "allowed_kinds")
+                    .prop("label", "允许的隧道类型")
+                    .prop("multiple", true)
+                    .prop("chips", true)
+                    .prop("closableChips", true)
+                    .prop(
+                        "items",
+                        json!([
+                            { "label": "TCP", "value": "tcp" },
+                            { "label": "UDP", "value": "udp" },
+                            { "label": "SNI", "value": "sni" },
+                        ]),
+                    )
+                    .prop("hint", "全不选 = 不限制"),
+            ),
+            Node::new("textarea")
+                .prop("name", "ip_allowlist")
+                .prop("label", "IP 白名单")
+                .prop("rows", 2)
+                .prop("placeholder", "192.168.1.0/24, 10.0.0.8")
+                .prop("hint", "CIDR 或单个 IP，逗号或换行分隔；留空 = 不限。变更保存后会断开该客户端当前会话"),
+            Node::new("textarea")
+                .prop("name", "target_allowlist")
+                .prop("label", "目标白名单")
+                .prop("rows", 2)
+                .prop("placeholder", "10.0.0.12:3389, nas.local:22")
+                .prop("hint", "host 或 host:port，逗号或换行分隔；由客户端在转发前强制执行，对服务端直连目标不生效"),
+            half(
+                Node::new("number")
+                    .prop("name", "max_streams")
+                    .prop("label", "并发流上限")
+                    .prop("min", 0)
+                    .prop("max", 65_535)
+                    .prop("hint", "0 = 沿用全局值"),
+            ),
+        ])
+        .content(
+            "actions",
+            [
+                Node::new("button")
+                    .prop("text", "取消")
+                    .prop("variant", "outlined")
+                    .action(close()),
+                Node::new("button")
+                    .prop("text", "保存策略")
+                    .prop("color", "primary")
+                    .action(json!({ "type": "submit" })),
+            ],
+        )
+        .on(
+            "submit",
+            json!({
+                "actions": [
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "PUT",
+                                "url": ctx.url("/api/clients/${record.id}/policy"),
+                                // 整体替换语义：必须全量上送（见函数注释）
+                                "data": "${values}",
+                            },
+                            "messages": { "success": "策略已保存" },
+                        },
+                    },
+                    dismiss(),
+                ],
+            }),
+        )
+}
+
+/// 该客户端的隧道：详情抽屉
+///
+/// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，
+/// 「客户端」列开表头漏斗按名称筛——与列筛选是同一个内核能力，不需要新接口。
+fn detail_action(ctx: &UiCtx) -> Value {
+    let columns = json!([
+        {
+            "key": "name",
+            "label": "隧道",
+            "body": stack(vec![
+                text("${record.name}").build(),
+                muted_if("${record.target}", "${record.target}"),
+            ]),
+        },
+        {
+            "key": "client_name",
+            "label": "客户端",
+            "width": 130,
+            "filterable": true,
+        },
+        {
+            "key": "kind",
+            "label": "协议",
+            "width": 70,
+            "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
+        },
+        {
+            "key": "public_addr",
+            "label": "公网地址",
+            "width": 160,
+            "body": mono("${record.public_addr}"),
+        },
+        {
+            "key": "state",
+            "label": "状态",
+            "width": 100,
+            "filterable": true,
+            "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
+            "body": chip(
+                "${record.state === 'running' ? '运行中' : (record.state === 'error' ? '错误' : (record.state === 'stopped' ? '已停止' : '已禁用'))}",
+                "${record.state === 'running' ? 'success' : (record.state === 'error' ? 'error' : 'medium')}",
+            ),
+        },
+    ]);
+    drawer(
+        "客户端详情",
+        json!({ "record": "${record}" }),
+        vec![
+            Node::new("card")
+                .prop("title", "该客户端的隧道")
+                .prop(
+                    "subtitle",
+                    "用「客户端」「状态」列的漏斗筛选；先选中行再点「详情」看到的即这台机器",
+                )
+                .source_with(json!({
+                    "url": ctx.url("/api/tunnels"),
+                    "autoRefresh": 10_000,
+                }))
+                .body([table(columns, Some("还没有任何隧道"))
+                    .prop("items", "${items}")
+                    .prop("rowKey", "id")
+                    .prop("density", "compact")
+                    .test_id("clients-detail-tunnels")]),
+        ],
+        vec![],
+    )
+}
+
+/// 接入码弹窗：`layers` 是完成后要关掉的图层层数
+///
+/// 新建流程里它叠在新建弹窗上面（2 层），行按钮「重新签发」只有它自己（1 层）。
+fn invite_dialog(title: &str, client_expr: &str, layers: usize) -> Value {
     dialog(
         title,
         json!({
@@ -323,13 +591,13 @@ fn invite_dialog(title: &str, client_expr: &str) -> Value {
                 // 不叫「关闭」：图层右上角本来就有一个 title/aria-label 都是「关闭」的 ×
                 .prop("text", "完成")
                 .prop("variant", "outlined")
-                .on("click", json!({ "actions": [dismiss()] })),
+                .on("click", json!({ "actions": [dismiss_layers(layers)] })),
             copy_invite_button(),
         ],
     )
 }
 
-/// 接入码内容块：两态抽屉与弹窗共用，靠作用域里的 `${code}` / `${hint}` / `${client}`
+/// 接入码内容块：靠作用域里的 `${code}` / `${hint}` / `${client}`
 fn invite_panel(client_expr: &str) -> Vec<Node> {
     vec![
         Node::new("alert")
@@ -400,9 +668,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是新建折叠卡，`body[1]` 是列表卡片
+    /// 表格节点：`body[0]` 是列表卡片
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][1]["body"][0]
+        &schema["body"][0]["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -419,20 +687,30 @@ mod tests {
             .clone()
     }
 
-    /// 新建表单：折叠卡里的第一个节点
-    fn create_form(schema: &Value) -> &Value {
-        &schema["body"][0]["items"][0]["body"][0]
+    /// 新建按钮：卡片页头动作的第一个
+    fn create_button(schema: &Value) -> &Value {
+        &schema["body"][0]["content"]["actions"][0]
+    }
+
+    /// 新建表单：新建弹窗 body 里的第一个节点
+    fn create_form(schema: &Value) -> Value {
+        chain(create_button(schema))[0]["content"]["body"][0].clone()
     }
 
     #[test]
-    fn create_form_is_inline_and_never_leaves_a_layer_open() {
+    fn create_is_a_dialog_and_stacks_the_invite_above_it() {
         let schema = schema();
+        let button = create_button(&schema);
+        assert_eq!(button["props"]["text"], "新建客户端");
+        let chain = chain(button);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0]["type"], "dialog");
+        // 判重清单随弹窗作用域带进表单
+        assert_eq!(chain[0]["props"]["data"]["taken"], "${names}");
+
         let form = create_form(&schema);
         assert_eq!(form["type"], "form");
         assert_eq!(form["props"]["submitMode"], "event");
-        // 判重清单是节点级 dataExp（写进 props 不生效）
-        assert_eq!(form["dataExp"]["taken"], "${names}");
-        assert!(form["props"].get("dataExp").is_none());
         let submit = form["onEvent"]["submit"]["actions"].as_array().unwrap();
         assert_eq!(submit[0]["type"], "request");
         assert_eq!(submit[0]["props"]["api"]["method"], "POST");
@@ -440,9 +718,42 @@ mod tests {
         // 提交事件的作用域里只有 `values`
         assert_eq!(submit[0]["props"]["api"]["data"], "${values}");
         assert_eq!(submit[0]["props"]["assign"], "issued");
+        // 创建成功后叠开接入码弹窗
         assert_eq!(submit[1]["type"], "dialog");
-        // 只开一层：表单不在图层里，收尾才不会被 `close` 打断
-        assert_eq!(schema["content"].get("actions"), None);
+        // 新建表单本身在弹窗图层里，不再有页内折叠卡
+        assert!(
+            schema["body"][0]["body"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["type"] != "collapse")
+        );
+    }
+
+    /// 时效字段与旧版对齐：首次接入时限 / 凭据有效期，缺省 0 = 不限
+    #[test]
+    fn create_form_has_the_legacy_ttl_fields() {
+        let schema = schema();
+        let form = create_form(&schema);
+        let names: Vec<&str> = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["props"]["name"].as_str())
+            .collect();
+        for required in ["name", "enroll_ttl_hours", "token_ttl_days", "remark"] {
+            assert!(
+                names.contains(&required),
+                "新建表单缺字段 {required}：{names:?}"
+            );
+        }
+        let enroll = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["props"]["name"] == "enroll_ttl_hours")
+            .unwrap();
+        assert_eq!(enroll["props"]["defaultValue"], 0);
     }
 
     #[test]
@@ -470,7 +781,19 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["接入码", "编辑", "停用", "启用", "删除"]);
+        assert_eq!(
+            labels,
+            vec![
+                "详情",
+                "编辑",
+                "策略",
+                "重新签发",
+                "踢下线",
+                "停用",
+                "启用",
+                "删除"
+            ]
+        );
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(
@@ -483,35 +806,82 @@ mod tests {
                 "onEvent 是节点级能力：{}",
                 button["props"]["text"]
             );
-            // 内置「服务端自身」没有凭据、也不能停用删除
+        }
+        // 「详情」对内置归属也有意义，是唯一没有 visibleOn 的按钮；
+        // 其余都要按内置归属收敛
+        for button in &buttons[1..] {
             let gate = button["visibleOn"]
                 .as_str()
-                .expect("每个行操作都要有 visibleOn");
+                .expect("凭据类行操作都要有 visibleOn");
             assert!(
                 gate.contains("record.local"),
                 "行操作没按内置归属收敛：{gate}"
             );
         }
+        // 踢下线只对在线的机器出现
+        assert!(
+            buttons[4]["visibleOn"]
+                .as_str()
+                .unwrap()
+                .contains("record.online")
+        );
         // 停用 / 启用互斥：一条看 enabled，另一条看 !enabled
         assert!(
-            buttons[2]["visibleOn"]
+            buttons[5]["visibleOn"]
                 .as_str()
                 .unwrap()
                 .contains("record.enabled")
         );
         assert!(
-            buttons[3]["visibleOn"]
+            buttons[6]["visibleOn"]
                 .as_str()
                 .unwrap()
                 .contains("!record.enabled")
         );
     }
 
+    /// 问题 2 的回归锚：重新签发必须先确认，不能点了就换码
+    #[test]
+    fn reissue_requires_confirmation_before_rotating() {
+        let buttons = row_buttons(&schema());
+        let chain = chain(&buttons[3]);
+        assert_eq!(chain[0]["type"], "confirm");
+        assert_eq!(chain[0]["props"]["color"], "warning");
+        assert!(
+            chain[0]["props"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("无法回看"),
+            "确认框要写清「接入码无法回看，签发即轮换」"
+        );
+        assert_eq!(chain[1]["props"]["api"]["method"], "GET");
+        assert_eq!(
+            chain[1]["props"]["api"]["url"],
+            "/api/clients/${record.id}/enroll"
+        );
+        assert_eq!(chain[1]["props"]["assign"], "issued");
+        assert_eq!(chain[2]["type"], "dialog");
+    }
+
+    /// 踢下线：确认 → POST kick → 刷新
+    #[test]
+    fn kick_is_confirmed_and_hits_the_kick_endpoint() {
+        let buttons = row_buttons(&schema());
+        let chain = chain(&buttons[4]);
+        assert_eq!(chain[0]["type"], "confirm");
+        assert_eq!(chain[1]["props"]["api"]["method"], "POST");
+        assert_eq!(
+            chain[1]["props"]["api"]["url"],
+            "/api/clients/${record.id}/kick"
+        );
+        assert_eq!(chain[2]["type"], "refreshPage");
+    }
+
     #[test]
     fn mutations_hit_rest_and_refresh_afterwards() {
         let buttons = row_buttons(&schema());
         // 删除：先确认再请求，最后整页刷新（列表只有一个数据源）
-        let delete = chain(&buttons[4]);
+        let delete = chain(&buttons[7]);
         assert_eq!(delete[0]["type"], "confirm");
         assert_eq!(delete[0]["props"]["color"], "error");
         assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
@@ -521,7 +891,7 @@ mod tests {
         );
         assert_eq!(delete[2]["type"], "refreshPage");
         // 停用也要确认（会踢掉在线会话）
-        let disable = chain(&buttons[2]);
+        let disable = chain(&buttons[5]);
         assert_eq!(disable[0]["type"], "confirm");
         assert_eq!(disable[1]["props"]["api"]["data"]["enabled"], false);
         // 编辑走抽屉表单，成功后「关图层 + 刷新」必须并发（串行会被 close 截断）
@@ -539,10 +909,72 @@ mod tests {
         );
     }
 
+    /// 单机策略：全量上送（PUT 是整体替换语义，dirty values 会静默清空名单）
+    #[test]
+    fn policy_form_submits_all_fields_via_event_mode() {
+        let buttons = row_buttons(&schema());
+        let action = &chain(&buttons[2])[0];
+        assert_eq!(action["type"], "drawer");
+        let card = &action["content"]["body"][0];
+        assert_eq!(card["source"]["url"], "/api/clients/${record.id}/policy");
+        let form = &card["body"][0];
+        // 初值走节点级 data（内核 Form 的 initialValues 不接受字符串表达式）
+        assert_eq!(form["data"], "${policy}");
+        assert!(form["props"].get("initialValues").is_none());
+        assert_eq!(form["props"]["submitMode"], "event");
+        let names: Vec<&str> = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["props"]["name"].as_str())
+            .collect();
+        for required in [
+            "allowed_carriers",
+            "allowed_kinds",
+            "ip_allowlist",
+            "target_allowlist",
+            "max_streams",
+        ] {
+            assert!(
+                names.contains(&required),
+                "策略表单缺 {required}：{names:?}"
+            );
+        }
+        let submit = &form["onEvent"]["submit"]["actions"].as_array().unwrap()[0];
+        assert_eq!(submit["props"]["api"]["method"], "PUT");
+        assert_eq!(
+            submit["props"]["api"]["url"],
+            "/api/clients/${record.id}/policy"
+        );
+        // 全量上送：values 是完整的字段集合，不是 dirty diff
+        assert_eq!(submit["props"]["api"]["data"], "${values}");
+        // 收尾关抽屉 + 刷新
+        let closing = &form["onEvent"]["submit"]["actions"].as_array().unwrap()[1];
+        assert_eq!(closing["type"], "parallel");
+    }
+
+    /// 详情抽屉：全量隧道表 + 客户端列漏斗（本轮拍板：不加 client_id 查询参数）
+    #[test]
+    fn detail_drawer_filters_by_column_not_by_query_param() {
+        let buttons = row_buttons(&schema());
+        let action = &chain(&buttons[0])[0];
+        assert_eq!(action["type"], "drawer");
+        let card = &action["content"]["body"][0];
+        let url = card["source"]["url"].as_str().unwrap();
+        assert_eq!(url, "/api/tunnels");
+        let table = &card["body"][0];
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let client_col = columns
+            .iter()
+            .find(|c| c["key"] == "client_name")
+            .expect("客户端列存在");
+        assert_eq!(client_col["filterable"], true);
+    }
+
     #[test]
     fn invite_dialog_shows_code_once_and_can_copy_it() {
         let buttons = row_buttons(&schema());
-        let dialog = &chain(&buttons[0])[1];
+        let dialog = &chain(&buttons[3])[2];
         assert_eq!(dialog["type"], "dialog");
         // 接入码由动作作用域带进图层，不在 Schema 里留字面量
         assert_eq!(dialog["props"]["data"]["code"], "${issued.invite}");
@@ -551,10 +983,28 @@ mod tests {
         let footer = dialog["content"]["footer"].as_array().unwrap();
         assert_eq!(footer[1]["action"]["type"], "copy");
         assert_eq!(footer[1]["action"]["props"]["text"], "${code}");
-        // 收尾只按一次：关闭与刷新并发
-        assert_eq!(
-            footer[0]["onEvent"]["click"]["actions"][0]["type"],
-            "parallel"
-        );
+        // 行按钮场景只关 1 层（新建场景由提交链里的副本关 2 层）
+        let finish = &footer[0]["onEvent"]["click"]["actions"][0];
+        assert_eq!(finish["type"], "parallel");
+        let actions = finish["props"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2, "1 层关闭 + 刷新");
+        assert_eq!(actions[0]["type"], "close");
+        assert_eq!(actions[1]["type"], "refreshPage");
+    }
+
+    /// 新建场景的接入码弹窗要关两层（新建弹窗 + 接入码弹窗）
+    #[test]
+    fn invite_dialog_from_create_flow_closes_both_layers() {
+        let schema = schema();
+        let form = create_form(&schema);
+        let submit = form["onEvent"]["submit"]["actions"].as_array().unwrap();
+        let dialog = &submit[1];
+        let finish = &dialog["content"]["footer"][0]["onEvent"]["click"]["actions"][0];
+        assert_eq!(finish["type"], "parallel");
+        let actions = finish["props"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 3, "2 层关闭 + 刷新");
+        assert_eq!(actions[0]["type"], "close");
+        assert_eq!(actions[1]["type"], "close");
+        assert_eq!(actions[2]["type"], "refreshPage");
     }
 }

@@ -78,6 +78,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .prop("subtitle", "${logsSummary(items)}")
             .body([
                 Node::from(filter_bar().build()),
+                Node::from(tunnel_filter(ctx).build()),
                 Node::from(muted(throttle_hint())),
                 table(columns, Some("还没有连接记录"))
                     .prop("items", "${items}")
@@ -91,14 +92,17 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .test_id("logs-table"),
     ];
 
-    // URL 表达式里的筛选参数由 shell 的 logFilterQuery 生成（15 册 §5.3 的四态映射）
-    let url = format!("/api/logs/connections?limit={LIMIT}") + "${logFilterQuery(logFilter)}";
+    // URL 表达式里的筛选参数由 shell 的 logFilterQuery 生成（15 册 §5.3 的四态映射
+    // + 本轮补齐的隧道下推）：radio / select 改选 → `setValue` 写进页面数据域 →
+    // source 的 `reloadOn` 触发重取
+    let url = format!("/api/logs/connections?limit={LIMIT}")
+        + "${logFilterQuery(logFilter, tunnelFilter)}";
     Node::new("page")
         .source_with(json!({
             "url": ctx.url(&url),
             "autoRefresh": REFRESH_MS,
-            // radio 改选写进数据域的键：它一变 source 就带着新参数重取
-            "reloadOn": "logFilter",
+            // 两个筛选键任何一个变化都重取（reloadOn 接受数组，1.9.4 实测）
+            "reloadOn": ["logFilter", "tunnelFilter"],
         }))
         .body(body)
         .build()
@@ -132,6 +136,27 @@ fn filter_bar() -> Node {
             ]}),
         )
         .test_id("logs-filter")
+}
+
+/// 隧道筛选下拉（补齐旧版工具栏的隧道过滤）：选项取 `/api/tunnels`，
+/// 选值写进页面数据域 `tunnelFilter`，随 `reloadOn` 重取（服务端 SQL 下推）
+fn tunnel_filter(ctx: &UiCtx) -> Node {
+    Node::new("select")
+        .prop("name", "tunnelFilter")
+        .prop("label", "隧道")
+        .prop("items", ctx.url("/api/tunnels"))
+        .prop("itemTitle", "name")
+        .prop("itemValue", "id")
+        .prop("clearable", true)
+        .prop("hideDetails", "auto")
+        .prop("hint", "只看这条隧道的连接；清空 = 全部隧道")
+        .on(
+            "change",
+            json!({ "actions": [
+                { "type": "setValue", "props": { "target": "tunnelFilter", "value": "${event.value}" } },
+            ]}),
+        )
+        .test_id("logs-tunnel-filter")
 }
 
 /// 节流口径提示（15 册 §12.5）：同一事件有两个数字，必须写清不然会被当成 bug
@@ -169,17 +194,32 @@ mod tests {
         let actions = &radio["onEvent"]["change"]["actions"];
         assert_eq!(actions[0]["type"], "setValue");
         assert_eq!(actions[0]["props"]["target"], "logFilter");
-        // source 盯着这个键重取；URL 是表达式（每轮渲染重算参数）
-        assert_eq!(source(&schema)["reloadOn"], "logFilter");
+        // 隧道筛选：选项取 /api/tunnels，选值同样写数据域驱动重取
+        let tunnel = &schema["body"][0]["body"][1];
+        assert_eq!(tunnel["type"], "select");
+        assert_eq!(tunnel["props"]["name"], "tunnelFilter");
+        assert_eq!(tunnel["props"]["items"], "/api/tunnels");
+        assert_eq!(tunnel["props"]["itemValue"], "id");
+        let tunnel_actions = &tunnel["onEvent"]["change"]["actions"];
+        assert_eq!(tunnel_actions[0]["props"]["target"], "tunnelFilter");
+        // source 盯着两个筛选键重取；URL 是表达式（每轮渲染重算参数）
+        assert_eq!(
+            source(&schema)["reloadOn"],
+            json!(["logFilter", "tunnelFilter"])
+        );
         let url = source(&schema)["url"].as_str().unwrap();
         assert!(url.contains("limit=200"), "{url}");
-        assert!(url.contains("logFilterQuery(logFilter)"), "{url}");
+        assert!(
+            url.contains("logFilterQuery(logFilter, tunnelFilter)"),
+            "{url}"
+        );
     }
 
     #[test]
     fn result_column_maps_all_three_stages() {
         let schema = schema();
-        let table = &schema["body"][0]["body"][2];
+        // 卡片 body：[radio, 隧道下拉, 提示, 表格]
+        let table = &schema["body"][0]["body"][3];
         let columns = table["props"]["columns"].as_array().unwrap();
         let result = columns
             .iter()

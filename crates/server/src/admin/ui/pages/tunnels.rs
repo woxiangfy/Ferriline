@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chip, confirm, dismiss, drawer, half, mono, muted, muted_if, row_actions, row_button, stack,
-    table,
+    chain_button, chip, close, confirm, dialog, dismiss, drawer, half, mono, muted, muted_if,
+    row_actions, row_button, stack, table,
 };
 
 /// 与总览同频：`/api/tunnels` 的 stats 由服务端实时拼装，5s 足够
@@ -90,12 +90,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     let body = vec![
-        // 折叠卡：`items` 是节点级字段（写进 props 生效不了），整块直接给 JSON
-        Node::from(json!({
-            "type": "collapse",
-            "items": [{ "key": "new", "title": "新建隧道", "body": [create_form(ctx).build()] }],
-            "testId": "tunnels-create",
-        })),
         Node::new("card")
             .prop("title", "隧道")
             .prop("subtitle", "${tunnelsSummary(items)}")
@@ -105,6 +99,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 // 六列文字多，comfortable 会把每列压到换行；compact 才装得下
                 .prop("density", "compact")
                 .content("rowActions", [row_actions_cell(ctx)])])
+            // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）
+            .content("actions", [create_button(ctx)])
             .test_id("tunnels-table"),
     ];
 
@@ -117,13 +113,20 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .build()
 }
 
-/// 行操作：编辑 / 停用或启用 / 删除
+/// 行操作：编辑 / 复制地址 / 连接 / 定时 / 停用或启用 / 删除
 ///
 /// 停用是「保留配置、停止监听」，删除是「释放端口、连接中断」，两件事的误点成本差一个量级，
 /// 所以停用也要二次确认，但文案写明「配置保留、可再启用」。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
         row_button("编辑", json!([edit_action(ctx)])),
+        row_button(
+            "复制地址",
+            json!([{
+                "type": "copy",
+                "props": { "text": "${record.public_addr}", "message": "公网地址已复制" },
+            }]),
+        ),
         // 最近连接的抽屉（15 册 §5.3）：单隧道视图，正常与拒绝一起看
         row_button("连接", json!([connections_action(ctx)])),
         // 定时规则的抽屉（17 册 §8）：列表、新增、编辑都在抽屉里完成
@@ -193,10 +196,22 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 新建：页内折叠卡里的表单
+/// 新建入口：页头按钮 → 弹窗表单（所有新增动作一律弹窗）
+fn create_button(ctx: &UiCtx) -> Node {
+    chain_button("新建隧道", json!([create_dialog(ctx)]))
+        .prop("prependIcon", "mdi-plus")
+        .test_id("tunnels-create")
+}
+
+/// 新建弹窗：表单成功后 `dismiss()` 关弹窗并刷新
 ///
 /// 客户端下拉的选项直接取 `/api/clients`（`items` 支持「选项数组或接口地址」两种写法，
 /// 表达式不在其中），字段名 `name` / `id` 用 `itemTitle` / `itemValue` 指过去。
+fn create_dialog(ctx: &UiCtx) -> Value {
+    dialog("新建隧道", json!({}), vec![create_form(ctx)], vec![])
+}
+
+/// 新建表单：公网端口留空自动分配；SNI / 来源限制 / 限速都在同一张表单里
 fn create_form(ctx: &UiCtx) -> Node {
     Node::new("form")
         .prop("layout", "grid")
@@ -243,12 +258,13 @@ fn create_form(ctx: &UiCtx) -> Node {
                     .prop("color", "primary")
                     .action(json!({ "type": "submit" })),
                 Node::new("button")
-                    .prop("text", "重置")
+                    .prop("text", "取消")
                     .prop("variant", "outlined")
-                    .action(json!({ "type": "reset" })),
+                    .action(close()),
             ],
         )
-        .prop("onSuccess", json!([{ "type": "refreshPage" }]))
+        // 弹窗里的表单：成功后关弹窗 + 刷新必须并发（串行会被 close 截断）
+        .prop("onSuccess", json!([dismiss()]))
 }
 
 /// 编辑：右侧抽屉，带出原值
@@ -589,9 +605,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是新建折叠卡，`body[1]` 是列表卡片
+    /// 表格节点：`body[0]` 是列表卡片
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][1]["body"][0]
+        &schema["body"][0]["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -608,8 +624,13 @@ mod tests {
             .clone()
     }
 
-    fn create_form(schema: &Value) -> &Value {
-        &schema["body"][0]["items"][0]["body"][0]
+    /// 新建按钮：卡片页头动作的第一个
+    fn create_button(schema: &Value) -> &Value {
+        &schema["body"][0]["content"]["actions"][0]
+    }
+
+    fn create_form(schema: &Value) -> Value {
+        chain(create_button(schema))[0]["content"]["body"][0].clone()
     }
 
     /// 表单字段名清单（两层 grid 都拍平）
@@ -623,17 +644,22 @@ mod tests {
     }
 
     #[test]
-    fn create_form_is_inline_and_posts_the_whole_form() {
+    fn create_is_a_dialog_and_posts_the_whole_form() {
         let schema = schema();
+        let button = create_button(&schema);
+        assert_eq!(button["props"]["text"], "新建隧道");
+        let open = chain(button);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["type"], "dialog");
         let form = create_form(&schema);
         assert_eq!(form["type"], "form");
         // 没有一次性密钥要展示，走 api 模式即可（本地校验 → 请求 → 提示）
         assert!(form["props"].get("submitMode").is_none());
         assert_eq!(form["props"]["api"]["method"], "POST");
         assert_eq!(form["props"]["api"]["url"], "/api/tunnels");
-        // 校验失败时要能定位到字段
-        assert_eq!(form["props"]["onSuccess"][0]["type"], "refreshPage");
-        let names = field_names(form);
+        // 成功后关弹窗 + 刷新必须并发（串行会被 close 截断）
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
+        let names = field_names(&form);
         for required in [
             "client_id",
             "name",
@@ -734,7 +760,7 @@ mod tests {
     #[test]
     fn connections_drawer_filters_by_tunnel_only() {
         let buttons = row_buttons(&schema());
-        let connections = &chain(&buttons[1])[0];
+        let connections = &chain(&buttons[2])[0];
         assert_eq!(connections["type"], "drawer");
         assert_eq!(connections["props"]["data"]["record"], "${record}");
         let card = &connections["content"]["body"][0];
@@ -767,25 +793,34 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["编辑", "连接", "定时", "停用", "启用", "删除"]);
+        assert_eq!(
+            labels,
+            vec!["编辑", "复制地址", "连接", "定时", "停用", "启用", "删除"]
+        );
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(button["props"].get("action").is_none(), "action 不进 props");
         }
-        // 「定时」打开规则抽屉
-        assert_eq!(chain(&buttons[2])[0]["type"], "drawer");
-        // 停用与启用互斥，且停用前要确认
-        assert_eq!(buttons[3]["visibleOn"], "${record.enabled}");
-        assert_eq!(chain(&buttons[3])[0]["type"], "confirm");
+        // 「复制地址」是单步 copy 动作（旧版公网地址旁的复制按钮）
+        assert_eq!(chain(&buttons[1])[0]["type"], "copy");
         assert_eq!(
-            chain(&buttons[3])[1]["props"]["api"]["data"]["enabled"],
+            chain(&buttons[1])[0]["props"]["text"],
+            "${record.public_addr}"
+        );
+        // 「定时」打开规则抽屉
+        assert_eq!(chain(&buttons[3])[0]["type"], "drawer");
+        // 停用与启用互斥，且停用前要确认
+        assert_eq!(buttons[4]["visibleOn"], "${record.enabled}");
+        assert_eq!(chain(&buttons[4])[0]["type"], "confirm");
+        assert_eq!(
+            chain(&buttons[4])[1]["props"]["api"]["data"]["enabled"],
             false
         );
-        assert_eq!(buttons[4]["visibleOn"], "${!record.enabled}");
-        assert_eq!(chain(&buttons[4])[0]["type"], "request");
-        assert_eq!(chain(&buttons[4])[1]["type"], "refreshPage");
+        assert_eq!(buttons[5]["visibleOn"], "${!record.enabled}");
+        assert_eq!(chain(&buttons[5])[0]["type"], "request");
+        assert_eq!(chain(&buttons[5])[1]["type"], "refreshPage");
         // 删除：确认（红色）→ DELETE → 刷新
-        let delete = chain(&buttons[5]);
+        let delete = chain(&buttons[6]);
         assert_eq!(delete[0]["props"]["color"], "error");
         assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
         assert_eq!(

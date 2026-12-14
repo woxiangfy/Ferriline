@@ -307,16 +307,20 @@
     return { ok: "success", error: "error", denied: "warning" }[r.result] || "success";
   }
   /**
-   * 四态筛选 → 服务端查询参数（15 册 §5.3）。
+   * 四态筛选 + 隧道筛选 → 服务端查询参数（15 册 §5.3）。
    *
    * 「正常 / 失败」是 stage=conn 下 error 的有无，「拒绝」才是 stage=denied——
    * 只传 stage 的话「失败」仍然是最近 200 条里前端再筛，筛选等于没下推。
-   * logFilter 未定义（首屏）与 ok 同为「正常」。
+   * logFilter 未定义（首屏）与 ok 同为「正常」；tunnelFilter 未定义/清空 = 全部隧道。
    */
-  function logFilterQuery(f) {
-    if (f === "denied") return "&stage=denied";
-    if (f === "all") return "";
-    return "&stage=conn&errors=" + (f === "error");
+  function logFilterQuery(f, tunnelId) {
+    var query = "";
+    if (f === "denied") query = "&stage=denied";
+    else if (f !== "all") query = "&stage=conn&errors=" + (f === "error");
+    if (tunnelId !== undefined && tunnelId !== null && tunnelId !== "") {
+      query += "&tunnel_id=" + tunnelId;
+    }
+    return query;
   }
 
   var helpers = {

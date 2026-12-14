@@ -266,8 +266,11 @@ pub(super) async fn put_client_policy(
     // 本机归属不经过客户端，策略里的 target_allowlist / allowed_kinds / 并发上限
     // 一项都不会生效；写入只会让管理员以为生效了，所以直接拒绝
     super::clients::reject_local(&client, "设置客户端策略")?;
-    let policy: ClientPolicy = serde_json::from_value(body)
-        .map_err(|err| ApiError::Unprocessable(format!("策略 JSON 非法: {err}")))?;
+    // SDUI 表单直出的形状归一化（字符串名单 / 字符串数字）；经典界面发数组与数字，
+    // 归一化对它是恒等变换
+    let policy: ClientPolicy =
+        serde_json::from_value(crate::client_policy::normalize_form_json(body))
+            .map_err(|err| ApiError::Unprocessable(format!("策略 JSON 非法: {err}")))?;
     policy
         .validate()
         .map_err(|err| ApiError::Unprocessable(err.to_string()))?;

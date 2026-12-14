@@ -191,9 +191,22 @@ pub fn close() -> Value {
 /// 两条**必须并发**：`close` 一执行就会把所在动作链一起收掉，串行写法里后面的
 /// `refreshPage` 永不执行（已在浏览器里验证过）。
 pub fn dismiss() -> Value {
+    dismiss_layers(1)
+}
+
+/// 收尾：关掉**多层**图层 + 刷新页面
+///
+/// 弹窗上叠弹窗的场景（新建客户端 → 创建成功 → 接入码弹窗叠在上面）需要一次关两层。
+/// 依赖一条已核实的内核行为（1.9.4 `parallel` = `Promise.all(actions.map(run))`）：
+/// `close` 是同步动作，`parallel` 里多个 `close` 会按数组顺序**同步**依次关掉栈顶图层，
+/// 全部执行完才轮到 Vue 卸载节点、才可能置中止位——所以串行 `[close, close, refresh]`
+/// 会被第一层关闭打断，并发写法不会。多关一层是无害的：图层栈空了 `close` 直接返回。
+pub fn dismiss_layers(layers: usize) -> Value {
+    let mut actions = vec![close(); layers.max(1)];
+    actions.push(json!({ "type": "refreshPage" }));
     json!({
         "type": "parallel",
-        "props": { "actions": [close(), { "type": "refreshPage" }] },
+        "props": { "actions": actions },
     })
 }
 

@@ -210,10 +210,10 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   const table = page.getByTestId("clients-table");
   await expect(table).toContainText("服务端自身");
 
-  // 1) 新建：折叠卡里的内联表单（不占图层，收尾才不打架）
-  await page.getByText("新建客户端", { exact: true }).click();
+  // 1) 新建：页头按钮 → 弹窗表单（创建成功后接入码弹窗叠在上面）
+  await page.getByRole("button", { name: "新建客户端", exact: true }).click();
   await page.getByLabel("名称").fill("e2e-write");
-  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await page.getByRole("button", { name: "创建并生成接入码", exact: true }).click();
 
   // 2) 接入码弹窗：只在本次显示、可复制
   const invite = page.getByRole("dialog").last();
@@ -222,10 +222,25 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   // 图层页脚不在 role=dialog 子树里（渲染成 contentinfo），按页面级定位
   await expect(page.getByRole("button", { name: "复制接入码" })).toBeVisible();
   await page.getByRole("button", { name: "完成", exact: true }).click();
+  // 完成要一次关掉两层（新建弹窗 + 接入码弹窗）：双层关闭是这轮新交互的关键点
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(table).toContainText("e2e-write");
 
-  // 3) 停用：确认框 → PATCH → 整页刷新（状态变「已停用」，按钮变「启用」）
+  // 2.5) 重新签发必须先确认（接入码取码即轮换，直接点就换码曾是线上事故）：
+  //      确认框出现 → 取消 → 不发任何 /enroll 请求
   const row = () => table.locator("tbody tr", { hasText: "e2e-write" });
+  const enrolls: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/enroll")) enrolls.push(r.url());
+  });
+  await row().getByRole("button", { name: "重新签发", exact: true }).click();
+  const reissue = page.getByRole("alertdialog");
+  await expect(reissue).toContainText("无法回看");
+  await reissue.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  expect(enrolls).toEqual([]);
+
+  // 3) 停用：确认框 → PATCH → 整页刷新（状态变「已停用」，按钮变「启用」）
   await row().getByRole("button", { name: "停用", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("停用这台客户端？");
@@ -264,8 +279,8 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const table = page.getByTestId("tunnels-table");
   await expect(table).toContainText("还没有隧道");
 
-  // 1) 新建：折叠卡 → 客户端下拉（远程选项）→ 填目标 → 创建
-  await page.getByText("新建隧道", { exact: true }).click();
+  // 1) 新建：页头按钮 → 弹窗 → 客户端下拉（远程选项）→ 填目标 → 创建
+  await page.getByRole("button", { name: "新建隧道", exact: true }).click();
   await page.locator(".v-select .v-field").first().click();
   await expect(page.locator(".v-overlay-container .v-list-item").first()).toBeVisible();
   await page.locator(".v-overlay-container .v-list-item").first().click();
@@ -320,11 +335,11 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
   const table = page.getByTestId("endpoints-table");
   await expect(table).toContainText("default");
 
-  // 1) 新建：名称 + 监听地址；方式留空 → 服务端给安全默认（全是加密方式）
-  await page.getByText("新建接入点", { exact: true }).click();
+  // 1) 新建：页头按钮 → 弹窗；名称 + 监听地址，方式留空 → 服务端给安全默认（全是加密方式）
+  await page.getByRole("button", { name: "新增接入点", exact: true }).click();
   await page.getByLabel("名称").fill("e2e-port");
   await page.getByLabel("监听地址").fill("127.0.0.1:18443");
-  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await page.getByRole("button", { name: "添加并监听", exact: true }).click();
 
   const row = () => table.locator("tbody tr", { hasText: "e2e-port" });
   await expect(row()).toContainText("127.0.0.1:18443");

@@ -88,20 +88,14 @@ impl Node {
         self
     }
 
-    /// 表达式数据域（`dataExp`：**节点级**能力，不进 `props`）
+    /// 表达式数据域（`data`：**节点级**能力，不进 `props`）
     ///
-    /// 按值求值后并入本节点数据域，子节点用它读「父级算出来的东西」。
-    /// 只放求值结果，字面量请用 `data`（这里是 `dataExp`，别把常量写进来）。
-    pub fn data_exp(mut self, key: &str, value: Value) -> Self {
-        let map = match &mut self.0 {
-            Value::Object(map) => map,
-            _ => unreachable!("Node 一定是对象"),
-        };
-        let entry = map
-            .entry("dataExp".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(entries) = entry {
-            entries.insert(key.to_string(), value);
+    /// 内核表单等组件对 `data` 先求值再合并进初值（`Form` 组件的合并顺序：
+    /// `data` → `initialValues`）；`initialValues` 只接受**字面量对象**——
+    /// 它对原始值做 `typeof == 'object'` 检查，字符串表达式会被直接跳过。
+    pub fn data(mut self, value: Value) -> Self {
+        if let Value::Object(map) = &mut self.0 {
+            map.insert("data".to_string(), value);
         }
         self
     }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, chip, close, confirm, dismiss, drawer, half, mono, muted, row_actions,
+    chain_button, chip, close, confirm, dialog, dismiss, drawer, half, mono, muted, row_actions,
     row_button, stack, table,
 };
 
@@ -62,12 +62,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 "一个接入点 = 一个监听端口 + 它允许的接入方式。所有接入点共用同一条握手路径，接入码里写的是方式并集。增删改保存后立即重建监听，不需重启。",
             )
             .test_id("endpoints-note"),
-        // 折叠卡：`items` 是节点级字段（写进 props 生效不了），整块直接给 JSON
-        Node::from(json!({
-            "type": "collapse",
-            "items": [{ "key": "new", "title": "新建接入点", "body": [create_form(ctx).build()] }],
-            "testId": "endpoints-create",
-        })),
         Node::new("card")
             .prop("title", "接入点")
             .prop("subtitle", "${endpointsSummary(items)}")
@@ -75,7 +69,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 .prop("items", "${items}")
                 .prop("rowKey", "id")
                 .content("rowActions", [row_actions_cell(ctx)])])
-            .content("actions", [reload_button(ctx), rotate_path_button(ctx)])
+            .content(
+                "actions",
+                [create_button(ctx), reload_button(ctx), rotate_path_button(ctx)],
+            )
             .test_id("endpoints-table"),
     ];
 
@@ -158,7 +155,19 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 新建接入点：名称 + 监听地址 + 方式
+/// 新建入口：页头按钮 → 弹窗表单（所有新增动作一律弹窗）
+fn create_button(ctx: &UiCtx) -> Node {
+    chain_button("新增接入点", json!([create_dialog(ctx)]))
+        .prop("prependIcon", "mdi-plus")
+        .test_id("endpoints-create")
+}
+
+/// 新建弹窗：名称 + 监听地址 + 方式；保存后立即重建监听
+fn create_dialog(ctx: &UiCtx) -> Value {
+    dialog("新增接入点", json!({}), vec![create_form(ctx)], vec![])
+}
+
+/// 新建表单：名称 + 监听地址 + 方式
 fn create_form(ctx: &UiCtx) -> Node {
     Node::new("form")
         .prop("layout", "grid")
@@ -199,16 +208,17 @@ fn create_form(ctx: &UiCtx) -> Node {
             "actions",
             [
                 Node::new("button")
-                    .prop("text", "创建")
+                    .prop("text", "添加并监听")
                     .prop("color", "primary")
                     .action(json!({ "type": "submit" })),
                 Node::new("button")
-                    .prop("text", "重置")
+                    .prop("text", "取消")
                     .prop("variant", "outlined")
-                    .action(json!({ "type": "reset" })),
+                    .action(close()),
             ],
         )
-        .prop("onSuccess", json!([{ "type": "refreshPage" }]))
+        // 弹窗里的表单：成功后关弹窗 + 刷新必须并发（串行会被 close 截断）
+        .prop("onSuccess", json!([dismiss()]))
 }
 
 /// 编辑：监听地址、方式与启停都在同一张卡里（与旧页的「一行一条」一致）
@@ -353,7 +363,7 @@ mod tests {
     }
 
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][2]["body"][0]
+        &schema["body"][1]["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -370,17 +380,29 @@ mod tests {
             .clone()
     }
 
-    fn create_form(schema: &Value) -> &Value {
-        &schema["body"][1]["items"][0]["body"][0]
+    /// 新建按钮：卡片页头动作的第一个
+    fn create_button(schema: &Value) -> &Value {
+        &schema["body"][1]["content"]["actions"][0]
+    }
+
+    fn create_form(schema: &Value) -> Value {
+        chain(create_button(schema))[0]["content"]["body"][0].clone()
     }
 
     #[test]
-    fn create_form_posts_name_listen_and_methods() {
+    fn create_is_a_dialog_and_posts_name_listen_and_methods() {
         let schema = schema();
+        let button = create_button(&schema);
+        assert_eq!(button["props"]["text"], "新增接入点");
+        let open = chain(button);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["type"], "dialog");
         let form = create_form(&schema);
         assert_eq!(form["type"], "form");
         assert_eq!(form["props"]["api"]["method"], "POST");
         assert_eq!(form["props"]["api"]["url"], "/api/endpoints");
+        // 成功后关弹窗 + 刷新必须并发（串行会被 close 截断）
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
         let names: Vec<&str> = form["body"]
             .as_array()
             .unwrap()
@@ -443,19 +465,19 @@ mod tests {
     #[test]
     fn rotate_path_is_confirmed_because_invites_die() {
         let schema = schema();
-        // 页头动作挂在卡片上（`content.actions`），不在表格节点里
-        let actions = schema["body"][2]["content"]["actions"]
+        // 页头动作挂在卡片上（`content.actions`）：新建 / 重载 / 换握手路径
+        let actions = schema["body"][1]["content"]["actions"]
             .as_array()
             .expect("卡片有页头动作");
-        assert_eq!(actions.len(), 2);
+        assert_eq!(actions.len(), 3);
         // 重载：直接请求 + 刷新，不需要确认
-        assert_eq!(actions[0]["props"]["text"], "重载监听");
-        assert_eq!(chain(&actions[0])[0]["type"], "request");
+        assert_eq!(actions[1]["props"]["text"], "重载监听");
+        assert_eq!(chain(&actions[1])[0]["type"], "request");
         // 换握手路径会让旧接入码失效，必须先确认
-        assert_eq!(actions[1]["props"]["text"], "换握手路径");
-        assert_eq!(chain(&actions[1])[0]["type"], "confirm");
+        assert_eq!(actions[2]["props"]["text"], "换握手路径");
+        assert_eq!(chain(&actions[2])[0]["type"], "confirm");
         assert_eq!(
-            chain(&actions[1])[1]["props"]["api"]["url"],
+            chain(&actions[2])[1]["props"]["api"]["url"],
             "/api/endpoints/rotate-path"
         );
     }
