@@ -78,6 +78,14 @@ pub(super) async fn list_endpoints(
                 "methods": methods,
                 "enabled": endpoint.enabled != 0,
                 "running": live.is_some(),
+                // 单值状态给 SDUI 表格筛选用（同 clients.status 的理由）
+                "status": if live.is_some() {
+                    "running"
+                } else if endpoint.enabled != 0 {
+                    "stopped"
+                } else {
+                    "disabled"
+                },
                 "active_listen": live,
             })
         })
@@ -200,6 +208,70 @@ pub(super) async fn update_endpoints(
         "endpoint.update",
         Some("bridge_endpoints".to_string()),
         Some(audit.join("; ")),
+    )
+    .await;
+    Ok(Json(reload_json(state.bridge.reload().await)))
+}
+
+/// 单条接入点更新：`PATCH /api/endpoints/{id}`
+///
+/// 批量 `PUT /api/endpoints`（数组）留给「一次改多条」的老界面；管理面 SDUI 一行只改一条，
+/// 用单条接口不必先把整张表读上来再原样写回去——那样两个页面同时开着时会互相覆盖。
+#[derive(Debug, Deserialize)]
+pub(super) struct EndpointPatch {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
+    methods: Option<Vec<String>>,
+}
+
+pub(super) async fn update_endpoint(
+    State(state): State<AdminState>,
+    axum::Extension(session): axum::Extension<SessionInfo>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Json(body): Json<EndpointPatch>,
+) -> Result<Json<Value>, ApiError> {
+    // 未提供的字段沿用库里的值：PATCH 的语义是「只改给到的」，不是「没给就清空」
+    let current = state
+        .store
+        .bridge_endpoints()
+        .await?
+        .into_iter()
+        .find(|endpoint| endpoint.id == id)
+        .ok_or_else(|| ApiError::NotFound(format!("接入点不存在: {id}")))?;
+    let listen = body
+        .listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(current.listen.as_str())
+        .to_string();
+    check_listen(&format!("#{id}"), &listen)?;
+    let enabled = body.enabled.unwrap_or(current.enabled != 0);
+    let requested = body.methods.unwrap_or_else(|| current.method_list());
+    let normalized = crate::store::validate_methods(&requested, !enabled)
+        .map_err(|err| ApiError::Unprocessable(format!("接入点 #{id}: {err}")))?;
+    let methods = serde_json::to_string(&normalized)
+        .map_err(|err| ApiError::Unprocessable(format!("方式列表序列化失败: {err}")))?;
+    if !state
+        .store
+        .update_endpoint(id, &listen, &methods, enabled)
+        .await?
+    {
+        return Err(ApiError::NotFound(format!("接入点不存在: {id}")));
+    }
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "endpoint.update",
+        Some(id.to_string()),
+        Some(format!(
+            "enabled={enabled} listen={listen} methods={methods}"
+        )),
     )
     .await;
     Ok(Json(reload_json(state.bridge.reload().await)))

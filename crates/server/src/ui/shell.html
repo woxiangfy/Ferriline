@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferriline</title>
+<link rel="icon" href="__FRL_BASE__/favicon.ico">
+<!-- 图标字形来自内置子集（约 4 KB）；不引则图标空白，其余功能正常 -->
+<link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css">
+</head>
+<body>
+<div id="root"></div>
+<script src="__FRL_BASE__/ui/vendor/budding.js"></script>
+<script>
+/**
+ * 管理面外壳：唯一留在页面里的东西。
+ *
+ * 页面结构一律来自服务端（`/api/ui/shell` + `/api/ui/routes` + `/api/ui/pages/*`），
+ * 这里只做三件事：会话前置检查、注册宿主能力（helpers / actions）、一次 embed。
+ * 改 Schema 不会动到这个文件（见 docs/implementation-plan/16-ui-sdui.md §2.1）。
+ */
+(function () {
+  var base = "__FRL_BASE__";
+  var root = document.getElementById("root");
+
+  function fail(message) {
+    root.textContent = "管理面加载失败：" + message;
+  }
+
+  // ---- 宿主能力：格式化（Schema 里直接 ${fmtBytes(x)}） ----
+  function fmtNum(value) {
+    var n = Number(value || 0);
+    return n.toLocaleString("zh-CN");
+  }
+  function fmtBytes(value) {
+    var n = Number(value || 0);
+    if (!n) return "0 B";
+    var units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    var i = Math.floor(Math.log(n) / Math.log(1024));
+    i = Math.max(0, Math.min(i, units.length - 1));
+    var scaled = n / Math.pow(1024, i);
+    return (scaled >= 100 || i === 0 ? scaled.toFixed(0) : scaled.toFixed(1)) + " " + units[i];
+  }
+  function fmtDuration(secs) {
+    var s = Math.max(0, Number(secs || 0));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + " 天 " + h + " 小时";
+    if (h > 0) return h + " 小时 " + m + " 分";
+    if (m > 0) return m + " 分";
+    return Math.round(s) + " 秒";
+  }
+  function ago(ms) {
+    var at = Number(ms || 0);
+    if (!at) return "-";
+    var diff = Math.max(0, Date.now() - at) / 1000;
+    if (diff < 60) return "刚刚";
+    if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+    if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+    return Math.floor(diff / 86400) + " 天前";
+  }
+  function clockOf(secs) {
+    var d = new Date(Number(secs) * 1000);
+    return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  /**
+   * 聚合结果是稀疏的（只有产生流量的桶才落库），直接连线会把「没流量」画成斜坡。
+   * 按 step 补零后曲线才与事实一致——与旧页 trafficSeries 同一口径。
+   */
+  function fillSeries(points, from, to, step) {
+    var pts = points || [];
+    from = Number(from) || 0;
+    to = Number(to) || 0;
+    step = Number(step) || 0;
+    if (!from || !to || !step || to <= from) return pts;
+    var byTs = {};
+    pts.forEach(function (p) { byTs[Number(p.ts)] = p; });
+    var out = [];
+    for (var ts = Math.floor(from / step) * step; ts < to; ts += step) {
+      out.push(byTs[ts] || { ts: ts, conns: 0, failed: 0, bytes_in: 0, bytes_out: 0 });
+    }
+    return out;
+  }
+
+  function trafficOption(points, from, to, step) {
+    var pts = fillSeries(points, from, to, step);
+    var max = 1;
+    var labels = [];
+    var inSeries = [];
+    var outSeries = [];
+    pts.forEach(function (p) {
+      var vin = Number(p.bytes_in || 0);
+      var vout = Number(p.bytes_out || 0);
+      if (vin > max) max = vin;
+      if (vout > max) max = vout;
+      labels.push(clockOf(p.ts));
+      inSeries.push(vin);
+      outSeries.push(vout);
+    });
+    return {
+      animation: false,
+      grid: { left: 4, right: 12, top: 30, bottom: 4, containLabel: true },
+      tooltip: {
+        trigger: "axis",
+        valueFormatter: function (value) { return fmtBytes(value); }
+      },
+      legend: { right: 0, top: 0, itemWidth: 12, itemHeight: 2, textStyle: { fontSize: 12 } },
+      xAxis: {
+        type: "category",
+        boundaryGap: false,
+        data: labels,
+        axisLabel: {
+          hideOverlap: true,
+          fontSize: 11,
+          // 每个点一个标签会挤成一片：按点数抽稀到 8 个左右
+          interval: Math.max(0, Math.ceil(labels.length / 8) - 1)
+        }
+      },
+      yAxis: {
+        type: "value",
+        // 全天没流量时 max 会是 0/1，刻度会重复成「1 B / 1 B / 1 B」：
+        // 给个 1 KiB 的下限，刻度至少是可读的字节量级
+        max: Math.max(1024, max),
+        axisLabel: {
+          fontSize: 11,
+          formatter: function (value) { return value ? fmtBytes(value) : "0"; }
+        }
+      },
+      series: [
+        {
+          name: "入向",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { width: 1.5 },
+          areaStyle: { opacity: 0.12 },
+          data: inSeries
+        },
+        {
+          name: "出向",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { width: 1.5 },
+          data: outSeries
+        }
+      ]
+    };
+  }
+
+  function trafficCaption(from, to, step, tier) {
+    var name = { minute: "分钟级", hour: "小时级", day: "天级" }[tier] || tier || "";
+    if (!step) return name ? name + "桶" : "";
+    var secs = Number(step);
+    var stepText = secs < 3600 ? Math.round(secs / 60) + " 分钟" : Math.round(secs / 3600) + " 小时";
+    return name + "桶 · 每 " + stepText + " 一个点";
+  }
+
+  // ---- 展示层格式化（只做「把已有字段拼成人话」，不取数、不做业务判断） ----
+  //
+  // 这些原本散在旧页的 render* 里。搬到这里的好处是 Schema 里每条表达式只剩一行，
+  // 单元格逻辑不再靠嵌套三元表达（那既难读，也没法单测）。
+  function fmtTime(ms) {
+    if (!ms) return "-";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "-";
+    return d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  var METHOD_LABELS = {
+    wss: "WSS", tls: "TLS", httpupgrade: "HTTP 升级", quic: "QUIC", ws: "明文 WS", tcp: "明文 TCP"
+  };
+  function methodLabel(name) {
+    if (!name) return "";
+    return METHOD_LABELS[name] || name;
+  }
+  /** 接入方式：在线时给数组（可能多路），离线时给最近一次用的那一个 */
+  function methodList(list, fallback) {
+    var arr = Array.isArray(list) ? list.filter(Boolean) : [];
+    if (!arr.length) return fallback ? methodLabel(fallback) : "";
+    var labels = arr.map(methodLabel);
+    return labels.join(" · ") + (labels.length > 1 ? "（" + labels.length + " 路）" : "");
+  }
+
+  /** `1.2.3.4:5678` / `[::1]:5678` → 只留 IP */
+  function peerIp(peer) {
+    var text = String(peer || "");
+    if (!text) return "";
+    if (text.charAt(0) === "[") {
+      var end = text.indexOf("]");
+      return end > 0 ? text.slice(1, end) : text;
+    }
+    var first = text.indexOf(":");
+    return first > 0 && first === text.lastIndexOf(":") ? text.slice(0, first) : text;
+  }
+
+  function reasonText(reason) {
+    var map = {
+      tunnels: "隧道变更", clients: "客户端变更", settings: "设置变更", policy: "策略变更",
+      endpoints: "接入点变更", rollback: "回滚", import: "配置导入", system: "系统"
+    };
+    return map[reason] || reason || "-";
+  }
+
+  function clientsSummary(list) {
+    var real = (list || []).filter(function (c) { return !c.local; });
+    var online = real.filter(function (c) { return c.online; }).length;
+    return online + " 在线 / " + real.length + " 总计";
+  }
+  function tunnelsSummary(list) {
+    var arr = list || [];
+    var running = arr.filter(function (t) { return t.state === "running"; }).length;
+    return running + " 运行中 / " + arr.length + " 总计";
+  }
+  function endpointsSummary(list) {
+    var arr = list || [];
+    var running = arr.filter(function (p) { return p.running; }).length;
+    return running + " / " + arr.length + " 监听中";
+  }
+  function logsSummary(list) {
+    return "最近 " + ((list || []).length) + " 条 · 入=用户→目标，出=目标→用户";
+  }
+  function auditSummary(list) {
+    return "最近 " + ((list || []).length) + " 条 · 接入码与 token 明文不会写入";
+  }
+
+  function splitList(value) {
+    return String(value || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+  function briefList(value) {
+    var parts = splitList(value);
+    return parts.length > 6 ? parts.slice(0, 6).join(",") + " 等 " + parts.length + " 个" : parts.join(",");
+  }
+
+  function tunnelSub(t) {
+    var owner = t.client_kind === "local" ? "服务端自身" : (t.client_name || "-");
+    return t.sni_host ? owner + " · SNI " + t.sni_host : owner;
+  }
+  /** 状态列的副行：已禁用 / 目标健康 / 最后一次错误 */
+  function tunnelHint(t) {
+    var parts = [];
+    if (!t.enabled) parts.push("已禁用");
+    var health = t.stats && t.stats.health;
+    if (health) parts.push("目标 " + ({ up: "可达", down: "不可达", unknown: "未知" }[health] || "未知"));
+    if (t.last_error) parts.push(t.last_error);
+    return parts.join(" · ");
+  }
+  function trafficPair(t) {
+    var s = t.stats || {};
+    return fmtBytes(s.bytes_in) + " / " + fmtBytes(s.bytes_out);
+  }
+  function connSummary(t) {
+    var s = t.stats || {};
+    var text = "连接 " + (s.total_streams || 0) + " · 活动 " + (s.active_streams || 0);
+    if (s.dropped) text += " · 丢弃 " + s.dropped;
+    return text;
+  }
+  function dropSummary(t) {
+    var drops = (t.stats && t.stats.dropped_by_reason) || {};
+    var names = {
+      rate_limit: "触发限速", acl: "来源规则", geo: "国家规则", target_down: "目标不可用",
+      table_full: "会话表满", queue_full: "队列满", offline: "客户端离线", quota: "并发配额",
+      oversize: "包超大", open_stream: "开流失败"
+    };
+    return Object.keys(drops).map(function (k) {
+      return (names[k] || k) + " " + drops[k];
+    }).join(" · ");
+  }
+  function tunnelPolicy(t) {
+    var parts = [];
+    var allow = splitList(t.allow_cidrs);
+    var deny = splitList(t.deny_cidrs);
+    if (allow.length) parts.push("限 " + allow.length + " 个来源网段");
+    if (deny.length) parts.push("排除 " + deny.length + " 个网段");
+    if (splitList(t.allow_countries).length) parts.push("允许 " + briefList(t.allow_countries));
+    if (splitList(t.deny_countries).length) parts.push("拒绝 " + briefList(t.deny_countries));
+    if (t.rate_kbps) parts.push("限速 " + t.rate_kbps + " KB/s");
+    if (t.max_conns) parts.push("并发上限 " + t.max_conns);
+    if (t.proxy_proto && t.proxy_proto !== "none") parts.push("PROXY " + t.proxy_proto);
+    return parts.join(" · ");
+  }
+
+  /** 定时动作的短标签（表格列与抽屉共用） */
+  function scheduleActionLabel(a) {
+    return { on: "开", off: "关", toggle: "翻转" }[a] || a || "-";
+  }
+  /** 定时列：`2 条 · 下次 12-15 18:00 关`；无规则显示 `-` */
+  function scheduleSummary(t) {
+    var count = t.schedule_count || 0;
+    if (!count) return "-";
+    var parts = [count + " 条"];
+    if ((t.schedule_enabled || 0) < count) parts.push("启用 " + (t.schedule_enabled || 0));
+    if (t.schedule_next_at) {
+      parts.push("下次 " + fmtTime(t.schedule_next_at) + " " + scheduleActionLabel(t.schedule_next_action));
+    }
+    return parts.join(" · ");
+  }
+  /** 抽屉规则行的「接下来」一列（服务端已按本地时区格式化） */
+  function nextRunsText(r) {
+    return (r.next_runs_text || []).join("，");
+  }
+
+  function logResultText(r) {
+    return { ok: "正常", error: "失败", denied: "拒绝" }[r.result] || "正常";
+  }
+  function logResultColor(r) {
+    return { ok: "success", error: "error", denied: "warning" }[r.result] || "success";
+  }
+  /**
+   * 四态筛选 → 服务端查询参数（15 册 §5.3）。
+   *
+   * 「正常 / 失败」是 stage=conn 下 error 的有无，「拒绝」才是 stage=denied——
+   * 只传 stage 的话「失败」仍然是最近 200 条里前端再筛，筛选等于没下推。
+   * logFilter 未定义（首屏）与 ok 同为「正常」。
+   */
+  function logFilterQuery(f) {
+    if (f === "denied") return "&stage=denied";
+    if (f === "all") return "";
+    return "&stage=conn&errors=" + (f === "error");
+  }
+
+  var helpers = {
+    fmtNum: fmtNum,
+    fmtBytes: fmtBytes,
+    fmtDuration: fmtDuration,
+    ago: ago,
+    trafficOption: trafficOption,
+    trafficCaption: trafficCaption,
+    fmtTime: fmtTime,
+    methodLabel: methodLabel,
+    methodList: methodList,
+    peerIp: peerIp,
+    reasonText: reasonText,
+    clientsSummary: clientsSummary,
+    tunnelsSummary: tunnelsSummary,
+    endpointsSummary: endpointsSummary,
+    logsSummary: logsSummary,
+    auditSummary: auditSummary,
+    tunnelSub: tunnelSub,
+    tunnelHint: tunnelHint,
+    trafficPair: trafficPair,
+    connSummary: connSummary,
+    dropSummary: dropSummary,
+    tunnelPolicy: tunnelPolicy,
+    scheduleActionLabel: scheduleActionLabel,
+    scheduleSummary: scheduleSummary,
+    nextRunsText: nextRunsText,
+    logResultText: logResultText,
+    logResultColor: logResultColor,
+    logFilterQuery: logFilterQuery
+  };
+
+  var actions = {
+    // 退出登录：服务端已放宽为「头缺失时比对同值 Cookie」，所以这里不必再取 CSRF
+    "frl:logout": function () {
+      return fetch(base + "/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin"
+      }).then(function () {
+        location.replace(base + "/legacy");
+      });
+    },
+    /**
+     * 整页跳转（双轨期去经典界面用）。
+     *
+     * 不能用内核 `navigate`：同源相对地址会被当成内部路由，`/legacy#/clients`
+     * 会被拼成 `#/legacy#/clients`（已经在浏览器里验证过）。这里直接改 location。
+     */
+    "frl:goto": function (args) {
+      if (!args || !args.url) throw new Error("frl:goto 需要 url");
+      location.href = args.url;
+    }
+  };
+
+  // ---- 1) 会话前置检查：未登录直接去经典界面登录（P0 复用旧页登录表单） ----
+  fetch(base + "/api/auth/me", { credentials: "same-origin", cache: "no-store" })
+    .then(function (response) {
+      if (response.status === 401) {
+        location.replace(base + "/legacy?next=1");
+        return null;
+      }
+      if (!response.ok) throw new Error("会话检查失败（HTTP " + response.status + "）");
+      return response.json();
+    })
+    .then(function (me) {
+      if (!me) return null;
+      // ---- 2) 先取外壳 Schema（结构来自 HTTP），再 embed 这个对象 ----
+      // 注意：`{ type: 'page', src }` 这种「页面根自行拉取」的写法在 1.9.4 里不被接受
+      // （校验器报「未注册的顶层属性 src」），所以由宿主 fetch 一次再交给 embed。
+      return fetch(base + "/api/ui/shell", { credentials: "same-origin", cache: "no-cache" })
+        .then(function (response) {
+          if (response.status === 401) {
+            location.replace(base + "/legacy?next=1");
+            return null;
+          }
+          if (!response.ok) throw new Error("外壳加载失败（HTTP " + response.status + "）");
+          return response.json();
+        });
+    })
+    .then(function (shellSchema) {
+      if (!shellSchema) return null;
+      // ---- 3) 一次 embed：路由表与页面 Schema 仍由内核按 URL 实时取 ----
+      return BuddingSDK.embed("#root", shellSchema, {
+        routesUrl: base + "/api/ui/routes",
+        routerMode: "hash",
+        routerBase: base,
+        documentTitle: "{title} · Ferriline",
+        // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
+        packs: {
+          echarts: {
+            url: base + "/ui/vendor/packs/echarts.mjs",
+            namespace: "budding",
+            types: ["chart"]
+          }
+        },
+        helpers: helpers,
+        actions: actions
+      });
+    })
+    .catch(function (error) {
+      fail(error && error.message ? error.message : String(error));
+    });
+})();
+</script>
+</body>
+</html>

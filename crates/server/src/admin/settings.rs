@@ -128,5 +128,24 @@ pub(super) async fn patch_settings(
         state.registry.set_selection(selection);
         tracing::info!(data_plane = selection.as_str(), "数据面选路策略已热更新");
     }
+    // 拒绝连接入表的全局开关：它是「全局 + 隧道三态」合成的一部分，改完必须让
+    // supervisor 立刻重算每条隧道的生效值（否则最长要等 15s 兜底轮询）。
+    //
+    // 这里**不会**因此产生配置快照：`reconcile` 只在有隧道字段真的变化时才
+    // `broadcast`，而这个开关既不进客户端快照，也不改任何隧道的 `log_denied`。
+    // 用 `notify_as` 是为了「本轮若恰好还有别的变更」时快照记对人；单独改这一个
+    // 设置时 actor 会被 `take_actor()` 取走丢弃，与其它设置项的行为一致。
+    if items.iter().any(|(key, _)| key == "log_denied_connections") {
+        state.tunnels.notify_as(&session.user);
+    }
+
+    // 定时开关全局暂停：改完唤醒调度器，立即重排（否则最长要等 30s 兜底睡眠）。
+    // 恢复（0→1）时调度器的暂停分支已把到期规则滚动重算过，这里不会补执行（17 册 D3）。
+    if items
+        .iter()
+        .any(|(key, _)| key == crate::schedule::PAUSE_SETTING_KEY)
+    {
+        state.schedule.wake();
+    }
     Ok(Json(json!({ "ok": true, "revision": revision })))
 }

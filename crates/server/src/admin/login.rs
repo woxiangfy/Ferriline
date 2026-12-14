@@ -1,5 +1,15 @@
 use super::*;
 
+/// 追加一个 `Set-Cookie`（`HeaderMap::append`，不是插入）
+///
+/// 同一个响应要下发两个 Cookie（会话 + CSRF 双提交）时必须走这里：数组/元组形式的
+/// `IntoResponse` 在 `HeaderMap` 上是**覆盖**语义，只剩最后一个。
+fn append_cookie(headers: &mut axum::http::HeaderMap, cookie: &str) {
+    if let Ok(value) = cookie.parse() {
+        headers.append(header::SET_COOKIE, value);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct LoginBody {
     username: String,
@@ -43,11 +53,21 @@ pub(super) async fn login(
                 state.secure_cookie,
                 &state.cookie_path,
             );
-            Ok((
-                [(header::SET_COOKIE, cookie)],
-                Json(json!({ "user": session.user, "csrf": session.csrf })),
-            )
-                .into_response())
+            // 双提交 Cookie：Schema 驱动的管理面由内核发请求，加不了自定义头，
+            // 服务端在头缺失时改比对这份同值 Cookie（见 `require_auth`）
+            let csrf = auth::csrf_cookie(
+                &session.csrf,
+                state.auth.ttl_secs(),
+                state.secure_cookie,
+                &state.cookie_path,
+            );
+            // 两个 Set-Cookie 必须用 `append`：元组/数组的 IntoResponse 实现只留得住一个
+            // （实测第二个会顶掉第一个，表现是「登录成功但会话立刻失效」）
+            let mut response =
+                Json(json!({ "user": session.user, "csrf": session.csrf })).into_response();
+            append_cookie(response.headers_mut(), &cookie);
+            append_cookie(response.headers_mut(), &csrf);
+            Ok(response)
         }
         Err(LoginError::BadCredentials) => {
             tracing::warn!(peer = %peer, "管理面登录失败：用户名或口令错误");
@@ -91,14 +111,16 @@ pub(super) async fn logout(State(state): State<AdminState>, headers: HeaderMap) 
     {
         state.auth.logout(session_id);
     }
-    (
-        [(
-            header::SET_COOKIE,
-            auth::clear_cookie(state.secure_cookie, &state.cookie_path),
-        )],
-        Json(json!({ "ok": true })),
-    )
-        .into_response()
+    let mut response = Json(json!({ "ok": true })).into_response();
+    append_cookie(
+        response.headers_mut(),
+        &auth::clear_cookie(state.secure_cookie, &state.cookie_path),
+    );
+    append_cookie(
+        response.headers_mut(),
+        &auth::clear_csrf_cookie(state.secure_cookie, &state.cookie_path),
+    );
+    response
 }
 
 pub(super) async fn me(

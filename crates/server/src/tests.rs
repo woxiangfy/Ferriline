@@ -74,6 +74,7 @@ async fn sni_tunnel_change_bumps_config_revision() {
             rate_kbps: 0,
             proxy_proto: "none",
             max_conns: 0,
+            log_denied: -1,
         })
         .await
         .expect("新增 SNI 隧道");
@@ -309,6 +310,7 @@ async fn idle_reconcile_consumes_pending_actor() {
             rate_kbps: 0,
             proxy_proto: "none",
             max_conns: 0,
+            log_denied: -1,
         })
         .await
         .expect("新增隧道");

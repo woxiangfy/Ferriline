@@ -163,8 +163,12 @@ pub(super) async fn forward(
     }
     let result = match copied {
         Ok(_) => Ok(()),
-        // 失败也要结算已传字节：RST / 中断前搬运的数据真实发生过
-        Err(failure) => Err(anyhow!("双向转发失败: {}", failure.source)),
+        // 失败也要结算已传字节：RST / 中断前搬运的数据真实发生过。
+        // a = 公网连接、b = 目标，所以主语与远端路径正好相反，不能共用同一组标签。
+        Err(failure) => Err(anyhow!(
+            "{}",
+            super::describe_relay_failure("访客侧", "本机目标", &failure)
+        )),
     };
     (bytes_in, bytes_out, result)
 }

@@ -40,7 +40,7 @@ crates/server/src/
 ├─ traffic.rs         # 流量聚合采样器（计数器差值 → 分钟/小时/天）
 ├─ stats.rs           # 客户端上报统计的聚合
 ├─ metrics.rs         # 进程级兜底计数器（探测丢弃、协议拒绝等）
-├─ ui/index.html      # 内嵌单页管理面（include_str!，零构建）
+├─ ui/index.html      # 管理面（当前为单文件内嵌页；SDUI 落地后只剩薄 shell，见 16 册）
 ├─ store.rs           # 仓储根：类型、打开/迁移、种子
 │  └─ clients / tunnels / endpoints / settings / logs / traffic / audit
 │     / bundle / snapshots / backup / tests
@@ -130,7 +130,9 @@ CREATE TABLE config_snapshots (
 CREATE TABLE connection_logs (
   id INTEGER PRIMARY KEY, tunnel_id INTEGER NOT NULL, client_id INTEGER NOT NULL,
   remote TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER,
-  bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, error TEXT
+  bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, error TEXT,
+  -- 迁移 0003：conn（进过转发）/ denied（被闸门拒绝，字节恒 0）
+  stage TEXT NOT NULL DEFAULT 'conn'
 );
 CREATE INDEX idx_conn_logs_time ON connection_logs(started_at DESC);
 
@@ -144,7 +146,13 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 管理面会话保存在进程内内存（重启即失效），不落库；预留的 sessions 表在迁移合并进 `0001` 时已删掉
 ```
 
-写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁），删完执行 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。
+写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁），删完执行 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。**被闸门拒绝的连接也进这张表**（15 册，迁移 `0003`）：`stage` 列区分 `conn`（进过转发）与
+`denied`（被来源 ACL / 国家名单拒绝，`bytes_*` 恒 0、起止同一时刻）。默认**关**，由
+`settings.log_denied_connections`（全局）与 `tunnels.log_denied`（`-1` 跟随 / `0` 强制关 /
+`1` 强制记）合成；开启后每（隧道, 规则）**60s 最多一行**，行内 `error` 的次数是「上一个窗口
+被合并掉多少条」（首条立即写，写完不回填），因此记录条数答「被拒过几次窗口」、指标
+`frl_tunnel_dropped_reason_total` 答「一共拒了多少次」，两者口径不同不可互相当真。
+
 
 ### 6.2.1 流量聚合（分钟 / 小时 / 天）
 
@@ -228,27 +236,45 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | GET / PATCH | `/api/settings` | 12 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`traffic_minute_days`、`traffic_hour_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`；数值项越界 422、枚举值非法 422，未知键 400 |
 | GET | `/metrics` | Prometheus 文本，管理面同端口，**免鉴权** |
 | GET | `/api/metrics` | 同一批指标的 JSON 版，走会话鉴权 |
+| GET | `/api/ui/shell` | 外壳 Schema（`admin` 壳 + 品牌 + 主题）；会话鉴权，`no-cache` + `ETag`（命中 304） |
+| GET | `/api/ui/routes` | 路由表：菜单 / 页签 / 路由级权限都从它派生，**按账号裁剪**（无权限的页不进表） |
+| GET | `/api/ui/pages/{key}` | 单页 Schema，**每次请求实时生成**（`overview`/`clients`/`tunnels`/`endpoints`/`security`/`settings`/`snapshots`/`logs`/`audit`）；未知 key 404、无权限 403 |
+| GET | `/api/ui/fragments/{name}` | 抽屉与局部刷新用的片段 Schema（如某客户端的隧道列表） |
 
-> 原设计的 `/api/ui/schema`（Budding 页面 Schema）随 ADR-006 变更一起放弃，UI 直接消费上述 REST。
+> UI 的形态是 Schema 驱动（SDUI）：`GET /` 只下发薄 shell，页面结构由上述 `/api/ui/*` 每请求返回，**数据仍只走本表其余 REST**（Schema 里只写绑定，不嵌数据）。
+> 原设计中静态的 `/api/ui/schema`（一次拉全量页面描述）不再存在——每页一个端点、按需拉取。详见 [16-ui-sdui.md](16-ui-sdui.md)。
 > 约定：错误 `{code, message, field?}`；时间戳毫秒。登录失败限流为「同一用户名 5 次 / 5 分钟」，超出 429 并带 `retry_after_secs`。
 
 ### 6.7 Web UI
 
-**形态**：`crates/server/src/ui/index.html` 单文件（约 120 KB），`include_str!` 编译进二进制，`GET /` 直接返回整页（启动时按 `[admin] path` 注入前缀）。无构建步骤、无外部请求、无 CDN 依赖，断网可用；品牌图标以 data URI 内嵌，另有 `/favicon.ico` 路由指向内置副本（免鉴权，缓存 1 天）。
+**形态**：Schema 驱动（SDUI）。`GET /` 只下发**薄 shell**（约 40 行 HTML：一个挂载点 + 引 `/ui/vendor/budding.js` + 一段 boot 脚本，按 `[admin] path` 注入前缀），
+页面结构与交互由 `/api/ui/{shell,routes,pages/*,fragments/*}` **每请求返回的 JSON** 决定；渲染由 Budding 1.9.4 完成。
+运行时产物（`budding.js` 1.06 MiB、`budding.css`、图标子集、`manifest.json`）放 `assets/ui-vendor/<版本>/`，`include_bytes!` 编译进二进制、经 `/ui/vendor/*` 下发，
+**日常构建不联网、不需要 Node**；品牌图标仍内嵌，`/favicon.ico` 指向内置副本（免鉴权，缓存 1 天）。
 
-**交互**：左侧导航切页（登录 / 总览 / 客户端 / 隧道 / 接入点 / 安全策略 / 设置 / 配置快照 / 连接日志 / 审计），每页一个 `render*` 函数；`api()` 统一封装 fetch——自动带 `X-CSRF-Token`、401 回登录页、错误体 `{code,message}` 直接展示。REST 是唯一契约，改字段时 UI 与后端必须同次改。
+**三层结构**：`admin`（后台壳：侧栏 + 顶栏 + 内容区）+ `outlet`（路由出口，按当前路由拉该页 Schema）+ 路由表（`/api/ui/routes`）。
+菜单、页签、面包屑、路由级权限**全部是路由表的投影**，不接受第二份菜单配置。见 [16-ui-sdui.md](16-ui-sdui.md)。
+
+**数据契约**：Schema 里**不嵌数据**。表格 / 列表 / 统计走节点 `source` 或 `table.remote`，指回 §6.6 的 REST；
+页码、排序、筛选由组件映射为 query string，接口参数名不一致时在 Schema 侧用表达式适配，**不改 REST**。写操作用 `form` + `validateApi` + `confirm` 动作链。
+
+**鉴权与 CSRF**：`/api/ui/*` 全部要会话；同源 fetch 自动带 `frl_sid`。业务请求由内核发出，因此服务端在原「`X-CSRF-Token` 头必须匹配」之外
+增加**双提交回退**——头缺失时比对同值 Cookie `frl_csrf`（非 HttpOnly、`SameSite=Lax`），登录与 `/api/auth/*` 不放宽。
+`/api/ui/*` 响应 `Cache-Control: no-cache` + `ETag`（输入含 `UiCtx` 全字段与版本），命中 304。
 
 **页面要点**：
 
 - 客户端页：新增后**一次性**展示接入码 + 复制按钮；列表带「主机 / 版本」列（`client_hostname` / `client_version`）；行内可改策略、轮换 token、踢下线。
-- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角），可编辑来源 ACL、限速与 SNI。
-- 安全策略页：预设与伪装、容量、限流 / 封禁、凭据有效期四组（13 个数值项）。
+- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角），可编辑来源 ACL、限速与 SNI；「最近连接」抽屉读 `/api/ui/fragments/<name>`。
+- 安全策略页：预设与伪装、容量、限流 / 封禁、凭据有效期四组（13 个数值项）；Geo 未启用时国家名单那张卡**不出现在 JSON 里**。
 - 配置快照页：历史列表、差异预览与精确回滚。
 - 审计页：默认展示 200 条，只读。
 
-**已放弃**：Budding SDUI、`/api/ui/schema`、构建期拉取脚本与 `assets/ui/manifest.json`（原因见 ADR-006；诉求由单文件方案原样满足）。
+**路由模式**：迁移期用 hash（`#/clients`，零服务端改动），收尾期切 `history`（`/clients`）——那时 axum 需对 `GET` + `Accept: text/html` 的未命中路径回退到 shell，
+且回退规则不得吞掉 `/api/*` 与 `/ui/*` 的 404。
 
-**已知约束**：单管理员，无多用户与权限位；页面平铺展示策略字段，不区分「只能在 TOML 改」的项（这些项由后端 422 拒绝）。
+**已知约束**：单管理员，无多用户与权限位（路由表的 `permission` 先留给后续多角色，当前靠「不进表」实现不可见）；
+页面平铺展示策略字段，不区分「只能在 TOML 改」的项（这些项由后端 422 拒绝）。
 
 ### 6.8 可观测性
 

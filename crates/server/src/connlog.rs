@@ -255,6 +255,7 @@ mod tests {
             bytes_in: 0,
             bytes_out: 0,
             error: None,
+            stage: crate::store::STAGE_CONN,
         }
     }
 

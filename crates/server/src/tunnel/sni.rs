@@ -54,6 +54,7 @@ impl Supervisor {
         &self,
         rows: &[TunnelRow],
         names: &std::collections::HashMap<i64, ClientMeta>,
+        denied_global: bool,
     ) -> Result<bool> {
         // SNI 隧道不走单条 listener，所以 `reconcile` 里那个 `changed` 标记覆盖不到它们。
         // 不单独返回一个标记，新建/删除 SNI 隧道就不会递增 revision、不会记快照、
@@ -111,6 +112,11 @@ impl Supervisor {
                             runtime.ctx.max_conns.store(next_limit, Ordering::Relaxed);
                             structural = true;
                         }
+                        // 拒绝入表开关同样要在这里对齐：漏掉这一处，SNI 隧道的开关要等它
+                        // 被重建（端口/域名变更）才生效
+                        if runtime.ctx.reject_log.align(row.log_denied, denied_global) {
+                            structural = true;
+                        }
                         // 本机 SNI 隧道：目标由服务端自己连，改目标必须就地换掉，
                         // 否则会一直往旧地址转发（普通隧道由客户端拿新配置解决）
                         if runtime.ctx.local {
@@ -161,6 +167,10 @@ impl Supervisor {
                             ))),
                             limit: Arc::new(std::sync::atomic::AtomicUsize::new(
                                 row.max_conns.max(0) as usize,
+                            )),
+                            reject_log: Arc::new(super::reject::RejectLog::new(
+                                row.log_denied,
+                                denied_global,
                             )),
                         }));
                         structural = true;

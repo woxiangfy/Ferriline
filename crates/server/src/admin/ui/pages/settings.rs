@@ -1,0 +1,424 @@
+//! 设置页：公网主机、端口区间、日志保留、数据面选路、管理员用户名与口令。
+//!
+//! 分组的边界照旧页的左侧导航（公网与端口 / 日志与 UDP / 数据面 / 管理面 / 修改口令），
+//! 但这里每张卡片是一张独立表单：`PATCH /api/settings` 只收**改动过的项**，一张卡一个保存
+//! 按钮，就不会出现「改了口令却把端口区间一起提交」这种事。
+//!
+//! 数值项用 `input-text type=number` 而不是 `number` 组件：`/api/settings` 返回的值本来就是
+//! 字符串（库里存的就是文本），`number` 组件会把初值按数字解析，遇到未设置的项会先变成 `0`
+//! 再被当成「改过」提交。字符串进字符串出，服务端的 `validate_setting_value` 是唯一裁决者。
+
+use serde_json::{Value, json};
+
+use super::super::ctx::UiCtx;
+use super::super::node::Node;
+use super::super::parts::half;
+
+/// 设置项改动由管理面写接口触发；30s 只用来兜住 CLI 改动
+const REFRESH_MS: u64 = 30_000;
+
+pub fn schema(ctx: &UiCtx) -> Value {
+    let body = vec![
+        Node::new("alert")
+            .prop("type", "info")
+            .prop("variant", "tonal")
+            .prop(
+                "text",
+                "输入框显示的是当前生效值；只有改动过的项才会提交，留空表示恢复默认。端口区间与日志保留有取值范围校验。",
+            )
+            .test_id("settings-note"),
+        card(
+            ctx,
+            "公网与端口",
+            "接入码里的地址提示与自动分配的端口区间",
+            vec![
+                Node::new("input-text")
+                    .prop("name", "public_host")
+                    .prop("label", "公网主机名")
+                    .prop("placeholder", "tunnel.example.com")
+                    .prop("hint", "生成客户端启动命令时的地址提示；接入码本身不含地址"),
+                Node::new("input-text")
+                    .prop("name", "port_range_reserved")
+                    .prop("label", "保留端口")
+                    .prop("placeholder", "10022, 10443")
+                    .prop("hint", "逗号分隔，自动分配时会跳过这些端口"),
+                number_field("port_range_start", "端口区间起点", "默认 10000").prop(
+                    "hint",
+                    "为空时取区间默认值；改动只影响之后自动分配的隧道",
+                ),
+                number_field("port_range_end", "端口区间终点", "默认 20000"),
+            ],
+        )
+        .test_id("settings-net"),
+        card(
+            ctx,
+            "日志与 UDP",
+            "连接记录的存储边界与 UDP 会话回收",
+            vec![
+                number_field("log_retention_days", "连接日志保留（天）", "默认 3")
+                    .prop("hint", "体积由连接速率决定，高频部署建议 1–3 天"),
+                number_field("log_max_rows", "连接日志行数上限", "默认 2000000")
+                    .prop("hint", "0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
+                number_field("traffic_minute_days", "分钟级流量保留（天）", "默认 3")
+                    .prop("hint", "每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
+                number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60"),
+                number_field("traffic_day_days", "天级流量保留（天）", "默认 400")
+                    .prop("hint", "天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
+                number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60"),
+                number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192"),
+                // 15 册 §5.3：全局开关，值是字符串（库里存文本，validate 只认 0/1）
+                Node::new("select")
+                    .prop("name", "log_denied_connections")
+                    .prop("label", "拒绝连接入表")
+                    .prop("defaultValue", "0")
+                    .prop(
+                        "items",
+                        json!([
+                            { "label": "关闭（默认）", "value": "0" },
+                            { "label": "开启", "value": "1" },
+                        ]),
+                    )
+                    .prop(
+                        "hint",
+                        "开启后把被规则拒绝的连接写入连接日志：首条立即记录，其后同一条规则每分钟最多一行，行内次数为上一窗口合并数",
+                    ),
+            ],
+        )
+        .test_id("settings-logs"),
+        card(
+            ctx,
+            "数据面",
+            "同一客户端有多个接入点时，数据流走哪一条会话",
+            vec![Node::new("select")
+                .prop("name", "data_plane")
+                .prop("label", "选路策略")
+                .prop("defaultValue", "primary_backup")
+                .prop(
+                    "items",
+                    json!([
+                        { "label": "主备（默认）", "value": "primary_backup" },
+                        { "label": "轮转", "value": "round_robin" },
+                    ]),
+                )
+                .prop(
+                    "hint",
+                    "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条",
+                )],
+        )
+        .test_id("settings-plane"),
+        card(
+            ctx,
+            "定时任务",
+            "隧道定时开关的全局暂停（规则在各隧道的「定时」里配置）",
+            vec![Node::new("select")
+                .prop("name", "tunnel_schedule_enabled")
+                .prop("label", "定时调度")
+                .prop("defaultValue", "0")
+                .prop(
+                    "items",
+                    json!([
+                        { "label": "暂停（默认，不执行任何规则）", "value": "0" },
+                        { "label": "运行（按规则自动开关隧道）", "value": "1" },
+                    ]),
+                )
+                .prop(
+                    "hint",
+                    "暂停期间到点的规则不执行、恢复后也不补执行；规则不会改动隧道，只写启用状态",
+                )],
+        )
+        .test_id("settings-schedule"),
+        card(
+            ctx,
+            "管理面",
+            "登录名与口令",
+            vec![Node::new("input-text")
+                .prop("name", "admin_username")
+                .prop("label", "管理员用户名")
+                .prop("placeholder", "admin")
+                .prop("hint", "改完请用新用户名重新登录；当前已登录的会话仍然有效")],
+        )
+        .test_id("settings-admin"),
+        password_card(ctx),
+    ];
+
+    Node::new("page")
+        .source_with(json!({
+            "url": ctx.url("/api/settings"),
+            "autoRefresh": REFRESH_MS,
+        }))
+        .body(body)
+        .build()
+}
+
+/// 一张设置卡片：表单的初值就是 `/api/settings` 的 `items`（库里显式设过的项）
+fn card(ctx: &UiCtx, title: &str, subtitle: &str, fields: Vec<Node>) -> Node {
+    Node::new("card")
+        .prop("title", title)
+        .prop("subtitle", subtitle)
+        .body([Node::new("form")
+            .prop("layout", "grid")
+            .prop("columns", 2)
+            .prop("initialValues", "${items}")
+            .prop(
+                "api",
+                json!({ "method": "PATCH", "url": ctx.url("/api/settings") }),
+            )
+            .prop("successMessage", "设置已保存（只提交改动过的项）")
+            .prop(
+                "errorMessage",
+                "保存失败：取值越界、端口区间非法（要求 0 < 起点 ≤ 终点），或该端口在保留列表里",
+            )
+            .prop("actionsAlign", "end")
+            .body(fields.into_iter().map(half).collect::<Vec<_>>())
+            .content(
+                "actions",
+                [
+                    Node::new("button")
+                        .prop("text", "保存")
+                        .prop("color", "primary")
+                        .action(json!({ "type": "submit" })),
+                    Node::new("button")
+                        .prop("text", "重置")
+                        .prop("variant", "outlined")
+                        .action(json!({ "type": "reset" })),
+                ],
+            )
+            .prop("onSuccess", json!([{ "type": "refreshPage" }]))])
+}
+
+/// 数值项：字符串进出，避免 `number` 组件把空值变成 0（见文件头注释）
+fn number_field(name: &str, label: &str, placeholder: &str) -> Node {
+    half(
+        Node::new("input-text")
+            .prop("name", name)
+            .prop("label", label)
+            .prop("type", "number")
+            .prop("placeholder", placeholder)
+            .prop(
+                "rules",
+                json!({
+                    "pattern": { "pattern": "^[0-9]*$", "full": true, "message": "只能填非负整数" },
+                }),
+            ),
+    )
+}
+
+/// 修改口令：与设置无关（写的是 `admin_password_hash`，不是 `SETTING_KEYS`），单独一张卡
+///
+/// 请求体只认 `current` / `new_password`，多带一个 `confirm` 会被服务端忽略——
+/// 所以「两次输入一致」只能在这里用字段规则挡住。
+fn password_card(ctx: &UiCtx) -> Node {
+    Node::new("card")
+        .prop("title", "修改口令")
+        .prop(
+            "subtitle",
+            "已登录的其他会话不会立即失效；需要强制下线请重启服务端",
+        )
+        .body([Node::new("form")
+            .prop("layout", "grid")
+            .prop("columns", 2)
+            .prop(
+                "api",
+                json!({ "method": "POST", "url": ctx.url("/api/auth/password") }),
+            )
+            .prop("successMessage", "口令已修改，下次登录请用新口令")
+            .prop("errorMessage", "修改失败：当前口令不对，或新口令至少 8 位")
+            .prop("resetOnSuccess", true)
+            .prop("actionsAlign", "end")
+            .body([
+                half(
+                    Node::new("input-text")
+                        .prop("name", "current")
+                        .prop("label", "当前口令")
+                        .prop("type", "password")
+                        .prop("required", true)
+                        .prop("autocomplete", "current-password"),
+                ),
+                half(
+                    Node::new("input-text")
+                        .prop("name", "new_password")
+                        .prop("label", "新口令")
+                        .prop("type", "password")
+                        .prop("required", true)
+                        .prop("autocomplete", "new-password")
+                        .prop(
+                            "rules",
+                            json!({
+                                "minLength": 8,
+                                "messages": { "minLength": "新口令至少 8 位" },
+                            }),
+                        ),
+                ),
+                half(
+                    Node::new("input-text")
+                        .prop("name", "confirm")
+                        .prop("label", "确认新口令")
+                        .prop("type", "password")
+                        .prop("required", true)
+                        .prop("autocomplete", "new-password")
+                        .prop(
+                            "rules",
+                            json!({
+                                "validator": "${value === values.new_password}",
+                                "messages": { "validator": "两次输入的新口令不一致" },
+                            }),
+                        ),
+                ),
+            ])
+            .content(
+                "actions",
+                [Node::new("button")
+                    .prop("text", "修改口令")
+                    .prop("color", "primary")
+                    .action(json!({ "type": "submit" }))],
+            )])
+        .test_id("settings-password")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Value {
+        super::schema(&UiCtx::new(""))
+    }
+
+    fn form_of<'a>(schema: &'a Value, key: &str) -> &'a Value {
+        let card = schema["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["testId"] == key)
+            .unwrap_or_else(|| panic!("找不到卡片 {key}"));
+        &card["body"][0]
+    }
+
+    fn field_names(form: &Value) -> Vec<String> {
+        form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["props"]["name"].as_str().unwrap_or("?").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn every_settings_card_patches_only_dirty_items() {
+        let schema = schema();
+        for key in [
+            "settings-net",
+            "settings-logs",
+            "settings-plane",
+            "settings-schedule",
+            "settings-admin",
+        ] {
+            let form = form_of(&schema, key);
+            assert_eq!(form["type"], "form", "{key}");
+            assert_eq!(form["props"]["api"]["method"], "PATCH", "{key}");
+            assert_eq!(form["props"]["api"]["url"], "/api/settings", "{key}");
+            // 初值就是列表接口给的 items：没显式设过的项留空，由服务端取默认
+            assert_eq!(form["props"]["initialValues"], "${items}", "{key}");
+        }
+    }
+
+    #[test]
+    fn numeric_settings_stay_strings() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-logs");
+        let names = field_names(form);
+        assert!(names.contains(&"log_retention_days".to_string()));
+        assert!(names.contains(&"max_udp_sessions_per_tunnel".to_string()));
+        // 数值项必须是 input-text（number 组件会把空初值当 0 提交）
+        let field = &form["body"][0];
+        assert_eq!(field["type"], "input-text");
+        assert_eq!(field["props"]["type"], "number");
+    }
+
+    #[test]
+    fn data_plane_select_defaults_to_primary_backup() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-plane");
+        let select = &form["body"][0];
+        assert_eq!(select["type"], "select");
+        assert_eq!(select["props"]["defaultValue"], "primary_backup");
+        assert_eq!(select["props"]["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn password_form_checks_both_typed_values_locally() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-password");
+        assert_eq!(form["props"]["api"]["url"], "/api/auth/password");
+        assert_eq!(
+            field_names(form),
+            vec!["current", "new_password", "confirm"]
+        );
+        // 两次输入一致只能在前端挡：服务端不认 confirm 字段
+        let confirm = &form["body"][2];
+        assert_eq!(
+            confirm["props"]["rules"]["validator"],
+            "${value === values.new_password}"
+        );
+        let new = &form["body"][1];
+        assert_eq!(new["props"]["rules"]["minLength"], 8);
+        // 成功后清空三个口令框
+        assert_eq!(form["props"]["resetOnSuccess"], true);
+    }
+
+    #[test]
+    fn form_order_matches_the_settings_nav() {
+        let schema = schema();
+        let ids: Vec<&str> = schema["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["testId"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "settings-note",
+                "settings-net",
+                "settings-logs",
+                "settings-plane",
+                "settings-schedule",
+                "settings-admin",
+                "settings-password"
+            ]
+        );
+    }
+
+    /// 定时任务卡片：下拉只认 0/1，默认暂停（17 册拍板 D6）
+    #[test]
+    fn schedule_card_defaults_to_paused() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-schedule");
+        let select = &form["body"][0];
+        assert_eq!(select["type"], "select");
+        assert_eq!(select["props"]["name"], "tunnel_schedule_enabled");
+        assert_eq!(select["props"]["defaultValue"], "0");
+        assert_eq!(select["props"]["items"].as_array().unwrap().len(), 2);
+    }
+
+    /// 拒绝连接入表：全局开关下拉只认 0/1，默认关（15 册 §5.3）
+    #[test]
+    fn denied_connections_switch_defaults_to_off() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-logs");
+        let select = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["props"]["name"] == "log_denied_connections")
+            .expect("日志与 UDP 卡有拒绝连接入表开关");
+        assert_eq!(select["type"], "select");
+        assert_eq!(select["props"]["defaultValue"], "0");
+        let items = select["props"]["items"].as_array().unwrap();
+        // 值必须是字符串：设置项库里存文本，数字会被当成另一档提交
+        let values: Vec<&str> = items
+            .iter()
+            .map(|item| item["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["0", "1"]);
+    }
+}

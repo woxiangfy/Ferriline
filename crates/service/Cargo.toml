@@ -7,9 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# 日志时间戳用本地时区（chrono::Local），与运维看日志的直觉一致
+chrono.workspace = true
 # 服务模式下两个二进制共用同一套日志初始化（`init_tracing`），避免各写一份后漂移
 tracing.workspace = true
-tracing-subscriber.workspace = true
+# `time` feature 提供 FormatTime trait（自定义本地时区 timer 用）
+tracing-subscriber = { workspace = true, features = ["time"] }
 
 # 只在 Windows 目标上参与编译：SCM 的服务注册/管理与进程内 service dispatcher
 [target.'cfg(windows)'.dependencies]

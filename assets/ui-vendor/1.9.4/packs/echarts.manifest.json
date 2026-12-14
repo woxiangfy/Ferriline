@@ -1,0 +1,11 @@
+{
+  "name": "echarts",
+  "version": "0.1.0",
+  "namespace": "budding",
+  "types": [
+    "chart"
+  ],
+  "module": "/packs/echarts.mjs",
+  "integrity": "sha384-/ye/D7RO+yixanUVTGVZg+LGaszrJWVm6kv9d1X3erzDkypb8TinrefEjN3ckeNW",
+  "bytes": 842437
+}

@@ -14,7 +14,11 @@ anyhow.workspace = true
 argon2 = "0.6.0"
 axum = "0.8.9"
 base64.workspace = true
+# 日志时间戳之外的复用：17 册定时规则的本地时区计算（chrono::Local）
+chrono.workspace = true
 clap.workspace = true
+# 17 册定时规则：解析 cron（5/6 段）与下一次触发时刻（默认 features 含 chrono 后端）
+croner.workspace = true
 frl-proto.workspace = true
 frl-service.workspace = true
 frl-transport.workspace = true

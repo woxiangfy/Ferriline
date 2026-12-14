@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use frl_proto::stream::StreamHead;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +34,8 @@ pub(super) struct TunnelCtx {
     pub(super) target: Arc<StdRwLock<(String, u16)>>,
     /// 隧道级并发连接上限（`0` = 不限）；管理面改完热生效，不必重建监听
     pub(super) max_conns: Arc<std::sync::atomic::AtomicUsize>,
+    /// 拒绝连接入表：开关（全局 + 隧道三态合成）与 60s 汇总窗口，与数据面共享
+    pub(super) reject_log: Arc<super::reject::RejectLog>,
     /// 本机归属的在途连接计数：远端按客户端会话结算配额，本机没有会话，
     /// 只能按隧道计（见 `tunnel/local.rs` 的 `Inflight`）。远端隧道恒为 0。
     pub(super) local_inflight: Arc<std::sync::atomic::AtomicU64>,
@@ -253,7 +255,9 @@ pub(super) async fn accept_loop(
 /// 就得重算一遍规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Gate {
-    Acl,
+    /// 带出「命中哪一条规则」：拒绝入表要写进日志，而 `gate()` 刚判过一次，
+    /// 不该为了拿文案再进一次锁、再扫一遍规则表（照 Geo 的既有形状）
+    Acl(crate::acl::AclVerdict),
     Geo(super::policy::CountryGate),
     TargetDown,
     /// 隧道级并发上限已满
@@ -264,7 +268,7 @@ pub(super) enum Gate {
 impl Gate {
     pub(super) fn reason(self) -> DropReason {
         match self {
-            Self::Acl => DropReason::Acl,
+            Self::Acl(_) => DropReason::Acl,
             Self::Geo(_) => DropReason::Geo,
             Self::TargetDown => DropReason::TargetDown,
             Self::TunnelLimit => DropReason::TunnelLimit,
@@ -302,16 +306,33 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
     };
     ctx.counters.drop_inc(gate.reason());
     match gate {
-        Gate::Acl => tracing::debug!(
-            tunnel_id = ctx.tunnel_id,
-            %peer,
-            "来源地址不在隧道允许范围，已拒绝"
-        ),
+        Gate::Acl(verdict) => {
+            tracing::debug!(
+                tunnel_id = ctx.tunnel_id,
+                %peer,
+                "来源地址不在隧道允许范围，已拒绝"
+            );
+            // 拒绝入表：默认关，开启时按「隧道 × 规则」60s 汇总（见 `tunnel/reject.rs`）
+            if let Some(key) = super::reject::RejectKey::of_acl(verdict)
+                && let Some(text) = ctx.reject_log.note(key, now_ms())
+            {
+                ctx.connlog.record(denied_entry(ctx, peer, text));
+            }
+        }
         // 国家拒绝的日志在 `note_country_denied` 里按 60s 窗口节流（含全局/隧道归属），
-        // 这里不再逐连接打一行：扫描流量下那就是个日志放大器
-        Gate::Geo(verdict) => ctx
-            .policy
-            .note_country_denied(ctx.tunnel_id, peer, &verdict),
+        // 这里不再逐连接打一行：扫描流量下那就是个日志放大器。
+        // 记录与控制台日志**共用同一道窗口**，因此不会出现「日志说首次、库里说 36 次」。
+        Gate::Geo(verdict) => {
+            let note = ctx
+                .policy
+                .note_country_denied(ctx.tunnel_id, peer, &verdict);
+            // 先看开关再拼文案：关闭时不分配任何字符串
+            if ctx.reject_log.enabled()
+                && let Some(note) = note
+            {
+                ctx.connlog.record(denied_entry(ctx, peer, note.text()));
+            }
+        }
         Gate::TargetDown => tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
@@ -326,7 +347,10 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
             active = limit.active,
             "隧道并发连接已达上限，已拒绝连接"
         ),
-        Gate::RateLimit => tracing::warn!(
+        // 与 TargetDown / TunnelLimit 同档：accept 限速默认 200/秒（`Balanced` 预设），
+        // ACL 未配置时一次端口扫描就能把它打满，逐连接 warn 是这套代码里最吵的一条路径。
+        // 告警交给 `frl_tunnel_dropped_reason_total{reason="rate_limit"}`
+        Gate::RateLimit => tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
             per_sec,
@@ -334,6 +358,13 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
         ),
     }
     false
+}
+
+/// 一条「被闸门拒绝」的连接日志
+///
+/// 与转发结束那条共用 `connection_logs`，用 `stage` 区分（见 [`ConnLogEntry::denied`]）。
+pub(super) fn denied_entry(ctx: &TunnelCtx, peer: SocketAddr, text: String) -> ConnLogEntry {
+    ConnLogEntry::denied(ctx.tunnel_id, ctx.client_id, peer, text)
 }
 
 /// 闸门输入
@@ -384,9 +415,12 @@ fn gate(input: &GateInput<'_>) -> Option<Gate> {
         limit,
     } = *input;
     // 来源白/黑名单：不匹配就直接断开。放在限速之前，被拒来源不消耗配额。
-    if !policy.permits(peer.ip()) {
+    // 判定结果带出「命中哪一条规则」，拒绝入表要用它写文案。
+    if let Some(verdict) = policy.acl_verdict(peer.ip())
+        && verdict != crate::acl::AclVerdict::Allow
+    {
         // 直接丢弃即可：不写流头，客户端侧不会为此建流
-        return Some(Gate::Acl);
+        return Some(Gate::Acl(verdict));
     }
     // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库
     let verdict = policy.country_gate(peer.ip(), geo, security.global_geo());
@@ -472,7 +506,7 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         .await;
         // 失败也要结算：`RelayError` 里带着出错前已搬运的字节。RST / 会话中断
         // 打断的长连接往往已经传了几百 MB，按 0 记账等于让这部分流量凭空消失。
-        match &copied {
+        match copied {
             Ok(report) => {
                 bytes_in = report.b_to_a;
                 bytes_out = report.a_to_b;
@@ -486,14 +520,19 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
                         "半关闭后对端静默超时，连接已强制收尾"
                     );
                 }
+                Ok(())
             }
             Err(failure) => {
                 bytes_in = failure.report.b_to_a;
                 bytes_out = failure.report.a_to_b;
+                // 裸 io 错误只有「远程主机强迫关闭了一个现有的连接 (os error 10054)」，
+                // 既认不出主语也认不出是谁先断的；换成「访客侧读取失败：连接被对端重置」。
+                Err(anyhow!(
+                    "{}",
+                    super::describe_relay_failure("客户端隧道", "访客侧", &failure)
+                ))
             }
         }
-        copied.context("双向转发失败")?;
-        Ok(())
     }
     .await;
 
@@ -512,6 +551,7 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         bytes_in: bytes_in as i64,
         bytes_out: bytes_out as i64,
         error: result.as_ref().err().map(|err| err.to_string()),
+        stage: crate::store::STAGE_CONN,
     });
     // 每条连接一行，量大时开 debug 才可见
     tracing::debug!(
@@ -854,6 +894,60 @@ mod tests {
         assert!(
             crate::metrics::tunnel_restart_total() > before,
             "重建必须进指标（否则线上看不见端口死过）"
+        );
+    }
+
+    /// 失败提示要答得出「哪一侧、读还是写」
+    ///
+    /// 现场那句 `远程主机强迫关闭了一个现有的连接。(os error 10054)` 既认不出主语，
+    /// 也分不清是访客挂了还是客户端隧道断了——排查时只能靠猜。
+    #[test]
+    fn relay_failure_text_names_side_and_op() {
+        use frl_transport::{Direction, Op, RelayError, RelayReport};
+
+        let err = |direction, op| RelayError {
+            report: RelayReport::default(),
+            direction,
+            op,
+            source: std::io::Error::from_raw_os_error(10054),
+        };
+
+        // 远端路径：a = 客户端隧道流，b = 公网访客
+        assert_eq!(
+            crate::tunnel::describe_relay_failure(
+                "客户端隧道",
+                "访客侧",
+                &err(Direction::BtoA, Op::Read)
+            ),
+            "访客侧读取失败：连接被对端重置（os error 10054）"
+        );
+        assert_eq!(
+            crate::tunnel::describe_relay_failure(
+                "客户端隧道",
+                "访客侧",
+                &err(Direction::BtoA, Op::Write)
+            ),
+            "向客户端隧道写入失败：连接被对端重置（os error 10054）"
+        );
+        // 本机路径：a = 公网访客，b = 本机目标，主语与远端路径相反
+        assert_eq!(
+            crate::tunnel::describe_relay_failure(
+                "访客侧",
+                "本机目标",
+                &err(Direction::AtoB, Op::Write)
+            ),
+            "向本机目标写入失败：连接被对端重置（os error 10054）"
+        );
+        // 认不出的错误码保留系统原文，不能把信息吞掉
+        let other = RelayError {
+            report: RelayReport::default(),
+            direction: Direction::AtoB,
+            op: Op::Read,
+            source: std::io::Error::from_raw_os_error(9_999),
+        };
+        assert!(
+            crate::tunnel::describe_relay_failure("访客侧", "本机目标", &other).contains("9999"),
+            "未知错误码要带上原文与错误码"
         );
     }
 

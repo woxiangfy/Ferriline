@@ -32,6 +32,17 @@ pub(super) fn client_json(
         "name": client.name,
         "kind": client.kind,
         "local": local,
+        // 单值状态：SDUI 表格的列筛选（filterable）按「一个字段一个值」匹配，
+        // 而 local / online / enabled 是三个布尔，前端拼不出可筛选的键
+        "status": if local {
+            "local"
+        } else if online {
+            "online"
+        } else if client.enabled != 0 {
+            "offline"
+        } else {
+            "disabled"
+        },
         "enabled": client.enabled != 0,
         "online": online || local,
         "carriers": carriers,
@@ -104,7 +115,11 @@ pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json
             rtts.get(&client.id).copied(),
         ));
     }
-    Ok(Json(json!({ "items": items })))
+    // 名称清单：SDUI 的「新建 / 改名」抽屉要在提交前判重（内核只把 HTTP 失败当
+    // 通用失败，读不到 `{code,message}`，所以能本地拦的先本地拦）。与 `items` 同源，
+    // 不会出现「列表里看不到、判重却有」的幽灵名字。
+    let names: Vec<&str> = clients.iter().map(|client| client.name.as_str()).collect();
+    Ok(Json(json!({ "items": items, "names": names })))
 }
 
 /// 当前在线会话（只读，运维修排查用）

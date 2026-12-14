@@ -24,7 +24,7 @@ use crate::connlog::ConnLogger;
 use crate::registry::{Registry, StreamSlot};
 use crate::security::Security;
 use crate::store::{ConnLogEntry, now_ms};
-use crate::tunnel::{ActiveGuard, DropReason, TunnelCounters};
+use crate::tunnel::{ActiveGuard, DropReason, RejectKey, TunnelCounters};
 
 /// 会话空闲检查间隔
 const JANITOR_INTERVAL: Duration = Duration::from_secs(1);
@@ -52,6 +52,8 @@ pub struct UdpCtx {
     pub local: bool,
     /// 当前目标；本地归属每个新会话读一次（改目标对已建会话不生效，下一次会话生效）
     pub target: Arc<StdRwLock<(String, u16)>>,
+    /// 拒绝连接入表：开关与 60s 汇总窗口（与 TCP 同一个实现，按隧道各自一份）
+    pub reject_log: Arc<crate::tunnel::RejectLog>,
 }
 
 /// 单会话计数
@@ -117,24 +119,53 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
         // 来源规则：每个包都判一次，比「建会话时判一次」更可靠——UDP 源地址可以
         // 伪造，会话随着源地址走，按包判定才不会漏。初版完全没接这条规则，导致
         // UDP 隧道的 allow_cidrs/deny_cidrs 配了等于没配（复审 R2）。
-        if !ctx.policy.permits(peer.ip()) {
+        //
+        // 判定只做一次：verdict 同时供放行判断与拒绝归因——为拿文案再查一遍规则
+        // 表要在 policy 的 Mutex 里排队，被扫时万级 pps 不可接受（15 册阶段 3）。
+        let acl_verdict = ctx.policy.acl_verdict(peer.ip());
+        if !matches!(acl_verdict, None | Some(crate::acl::AclVerdict::Allow)) {
             ctx.counters.drop_inc(DropReason::Acl);
             tracing::debug!(
                 tunnel_id = ctx.tunnel_id,
                 %peer,
                 "来源地址不在隧道允许范围，UDP 包已丢弃"
             );
+            // 拒绝入表（15 册阶段 3）：无锁计数 + 窗口首条落库，落库语义与 TCP 一致
+            if ctx.reject_log.enabled()
+                && let Some(verdict) = acl_verdict
+                && let Some(key) = RejectKey::of_acl(verdict)
+                && let Some(text) = ctx.reject_log.note_udp(key, now_ms())
+            {
+                ctx.connlog.record(ConnLogEntry::denied(
+                    ctx.tunnel_id,
+                    ctx.client_id,
+                    peer,
+                    text,
+                ));
+            }
             continue;
         }
         // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库。
-        // 与 TCP 走同一个判定入口，日志与指标口径也一致（含全局/隧道归属）。
+        // 与 TCP 走同一个判定入口，日志、指标与拒绝记录口径也一致（含全局/隧道归属）。
         let verdict = ctx
             .policy
             .country_gate(peer.ip(), &ctx.geo, ctx.security.global_geo());
         if verdict != crate::tunnel::CountryGate::Allow {
             ctx.counters.drop_inc(DropReason::Geo);
-            ctx.policy
+            // 记录与控制台日志共用 `note_country_denied` 的同一道 60s 窗口
+            let note = ctx
+                .policy
                 .note_country_denied(ctx.tunnel_id, peer, &verdict);
+            if ctx.reject_log.enabled()
+                && let Some(note) = note
+            {
+                ctx.connlog.record(ConnLogEntry::denied(
+                    ctx.tunnel_id,
+                    ctx.client_id,
+                    peer,
+                    note.text(),
+                ));
+            }
             continue;
         }
         let payload = &buf[..len];
@@ -527,6 +558,7 @@ async fn finish_session(
             bytes_in: session.stats.bytes_in.load(Ordering::Relaxed) as i64,
             bytes_out: session.stats.bytes_out.load(Ordering::Relaxed) as i64,
             error: None,
+            stage: crate::store::STAGE_CONN,
         });
         tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "UDP 会话已回收");
     }

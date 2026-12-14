@@ -20,7 +20,11 @@ frl-transport = { path = "crates/transport" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.23.1"
+# 日志时间戳（crates/service 的 FormatTime）与 17 册定时规则的本地时区计算共用
+chrono = "0.4"
 clap = { version = "4.6.10", features = ["derive"] }
+# 17 册定时规则：解析 cron（5/6 段）、计算下一次触发时刻
+croner = "5.0.2"
 rcgen = "0.14.12"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.230", features = ["derive"] }

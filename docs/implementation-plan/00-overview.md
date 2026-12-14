@@ -24,7 +24,7 @@
 | 管理面 | **默认不启用 TLS**，只监听 `127.0.0.1:8080` | 远程运维走 SSH 隧道或前置反代；可选 `[admin] tls = true` |
 | 隧道鉴权 | **Bearer token 随 TLS 传输**，库中只存 SHA-256 | 不做 HMAC 挑战应答（ADR-012）；两道有效期默认不限 |
 | 传输证书 | **首次启动自动生成自签证书，接入码内嵌 SPKI pin** | 用户不碰证书；自定义证书/续期/吊销放到 MVP 之后（ADR-013） |
-| Web UI | **单文件内嵌 HTML（原生 JS/CSS，`include_str!`），零构建** | 无外部请求、无构建链；Budding SDUI 因构建期需拉内部站点而放弃（见 15.7） |
+| Web UI | **Schema 驱动（SDUI）：薄 shell + 每请求由服务端返回的页面 JSON** | 结构归服务端（权限 / 能力开关直接改 JSON 形状），数据仍走 REST；Budding 运行时编译期嵌入，零 Node 构建（见 [16-ui-sdui.md](16-ui-sdui.md)） |
 | 平台 | **Linux 为主，Windows 支持** | 开发与前期验证在 Windows；Linux 专属路径（splice/ulimit/systemd）用 WSL2 + 容器补验 |
 
 **架构三段式**（与 nps 一致，职责边界更硬）：
@@ -75,7 +75,7 @@
 | 映射定义 | 服务端数据库为主，同时支持客户端本地定义 | 双来源合并规则隐含，改造 |
 | 端口分配 | 服务端为隧道分配公网端口，支持自动/指定 | 保留，强化为显式分配器 |
 | 隧道类型 | tcp、udp、http(s) 域名、socks5、P2P、文件访问 | 只保留 tcp/udp |
-| 管理端 | beego + 前端内嵌，管理逻辑与转发逻辑耦合 | 保留形态，改为一页内嵌 HTML 重做（原计划 Budding SDUI） |
+| 管理端 | beego + 前端内嵌，管理逻辑与转发逻辑耦合 | 保留形态（管理面与数据面分离），前端改为 Schema 驱动（SDUI）：薄 shell + 服务端每请求下发页面 JSON |
 | 存储 | xorm + SQLite（历史依赖 CGO）/ MySQL / PG | 简化：只 SQLite，无 CGO |
 
 ### 2.2 承载模式对照

@@ -20,6 +20,8 @@ pub struct TunnelSpec<'a> {
     pub max_conns: i64,
     /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
     pub proxy_proto: &'a str,
+    /// 拒绝连接入表三态：-1 跟随全局 / 0 强制不记 / 1 强制记录
+    pub log_denied: i64,
 }
 
 /// 隧道并发连接上限的取值上界
@@ -45,6 +47,22 @@ fn check_max_conns(kind: &str, value: i64) -> Result<i64> {
     Ok(value)
 }
 
+/// 拒绝入表三态的取值上界/下界（与迁移里的注释一致）
+const LOG_DENIED_RANGE: std::ops::RangeInclusive<i64> = -1..=1;
+
+/// 归一化并校验拒绝入表三态
+///
+/// 校验落在 store 而不是只做在 REST 层：CLI 与快照导入都绕不过 store，
+/// 「HTTP 拒绝、库里却有 -7」是这套代码里反复踩过的坑（同 `set_tunnel_max_conns`）。
+fn check_log_denied(value: i64) -> Result<i64> {
+    if !LOG_DENIED_RANGE.contains(&value) {
+        return Err(invalid(&format!(
+            "log_denied 必须是 -1（跟随全局）/ 0（强制不记）/ 1（强制记录），收到 {value}"
+        )));
+    }
+    Ok(value)
+}
+
 /// 隧道更新请求：只改传入的字段，`None` 表示不变
 ///
 /// 三组字段各有各的校验（端口/名称冲突、来源策略与限速、PROXY 模式），由
@@ -63,13 +81,20 @@ pub struct TunnelPatch<'a> {
     pub rate_kbps: Option<i64>,
     /// 隧道级并发连接上限；`Some(0)` 表示改回不限
     pub max_conns: Option<i64>,
+    /// 拒绝连接入表三态；`None` 表示不变
+    pub log_denied: Option<i64>,
     pub proxy_proto: Option<&'a str>,
 }
 
 impl TunnelPatch<'_> {
     /// 是否带了并发上限字段（单独一条 UPDATE，与端口/名称校验无关）
-    fn touches_limits(&self) -> bool {
+    fn touches_max_conns(&self) -> bool {
         self.max_conns.is_some()
+    }
+
+    /// 是否带了拒绝入表字段（同样是单独一条 UPDATE）
+    fn touches_log_denied(&self) -> bool {
+        self.log_denied.is_some()
     }
 
     /// 是否带了来源策略 / 限速字段（都没带就不必多一条 UPDATE）
@@ -157,7 +182,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -179,7 +204,7 @@ impl Store {
         let rows = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
         .bind(client_id)
@@ -330,6 +355,7 @@ impl Store {
         let deny_countries = crate::geo::normalize_list(spec.deny_countries)
             .map_err(|err| invalid(&err.to_string()))?;
         let max_conns = check_max_conns(spec.kind, spec.max_conns)?;
+        let log_denied = check_log_denied(spec.log_denied)?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分）见 `port_conflict`
@@ -381,8 +407,8 @@ impl Store {
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
-                 deny_countries, rate_kbps, max_conns, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?)",
+                 deny_countries, rate_kbps, max_conns, log_denied, proxy_proto)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
         .bind(name)
@@ -398,6 +424,7 @@ impl Store {
         .bind(deny_countries)
         .bind(spec.rate_kbps.max(0))
         .bind(max_conns)
+        .bind(log_denied)
         .bind(proxy)
         .execute(&self.pool)
         .await
@@ -435,6 +462,8 @@ impl Store {
             deny_countries: "",
             rate_kbps: 0,
             max_conns: 0,
+            // 简化外壳不指定「拒绝入表」：跟随全局开关
+            log_denied: -1,
             proxy_proto: "none",
         })
         .await
@@ -527,6 +556,24 @@ impl Store {
         };
         let value = check_max_conns(&current.kind, value)?;
         let affected = sqlx::query("UPDATE tunnels SET max_conns = ? WHERE id = ?")
+            .bind(value)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 更新「拒绝连接入表」三态（-1 跟随全局 / 0 强制不记 / 1 强制记录）；返回是否命中
+    ///
+    /// 与 `set_tunnel_max_conns` 同构：单独一条 UPDATE，不参与端口/名称冲突校验，
+    /// 但值域校验必须在写库前做（否则库里留下 -7 这种谁也说不清的值）。
+    pub async fn set_tunnel_log_denied(&self, id: i64, log_denied: Option<i64>) -> Result<bool> {
+        let Some(value) = log_denied else {
+            return Ok(false);
+        };
+        let value = check_log_denied(value)?;
+        let affected = sqlx::query("UPDATE tunnels SET log_denied = ? WHERE id = ?")
             .bind(value)
             .bind(id)
             .execute(&self.pool)
@@ -637,7 +684,7 @@ impl Store {
         let row = sqlx::query_as::<_, TunnelRow>(
             "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
                     enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
-                    allow_countries, deny_countries, rate_kbps, max_conns, proxy_proto
+                    allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels WHERE id = ? LIMIT 1",
         )
         .bind(id)
@@ -739,11 +786,11 @@ impl Store {
         Ok(())
     }
 
-    /// 管理面 PATCH 的写入口：先全量校验，再依次写三组字段
+    /// 管理面 PATCH 的写入口：先全量校验，再依次写四组字段
     ///
-    /// 三组字段（端口/名称/目标、来源策略与限速、PROXY 模式）各有各的校验。边写边校验
-    /// 时，后两组 422 会留下「前一组已落库」的半更新；这里先把三组都按**改完之后**的值
-    /// 校验一遍，全部通过才写。
+    /// 四组字段（端口/名称/目标、来源策略与限速、PROXY 模式、两个「独立 UPDATE」的
+    /// 上限与拒绝入表）各有各的校验。边写边校验时，后面组 422 会留下「前面已落库」的
+    /// 半更新；这里先按**改完之后**的值全部校验一遍，通过才写。
     ///
     /// 仍不合并成单事务：`set_tunnel_net_policy` 靠「读-改-写 + 比较并交换」重试，套进
     /// 事务只会多一层 `SQLITE_BUSY_SNAPSHOT` 重试状态。写阶段因此仍可能失败（并发改同
@@ -773,6 +820,9 @@ impl Store {
         }
         if let Some(value) = patch.max_conns {
             check_max_conns(&current.kind, value)?;
+        }
+        if let Some(value) = patch.log_denied {
+            check_log_denied(value)?;
         }
         if let Some(mode) = patch.proxy_proto {
             self.check_proxy_proto(
@@ -824,8 +874,14 @@ impl Store {
         {
             return Ok(false);
         }
-        if patch.touches_limits() {
-            return self.set_tunnel_max_conns(id, patch.max_conns).await;
+        // 两组「独立 UPDATE」的字段必须顺序写、任一未命中才 early return：
+        // 早先这里对 `max_conns` 直接 `return`，同一个 PATCH 里同时带 max_conns 与
+        // log_denied 时后者会被静默跳过（顺序反过来则是前者被跳过）。
+        if patch.touches_max_conns() && !self.set_tunnel_max_conns(id, patch.max_conns).await? {
+            return Ok(false);
+        }
+        if patch.touches_log_denied() && !self.set_tunnel_log_denied(id, patch.log_denied).await? {
+            return Ok(false);
         }
         Ok(true)
     }

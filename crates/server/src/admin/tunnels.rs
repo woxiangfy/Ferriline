@@ -17,6 +17,8 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str, local: bool) ->
         "deny_countries": tunnel.deny_countries,
         "rate_kbps": tunnel.rate_kbps,
         "max_conns": tunnel.max_conns,
+        // 拒绝连接入表三态：-1 跟随全局 / 0 强制不记 / 1 强制记录
+        "log_denied": tunnel.log_denied,
         "proxy_proto": tunnel.proxy_proto,
         "target_host": tunnel.target_host,
         "target_port": tunnel.target_port,
@@ -44,6 +46,21 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
         .collect();
     let client_by_tunnel = state.stats.snapshot_all().await;
 
+    // 定时规则汇总（17 册 §6）：一次查询全部分组，不逐隧道查。
+    // 下次执行取「启用的规则里最早的一条」，停用的不参与，UI 显示才不会误导。
+    let schedule_rows = state.store.schedules().await?;
+    let mut schedule_by_tunnel: std::collections::HashMap<i64, Vec<&crate::store::ScheduleRow>> =
+        std::collections::HashMap::new();
+    for row in &schedule_rows {
+        schedule_by_tunnel
+            .entry(row.tunnel_id)
+            .or_default()
+            .push(row);
+    }
+
+    // 公网主机跟着列表一起给：公网地址 = 它 + 端口，UI 不该为了拼一行地址再拉一次设置
+    let public_host = state.store.public_host().await?;
+
     let mut items = Vec::with_capacity(tunnels.len());
     for tunnel in &tunnels {
         let (client_name, local) = names
@@ -51,15 +68,31 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
             .copied()
             .unwrap_or(("-", false));
         let mut value = tunnel_json(tunnel, client_name, local);
+        // 拼好的公网地址：表格里直接展示，省掉前端「主机 + 端口」的拼接与作用域依赖
+        value["public_addr"] = json!(format!("{public_host}:{}", tunnel.public_port));
         if let Some(stat) = server_by_tunnel.get(&tunnel.id) {
             value["stats"] = json!(stat);
         }
         if let Some(stat) = client_by_tunnel.get(&(tunnel.client_id, tunnel.id)) {
             value["client_stats"] = json!(stat);
         }
+        let rules = schedule_by_tunnel
+            .get(&tunnel.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut upcoming: Vec<&crate::store::ScheduleRow> = rules
+            .iter()
+            .filter(|row| row.is_enabled() && row.next_run_at.is_some())
+            .copied()
+            .collect();
+        upcoming.sort_by_key(|row| row.next_run_at.unwrap_or(i64::MAX));
+        value["schedule_count"] = json!(rules.len() as i64);
+        value["schedule_enabled"] = json!(upcoming.len() as i64);
+        value["schedule_next_at"] = json!(upcoming.first().and_then(|row| row.next_run_at));
+        value["schedule_next_action"] = json!(upcoming.first().map(|row| row.action.as_str()));
         items.push(value);
     }
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!({ "items": items, "public_host": public_host })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +126,9 @@ pub(super) struct CreateTunnel {
     /// 隧道级并发连接上限（0 = 不限；UDP 隧道只能为 0）
     #[serde(default)]
     max_conns: Option<i64>,
+    /// 拒绝连接入表三态：-1 跟随全局（缺省）/ 0 强制不记 / 1 强制记录
+    #[serde(default)]
+    log_denied: Option<i64>,
     /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
     #[serde(default)]
     proxy_proto: Option<String>,
@@ -169,6 +205,8 @@ pub(super) async fn create_tunnel(
                 deny_countries: &deny_countries,
                 rate_kbps: body.rate_kbps.unwrap_or(0).max(0),
                 max_conns: body.max_conns.unwrap_or(0),
+                // 缺省「跟随全局」：显式传值才覆盖，且由 store 校验 -1..=1
+                log_denied: body.log_denied.unwrap_or(-1),
                 proxy_proto: body.proxy_proto.as_deref().unwrap_or("none").trim(),
             },
         )
@@ -188,10 +226,11 @@ pub(super) async fn create_tunnel(
         Some(format!(
             "client={} name={name} kind={kind} port={public_port} target={target_host}:{} \
              allow_countries={allow_countries:?} deny_countries={deny_countries:?} \
-             max_conns={}",
+             max_conns={} log_denied={}",
             client.name,
             body.target_port,
-            body.max_conns.unwrap_or(0)
+            body.max_conns.unwrap_or(0),
+            body.log_denied.unwrap_or(-1)
         )),
     )
     .await;
@@ -261,6 +300,9 @@ pub(super) async fn update_tunnel(
     // 只会是负数或超上界时由 store 拒绝（422）：这里不做 `clamp`，否则「填错了却
     // 静默变成不限」比报错更难查
     let max_conns = object.get("max_conns").and_then(Value::as_i64);
+    // 三态：越界由 store 拒绝（422），这里不做 clamp——「填错了却静默变成跟随全局」
+    // 与 max_conns 同一个道理，比报错更难查
+    let log_denied = object.get("log_denied").and_then(Value::as_i64);
     let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
 
     // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
@@ -295,6 +337,7 @@ pub(super) async fn update_tunnel(
                 deny_countries: deny_countries.as_deref(),
                 rate_kbps,
                 max_conns,
+                log_denied,
                 proxy_proto,
             },
         )
@@ -327,7 +370,7 @@ pub(super) async fn update_tunnel(
         Some(format!(
             "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
              allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?} \
-             max_conns={:?} proxy_proto={:?}",
+             max_conns={:?} log_denied={:?} proxy_proto={:?}",
             name,
             enabled,
             target_host,
@@ -339,6 +382,7 @@ pub(super) async fn update_tunnel(
             deny_countries.as_deref(),
             rate_kbps,
             max_conns,
+            log_denied,
             proxy_proto
         )),
     )

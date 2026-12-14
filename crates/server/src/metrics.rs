@@ -18,6 +18,9 @@ static GEO_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_GLOBAL_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_LOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
 static TUNNEL_RESTARTS: AtomicU64 = AtomicU64::new(0);
+static SCHEDULE_FIRED: AtomicU64 = AtomicU64::new(0);
+static SCHEDULE_FAILED: AtomicU64 = AtomicU64::new(0);
+static SCHEDULE_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 /// 数据面累计流量（进程级，只会递增）
 ///
@@ -112,6 +115,33 @@ pub fn tunnel_restart_inc() {
 
 pub fn tunnel_restart_total() -> u64 {
     TUNNEL_RESTARTS.load(Ordering::Relaxed)
+}
+
+/// 定时规则到点执行的次数（17 册；暂停期间不执行，不计入）
+pub fn schedule_fired_inc() {
+    SCHEDULE_FIRED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn schedule_fired_total() -> u64 {
+    SCHEDULE_FIRED.load(Ordering::Relaxed)
+}
+
+/// 定时调度本轮失败的次数（DB 错误等；规则保持到期、退避重试）
+pub fn schedule_failed_inc() {
+    SCHEDULE_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn schedule_failed_total() -> u64 {
+    SCHEDULE_FAILED.load(Ordering::Relaxed)
+}
+
+/// 定时调度任务心跳超时后被重建的次数（大于 0 表示调度器曾经静默死亡）
+pub fn schedule_restarts_inc() {
+    SCHEDULE_RESTARTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn schedule_restarts_total() -> u64 {
+    SCHEDULE_RESTARTS.load(Ordering::Relaxed)
 }
 
 /// 以兼容窗口内旧协议版本成功接入的次数（该升级了）

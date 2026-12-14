@@ -35,6 +35,9 @@ pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Res
             if key == Selection::KEY {
                 // 运行中的服务端把它缓存在内存里；CLI 只写库，热生效走管理面
                 println!("已写入 {key} = {value}（运行中的服务端请用管理面改，可热生效）");
+            } else if key == "log_denied_connections" {
+                // CLI 是另一个进程，唤不醒服务端里的 supervisor，只能等兜底轮询重算
+                println!("已写入 {key} = {value}（运行中的服务端最迟 15s 生效；急用请走管理面）");
             } else {
                 println!("已写入 {key} = {value}");
             }

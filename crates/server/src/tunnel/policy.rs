@@ -62,7 +62,7 @@ struct DenyLog {
 }
 
 /// 这一次拒绝要不要打日志
-enum DenyNote {
+enum DenyEvent {
     /// 窗口内，只累计
     Skip,
     /// 首次（或上一个窗口早已结束后的第一条）：完整 warn
@@ -71,12 +71,39 @@ enum DenyNote {
     Summary { suppressed: u64 },
 }
 
+/// 一次国家拒绝的归因，交给调用方决定要不要落一行连接日志
+///
+/// 与 [`DenyEvent`] 分开：那个是「这行控制台日志要不要打」，这个是「这条记录该写什么」。
+/// `suppressed` 与被合并掉的控制台日志是同一个数——**同一事件只有一套口径**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DenyNote {
+    pub(crate) scope: DenyScope,
+    pub(crate) class: Class,
+    /// 上一个窗口被合并掉的条数（0 = 不写这一段）
+    pub(crate) suppressed: u64,
+}
+
+impl DenyNote {
+    /// 写进 `connection_logs.error` 的文案
+    pub(crate) fn text(&self) -> String {
+        let scope = match self.scope {
+            DenyScope::Global => "全局",
+            DenyScope::Tunnel => "隧道",
+        };
+        let mut text = format!("来源国家被拒绝（{scope}名单 · {}）", self.class.label());
+        if self.suppressed > 0 {
+            text.push_str(&format!("：上一窗口另有 {} 次", self.suppressed));
+        }
+        text
+    }
+}
+
 impl DenyLog {
-    fn note(&self, now: i64) -> DenyNote {
+    fn note(&self, now: i64) -> DenyEvent {
         let _pending = self.pending.fetch_add(1, Ordering::Relaxed);
         let next = self.next_at.load(Ordering::Relaxed);
         if next != 0 && now < next {
-            return DenyNote::Skip;
+            return DenyEvent::Skip;
         }
         // CAS 抢占输出权：并发下只有一个线程打日志，其余照常累计
         if self
@@ -89,14 +116,14 @@ impl DenyLog {
             )
             .is_err()
         {
-            return DenyNote::Skip;
+            return DenyEvent::Skip;
         }
         // 本次这一条单独算，不重复计入「被合并」的数
         let suppressed = self.pending.swap(0, Ordering::Relaxed).saturating_sub(1);
         if next == 0 {
-            DenyNote::First
+            DenyEvent::First
         } else {
-            DenyNote::Summary { suppressed }
+            DenyEvent::Summary { suppressed }
         }
     }
 }
@@ -147,19 +174,14 @@ impl SourcePolicy {
         }
     }
 
-    /// 规则为空时返回 `true`，调用方不必先查 is_open
+    /// 来源规则判定；`None` 表示这条隧道没有配来源规则（放行一切）
     ///
-    /// 这里**不克隆规则**：UDP 每个包都会走一遍（见 `udp::run`），克隆两个 `Vec`
-    /// 等于给高 pps 场景加一份无谓的分配。锁只覆盖纯内存判定，写侧（配置变更）极少。
-    ///
-    /// `pub(crate)` 是为了让 UDP 数据面也能复用同一份判定：UDP 没有 accept 环节，
-    /// 只能在建会话（收第一个包）时按来源判断。
-    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
+    /// TCP / UDP 数据面共用这一个入口：调用方刚判过一次就拿到了「命中哪一条」，
+    /// 不该为了文案再进一次锁、再扫一遍规则表。放行判断用
+    /// `matches!(verdict, None | Some(AclVerdict::Allow))`。
+    pub(crate) fn acl_verdict(&self, ip: IpAddr) -> Option<crate::acl::AclVerdict> {
         let guard = self.acl.lock().unwrap_or_else(|err| err.into_inner());
-        match guard.as_ref() {
-            Some(acl) => acl.permits(ip),
-            None => true,
-        }
+        guard.as_ref().map(|acl| acl.check(ip))
     }
 
     /// 国家判定：全局 ∧ 隧道，一次查库
@@ -198,10 +220,20 @@ impl SourcePolicy {
     }
 
     /// 记一次国家拒绝：指标 + 节流日志（TCP 与 UDP 共用，口径一致）
-    pub(crate) fn note_country_denied(&self, tunnel_id: i64, peer: SocketAddr, gate: &CountryGate) {
+    ///
+    /// 返回 `Some` 表示「本窗口该落一行连接日志」，文案由调用方交给 `connlog`。
+    /// 控制台那行与库里那行因此**严格同源**——若让拒绝入表另起一套节流窗口，
+    /// 同一事件就会出现「日志说首次、库里说上一窗口 36 次」两种口径。
+    #[must_use = "拿到 Some 表示这一窗口要落一行拒绝记录"]
+    pub(crate) fn note_country_denied(
+        &self,
+        tunnel_id: i64,
+        peer: SocketAddr,
+        gate: &CountryGate,
+    ) -> Option<DenyNote> {
         crate::metrics::geo_denied_inc();
         let CountryGate::Deny { scope, class } = *gate else {
-            return;
+            return None;
         };
         if scope == DenyScope::Global {
             crate::metrics::geo_global_denied_inc();
@@ -213,24 +245,38 @@ impl SourcePolicy {
             .deny_cause(class);
         let now = crate::store::now_ms();
         match self.deny_log.note(now) {
-            DenyNote::Skip => {}
-            DenyNote::First => tracing::warn!(
-                tunnel_id,
-                %peer,
-                country = %class.label(),
-                scope = %scope.as_str(),
-                cause = %cause,
-                "来源国家被拒绝（首次；同一隧道每 60s 汇总一次）"
-            ),
-            DenyNote::Summary { suppressed } => tracing::info!(
-                tunnel_id,
-                country = %class.label(),
-                scope = %scope.as_str(),
-                cause = %cause,
-                suppressed,
-                %peer,
-                "来源国家拒绝汇总（上一窗口）"
-            ),
+            DenyEvent::Skip => None,
+            DenyEvent::First => {
+                tracing::warn!(
+                    tunnel_id,
+                    %peer,
+                    country = %class.label(),
+                    scope = %scope.as_str(),
+                    cause = %cause,
+                    "来源国家被拒绝（首次；同一隧道每 60s 汇总一次）"
+                );
+                Some(DenyNote {
+                    scope,
+                    class,
+                    suppressed: 0,
+                })
+            }
+            DenyEvent::Summary { suppressed } => {
+                tracing::info!(
+                    tunnel_id,
+                    country = %class.label(),
+                    scope = %scope.as_str(),
+                    cause = %cause,
+                    suppressed,
+                    %peer,
+                    "来源国家拒绝汇总（上一窗口）"
+                );
+                Some(DenyNote {
+                    scope,
+                    class,
+                    suppressed,
+                })
+            }
         }
     }
 
@@ -466,25 +512,55 @@ mod tests {
     #[test]
     fn deny_log_emits_first_then_summarizes() {
         let log = DenyLog::default();
-        assert!(matches!(log.note(1_000), DenyNote::First));
+        assert!(matches!(log.note(1_000), DenyEvent::First));
         for _ in 0..3 {
-            assert!(matches!(log.note(1_100), DenyNote::Skip));
+            assert!(matches!(log.note(1_100), DenyEvent::Skip));
         }
         match log.note(70_000) {
-            DenyNote::Summary { suppressed } => assert_eq!(suppressed, 3),
+            DenyEvent::Summary { suppressed } => assert_eq!(suppressed, 3),
             _ => panic!("窗口到点必须输出汇总"),
         }
-        assert!(matches!(log.note(70_001), DenyNote::Skip));
+        assert!(matches!(log.note(70_001), DenyEvent::Skip));
     }
 
     /// 同一时刻多个线程同时到点：只有一个能拿到输出权（不刷屏）
     #[test]
     fn deny_log_cas_allows_one_output_per_window() {
         let log = DenyLog::default();
-        assert!(matches!(log.note(1_000), DenyNote::First));
+        assert!(matches!(log.note(1_000), DenyEvent::First));
         let a = log.note(61_000);
         let b = log.note(61_000);
-        assert!(matches!(a, DenyNote::Summary { .. }));
-        assert!(matches!(b, DenyNote::Skip));
+        assert!(matches!(a, DenyEvent::Summary { .. }));
+        assert!(matches!(b, DenyEvent::Skip));
+    }
+
+    /// 拒绝记录的文案：次数说的是**上一个窗口**，没有合并过就不写这一段
+    #[test]
+    fn deny_note_text_reports_previous_window_only() {
+        let class = Class::Country(crate::geo::Country::parse("XK").unwrap());
+        let note = DenyNote {
+            scope: DenyScope::Tunnel,
+            class,
+            suppressed: 0,
+        };
+        assert_eq!(note.text(), "来源国家被拒绝（隧道名单 · XK）");
+
+        let note = DenyNote {
+            suppressed: 36,
+            ..note
+        };
+        assert_eq!(
+            note.text(),
+            "来源国家被拒绝（隧道名单 · XK）：上一窗口另有 36 次"
+        );
+        assert!(
+            DenyNote {
+                scope: DenyScope::Global,
+                ..note
+            }
+            .text()
+            .contains("全局名单"),
+            "全局与隧道两级要在文案里分得开"
+        );
     }
 }

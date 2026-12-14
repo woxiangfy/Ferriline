@@ -310,6 +310,12 @@ impl Loaded {
         if let Some(map) = overrides.as_object_mut() {
             map.retain(|key, value| key != "preset" && !value.is_null());
         }
+        // 非空覆盖项的键名清单（additive）：SDUI 的「清除全部覆盖」动作要把它原样
+        // 发回 `reset`——内核表达式读不出对象键名，服务端必须替它列好。
+        let override_keys: Vec<&str> = overrides
+            .as_object()
+            .map(|map| map.keys().map(String::as_str).collect())
+            .unwrap_or_default();
         serde_json::json!({
             "preset": self.preset.as_str(),
             "effective": self.settings,
@@ -321,6 +327,7 @@ impl Loaded {
                 Preset::Compat.as_str(): Preset::Compat.baseline(),
             },
             "overrides": overrides,
+            "override_keys": override_keys,
             "allow_insecure": self.allow_insecure,
             "allow_plaintext_token": self.allow_plaintext_token,
             "secure_carriers_only": self.preset.requires_secure_carrier(),
@@ -350,6 +357,79 @@ fn ranges(field: &'static str) -> (u32, u32) {
         "probe_rate_per_min" => (0, 100_000),
         _ => (0, u32::MAX),
     }
+}
+
+/// 数值字段清单（`SECURITY_KEYS` 的子集）：SDUI 表单用 `input-text` 承载数值，
+/// 提交的是字符串；这里的顺序与 `Patch` 字段一一对应。
+const UI_NUMBER_KEYS: &[&str] = &[
+    "max_clients",
+    "max_tunnels_per_client",
+    "max_streams_per_client",
+    "max_conns_global",
+    "max_conns_per_ip",
+    "accept_rate_per_tunnel",
+    "token_ttl_days",
+    "token_grace_hours",
+    "enroll_ttl_hours",
+    "fail_window_secs",
+    "fail_threshold",
+    "block_secs",
+    "probe_rate_per_min",
+];
+
+/// SDUI 全量提交的归一化（`PATCH /api/security` 专用，16-ui-sdui.md §16）。
+///
+/// 内核表单没有「只提交改动项」的能力：策略页一次提交全部字段。直接落库会把每个字段
+/// 都钉成显式覆盖，切换预设后它们永远不跟随新基线。两处归一，语义与经典界面的草稿
+/// 模型一致（index.html「改回与基线相同的值时回到继承」）：
+///
+/// 1. `input-text` 提交的字符串数字转回 JSON 数字；空串视为未提交（数值没有「清空」
+///    语义，基线总有值）。
+/// 2. 与生效预设基线相同的值从请求体摘掉、并入 `reset`——「改回基线值」回到继承，
+///    已存的覆盖被移除而不是被钉死。国家名单不参与：它是字符串且「清空」必须显式
+///    发空串，摘掉会让覆盖清不掉。
+///
+/// `reset` 是请求体里显式给的恢复清单，返回值是并入自动恢复项后的完整清单。
+pub fn normalize_ui_patch(
+    body: &mut serde_json::Value,
+    fallback: Preset,
+    mut reset: Vec<String>,
+) -> Vec<String> {
+    let Some(map) = body.as_object_mut() else {
+        return reset;
+    };
+    for key in UI_NUMBER_KEYS {
+        let Some(Value::String(text)) = map.get(*key) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            map.remove(*key);
+        } else if let Ok(number) = text.parse::<u64>() {
+            map.insert((*key).to_string(), Value::from(number));
+        }
+    }
+    let preset = map
+        .get("preset")
+        .and_then(|value| serde_json::from_value::<Preset>(value.clone()).ok())
+        .unwrap_or(fallback);
+    let baseline = serde_json::to_value(preset.baseline()).expect("预设基线一定能序列化");
+    for key in UI_NUMBER_KEYS
+        .iter()
+        .copied()
+        .chain(["ip_allowlist_enabled", "decoy_response"])
+    {
+        let matches_baseline = map
+            .get(key)
+            .is_some_and(|value| baseline.get(key) == Some(value));
+        if matches_baseline {
+            map.remove(key);
+            if !reset.iter().any(|item| item == key) {
+                reset.push(key.to_string());
+            }
+        }
+    }
+    reset
 }
 
 impl Settings {
@@ -893,5 +973,104 @@ mod tests {
         let geo = security.global_geo();
         assert!(!geo.rule().is_open(), "非法名单不能被当成「未启用」");
         assert!(!geo.rule().decide(crate::geo::Class::Unknown));
+    }
+
+    /// SDUI 表单提交 `input-text` 的字符串数字：必须转回 JSON 数字才能反序列化成 `Patch`
+    #[test]
+    fn normalize_converts_string_numbers_and_drops_empty_ones() {
+        let mut body = serde_json::json!({
+            "max_clients": "123",
+            "fail_threshold": "",
+            "decoy_response": "unauthorized",
+        });
+        let reset = normalize_ui_patch(&mut body, Preset::Balanced, Vec::new());
+        assert_eq!(body["max_clients"], serde_json::json!(123));
+        assert!(body.get("fail_threshold").is_none(), "空串 = 未提交");
+        assert_eq!(body["decoy_response"], serde_json::json!("unauthorized"));
+        assert_eq!(reset, Vec::<String>::new(), "空串不算恢复继承");
+    }
+
+    /// 等于基线的值自动并入 reset（「改回基线值 = 回到继承」）；
+    /// 国家名单是例外——「清空」必须显式发空串，摘掉会让覆盖清不掉
+    #[test]
+    fn normalize_sends_baseline_equal_values_back_to_inherit() {
+        let strict = Preset::Strict.baseline();
+        let mut body = serde_json::json!({
+            "preset": "strict",
+            "max_streams_per_client": strict.max_streams_per_client,
+            "ip_allowlist_enabled": strict.ip_allowlist_enabled,
+            "decoy_response": strict.decoy_response.as_str(),
+            "allow_countries": "",
+            "deny_countries": "RU",
+        });
+        let reset = normalize_ui_patch(&mut body, Preset::Balanced, vec!["fail_threshold".into()]);
+        assert!(body.get("max_streams_per_client").is_none());
+        assert!(body.get("ip_allowlist_enabled").is_none());
+        assert!(body.get("decoy_response").is_none());
+        assert_eq!(body["allow_countries"], serde_json::json!(""));
+        assert_eq!(body["deny_countries"], serde_json::json!("RU"));
+        // 请求体里显式给的 reset 与自动恢复项合并且去重；preset 留在请求体里
+        assert_eq!(
+            reset,
+            vec![
+                "fail_threshold".to_string(),
+                "max_streams_per_client".to_string(),
+                "ip_allowlist_enabled".to_string(),
+                "decoy_response".to_string(),
+            ]
+        );
+        assert_eq!(body["preset"], serde_json::json!("strict"));
+        // fallback：请求体没带 preset 时用当前预设
+        let mut body = serde_json::json!({ "max_clients": Preset::Compat.baseline().max_clients });
+        let reset = normalize_ui_patch(&mut body, Preset::Compat, Vec::new());
+        assert!(body.get("max_clients").is_none());
+        assert_eq!(reset, vec!["max_clients".to_string()]);
+    }
+
+    /// 与基线不同的值原样保留（不被归一化吃掉）
+    #[test]
+    fn normalize_keeps_values_that_differ_from_baseline() {
+        let mut body = serde_json::json!({ "max_clients": "499", "ip_allowlist_enabled": true });
+        let reset = normalize_ui_patch(&mut body, Preset::Balanced, Vec::new());
+        assert_eq!(body["max_clients"], serde_json::json!(499));
+        assert_eq!(body["ip_allowlist_enabled"], serde_json::json!(true));
+        assert_eq!(reset, Vec::<String>::new());
+    }
+
+    /// `UI_NUMBER_KEYS` 是手工清单：策略字段增减时漏改它，新字段就会静默绕过归一化
+    /// （字符串数字直接 422、或钉成覆盖）。这里用 `SECURITY_KEYS` 兜住全集。
+    #[test]
+    fn ui_number_keys_partition_security_keys() {
+        let mut covered: Vec<&str> = UI_NUMBER_KEYS
+            .iter()
+            .copied()
+            .chain([
+                "ip_allowlist_enabled",
+                "decoy_response",
+                "allow_countries",
+                "deny_countries",
+            ])
+            .collect();
+        covered.push("preset");
+        let mut uncovered: Vec<&str> = SECURITY_KEYS
+            .iter()
+            .copied()
+            .filter(|key| !covered.contains(key))
+            .collect();
+        let mut extra: Vec<&str> = covered
+            .iter()
+            .copied()
+            .filter(|key| !SECURITY_KEYS.contains(key))
+            .collect();
+        uncovered.sort_unstable();
+        extra.sort_unstable();
+        assert!(
+            uncovered.is_empty() && extra.is_empty(),
+            "UI_NUMBER_KEYS 与 SECURITY_KEYS 脱节：漏了 {uncovered:?}，多出 {extra:?}"
+        );
+        let mut all = covered.clone();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), covered.len(), "covered 清单自身有重复");
     }
 }

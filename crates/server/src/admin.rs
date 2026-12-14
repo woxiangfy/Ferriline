@@ -36,8 +36,11 @@ use crate::store::{
     TunnelRow, now_ms,
 };
 
-/// 内嵌管理页（零构建，单文件）
+/// 内嵌管理页（经典界面，零构建单文件；双轨期挂在 `/legacy`）
 const SHELL_HTML: &str = include_str!("ui/index.html");
+
+/// Schema 驱动外壳（P0 起挂在 `/sdui`，`[admin] ui = "sdui"` 时接管 `/`）
+const SDUI_SHELL_HTML: &str = include_str!("ui/shell.html");
 
 /// 随机入口前缀落盘的文件名（相对 `data_dir`）
 pub const ADMIN_PATH_FILE: &str = "admin.path";
@@ -160,6 +163,11 @@ pub fn render_shell(prefix: &str) -> Arc<String> {
     Arc::new(SHELL_HTML.replace("__FRL_BASE__", prefix))
 }
 
+/// 渲染 Schema 驱动外壳（注入入口前缀；两个外壳共用同一个替换占位符）
+pub fn render_sdui_shell(prefix: &str) -> Arc<String> {
+    Arc::new(SDUI_SHELL_HTML.replace("__FRL_BASE__", prefix))
+}
+
 /// 会话 Cookie 的 `Path`：有前缀时必须缩到前缀下
 ///
 /// 缩到前缀下有两个作用：同域反代的其它服务读不到 sid；浏览器也不会把 Cookie
@@ -277,10 +285,21 @@ pub struct AdminState {
     pub security: Arc<Security>,
     /// 接入点监管器：改接入点/承载后调 `reload` 立即生效（ADR-014，不需重启）
     pub bridge: Arc<crate::bridge::Bridge>,
+    /// 隧道定时开关调度器句柄（17 册）：写完规则后 `wake()` 立即重排，不必等兜底睡眠
+    ///
+    /// 消费方在第 3 步（规则 CRUD 接口）接线，落地后移除 allow
+    #[allow(dead_code)]
+    pub schedule: crate::schedule::Handle,
     /// 管理面是否走 TLS（决定会话 Cookie 要不要带 `Secure`）
     pub secure_cookie: bool,
     /// 注入过入口前缀的管理页 HTML（启动时渲染一次，不每请求替换上百 KB）
     pub shell: Arc<String>,
+    /// Schema 驱动外壳（同一份前缀注入后的 HTML）
+    pub sdui_shell: Arc<String>,
+    /// 入口前缀（`""` 或 `/abc`）：Schema 生成与静态产物链接都要用
+    pub ui_base: String,
+    /// `[admin] ui = "sdui"` 时 `/` 交给 Schema 驱动外壳；`classic` 时 `/` 仍是经典界面
+    pub sdui_default: bool,
     /// 会话 Cookie 的 `Path`（有前缀时缩到前缀下）
     pub cookie_path: String,
 }
@@ -320,6 +339,15 @@ pub async fn serve(
         )
         .route("/api/tunnels/{id}/stats", get(tunnel_stats))
         .route(
+            "/api/tunnels/{id}/schedules",
+            get(list_tunnel_schedules).post(create_schedule),
+        )
+        .route(
+            "/api/schedules/{id}",
+            patch(patch_schedule).delete(delete_schedule),
+        )
+        .route("/api/schedules/{id}/run", post(run_schedule))
+        .route(
             "/api/endpoints",
             get(list_endpoints)
                 .post(create_endpoint)
@@ -329,7 +357,7 @@ pub async fn serve(
         .route("/api/endpoints/reload", post(reload_endpoints))
         .route(
             "/api/endpoints/{id}",
-            axum::routing::delete(delete_endpoint),
+            patch(update_endpoint).delete(delete_endpoint),
         )
         // 换服务器级握手路径：路径被扫到时的应急手段（会让已发出的接入码失效）
         .route("/api/endpoints/rotate-path", post(rotate_bridge_path))
@@ -347,10 +375,15 @@ pub async fn serve(
         .route("/api/metrics", get(metrics_json))
         .route("/api/stats/traffic", get(traffic_series))
         .route("/api/logs/connections", get(connection_logs))
+        .merge(ui::api_router())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let app = Router::new()
-        .route("/", get(shell))
+        .route("/", get(entry_page))
+        // 双轨固定入口：不管默认给哪个，两个界面都能直达（验收与回退都靠它）
+        .route("/sdui", get(sdui_page))
+        .route("/legacy", get(legacy_page))
+        .merge(ui::asset_router())
         .route("/favicon.ico", get(favicon))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -377,7 +410,7 @@ pub async fn serve(
         // `nest` 把 `/abc` 映射到内部 `/`，但 `/abc/` 映射到内部 ``（空），不匹配 `/` 路由。
         // 所以「带尾斜杠的入口」要单独挂一次，否则用户手敲地址时页面 404、而探针正常。
         let entry = Router::new()
-            .route(&format!("{prefix}/"), get(shell))
+            .route(&format!("{prefix}/"), get(entry_page))
             .with_state(state);
         entry.nest(&prefix, app)
     };
@@ -588,18 +621,32 @@ async fn require_auth(State(state): State<AdminState>, mut req: Request, next: N
         return ApiError::Unauthorized("会话已过期，请重新登录".to_string()).into_response();
     };
 
-    // 写操作必须带 CSRF 头：跨站表单无法自定义请求头
+    // 写操作必须通过 CSRF 校验：优先级是「自定义头 > 同值 Cookie」
+    //
+    // 头是首选（跨站表单无法自定义头）；Cookie 回退是给 Schema 驱动的管理面用的——
+    // 那里的请求由内核发出，加不了头。双提交的安全性等价：攻击者既读不到 Cookie，
+    // 也设不了 Cookie，更设不了头；`SameSite=Lax` 进一步拦住跨站携带。
+    // 登录接口与 `/api/auth/*` 不在这个中间件后面，不受影响。
     let method = req.method();
     if !(method == axum::http::Method::GET
         || method == axum::http::Method::HEAD
         || method == axum::http::Method::OPTIONS)
     {
-        let token = req
+        let header_token = req
             .headers()
             .get("x-csrf-token")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        if token != session.csrf {
+        let presented = if header_token.is_empty() {
+            req.headers()
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| auth::cookie_value(raw, auth::CSRF_COOKIE))
+                .unwrap_or_default()
+        } else {
+            header_token
+        };
+        if presented != session.csrf {
             return ApiError::Forbidden("CSRF 校验失败".to_string()).into_response();
         }
     }
@@ -608,12 +655,38 @@ async fn require_auth(State(state): State<AdminState>, mut req: Request, next: N
     next.run(req).await
 }
 
-/// 内嵌管理页（前缀已在启动时注入 `BASE`）
-async fn shell(State(state): State<AdminState>) -> impl IntoResponse {
+/// 入口 `/`：按 `[admin] ui` 决定交给哪个外壳
+///
+/// 双轨期的默认值是 `classic`（升级后行为不变）；两个直达入口 `/sdui`、`/legacy`
+/// 永远可用，验收与回退都不需要改配置、不需要重启。
+async fn entry_page(State(state): State<AdminState>) -> Response {
+    if state.sdui_default {
+        sdui_page(State(state)).await
+    } else {
+        legacy_page(State(state)).await
+    }
+}
+
+/// Schema 驱动界面（外壳不含任何页面结构，结构全部走 `/api/ui/*`）
+async fn sdui_page(State(state): State<AdminState>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            // 外壳也可能随版本变化（embed 参数、helper），一律协商缓存
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        state.sdui_shell.to_string(),
+    )
+        .into_response()
+}
+
+/// 经典界面（旧单文件页；双轨期保留，P3 迁完后删除）
+async fn legacy_page(State(state): State<AdminState>) -> Response {
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         state.shell.to_string(),
     )
+        .into_response()
 }
 
 /// 前缀**内**的未知路径：统一 404，与「这个路径本来就不存在」逐字相同
@@ -649,10 +722,12 @@ mod login;
 mod logs;
 mod overview;
 mod policy_api;
+mod schedules;
 mod settings;
 mod snapshots;
 mod traffic;
 mod tunnels;
+mod ui;
 
 use self::audit::*;
 use self::clients::*;
@@ -663,6 +738,7 @@ use self::login::*;
 use self::logs::*;
 use self::overview::*;
 use self::policy_api::*;
+use self::schedules::*;
 use self::settings::*;
 use self::snapshots::*;
 use self::traffic::*;

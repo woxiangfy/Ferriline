@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// 连接日志的查询条件（三个都可选，全部下推到 SQL）
+///
+/// 为什么必须下推而不是「取最近的再在前端筛」：拒绝记录是每隧道每规则 1 行/分钟，
+/// 几十条被扫的隧道几分钟就能占满 200 条上限——行数上限还差两个数量级，
+/// 界面已经看不到正常记录了。
+///
+/// 「正常 / 失败 / 拒绝」是**两个维度**：`正常 / 失败` 是 `stage = conn` 下 `error`
+/// 有无，`拒绝` 才是 `stage = denied`。只加 `stage` 的话选「失败」仍会被截断。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnLogFilter<'a> {
+    /// `Some("conn")` / `Some("denied")`；调用方负责校验取值
+    pub stage: Option<&'a str>,
+    pub tunnel_id: Option<i64>,
+    /// `Some(true)` 只看有 `error` 的，`Some(false)` 只看没有的
+    pub errors: Option<bool>,
+}
+
 impl Store {
     pub async fn insert_connection_logs(&self, entries: &[ConnLogEntry]) -> Result<()> {
         if entries.is_empty() {
@@ -9,7 +26,8 @@ impl Store {
         }
         let mut builder = sqlx::QueryBuilder::new(
             "INSERT INTO connection_logs
-                (tunnel_id, client_id, remote, started_at, ended_at, bytes_in, bytes_out, error) ",
+                (tunnel_id, client_id, remote, started_at, ended_at, bytes_in, bytes_out, error,
+                 stage) ",
         );
         builder.push_values(entries, |mut row, entry| {
             row.push_bind(entry.tunnel_id)
@@ -19,19 +37,42 @@ impl Store {
                 .push_bind(entry.ended_at)
                 .push_bind(entry.bytes_in)
                 .push_bind(entry.bytes_out)
-                .push_bind(&entry.error);
+                .push_bind(entry.error.as_deref())
+                .push_bind(entry.stage);
         });
         builder.build().execute(&self.pool).await?;
         Ok(())
     }
 
-    /// 最近的连接日志（新的在前）
-    pub async fn recent_connection_logs(&self, limit: i64) -> Result<Vec<ConnLogRow>> {
+    /// 最近的连接日志（新的在前），可按阶段 / 隧道 / 有无错误过滤
+    ///
+    /// 只有一条 SQL：三个 `WHERE` 都是「参数为空即不过滤」，不要按组合写成四份。
+    /// 它们都能走 `idx_conn_logs_time` 的前缀扫描（`ORDER BY started_at DESC` 命中索引，
+    /// 过滤在扫描时进行）。被扫隧道多时会扫得深，那时再补 `(stage, started_at)` 或
+    /// 部分索引（见 `migrations/0003_denied_conn_logs.sql` 的注释）。
+    pub async fn recent_connection_logs(
+        &self,
+        limit: i64,
+        filter: ConnLogFilter<'_>,
+    ) -> Result<Vec<ConnLogRow>> {
+        // 同一参数出现两次（`? IS NULL OR col = ?`），按出现顺序绑定即可：
+        // 用编号参数（`?1`）也能跑，但重复绑定不依赖驱动的参数下标约定。
         let rows = sqlx::query_as::<_, ConnLogRow>(
             "SELECT id, tunnel_id, client_id, remote, started_at, ended_at,
-                    bytes_in, bytes_out, error
-             FROM connection_logs ORDER BY started_at DESC, id DESC LIMIT ?",
+                    bytes_in, bytes_out, error, stage
+               FROM connection_logs
+              WHERE (? IS NULL OR stage = ?)
+                AND (? IS NULL OR tunnel_id = ?)
+                AND (? IS NULL OR (error IS NOT NULL) = ?)
+              ORDER BY started_at DESC, id DESC
+              LIMIT ?",
         )
+        .bind(filter.stage)
+        .bind(filter.stage)
+        .bind(filter.tunnel_id)
+        .bind(filter.tunnel_id)
+        .bind(filter.errors)
+        .bind(filter.errors)
         .bind(limit.clamp(1, 1000))
         .fetch_all(&self.pool)
         .await?;

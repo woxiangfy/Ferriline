@@ -149,6 +149,24 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     );
     counter(
         &mut out,
+        "frl_schedule_fired_total",
+        "定时规则到点执行的次数（全局暂停期间不执行、不计入）",
+        crate::metrics::schedule_fired_total().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_schedule_failed_total",
+        "定时调度本轮失败 + 规则无法执行（动作非法 / 隧道行缺失，已标 error 并滚动）的次数；持续增长要查数据库",
+        crate::metrics::schedule_failed_total().to_string(),
+    );
+    counter(
+        &mut out,
+        "frl_schedule_restarts_total",
+        "定时调度任务心跳超时后重建的次数（大于 0 表示调度器曾经静默死亡）",
+        crate::metrics::schedule_restarts_total().to_string(),
+    );
+    counter(
+        &mut out,
         "frl_admin_miss_total",
         "管理面未命中的请求数（前缀之外被断连 + 前缀之内 404；扫描信号，接了 fail2ban 也看它）",
         crate::metrics::admin_miss_total().to_string(),

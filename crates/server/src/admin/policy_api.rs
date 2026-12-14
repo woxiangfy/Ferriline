@@ -22,8 +22,9 @@ pub(super) async fn patch_security(
         }
     }
     for key in object.keys() {
-        // `reset` 是「把这几项恢复成继承基线」的指令数组，不是策略字段本身
-        if key == "reset" {
+        // `reset` 是「把这几项恢复成继承基线」的指令数组、`clear_overrides` 是 SDUI
+        // 预设卡的「同时清除全部覆盖」勾选——都是指令，不是策略字段本身
+        if key == "reset" || key == "clear_overrides" {
             continue;
         }
         if !security::SECURITY_KEYS.contains(&key.as_str()) {
@@ -33,7 +34,8 @@ pub(super) async fn patch_security(
 
     // 先取出 reset（若有），再把它从请求体里摘掉，剩下的才是策略字段
     let mut rest = body.clone();
-    let reset_keys: Vec<String> = match rest.as_object_mut().and_then(|map| map.remove("reset")) {
+    let mut reset_keys: Vec<String> = match rest.as_object_mut().and_then(|map| map.remove("reset"))
+    {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
             .into_iter()
@@ -50,6 +52,22 @@ pub(super) async fn patch_security(
             )));
         }
     };
+
+    // SDUI 预设卡的「同时清除全部覆盖」随 dirty values 上送 `clear_overrides: true`。
+    // 内核 api.data 的表达式作用域够不着表单 values，reset 清单只能由服务端展开
+    // （16-ui-sdui.md §16.3）：摘掉指令字段，reset 扩充为**本次提交前**存储的全部覆盖键
+    // （与「清除全部覆盖」按钮的 reset 同源）。经典界面不发这个字段，恒等。
+    let clear_overrides = rest
+        .as_object_mut()
+        .and_then(|map| map.remove("clear_overrides"))
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false);
+
+    // SDUI 全量提交的归一化（16-ui-sdui.md §16）：字符串数字转回数字、
+    // 等于基线的值并入 reset（「改回基线值 = 回到继承」）。
+    // 经典界面发的是「改动过的项」的数字/布尔，两处归一对它都是恒等变换。
+    reset_keys =
+        security::normalize_ui_patch(&mut rest, state.security.current().preset, reset_keys);
 
     let patch: security::Patch = serde_json::from_value(rest.clone())
         .map_err(|err| ApiError::Unprocessable(format!("策略参数非法: {err}")))?;
@@ -75,6 +93,18 @@ pub(super) async fn patch_security(
         .as_deref()
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default();
+    if clear_overrides
+        && let Some(map) = serde_json::to_value(&merged_patch)
+            .unwrap_or(Value::Null)
+            .as_object_mut()
+    {
+        map.retain(|key, value| key != "preset" && !value.is_null());
+        for key in map.keys() {
+            if !reset_keys.iter().any(|item| item == key) {
+                reset_keys.push(key.clone());
+            }
+        }
+    }
     // 用新提交的字段覆盖旧字段
     merged_patch.merge_from(&patch);
     merged_patch.preset = Some(preset);

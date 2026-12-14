@@ -85,76 +85,45 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         created_at: row.created_at,
     })
     .collect();
-    let tunnels = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            String,
-        ),
-    >(
-        "SELECT c.name, t.name, t.kind, t.public_port, t.sni_host, t.target_host, t.target_port,
-                t.enabled, t.allow_cidrs, t.deny_cidrs, t.allow_countries, t.deny_countries,
-                t.rate_kbps, t.max_conns, t.proxy_proto
+    let tunnels = sqlx::query_as::<_, TunnelExportRow>(
+        "SELECT c.name AS client, t.name AS name, t.kind AS kind, t.public_port AS public_port,
+                t.sni_host AS sni_host, t.target_host AS target_host,
+                t.target_port AS target_port, t.enabled AS enabled,
+                t.allow_cidrs AS allow_cidrs, t.deny_cidrs AS deny_cidrs,
+                t.allow_countries AS allow_countries, t.deny_countries AS deny_countries,
+                t.rate_kbps AS rate_kbps, t.max_conns AS max_conns,
+                t.log_denied AS log_denied, t.proxy_proto AS proxy_proto
          FROM tunnels t JOIN clients c ON c.id = t.client_id ORDER BY t.id",
     )
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(
-        |(
-            client,
-            name,
-            kind,
-            public_port,
-            sni_host,
-            target_host,
-            target_port,
-            enabled,
-            allow_cidrs,
-            deny_cidrs,
-            allow_countries,
-            deny_countries,
-            rate_kbps,
-            max_conns,
-            proxy_proto,
-        )| TunnelExport {
-            client,
-            name,
-            kind,
-            public_port,
-            sni_host,
-            target_host,
-            target_port,
-            enabled,
-            allow_cidrs,
-            deny_cidrs,
-            allow_countries,
-            deny_countries,
-            rate_kbps,
-            max_conns,
-            proxy_proto,
-        },
-    )
+    .map(|row| TunnelExport {
+        client: row.client,
+        name: row.name,
+        kind: row.kind,
+        public_port: row.public_port,
+        sni_host: row.sni_host,
+        target_host: row.target_host,
+        target_port: row.target_port,
+        enabled: row.enabled,
+        allow_cidrs: row.allow_cidrs,
+        deny_cidrs: row.deny_cidrs,
+        allow_countries: row.allow_countries,
+        deny_countries: row.deny_countries,
+        rate_kbps: row.rate_kbps,
+        max_conns: row.max_conns,
+        log_denied: row.log_denied,
+        proxy_proto: row.proxy_proto,
+    })
     .collect();
 
     Ok(ConfigBundle {
-        // v6：隧道条目补上 PROXY protocol 注入模式（proxy_proto）。
+        // v9：隧道条目补 `log_denied`（拒绝连接入表三态，-1 = 跟随全局）。
+        // v8：隧道条目补 `max_conns`（隧道级并发上限，0 = 不限）。
         // v7：客户端条目补 `kind`——`local`（服务端自身）不进 bundle，导入端跳过
         // 内置归属，避免把一行没有凭据的内置记录写成有凭据的普通行。
-        // v8：隧道条目补 `max_conns`（隧道级并发上限，0 = 不限）。
+        // v6：隧道条目补上 PROXY protocol 注入模式（proxy_proto）。
         // v5：隧道条目补上数据面国家黑白名单（allow_countries / deny_countries）。
         // v4：ADR-016 把握手路径升为 settings.bridge_path，端点不再导出 `path`。
         // 旧文件照样能读：端点里多余的 `path` 键被 serde 忽略，设置里的 bridge_path 随
@@ -164,13 +133,37 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 8,
+        version: 9,
         exported_at: now_ms(),
         settings,
         endpoints,
         clients,
         tunnels,
     })
+}
+
+/// 导出用的隧道行：JOIN 出来的客户端名 + 全部隧道字段
+///
+/// 单独一个结构体而不是 `(String, String, …)` 元组：字段加到第 16 个时，元组的
+/// `FromRow` 实现已经到上限，而且逐位解构读不出哪个位置是哪一列。
+#[derive(sqlx::FromRow)]
+struct TunnelExportRow {
+    client: String,
+    name: String,
+    kind: String,
+    public_port: i64,
+    sni_host: String,
+    target_host: String,
+    target_port: i64,
+    enabled: i64,
+    allow_cidrs: String,
+    deny_cidrs: String,
+    allow_countries: String,
+    deny_countries: String,
+    rate_kbps: i64,
+    max_conns: i64,
+    log_denied: i64,
+    proxy_proto: String,
 }
 
 /// 导入实现（连接版，可在事务里调用）；**不**递增版本号，由调用方决定
@@ -299,8 +292,8 @@ pub(super) async fn import_config_on(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
-                 deny_countries, rate_kbps, max_conns, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+                 deny_countries, rate_kbps, max_conns, log_denied, proxy_proto)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(client_id, name) DO UPDATE SET
                  kind = excluded.kind, public_port = excluded.public_port,
                  sni_host = excluded.sni_host,
@@ -311,6 +304,7 @@ pub(super) async fn import_config_on(
                  deny_countries = excluded.deny_countries,
                  rate_kbps = excluded.rate_kbps,
                  max_conns = excluded.max_conns,
+                 log_denied = excluded.log_denied,
                  proxy_proto = excluded.proxy_proto",
         )
         .bind(client_id)
@@ -337,6 +331,9 @@ pub(super) async fn import_config_on(
         } else {
             tunnel.max_conns.clamp(0, MAX_TUNNEL_CONNS)
         })
+        // 三态夹到最近的合法值（负数 → -1 跟随全局，正数 → 1 强制记录），而不是
+        // 让整条隧道被跳过：一个可选字段写坏了不该连带丢掉端口与 ACL
+        .bind(tunnel.log_denied.clamp(-1, 1))
         // 非法模式按 none 导入：整条隧道跳过比丢一个可选字段代价大得多
         .bind(
             frl_proto::stream::ProxyMode::parse(&tunnel.proxy_proto)

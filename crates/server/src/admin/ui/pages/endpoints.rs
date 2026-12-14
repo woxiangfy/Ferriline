@@ -1,0 +1,462 @@
+//! 接入点页：监听端口与它允许的接入方式，含增删改与手动重载。
+//!
+//! 两条与旧页一致的原则：
+//!
+//! 1. **保存即重建监听**，不需要重启进程（ADR-014）；重载失败的接入点在「状态」列显示
+//!    「未监听」，实际监听的地址以监管器为准（`active_listen`）——期望态与运行态不一致
+//!    是最难查的一类问题，所以两列都摆出来。
+//! 2. 方式列表按位勾选，空列表在服务端会被拒绝（启用状态下没有方式等于绑了个没人能连的端口）。
+
+use serde_json::{Value, json};
+
+use super::super::ctx::UiCtx;
+use super::super::node::{Node, text};
+use super::super::parts::{
+    chain_button, chip, close, confirm, dismiss, drawer, half, mono, muted, row_actions,
+    row_button, stack, table,
+};
+
+/// 接入点变化由管理面写接口触发，页面本身低频；30s 只用来兜住 CLI 改动
+const REFRESH_MS: u64 = 30_000;
+
+pub fn schema(ctx: &UiCtx) -> Value {
+    let columns = json!([
+        {
+            "key": "name",
+            "label": "名称",
+            "body": stack(vec![
+                mono("${record.name}"),
+                muted("${record.active_listen ? '实际监听 ' + record.active_listen : '尚未监听'}"),
+            ]),
+        },
+        {
+            "key": "listen",
+            "label": "监听地址",
+            "width": 200,
+            "body": mono("${record.listen}"),
+        },
+        {
+            "key": "methods",
+            "label": "接入方式",
+            "body": text("${methodList(record.methods, '') || '-'}").build(),
+        },
+        {
+            "key": "status",
+            "label": "状态",
+            "width": 110,
+            "filterable": true,
+            "mapping": { "running": "生效中", "stopped": "未监听", "disabled": "已停用" },
+            "body": chip(
+                "${record.status === 'running' ? '生效中' : (record.status === 'stopped' ? '未监听' : '已停用')}",
+                "${record.status === 'running' ? 'success' : (record.status === 'stopped' ? 'warning' : 'medium')}",
+            ),
+        }
+    ]);
+
+    let body = vec![
+        Node::new("alert")
+            .prop("type", "info")
+            .prop("variant", "tonal")
+            .prop(
+                "text",
+                "一个接入点 = 一个监听端口 + 它允许的接入方式。所有接入点共用同一条握手路径，接入码里写的是方式并集。增删改保存后立即重建监听，不需重启。",
+            )
+            .test_id("endpoints-note"),
+        // 折叠卡：`items` 是节点级字段（写进 props 生效不了），整块直接给 JSON
+        Node::from(json!({
+            "type": "collapse",
+            "items": [{ "key": "new", "title": "新建接入点", "body": [create_form(ctx).build()] }],
+            "testId": "endpoints-create",
+        })),
+        Node::new("card")
+            .prop("title", "接入点")
+            .prop("subtitle", "${endpointsSummary(items)}")
+            .body([table(columns, Some("还没有接入点，服务端不会接受任何客户端接入"))
+                .prop("items", "${items}")
+                .prop("rowKey", "id")
+                .content("rowActions", [row_actions_cell(ctx)])])
+            .content("actions", [reload_button(ctx), rotate_path_button(ctx)])
+            .test_id("endpoints-table"),
+    ];
+
+    Node::new("page")
+        .source_with(json!({
+            "url": ctx.url("/api/endpoints"),
+            "autoRefresh": REFRESH_MS,
+        }))
+        .body(body)
+        .build()
+}
+
+/// 行操作：编辑 / 停用或启用 / 删除
+fn row_actions_cell(ctx: &UiCtx) -> Node {
+    row_actions(vec![
+        row_button("编辑", json!([edit_action(ctx)])),
+        row_button(
+            "停用",
+            json!([
+                confirm(
+                    "停用这个接入点？",
+                    "这个端口立即停止监听，正连着的客户端会被断开；配置保留，重新启用即恢复。",
+                    "停用",
+                    "warning",
+                ),
+                {
+                    "type": "request",
+                    "props": {
+                        "api": {
+                            "method": "PATCH",
+                            "url": ctx.url("/api/endpoints/${record.id}"),
+                            // 只发要改的字段：监听地址与方式沿用库里的值
+                            "data": { "enabled": false },
+                        },
+                        "messages": { "success": "已停用并要求重建监听" },
+                    },
+                },
+                { "type": "refreshPage" },
+            ]),
+        )
+        .visible_on("${record.enabled}"),
+        row_button(
+            "启用",
+            json!([
+                {
+                    "type": "request",
+                    "props": {
+                        "api": {
+                            "method": "PATCH",
+                            "url": ctx.url("/api/endpoints/${record.id}"),
+                            "data": { "enabled": true },
+                        },
+                        "messages": { "success": "已启用并要求重建监听" },
+                    },
+                },
+                { "type": "refreshPage" },
+            ]),
+        )
+        .visible_on("${!record.enabled}"),
+        row_button(
+            "删除",
+            json!([
+                confirm(
+                    "删除这个接入点？",
+                    "端口立即释放，仍在使用该端口的客户端会断开；删除后无法恢复。",
+                    "删除",
+                    "error",
+                ),
+                {
+                    "type": "request",
+                    "props": {
+                        "api": { "method": "DELETE", "url": ctx.url("/api/endpoints/${record.id}") },
+                        "messages": { "success": "已删除并要求重建监听" },
+                    },
+                },
+                { "type": "refreshPage" },
+            ]),
+        )
+        .prop("color", "error"),
+    ])
+}
+
+/// 新建接入点：名称 + 监听地址 + 方式
+fn create_form(ctx: &UiCtx) -> Node {
+    Node::new("form")
+        .prop("layout", "grid")
+        .prop("columns", 2)
+        .prop("actionsAlign", "end")
+        .prop(
+            "api",
+            json!({ "method": "POST", "url": ctx.url("/api/endpoints") }),
+        )
+        .prop("successMessage", "接入点已创建，监听已重建")
+        .prop(
+            "errorMessage",
+            "创建失败：名称重复、监听地址非法，或勾选的接入方式不可用",
+        )
+        .body([
+            Node::new("input-text")
+                .prop("name", "name")
+                .prop("label", "名称")
+                .prop("required", true)
+                .prop("maxlength", 64)
+                .prop("placeholder", "例如：公网 443")
+                .prop("hint", "仅用于标识，不参与连接"),
+            Node::new("input-text")
+                .prop("name", "listen")
+                .prop("label", "监听地址")
+                .prop("required", true)
+                .prop("placeholder", "0.0.0.0:443")
+                .prop(
+                    "hint",
+                    "形如 0.0.0.0:443；端口被占用时状态列会显示「未监听」",
+                ),
+            // 方式多选跨满整行：`style` 是节点级能力，不进 props
+            Node::new("wrapper")
+                .style(json!({ "gridColumn": "1 / -1" }))
+                .body([methods_field()]),
+        ])
+        .content(
+            "actions",
+            [
+                Node::new("button")
+                    .prop("text", "创建")
+                    .prop("color", "primary")
+                    .action(json!({ "type": "submit" })),
+                Node::new("button")
+                    .prop("text", "重置")
+                    .prop("variant", "outlined")
+                    .action(json!({ "type": "reset" })),
+            ],
+        )
+        .prop("onSuccess", json!([{ "type": "refreshPage" }]))
+}
+
+/// 编辑：监听地址、方式与启停都在同一张卡里（与旧页的「一行一条」一致）
+///
+/// 走 `api` 模式：`PATCH /api/endpoints/{id}` 只认 `listen` / `methods` / `enabled`，
+/// `initialValues: ${record}` 多带的 `id` / `status` 之类会被服务端忽略。
+fn edit_action(ctx: &UiCtx) -> Value {
+    drawer(
+        "编辑接入点",
+        json!({ "record": "${record}" }),
+        vec![
+            Node::new("form")
+                .prop("initialValues", "${record}")
+                .prop(
+                    "api",
+                    json!({
+                        "method": "PATCH",
+                        "url": ctx.url("/api/endpoints/${record.id}"),
+                    }),
+                )
+                .prop("successMessage", "已保存，监听已重建")
+                .prop(
+                    "errorMessage",
+                    "保存失败：监听地址非法，或启用状态下没有可用的接入方式",
+                )
+                .prop("actionsAlign", "end")
+                .body([
+                    half(
+                        Node::new("input-text")
+                            .prop("name", "listen")
+                            .prop("label", "监听地址")
+                            .prop("required", true)
+                            .prop("hint", "改动会重建监听"),
+                    ),
+                    methods_field().prop("span", 2),
+                    half(
+                        Node::new("switch")
+                            .prop("name", "enabled")
+                            .prop("label", "启用（关闭则停止监听）")
+                            .prop("color", "primary"),
+                    ),
+                ])
+                .content(
+                    "actions",
+                    [
+                        Node::new("button")
+                            .prop("text", "取消")
+                            .prop("variant", "outlined")
+                            .action(close()),
+                        Node::new("button")
+                            .prop("text", "保存")
+                            .prop("color", "primary")
+                            .action(json!({ "type": "submit" })),
+                    ],
+                )
+                .prop("onSuccess", json!([dismiss()])),
+        ],
+        vec![],
+    )
+}
+
+/// 接入方式多选：选项固定（协议名是代码里的事实），不勾选则由服务端填安全默认
+fn methods_field() -> Node {
+    Node::new("select")
+        .prop("name", "methods")
+        .prop("label", "接入方式")
+        .prop("multiple", true)
+        .prop("chips", true)
+        .prop("closableChips", true)
+        .prop(
+            "items",
+            json!([
+                { "label": "WSS（TLS 上的 WebSocket）", "value": "wss" },
+                { "label": "TLS（裸 TLS，开销最小）", "value": "tls" },
+                { "label": "HTTP 升级", "value": "httpupgrade" },
+                { "label": "QUIC", "value": "quic" },
+                { "label": "明文 WS", "value": "ws" },
+                { "label": "明文 TCP", "value": "tcp" },
+            ]),
+        )
+        .prop(
+            "hint",
+            "新建时留空 = 按安全默认勾选全部加密方式；明文方式必须显式勾选",
+        )
+}
+
+/// 手动重载监听：DB 被 CLI 改过、或上次重载有失败项时用
+fn reload_button(ctx: &UiCtx) -> Node {
+    chain_button(
+        "重载监听",
+        json!([
+            {
+                "type": "request",
+                "props": {
+                    "api": { "method": "POST", "url": ctx.url("/api/endpoints/reload") },
+                    // 重载可能部分失败：成功提示只说「已重建」，具体看状态列
+                    "messages": {
+                        "success": "已按当前配置重建监听，失败项会在状态列显示「未监听」",
+                    },
+                },
+            },
+            { "type": "refreshPage" },
+        ]),
+    )
+    .prop("variant", "outlined")
+    .prop("prependIcon", "mdi-refresh")
+}
+
+/// 换服务器级握手路径：会让已发出的接入码失效，必须确认
+fn rotate_path_button(ctx: &UiCtx) -> Node {
+    chain_button(
+        "换握手路径",
+        json!([
+            confirm(
+                "换一条服务器级握手路径？",
+                "路径是用来伪装流量的。换掉之后，所有已发出的接入码立即失效，客户端需要重新接入。",
+                "换路径",
+                "warning",
+            ),
+            {
+                "type": "request",
+                "props": {
+                    "api": { "method": "POST", "url": ctx.url("/api/endpoints/rotate-path") },
+                    "messages": {
+                        "success": "握手路径已更新，请重新生成接入码（旧码已失效）",
+                    },
+                },
+            },
+            { "type": "refreshPage" },
+        ]),
+    )
+    .prop("variant", "text")
+    .prop("prependIcon", "mdi-key")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Value {
+        super::schema(&UiCtx::new(""))
+    }
+
+    fn table_node(schema: &Value) -> &Value {
+        &schema["body"][2]["body"][0]
+    }
+
+    fn row_buttons(schema: &Value) -> Vec<Value> {
+        table_node(schema)["content"]["rowActions"][0]["body"]
+            .as_array()
+            .expect("表格 rowActions 里有一排按钮")
+            .clone()
+    }
+
+    fn chain(button: &Value) -> Vec<Value> {
+        button["onEvent"]["click"]["actions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("按钮没有动作链：{}", button["props"]["text"]))
+            .clone()
+    }
+
+    fn create_form(schema: &Value) -> &Value {
+        &schema["body"][1]["items"][0]["body"][0]
+    }
+
+    #[test]
+    fn create_form_posts_name_listen_and_methods() {
+        let schema = schema();
+        let form = create_form(&schema);
+        assert_eq!(form["type"], "form");
+        assert_eq!(form["props"]["api"]["method"], "POST");
+        assert_eq!(form["props"]["api"]["url"], "/api/endpoints");
+        let names: Vec<&str> = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["props"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["name", "listen"]);
+        // 方式多选在包装层里：直接放在 grid 里只有半列宽
+        let methods = &form["body"][2]["body"][0];
+        assert_eq!(methods["props"]["name"], "methods");
+        assert_eq!(methods["props"]["multiple"], true);
+        // 选项是静态数组（协议名是代码里的事实），不是接口地址
+        assert!(methods["props"]["items"].is_array());
+    }
+
+    #[test]
+    fn edit_sends_only_the_three_patchable_fields() {
+        let buttons = row_buttons(&schema());
+        let edit = &chain(&buttons[0])[0];
+        assert_eq!(edit["type"], "drawer");
+        let form = &edit["content"]["body"][0];
+        assert_eq!(form["props"]["api"]["method"], "PATCH");
+        assert_eq!(form["props"]["api"]["url"], "/api/endpoints/${record.id}");
+        assert_eq!(form["props"]["initialValues"], "${record}");
+        let names: Vec<&str> = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["props"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["listen", "methods", "enabled"]);
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
+    }
+
+    #[test]
+    fn row_actions_toggle_without_resending_the_whole_row() {
+        let buttons = row_buttons(&schema());
+        let labels: Vec<&str> = buttons
+            .iter()
+            .map(|b| b["props"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, vec!["编辑", "停用", "启用", "删除"]);
+        // 停用只发 enabled：监听地址与方式沿用库里的值（PATCH 语义）
+        let disable = chain(&buttons[1]);
+        assert_eq!(disable[0]["type"], "confirm");
+        assert_eq!(
+            disable[1]["props"]["api"]["data"],
+            json!({ "enabled": false })
+        );
+        assert_eq!(
+            disable[1]["props"]["api"]["url"],
+            "/api/endpoints/${record.id}"
+        );
+        assert_eq!(buttons[2]["visibleOn"], "${!record.enabled}");
+        let delete = chain(&buttons[3]);
+        assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
+        assert_eq!(delete[2]["type"], "refreshPage");
+    }
+
+    #[test]
+    fn rotate_path_is_confirmed_because_invites_die() {
+        let schema = schema();
+        // 页头动作挂在卡片上（`content.actions`），不在表格节点里
+        let actions = schema["body"][2]["content"]["actions"]
+            .as_array()
+            .expect("卡片有页头动作");
+        assert_eq!(actions.len(), 2);
+        // 重载：直接请求 + 刷新，不需要确认
+        assert_eq!(actions[0]["props"]["text"], "重载监听");
+        assert_eq!(chain(&actions[0])[0]["type"], "request");
+        // 换握手路径会让旧接入码失效，必须先确认
+        assert_eq!(actions[1]["props"]["text"], "换握手路径");
+        assert_eq!(chain(&actions[1])[0]["type"], "confirm");
+        assert_eq!(
+            chain(&actions[1])[1]["props"]["api"]["url"],
+            "/api/endpoints/rotate-path"
+        );
+    }
+}

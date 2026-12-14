@@ -39,6 +39,7 @@ async fn prune_connection_logs_deletes_in_batches() {
             bytes_in: 0,
             bytes_out: 0,
             error: None,
+            stage: STAGE_CONN,
         })
         .collect();
     store.insert_connection_logs(&expired).await.unwrap();
@@ -52,6 +53,7 @@ async fn prune_connection_logs_deletes_in_batches() {
         bytes_in: 1,
         bytes_out: 1,
         error: None,
+        stage: STAGE_CONN,
     };
     store
         .insert_connection_logs(std::slice::from_ref(&fresh))
@@ -64,7 +66,10 @@ async fn prune_connection_logs_deletes_in_batches() {
         .unwrap();
     assert_eq!(removed, 5, "所有过期行都应被分批删掉");
 
-    let rows = store.recent_connection_logs(10).await.unwrap();
+    let rows = store
+        .recent_connection_logs(10, ConnLogFilter::default())
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tunnel_id, 2, "未过期数据不能被误删");
 
@@ -227,6 +232,7 @@ async fn trim_connection_logs_keeps_newest_rows() {
             bytes_in: 0,
             bytes_out: 0,
             error: None,
+            stage: STAGE_CONN,
         })
         .collect();
     store.insert_connection_logs(&entries).await.unwrap();
@@ -241,7 +247,10 @@ async fn trim_connection_logs_keeps_newest_rows() {
     assert_eq!(removed, 2);
     assert_eq!(store.connection_log_count().await.unwrap(), 3);
 
-    let rows = store.recent_connection_logs(10).await.unwrap();
+    let rows = store
+        .recent_connection_logs(10, ConnLogFilter::default())
+        .await
+        .unwrap();
     let remotes: Vec<&str> = rows.iter().map(|row| row.remote.as_str()).collect();
     for newest in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
         assert!(
@@ -633,6 +642,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
             rate_kbps: 512,
             proxy_proto: "v1",
             max_conns: 0,
+            log_denied: -1,
         })
         .await
         .unwrap();
@@ -680,6 +690,7 @@ async fn concurrent_net_policy_updates_keep_both_fields() {
             rate_kbps: 0,
             proxy_proto: "none",
             max_conns: 0,
+            log_denied: -1,
         })
         .await
         .unwrap();
@@ -848,6 +859,7 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
         rate_kbps: 0,
         proxy_proto: "none",
         max_conns: 0,
+        log_denied: -1,
     };
     let tcp = store
         .add_tunnel(owner, "ssh", "tcp", 20_030, "127.0.0.1", 22)
@@ -955,6 +967,7 @@ async fn tunnel_param_validation_is_store_side() {
             rate_kbps: 0,
             proxy_proto: "none",
             max_conns: 0,
+            log_denied: -1,
         }
     }
 
@@ -1022,6 +1035,7 @@ async fn tunnel_proxy_proto_is_validated_and_target_consistent() {
             rate_kbps: 0,
             proxy_proto: proxy,
             max_conns: 0,
+            log_denied: -1,
         }
     }
 
@@ -1100,12 +1114,16 @@ async fn used_ports_and_connection_logs() {
         bytes_in: 10,
         bytes_out: 20,
         error: None,
+        stage: STAGE_CONN,
     };
     store
         .insert_connection_logs(&[entry.clone(), entry])
         .await
         .unwrap();
-    let logs = store.recent_connection_logs(10).await.unwrap();
+    let logs = store
+        .recent_connection_logs(10, ConnLogFilter::default())
+        .await
+        .unwrap();
     assert_eq!(logs.len(), 2);
     assert_eq!(logs[0].bytes_out, 20);
 
@@ -1117,7 +1135,13 @@ async fn used_ports_and_connection_logs() {
             .unwrap(),
         2
     );
-    assert!(store.recent_connection_logs(10).await.unwrap().is_empty());
+    assert!(
+        store
+            .recent_connection_logs(10, ConnLogFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1212,6 +1236,7 @@ async fn tunnel_patch_validates_everything_before_writing() {
             rate_kbps: 0,
             proxy_proto: "none",
             max_conns: 0,
+            log_denied: -1,
         })
         .await
         .unwrap();
@@ -1307,6 +1332,7 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
         rate_kbps: 0,
         proxy_proto: proxy,
         max_conns: 0,
+        log_denied: -1,
     };
     store
         .add_tunnel_full(spec("web", 20_070, 8080, "v1"))
@@ -1383,6 +1409,7 @@ async fn tunnel_max_conns_round_trip_and_guards() {
         deny_countries: "",
         rate_kbps: 0,
         max_conns,
+        log_denied: -1,
         proxy_proto: "none",
     };
 
@@ -1449,13 +1476,597 @@ async fn tunnel_max_conns_round_trip_and_guards() {
             .unwrap()
     );
     let bundle = store.export_config().await.unwrap();
-    assert_eq!(bundle.version, 8);
+    assert_eq!(bundle.version, 9);
     let exported = bundle
         .tunnels
         .iter()
         .find(|tunnel| tunnel.name == "web")
         .expect("导出应包含 web");
     assert_eq!(exported.max_conns, 64);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 拒绝连接入表：三态写入、与并发上限同请求时都要落库、导出要带上它
+///
+/// 回归点：`patch_tunnel` 尾部早先是「`touches_limits()` 就 `return set_tunnel_max_conns`」，
+/// 同一个 PATCH 里同时带 `max_conns` 与 `log_denied` 时后者会被**静默跳过**——HTTP 200、
+/// 界面上开关也翻过去了，实际库里没变。
+#[tokio::test]
+async fn tunnel_log_denied_round_trip_and_bundle() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+    let id = store
+        .add_tunnel_full(TunnelSpec {
+            client_id: client,
+            name: "web",
+            kind: "tcp",
+            public_port: 20_070,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port: 8080,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+            proxy_proto: "none",
+            max_conns: 0,
+            log_denied: -1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tunnel_by_id(id).await.unwrap().unwrap().log_denied,
+        -1,
+        "缺省必须「跟随全局」，不能是 0（强制不记）"
+    );
+
+    // 两个「独立 UPDATE」的字段同请求写入：都要生效
+    assert!(
+        store
+            .patch_tunnel(
+                id,
+                TunnelPatch {
+                    max_conns: Some(32),
+                    log_denied: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let row = store.tunnel_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.max_conns, 32, "max_conns 不能被跳过");
+    assert_eq!(row.log_denied, 1, "log_denied 不能被跳过");
+
+    // 越界必须在写库前拒绝（CLI 与快照导入都绕不过 store）
+    let err = store
+        .patch_tunnel(
+            id,
+            TunnelPatch {
+                log_denied: Some(-7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("log_denied"), "{err}");
+    assert_eq!(store.tunnel_by_id(id).await.unwrap().unwrap().log_denied, 1);
+
+    // 导出→导入不能把这个开关悄悄丢掉
+    let bundle = store.export_config().await.unwrap();
+    let exported = bundle
+        .tunnels
+        .iter()
+        .find(|tunnel| tunnel.name == "web")
+        .expect("导出应包含 web");
+    assert_eq!(exported.log_denied, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 连接日志的阶段与三个过滤都能下推：不筛就都能查到，筛了就只剩该有的
+#[tokio::test]
+async fn connection_logs_filter_by_stage_tunnel_and_error() {
+    let (store, dir) = temp_store().await;
+    let now = now_ms();
+    let conn_ok = ConnLogEntry {
+        tunnel_id: 1,
+        client_id: 1,
+        remote: "127.0.0.1:1001".into(),
+        started_at: now,
+        ended_at: now,
+        bytes_in: 8,
+        bytes_out: 9,
+        error: None,
+        stage: STAGE_CONN,
+    };
+    let conn_err = ConnLogEntry {
+        tunnel_id: 2,
+        client_id: 1,
+        error: Some("访客侧读取失败：连接被对端重置（os error 10054）".into()),
+        ..conn_ok.clone()
+    };
+    let denied = ConnLogEntry::denied(
+        2,
+        1,
+        "203.0.113.9:5555".parse().unwrap(),
+        "被来源规则拒绝（隧道 deny 命中 203.0.113.0/24）".into(),
+    );
+    store
+        .insert_connection_logs(&[conn_ok, conn_err, denied.clone()])
+        .await
+        .unwrap();
+
+    let all = store
+        .recent_connection_logs(50, ConnLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3, "不筛时三条都要在");
+    assert!(
+        store
+            .recent_connection_logs(50, ConnLogFilter::default())
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.stage == STAGE_DENIED),
+        "读出侧必须带得回 stage"
+    );
+
+    let only_denied = store
+        .recent_connection_logs(
+            50,
+            ConnLogFilter {
+                stage: Some(STAGE_DENIED),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(only_denied.len(), 1);
+    assert_eq!(only_denied[0].bytes_in, 0, "拒绝记录字节恒 0");
+
+    // 「失败」= stage=conn 且有 error；只加 stage 会把它和正常连接混在一起
+    let failed = store
+        .recent_connection_logs(
+            50,
+            ConnLogFilter {
+                stage: Some(STAGE_CONN),
+                errors: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.len(), 1, "只该剩那条有 error 的");
+    assert_eq!(failed[0].tunnel_id, 2);
+
+    // 单隧道视图（隧道抽屉）：同时看到该隧道的正常与拒绝
+    let of_tunnel = store
+        .recent_connection_logs(
+            50,
+            ConnLogFilter {
+                tunnel_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(of_tunnel.len(), 2);
+
+    // 组合：隧道 + 阶段
+    let of_tunnel_denied = store
+        .recent_connection_logs(
+            50,
+            ConnLogFilter {
+                stage: Some(STAGE_DENIED),
+                tunnel_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(of_tunnel_denied.len(), 1);
+    assert_eq!(of_tunnel_denied[0].remote, "203.0.113.9:5555");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------- 17 册：隧道定时规则 ----------
+
+/// 新建规则的快捷构造（默认启用、无备注）
+fn sched_spec<'a>(tunnel_id: i64, action: &'a str, cron: &'a str) -> ScheduleSpec<'a> {
+    ScheduleSpec {
+        tunnel_id,
+        action,
+        cron,
+        enabled: true,
+        note: "",
+    }
+}
+
+/// 建一个客户端 + 一条 tcp 隧道，返回隧道 id
+async fn temp_tunnel(store: &Store) -> i64 {
+    let (client, _) = store
+        .add_client("sched-host", None, None, None)
+        .await
+        .unwrap();
+    store
+        .add_tunnel(client, "ssh", "tcp", 33_001, "127.0.0.1", 22)
+        .await
+        .unwrap()
+}
+
+/// CRUD、归一化与校验边界（非法动作 / 永不触发 / 年字段 / 重复 / 备注）
+#[tokio::test]
+async fn schedule_crud_and_validation() {
+    let (store, dir) = temp_store().await;
+    let tunnel = temp_tunnel(&store).await;
+
+    let row = store
+        .add_schedule(sched_spec(tunnel, "off", "0 18 * * *"), "admin")
+        .await
+        .unwrap();
+    assert_eq!(row.action, "off");
+    assert!(
+        row.next_run_at.unwrap() > now_ms(),
+        "新规则必须有未来的 next_run_at"
+    );
+    assert_eq!(row.last_result, None, "从未执行");
+    assert!(row.is_enabled());
+
+    // 归一化：连续空白压成一个空格，首尾空白去掉
+    let normalized = store
+        .add_schedule(sched_spec(tunnel, "on", "  0   8 * * *  "), "cli")
+        .await
+        .unwrap();
+    assert_eq!(normalized.cron, "0 8 * * *");
+
+    // 6 段（秒级）合法
+    let seconds = store
+        .add_schedule(sched_spec(tunnel, "on", "*/10 * * * * *"), "cli")
+        .await
+        .unwrap();
+    assert!(seconds.next_run_at.unwrap() > now_ms());
+
+    // 重复 (cron, action) → 冲突
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "off", "0 18 * * *"), "admin")
+            .await
+            .is_err()
+    );
+
+    // 非法动作
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "restart", "0 18 * * *"), "admin")
+            .await
+            .is_err()
+    );
+    // 永不触发（2 月 30 日）
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "off", "0 0 30 2 *"), "admin")
+            .await
+            .is_err()
+    );
+    // 乱串
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "off", "garbage ***"), "admin")
+            .await
+            .is_err()
+    );
+    // 年字段不允许
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "off", "0 8 * * * 2027"), "admin")
+            .await
+            .is_err()
+    );
+    // 隧道不存在
+    assert!(
+        store
+            .add_schedule(sched_spec(999_999, "on", "0 8 * * *"), "admin")
+            .await
+            .is_err()
+    );
+    // 备注超长
+    let long_note = "记".repeat(201);
+    assert!(
+        store
+            .add_schedule(
+                ScheduleSpec {
+                    note: &long_note,
+                    ..sched_spec(tunnel, "on", "0 9 * * *")
+                },
+                "admin"
+            )
+            .await
+            .is_err()
+    );
+
+    assert_eq!(store.schedules_for_tunnel(tunnel).await.unwrap().len(), 3);
+    assert_eq!(store.schedules().await.unwrap().len(), 3);
+
+    // patch：改 cron 重算 next；改停用清 next；改备注不动 next
+    let before_next = row.next_run_at.unwrap();
+    let repointed = store
+        .patch_schedule(
+            row.id,
+            SchedulePatch {
+                cron: Some("*/10 * * * *"),
+                ..Default::default()
+            },
+            "admin",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repointed.cron, "*/10 * * * *");
+    assert_ne!(repointed.next_run_at, Some(before_next));
+
+    let disabled = store
+        .patch_schedule(
+            row.id,
+            SchedulePatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            "admin",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!disabled.is_enabled());
+    assert_eq!(disabled.next_run_at, None, "停用的规则不排期");
+
+    // 删除
+    assert!(store.delete_schedule(seconds.id, "admin").await.unwrap());
+    assert!(store.schedule_by_id(seconds.id).await.unwrap().is_none());
+    assert!(store.delete_schedule(seconds.id, "admin").await.is_ok());
+    assert!(
+        !store.delete_schedule(seconds.id, "admin").await.unwrap(),
+        "二次删除返回 false"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 到期推进（CAS）、错过不补（skip_overdue）与原子动作（on/off/toggle）
+#[tokio::test]
+async fn schedule_due_skip_and_actions() {
+    let (store, dir) = temp_store().await;
+    let tunnel = temp_tunnel(&store).await;
+
+    let row = store
+        .add_schedule(sched_spec(tunnel, "toggle", "*/10 * * * *"), "admin")
+        .await
+        .unwrap();
+
+    // 人工把运行态推到「已到期」（模拟停机期间错过）
+    let past = now_ms() - 60_000;
+    assert!(
+        store
+            .advance_schedule(row.id, row.next_run_at.unwrap(), past, "ok", None)
+            .await
+            .unwrap()
+    );
+    // CAS：旧的 expected_next 不再命中
+    assert!(
+        !store
+            .advance_schedule(row.id, row.next_run_at.unwrap(), now_ms(), "ok", None)
+            .await
+            .unwrap()
+    );
+
+    // 到期查询命中
+    let due = store.next_due_schedule(now_ms()).await.unwrap().unwrap();
+    assert_eq!(due.id, row.id);
+    assert!(
+        store.ms_until_next(now_ms()).await.unwrap().is_none(),
+        "只有一条规则且已到期"
+    );
+
+    // skip_overdue：不执行动作（enabled 不变），只把 next_run_at 重算到未来
+    assert_eq!(store.skip_overdue(now_ms()).await.unwrap(), 1);
+    let after = store.schedule_by_id(row.id).await.unwrap().unwrap();
+    assert!(after.next_run_at.unwrap() > now_ms());
+    assert_eq!(
+        after.last_result.as_deref(),
+        Some("ok"),
+        "skip 不碰 last_*：之前的运行态保持原样"
+    );
+    assert!(store.next_due_schedule(now_ms()).await.unwrap().is_none());
+
+    // 原子动作：toggle 翻转、on/off 幂等；隧道不存在 → None
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::Toggle)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::Toggle)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::On)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::On)
+            .await
+            .unwrap(),
+        Some(true),
+        "on 幂等"
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::Off)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(tunnel, ScheduleAction::Off)
+            .await
+            .unwrap(),
+        Some(false),
+        "off 幂等"
+    );
+    assert_eq!(
+        store
+            .set_tunnel_enabled_by_id(999_999, ScheduleAction::On)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 单隧道上限与随隧道级联删除
+#[tokio::test]
+async fn schedule_limit_and_cascade() {
+    let (store, dir) = temp_store().await;
+    let tunnel = temp_tunnel(&store).await;
+
+    // 塞满 16 条（cron 各不相同）
+    for hour in 0..MAX_SCHEDULES_PER_TUNNEL {
+        store
+            .add_schedule(
+                sched_spec(tunnel, "on", &format!("0 {hour} * * *")),
+                "admin",
+            )
+            .await
+            .unwrap();
+    }
+    // 第 17 条被拒
+    assert!(
+        store
+            .add_schedule(sched_spec(tunnel, "on", "0 23 * * *"), "admin")
+            .await
+            .is_err()
+    );
+
+    // 删除隧道 → 规则级联消失
+    assert!(store.delete_tunnel(tunnel).await.unwrap());
+    assert!(store.schedules_for_tunnel(tunnel).await.unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// fire_schedule：事务化执行（CAS 推进 + 原子动作）、未到期跳过、隧道已删防御
+#[tokio::test]
+async fn schedule_fire_cas_and_actions() {
+    let (store, dir) = temp_store().await;
+    let tunnel = temp_tunnel(&store).await;
+
+    let row = store
+        .add_schedule(sched_spec(tunnel, "toggle", "*/10 * * * *"), "admin")
+        .await
+        .unwrap();
+
+    // 未到期 → Skipped，且不产生任何运行态
+    assert_eq!(
+        store.fire_schedule(row.id).await.unwrap(),
+        FireOutcome::Skipped
+    );
+    let untouched = store.schedule_by_id(row.id).await.unwrap().unwrap();
+    assert_eq!(untouched.last_result, None);
+    assert_eq!(untouched.next_run_at, row.next_run_at);
+
+    // 人工推到到期（模拟「调度器看到它已到期」）→ Applied，toggle 翻转
+    store
+        .advance_schedule(
+            row.id,
+            row.next_run_at.unwrap(),
+            now_ms() - 1_000,
+            "ok",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.fire_schedule(row.id).await.unwrap(),
+        FireOutcome::Applied { enabled: false }
+    );
+    let fired = store.schedule_by_id(row.id).await.unwrap().unwrap();
+    assert!(fired.next_run_at.unwrap() > now_ms(), "执行后重算到未来");
+    assert_eq!(fired.last_result.as_deref(), Some("ok"));
+    assert_eq!(fired.last_run_at, Some(fired.updated_at));
+
+    // 已推进的规则再 fire → Skipped（同一时刻不会重复执行）
+    assert_eq!(
+        store.fire_schedule(row.id).await.unwrap(),
+        FireOutcome::Skipped
+    );
+
+    // 隧道删除 → 规则级联消失 → Skipped（防御路径）
+    assert!(store.delete_tunnel(tunnel).await.unwrap());
+    assert_eq!(
+        store.fire_schedule(row.id).await.unwrap(),
+        FireOutcome::Skipped
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 暂停窗口的 D3 不变量（store 边界）：暂停期间滚动重算不执行，恢复后没有可补的到期规则
+///
+/// 调度器 tick 在暂停分支调用 `skip_overdue`（schedule.rs）；这里直接在 store 层验证
+/// 该调用序列的端到端效果：到期规则被滚动 → 隧道状态不变 → fire 回 Skipped。
+#[tokio::test]
+async fn schedule_pause_window_never_fires() {
+    let (store, dir) = temp_store().await;
+    let tunnel = temp_tunnel(&store).await;
+
+    let row = store
+        .add_schedule(sched_spec(tunnel, "off", "*/10 * * * *"), "admin")
+        .await
+        .unwrap();
+
+    // 暂停窗口内规则到期（人工推到过去，模拟停机 / 暂停期间积累）
+    let due = now_ms() - 60_000;
+    store
+        .advance_schedule(row.id, row.next_run_at.unwrap(), due, "ok", None)
+        .await
+        .unwrap();
+
+    // 暂停分支：滚动重算，不执行动作
+    assert_eq!(store.skip_overdue(now_ms()).await.unwrap(), 1);
+    let rolled = store.schedule_by_id(row.id).await.unwrap().unwrap();
+    assert!(
+        rolled.next_run_at.unwrap() > now_ms(),
+        "next_run_at 已滚到未来"
+    );
+    assert_eq!(
+        store.tunnel_by_id(tunnel).await.unwrap().unwrap().enabled,
+        1,
+        "隧道状态不变"
+    );
+
+    // 恢复：库里没有 overdue 规则，fire 只能返回 Skipped（不补执行）
+    assert!(store.next_due_schedule(now_ms()).await.unwrap().is_none());
+    assert_eq!(
+        store.fire_schedule(row.id).await.unwrap(),
+        FireOutcome::Skipped
+    );
+    assert_eq!(
+        store.tunnel_by_id(tunnel).await.unwrap().unwrap().enabled,
+        1
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }

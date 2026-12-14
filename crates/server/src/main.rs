@@ -18,6 +18,7 @@ mod enroll;
 mod geo;
 mod metrics;
 mod registry;
+mod schedule;
 mod security;
 mod stats;
 mod store;
@@ -367,6 +368,12 @@ async fn run_server(
         cancel.clone(),
     ));
 
+    // 隧道定时开关调度器（17 册）：句柄先进管理面（写规则后立即重排）；任务本体
+    // 在 tunnels.start() 之后才启动——首轮只重算 next_run_at（错过不补），
+    // 进程对外可服务时隧道状态与重启前一致
+    let (scheduler, schedule_handle) =
+        schedule::Scheduler::new(store.clone(), Arc::clone(&tunnels), cancel.clone());
+
     // 管理面 TLS 材料：外部证书优先，否则用 data_dir/admin_tls 下的自签证书
     // （与数据面证书分开：换管理面证书不该让所有接入码失效）
     let admin_tls = if config.admin.tls {
@@ -438,8 +445,12 @@ async fn run_server(
             admin_user,
             security: Arc::clone(&security),
             bridge: Arc::clone(&bridge),
+            schedule: schedule_handle,
             secure_cookie: config.admin.tls,
             shell: admin::render_shell(&admin_prefix),
+            sdui_shell: admin::render_sdui_shell(&admin_prefix),
+            ui_base: admin_prefix.clone(),
+            sdui_default: config.admin.ui.trim() == "sdui",
             cookie_path: admin::cookie_path(&admin_prefix),
         },
         admin_tls,
@@ -471,6 +482,8 @@ async fn run_server(
     }
 
     tunnels.start().await?;
+    // 定时开关调度器：启停监听走 tunnels 的既有链路，必须在它对齐之后再启动
+    scheduler.start().await?;
     // 流量聚合：每分钟采样一次计数器，写分钟 / 小时 / 天三档
     traffic::start(store.clone(), Arc::clone(&tunnels), cancel.clone());
     ready.store(true, Ordering::SeqCst);

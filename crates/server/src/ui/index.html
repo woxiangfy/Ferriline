@@ -141,6 +141,10 @@
     .tag.warn { color: var(--warn); border-color: rgba(210, 153, 34, .4); background: var(--warn-soft); }
     .tag.err { color: var(--err); border-color: rgba(248, 81, 73, .4); background: var(--err-soft); }
     .tag.info { color: var(--accent); border-color: rgba(76, 141, 255, .4); background: var(--accent-soft); }
+    /* 连接失败原因：给宽度上限 + 省略号，悬停看全文。原来硬切 36 字符，
+       正好把「os error 10054」这类关键信息切掉。 */
+    .tag.conn { max-width: 260px; }
+    .tag.conn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .empty { display: flex; flex-direction: column; align-items: center; justify-content: center;
       gap: 8px; padding: 44px 20px; color: var(--faint); text-align: center; }
@@ -488,6 +492,7 @@
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg><span>刷新</span>
           </button>
           <span class="hint" id="who" style="margin:0 4px"></span>
+          <button class="btn ghost sm" id="sdui-btn" title="Schema 驱动界面（新版，仍在逐页迁移）">新界面</button>
           <button class="btn ghost sm" id="logout-btn">退出</button>
         </div>
       </header>
@@ -1021,6 +1026,12 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
       password: document.getElementById("login-pass").value,
     });
     enterApp(data);
+    // 从 Schema 驱动界面被踢回来登录的（`/legacy?next=1`）：登录成功就送回去，
+    // 否则用户会落在经典界面，还得自己再敲一次地址
+    if (new URLSearchParams(location.search).get("next")) {
+      location.replace(location.pathname.replace(/\/legacy\/?$/, "/"));
+      return;
+    }
     await route();
   } catch (err) {
     hint.textContent = err.code === "network" ? err.message : (err.message || "登录失败");
@@ -1037,8 +1048,11 @@ document.getElementById("toggle-pass").onclick = () => {
   btn.textContent = show ? "隐藏" : "显示";
   pass.focus();
 };
-document.getElementById("logout-btn").onclick = async () => {
-  try { await api("POST", "/api/auth/logout", {}); } catch (_) {}
+document.getElementById("sdui-btn").onclick = () => {
+  // 前缀 + /sdui：当前在 /abc/legacy 时换成 /abc/ 再拼，别拼成 /abc/legacysdui
+  location.href = location.pathname.replace(/\/legacy\/?$/, "/") + "sdui";
+};
+document.getElementById("logout-btn").onclick = async () => {  try { await api("POST", "/api/auth/logout", {}); } catch (_) {}
   state.csrf = ""; state.clients = []; state.tunnels = []; state.traffic = null;
   showLogin("已退出");
 };
@@ -1253,7 +1267,8 @@ async function renderClients() {
       if (s === "offline" && (c.online || !c.enabled)) return false;
       if (s === "disabled" && c.enabled) return false;
       if (!f.q) return true;
-      const hay = `${c.id} ${c.name} ${c.client_hostname || ""} ${c.remark || ""} ${c.last_peer || ""}`.toLowerCase();
+      // 备注不再展示时也别参与搜索：命中了却看不到命中的文本，只会让人困惑
+      const hay = `${c.id} ${c.name} ${c.client_hostname || ""} ${c.local ? "" : c.remark || ""} ${c.last_peer || ""}`.toLowerCase();
       return hay.includes(f.q.toLowerCase());
     })
     .sort((a, b) => {
@@ -1283,7 +1298,8 @@ async function renderClients() {
     if (c.local) carrierCell = `<span class="hint">服务端直连目标</span>`;
     return [
       `<span class="mono hint">#${c.id}</span>`,
-      `<b>${esc(c.local ? "服务端自身" : c.name)}</b>${c.remark ? `<div class="sub">${esc(c.remark)}</div>` : ""}`,
+      // 内置归属不再挂备注：名称与「服务端直连目标」已说明清楚，重复一行只是噪音
+      `<b>${esc(c.local ? "服务端自身" : c.name)}</b>${c.local || !c.remark ? "" : `<div class="sub">${esc(c.remark)}</div>`}`,
       status,
       `<span class="num">${c.tunnels}</span>`,
       carrierCell,
@@ -1928,7 +1944,7 @@ async function renderTunnels() {
           logs.map((l) => [
             ago(l.started_at), `<span class="mono">${esc(l.remote)}</span>`,
             `<span class="num">${fmtBytes(l.bytes_in)}</span>`, `<span class="num">${fmtBytes(l.bytes_out)}</span>`,
-            l.error ? `<span class="tag err plain" title="${esc(l.error)}">${esc(String(l.error).slice(0, 36))}</span>` : `<span class="tag on">正常</span>`,
+            l.error ? `<span class="tag err plain conn"><span title="${esc(l.error)}">${esc(l.error)}</span></span>` : `<span class="tag on">正常</span>`,
           ]), { empty: "该隧道还没有连接记录", emptySub: "有用户访问公网端口后，这里会出现明细" })}
         <p class="hint" style="margin-top:10px">连接记录在会话结束时落库；正在进行中的连接看上方「活动连接」。</p>`,
       foot: `<span class="spacer"></span><button class="btn ghost" data-cancel>关闭</button>
@@ -2955,7 +2971,7 @@ async function renderLogs() {
     `<span class="mono">${esc(l.remote)}</span>`,
     `<span class="num">${fmtBytes(l.bytes_in)}</span>`,
     `<span class="num">${fmtBytes(l.bytes_out)}</span>`,
-    l.error ? `<span class="tag err plain" title="${esc(l.error)}">${esc(String(l.error).slice(0, 40))}</span>` : `<span class="tag on">正常</span>`,
+    l.error ? `<span class="tag err plain conn"><span title="${esc(l.error)}">${esc(l.error)}</span></span>` : `<span class="tag on">正常</span>`,
   ]);
 
   document.getElementById("page").innerHTML = `

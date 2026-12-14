@@ -95,6 +95,29 @@ pub struct RelayReport {
     pub stalled: bool,
 }
 
+/// 失败发生在哪条泵上
+///
+/// `transport` 只认识 `a`/`b`，认不出业务上谁是访客、谁是内网目标（两个调用点的
+/// 方向甚至相反，见 `server::tunnel::describe_relay_failure`），所以这里只记方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `a` → `b`
+    AtoB,
+    /// `b` → `a`
+    BtoA,
+}
+
+/// 失败发生在读还是写
+///
+/// 光有方向还不够：`a` → `b` 的读失败是「`a` 侧断了」，写失败是「`b` 侧断了」——
+/// 两者对应完全不同的排查方向（访客挂断 vs 目标拒绝）。早先只有一条裸
+/// `io::Error`，`WSAECONNRESET` 到底是谁发的 RST 根本答不出来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Read,
+    Write,
+}
+
 /// 转发失败：错误路径同样要结算字节
 ///
 /// 出错方向返回前、被中止方向被 drop 时，两条泵都会把「已经搬运的字节」写回共享
@@ -103,6 +126,10 @@ pub struct RelayReport {
 pub struct RelayError {
     /// 失败前已结算的字节（按 `a`/`b` 方向）
     pub report: RelayReport,
+    /// 哪条泵失败（`AtoB` = `a` → `b`）
+    pub direction: Direction,
+    /// 失败在读取还是写入
+    pub op: Op,
     /// 真正的 IO 错误
     pub source: io::Error,
 }
@@ -188,24 +215,36 @@ where
     let a_to_b_progress = Arc::new(AtomicU64::new(0));
     let b_to_a_progress = Arc::new(AtomicU64::new(0));
 
-    let up = pump(
-        ar,
-        bw,
-        a_done_rx,
-        b_done_tx,
-        idle,
-        rate_bps.map(Bucket::new),
-        Progress::new(Arc::clone(&a_to_b_progress)),
-    );
-    let down = pump(
-        br,
-        aw,
-        b_done_rx,
-        a_done_tx,
-        idle,
-        rate_bps.map(Bucket::new),
-        Progress::new(Arc::clone(&b_to_a_progress)),
-    );
+    // 每条泵自己持一份 Arc：`async move` 会把捕获的变量整体移进 future，
+    // 事后再读共享计数就必须保留外面这份
+    let up_progress = Arc::clone(&a_to_b_progress);
+    let down_progress = Arc::clone(&b_to_a_progress);
+    let up = async move {
+        pump(
+            ar,
+            bw,
+            a_done_rx,
+            b_done_tx,
+            idle,
+            rate_bps.map(Bucket::new),
+            Progress::new(up_progress),
+        )
+        .await
+        .map_err(|err| (Direction::AtoB, err))
+    };
+    let down = async move {
+        pump(
+            br,
+            aw,
+            b_done_rx,
+            a_done_tx,
+            idle,
+            rate_bps.map(Bucket::new),
+            Progress::new(down_progress),
+        )
+        .await
+        .map_err(|err| (Direction::BtoA, err))
+    };
 
     // 先绑定结果再匹配：`try_join!` 的临时 future 在语句结束时才被 drop，
     // 进度旁路要等它 drop 完才会把被中止方向的字节写回共享计数。
@@ -216,14 +255,16 @@ where
             b_to_a,
             stalled: stalled_up || stalled_down,
         }),
-        Err(source) => Err(RelayError {
+        Err((direction, failure)) => Err(RelayError {
             report: RelayReport {
                 a_to_b: a_to_b_progress.load(Ordering::Relaxed),
                 b_to_a: b_to_a_progress.load(Ordering::Relaxed),
                 // 静默兜底是正常收尾（返回 `Ok`），不会走到错误分支
                 stalled: false,
             },
-            source,
+            direction,
+            op: failure.op,
+            source: failure.source,
         }),
     }
 }
@@ -282,6 +323,12 @@ impl Drop for DoneGuard {
     }
 }
 
+/// 泵内错误：带上「读/写」，否则上层只知道某条泵断了，不知道是读端还是写端先没的
+struct PumpError {
+    op: Op,
+    source: io::Error,
+}
+
 /// 单向泵：读 `reader` 写 `writer`，读到 EOF 后把 FIN 转给对方（半关闭）
 async fn pump<R, W>(
     mut reader: R,
@@ -291,7 +338,7 @@ async fn pump<R, W>(
     idle: Duration,
     mut bucket: Option<Bucket>,
     mut progress: Progress,
-) -> io::Result<(u64, bool)>
+) -> Result<(u64, bool), PumpError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -379,7 +426,10 @@ where
                 }
             },
         };
-        let n = read?;
+        let n = read.map_err(|source| PumpError {
+            op: Op::Read,
+            source,
+        })?;
         if n == 0 {
             break;
         }
@@ -398,13 +448,21 @@ where
         while written < n {
             match writer.write(&buf[written..n]).await {
                 Ok(0) => {
-                    return Err(io::Error::new(io::ErrorKind::WriteZero, "写入返回 0 字节"));
+                    return Err(PumpError {
+                        op: Op::Write,
+                        source: io::Error::new(io::ErrorKind::WriteZero, "写入返回 0 字节"),
+                    });
                 }
                 Ok(n) => {
                     written += n;
                     progress.add(n as u64);
                 }
-                Err(err) => return Err(err),
+                Err(source) => {
+                    return Err(PumpError {
+                        op: Op::Write,
+                        source,
+                    });
+                }
             }
         }
         if deadline.is_some() {
@@ -637,5 +695,50 @@ mod tests {
             "出错前已写出去的字节必须结算，而不是归零"
         );
         assert_eq!(failure.report.b_to_a, 0);
+        // 写端是 b（那个只肯收 100 字节的假对端），所以失败属于 a→b 泵的 Write
+        assert_eq!(failure.direction, Direction::AtoB);
+        assert_eq!(failure.op, Op::Write);
+    }
+
+    /// 读立刻失败的假流：验证「读错误」被标记成 `Op::Read`，方向为 a→b
+    struct FailRead;
+
+    impl AsyncRead for FailRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::from_raw_os_error(104)))
+        }
+    }
+
+    impl AsyncWrite for FailRead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 读错误要能和写错误区分开：一侧是「谁来读」，另一侧是「谁被写」
+    #[tokio::test]
+    async fn read_error_marks_op_and_direction() {
+        // 两条泵都会立刻读失败，`try_join!` 先轮询 a→b
+        let failure = relay(FailRead, FailRead, HALF_CLOSE_IDLE)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.direction, Direction::AtoB);
+        assert_eq!(failure.op, Op::Read);
     }
 }

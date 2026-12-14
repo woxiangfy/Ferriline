@@ -57,6 +57,8 @@ struct Running {
     target: Arc<StdRwLock<(String, u16)>>,
     /// 隧道级并发上限（`0` = 不限）：与数据面共享，改完热生效
     limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// 拒绝连接入表：开关与 60s 汇总窗口（与数据面共享，改完热生效）
+    reject_log: Arc<reject::RejectLog>,
 }
 
 /// 隧道的归属客户端（名称 + 是否本机）
@@ -90,6 +92,8 @@ struct CtxParts<'a> {
     target: Arc<StdRwLock<(String, u16)>>,
     /// 隧道级并发上限（`0` = 不限）
     limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// 拒绝连接入表（普通监听与 SNI 路由条目都必须带上，漏了 SNI 侧就永远不记）
+    reject_log: Arc<reject::RejectLog>,
 }
 
 /// 隧道监听 supervisor
@@ -330,6 +334,8 @@ impl Supervisor {
         // 改成与库里相同的值（reconcile 判定「无变化」），名字若留在槽里，就会粘到
         // 下一次无关的系统对齐上，让快照记错人。
         let actor = self.take_actor();
+        // 拒绝连接入表的全局开关：整轮只读一次，别放进 per-tunnel 循环
+        let denied_global = self.store.setting_i64("log_denied_connections", 0).await? > 0;
         let rows = self.store.tunnels().await?;
         let clients = self.store.clients().await?;
         let names: HashMap<i64, ClientMeta> = clients
@@ -441,7 +447,16 @@ impl Supervisor {
                         if limit_changed {
                             entry.limit.store(next_limit, Ordering::Relaxed);
                         }
-                        Some(target_moved || renamed || policy_changed || limit_changed)
+                        // 拒绝入表开关也热生效。返回值只跟「隧道字段变了」走：全局翻转会改变
+                        // 生效值但不是隧道配置变更，不该每轮都记配置快照
+                        let denied_changed = entry.reject_log.align(row.log_denied, denied_global);
+                        Some(
+                            target_moved
+                                || renamed
+                                || policy_changed
+                                || limit_changed
+                                || denied_changed,
+                        )
                     }
                     None => None,
                 }
@@ -472,6 +487,7 @@ impl Supervisor {
             let limit = Arc::new(std::sync::atomic::AtomicUsize::new(
                 row.max_conns.max(0) as usize
             ));
+            let reject_log = Arc::new(reject::RejectLog::new(row.log_denied, denied_global));
             let cancel = self.cancel.child_token();
             let meta = meta_of(&names, row.client_id);
             let client_name = meta.name;
@@ -510,6 +526,7 @@ impl Supervisor {
                             geo: Arc::clone(&self.geo),
                             local: meta.local,
                             target: Arc::clone(&target),
+                            reject_log: Arc::clone(&reject_log),
                         });
                         tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
                         Ok(())
@@ -530,6 +547,7 @@ impl Supervisor {
                             health: Arc::clone(&health),
                             target: Arc::clone(&target),
                             limit: Arc::clone(&limit),
+                            reject_log: Arc::clone(&reject_log),
                         }));
                         // 崩溃能自愈：panic 后按退避重建监听，并计入 frl_tunnel_restarts_total
                         let _task = spawn_accept(ctx, listener, cancel.clone());
@@ -554,6 +572,7 @@ impl Supervisor {
                             public_port: row.public_port as u16,
                             target,
                             limit,
+                            reject_log,
                         },
                     );
                     self.store.set_tunnel_state(row.id, "running", None).await?;
@@ -577,7 +596,7 @@ impl Supervisor {
             }
         }
 
-        let sni_changed = self.reconcile_sni(&rows, &names).await?;
+        let sni_changed = self.reconcile_sni(&rows, &names, denied_global).await?;
 
         if changed || sni_changed {
             self.config.broadcast(&actor).await?;
@@ -603,6 +622,7 @@ impl Supervisor {
             policy: parts.policy,
             health: parts.health,
             max_conns: parts.limit,
+            reject_log: parts.reject_log,
             geo: Arc::clone(&self.geo),
             kind: parts.row.kind.clone(),
             local: parts.local,
@@ -610,6 +630,56 @@ impl Supervisor {
             local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
+}
+
+/// 把转发失败翻译成「哪一侧 + 读/写 + 系统语义」
+///
+/// `transport` 只认识 `a`/`b`，而两个调用点的方向语义还相反：
+/// - 远端隧道：`a` = 客户端隧道流，`b` = 公网访客连接；
+/// - 本机隧道：`a` = 公网访客连接，`b` = 本机目标。
+///
+/// 所以「谁是谁」由调用点用 `a_label` / `b_label` 给出，这里只做方向与读写到「侧」
+/// 的换算。落库的 `connection_logs.error` 与界面提示共用这一段文本，不再是一句
+/// 认不出主语的 `os error 10054`。
+pub(crate) fn describe_relay_failure(
+    a_label: &str,
+    b_label: &str,
+    failure: &frl_transport::RelayError,
+) -> String {
+    use frl_transport::{Direction, Op};
+    // 读失败归 reader 那侧、写失败归 writer 那侧；AtoB 泵的 reader/writer 就是 a/b
+    let side = match (failure.direction, failure.op) {
+        (Direction::AtoB, Op::Read) => a_label,
+        (Direction::AtoB, Op::Write) => b_label,
+        (Direction::BtoA, Op::Read) => b_label,
+        (Direction::BtoA, Op::Write) => a_label,
+    };
+    let reason = io_reason(&failure.source);
+    match failure.op {
+        Op::Read => format!("{side}读取失败：{reason}"),
+        Op::Write => format!("向{side}写入失败：{reason}"),
+    }
+}
+
+/// 常见 socket 错误的中文语义；认不出来就保留系统原文（已含 os error 码）
+fn io_reason(err: &std::io::Error) -> String {
+    let Some(code) = err.raw_os_error() else {
+        return err.to_string();
+    };
+    let label = match code {
+        // Windows WinSock
+        10053 => "连接已被本机中止",
+        10054 => "连接被对端重置",
+        10060 => "连接超时",
+        10061 => "连接被拒绝",
+        // Unix
+        32 => "连接已被本机中止（EPIPE）",
+        104 => "连接被对端重置（ECONNRESET）",
+        110 => "连接超时（ETIMEDOUT）",
+        111 => "连接被拒绝（ECONNREFUSED）",
+        _ => return err.to_string(),
+    };
+    format!("{label}（os error {code}）")
 }
 
 /// 由运行期上下文生成统计行（SNI 与普通隧道共用）
@@ -635,6 +705,7 @@ mod counters;
 pub(crate) mod health;
 pub(crate) mod local;
 mod policy;
+mod reject;
 mod sni;
 mod tcp;
 
@@ -643,4 +714,5 @@ use tcp::{TunnelCtx, bind_listener, spawn_accept};
 pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};
 pub(crate) use policy::{CountryGate, SourcePolicy};
+pub(crate) use reject::{RejectKey, RejectLog};
 pub(crate) use tcp::ActiveGuard;

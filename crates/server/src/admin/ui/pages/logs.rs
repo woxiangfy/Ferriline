@@ -1,0 +1,192 @@
+//! 连接日志页：最近的转发明细（只读 + 导出）。
+//!
+//! 结果三档（正常 / 失败 / 拒绝）由服务端给的 `result` 单值字段驱动：
+//! `stage` 与 `error` 两个字段拼不出可筛选的列。
+//!
+//! 四态筛选（15 册 §5.3）下推给 SQL：radio 改选 → `setValue` 写进页面数据域 →
+//! source 的 `reloadOn` 触发重取。「正常 / 失败」是 `stage = conn` 下 `error` 有无，
+//! 「拒绝」才是 `stage = denied`；默认选中「正常」，因为拒绝记录是异常洪水，
+//! 默认页被它刷满会让人以为隧道在正常服务。
+
+use serde_json::{Value, json};
+
+use super::super::ctx::UiCtx;
+use super::super::node::{Node, text};
+use super::super::parts::{chip, mono, muted, table};
+
+/// 与旧页一致：10s 自动刷新
+const REFRESH_MS: u64 = 10_000;
+/// 一次取多少条（旧页 200，前端分页 25）
+const LIMIT: i64 = 200;
+
+pub fn schema(ctx: &UiCtx) -> Value {
+    let columns = json!([
+        {
+            "key": "started_at",
+            "label": "时间",
+            "width": 110,
+            "body": text("${ago(record.started_at)}").build(),
+        },
+        {
+            "key": "tunnel_id",
+            "label": "隧道",
+            "width": 80,
+            "body": mono("${'#' + record.tunnel_id}"),
+        },
+        {
+            "key": "client_id",
+            "label": "客户端",
+            "width": 80,
+            "body": mono("${'#' + record.client_id}"),
+        },
+        {
+            "key": "remote",
+            "label": "来源",
+            "body": mono("${record.remote}"),
+        },
+        {
+            "key": "bytes_in",
+            "label": "入",
+            "width": 90,
+            "align": "end",
+            "body": text("${fmtBytes(record.bytes_in)}").build(),
+        },
+        {
+            "key": "bytes_out",
+            "label": "出",
+            "width": 90,
+            "align": "end",
+            "body": text("${fmtBytes(record.bytes_out)}").build(),
+        },
+        {
+            "key": "result",
+            "label": "结果",
+            "width": 130,
+            "filterable": true,
+            // 候选来自 mapping：三档文案与筛选值一一对应
+            "mapping": { "ok": "正常", "error": "失败", "denied": "拒绝" },
+            "body": chip(
+                "${logResultText(record)}",
+                "${logResultColor(record)}",
+            ),
+        }
+    ]);
+
+    let body = vec![
+        Node::new("card")
+            .prop("title", "连接日志")
+            .prop("subtitle", "${logsSummary(items)}")
+            .body([
+                Node::from(filter_bar().build()),
+                Node::from(muted(throttle_hint())),
+                table(columns, Some("还没有连接记录"))
+                    .prop("items", "${items}")
+                    .prop("pagination", true)
+                    .prop("perPage", 25)
+                    .prop("perPageOptions", json!([25, 50, 100]))
+                    // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
+                    .prop("exportable", true)
+                    .prop("exportName", "connections.csv"),
+            ])
+            .test_id("logs-table"),
+    ];
+
+    // URL 表达式里的筛选参数由 shell 的 logFilterQuery 生成（15 册 §5.3 的四态映射）
+    let url = format!("/api/logs/connections?limit={LIMIT}") + "${logFilterQuery(logFilter)}";
+    Node::new("page")
+        .source_with(json!({
+            "url": ctx.url(&url),
+            "autoRefresh": REFRESH_MS,
+            // radio 改选写进数据域的键：它一变 source 就带着新参数重取
+            "reloadOn": "logFilter",
+        }))
+        .body(body)
+        .build()
+}
+
+/// 结果四态筛选（全部 / 正常 / 失败 / 拒绝）
+///
+/// `change` 载荷 `{ value, item }` 展开进动作作用域；`setValue` 写页面数据域，
+/// 既驱动 `reloadOn` 重取，也让 radio 的选中态（字段值回退链第一级是数据域同名
+/// 标识符）跟着显示。
+fn filter_bar() -> Node {
+    Node::new("radio")
+        .prop("name", "logFilter")
+        .prop("label", "结果")
+        .prop("inline", true)
+        .prop("defaultValue", "ok")
+        .prop("hideDetails", "auto")
+        .prop(
+            "items",
+            json!([
+                { "label": "正常", "value": "ok" },
+                { "label": "失败", "value": "error" },
+                { "label": "拒绝", "value": "denied" },
+                { "label": "全部", "value": "all" },
+            ]),
+        )
+        .on(
+            "change",
+            json!({ "actions": [
+                { "type": "setValue", "props": { "target": "logFilter", "value": "${event.value}" } },
+            ]}),
+        )
+        .test_id("logs-filter")
+}
+
+/// 节流口径提示（15 册 §12.5）：同一事件有两个数字，必须写清不然会被当成 bug
+fn throttle_hint() -> &'static str {
+    "拒绝记录按规则汇总：一行 = 一个 60s 窗口，行内次数是上一窗口的合并数；\
+     指标里的 drops 是次数口径，两处数字不对应是正常的"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Value {
+        super::schema(&UiCtx::new(""))
+    }
+
+    /// 卡片 body[0] 是筛选 radio
+    fn filter(schema: &Value) -> &Value {
+        &schema["body"][0]["body"][0]
+    }
+
+    fn source(schema: &Value) -> &Value {
+        &schema["source"]
+    }
+
+    #[test]
+    fn filter_defaults_to_ok_and_drives_the_source() {
+        let schema = schema();
+        let radio = filter(&schema);
+        assert_eq!(radio["type"], "radio");
+        assert_eq!(radio["props"]["name"], "logFilter");
+        assert_eq!(radio["props"]["defaultValue"], "ok", "默认视图是「正常」");
+        assert_eq!(radio["props"]["items"].as_array().unwrap().len(), 4);
+        // 改选要写进页面数据域，reloadOn 才能感知
+        let actions = &radio["onEvent"]["change"]["actions"];
+        assert_eq!(actions[0]["type"], "setValue");
+        assert_eq!(actions[0]["props"]["target"], "logFilter");
+        // source 盯着这个键重取；URL 是表达式（每轮渲染重算参数）
+        assert_eq!(source(&schema)["reloadOn"], "logFilter");
+        let url = source(&schema)["url"].as_str().unwrap();
+        assert!(url.contains("limit=200"), "{url}");
+        assert!(url.contains("logFilterQuery(logFilter)"), "{url}");
+    }
+
+    #[test]
+    fn result_column_maps_all_three_stages() {
+        let schema = schema();
+        let table = &schema["body"][0]["body"][2];
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let result = columns
+            .iter()
+            .find(|c| c["key"] == "result")
+            .expect("结果列存在");
+        assert_eq!(result["mapping"]["denied"], "拒绝");
+        // 表格要可导出（旧页口径：CSV 与页面同列）
+        assert_eq!(table["props"]["exportable"], true);
+    }
+}

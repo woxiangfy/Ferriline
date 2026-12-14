@@ -16,7 +16,7 @@ flowchart LR
     REG["隧道注册表"]
     L1["TCP 监听 :10001"]
     L2["UDP 监听 :10002"]
-    ADMIN["管理面 127.0.0.1:8080<br/>REST + 内嵌单页 UI"]
+    ADMIN["管理面 127.0.0.1:8080<br/>REST + Schema 驱动 UI（SDUI）"]
     DB[("SQLite")]
     E1 --> MUX
     MUX --> REG
@@ -118,10 +118,16 @@ TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` 
 
 **ADR-005 存储：SQLite（`sqlx` + bundled）**，WAL + `busy_timeout`，迁移走 `migrations/`。
 
-**ADR-006 Web UI：单文件内嵌 HTML（零构建、零外部请求）**
-`crates/server/src/ui/index.html` 用 `include_str!` 编译进二进制，原生 JS + 原生 CSS 手写，`GET /` 直接返回整页；数据全部走 REST，`api()` 统一注入 CSRF 头、遇 401 自动回登录页。
-放弃原方案（构建期从内部站点拉取 `budding.js/css` + Schema 驱动）的原因：构建期依赖内网站点，无法离线构建，且 Schema 层让「加一个字段」变成两处改动。诉求（零构建、单二进制、离线可用）由单文件方案原样满足。
-代价：页面要手写 DOM 渲染，样式与交互能力有限。缓解：所有能力先有 REST；UI 只有这一个文件，替换成本低；将来若确有需要，再按「REST → Schema」增量引入，不推翻现有契约。
+**ADR-006 Web UI：Schema 驱动（SDUI），结构每请求由服务端返回**
+管理面 = **极薄 shell（约 40 行 HTML）+ 每次请求由服务端生成的页面 JSON**。渲染交给 Budding（JSON Schema 驱动的 SDUI 运行时）：
+`GET /` 下发 shell，`GET /api/ui/routes` 给路由表（菜单 / 页签 / 路由级权限都从它投影），`GET /api/ui/pages/{key}` 每页一个端点、**每次请求实时生成**；
+Budding 运行时（`budding.js` / `.css` / 图标 / manifest）编译期嵌入二进制、从 `/ui/vendor/*` 下发，**日常构建不联网、不需要 Node**。
+数据仍只走 REST：Schema 里只写结构、动作与绑定（`source` / `table.remote`），**不嵌数据**。
+理由：UI 结构属于服务端（权限、能力开关本就只存在于服务端），把它放在 HTTP 响应里才不会两边各写一份"哪些字段该出现"；同时页面从 3078 行手写 HTML 降为一个 shell。
+**决策轨迹**（保留，不抹掉）：2026-12-09 曾以「构建期要从内部站点拉 `budding.js/css`、环境不可达」为由降级为单文件内嵌 HTML；
+2026-12-14 该前提被推翻（站点 200 可达，且 1.9.4 提供零构建发行版与 `embed` 的 `extensions` 白名单，零 Node 也能配路由表与平台适配），因此恢复 SDUI。
+代价：改 Schema 要编译（无前端热更新）；「加一个字段」仍是 REST + Schema 两处（用共享列常量 + 快照测试压低）；排障多一跳。
+风险外部化：Budding 内部开发中，锁 1.9.4 + `manifest.json` sha256 + UI 冒烟。详见 [16-ui-sdui.md](16-ui-sdui.md)。
 
 **ADR-007 安全策略三层模型**
 `preset` 基线 → DB `settings.security`（UI 可改、热生效）→ `clients.policy_json`（单客户端覆盖）。字段级合并；**弱化安全的开关（`allow_insecure`）只能在 TOML 改**；`strict` 下单客户端只能收紧不能放宽。

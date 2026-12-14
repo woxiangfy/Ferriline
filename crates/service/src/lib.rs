@@ -89,6 +89,10 @@ pub fn open_log_file(name: &str) -> Result<RotatingWriter> {
 /// 打不开日志文件不算致命：退回 stdout 并告警，免得服务因为日志路径起不来。
 ///
 /// `level` 是 `RUST_LOG` 未设置时的默认级别；`json` 决定是否输出 JSON 行。
+///
+/// 时间戳用**进程本地时区**（默认 timer 打 UTC，与运维看日志的直觉不符）：
+/// `2026-12-14 17:55:33.123`。文本与 JSON 两种格式都生效；JSON 行的 `timestamp`
+/// 字段因此从 RFC3339 UTC 变为本地时区的字符串。
 pub fn init_tracing(level: &str, json: bool, service_name: &str, service_mode: bool) {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
@@ -115,11 +119,28 @@ pub fn init_tracing(level: &str, json: bool, service_name: &str, service_mode: b
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(ansi)
-        .with_writer(writer);
+        .with_writer(writer)
+        .with_timer(LocalTimer);
     if json {
         builder.json().init();
     } else {
         builder.init();
+    }
+}
+
+/// 本地时区日志时间戳：`%Y-%m-%d %H:%M:%S%.3f`（毫秒精度）
+struct LocalTimer;
+
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::FormatTime;
+
+impl FormatTime for LocalTimer {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
+        )
     }
 }
 

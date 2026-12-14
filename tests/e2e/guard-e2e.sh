@@ -11,6 +11,9 @@
 #      数据流被客户端按策略拒绝；新建 udp 隧道并 `udp-bench` 通过。
 #   4. 隧道级并发上限 max_conns=1：占住唯一名额后，第二条连接被立刻拒绝，
 #      并在该隧道统计里留下 `dropped_by_reason.tunnel_limit`（不静默）。
+#   5. 拒绝连接入表：全局开关打开 + 隧道 deny 命中来源 → 窗口内连 5 次只落 **1 行**
+#      `stage=denied` 记录，写清命中的 CIDR、字节 0、client_id 非 0；且
+#      `stage=conn&errors=false` 的视图里不含它（过滤下推生效）。
 #
 # 用法：
 #   tests/e2e/guard-e2e.sh
@@ -29,6 +32,7 @@ PORT_T_FAST=${PORT_T_FAST:-10036}
 PORT_T_POLICY_TCP=${PORT_T_POLICY_TCP:-10037}
 PORT_T_POLICY_UDP=${PORT_T_POLICY_UDP:-10038}
 PORT_T_LIMIT=${PORT_T_LIMIT:-10039}
+PORT_T_DENY=${PORT_T_DENY:-10040}
 PORT_ECHO=${PORT_ECHO:-19035}
 PORT_ECHO_UDP=${PORT_ECHO_UDP:-19036}
 BYTES=${BYTES:-1048576}
@@ -212,6 +216,77 @@ until case "$(api GET /api/tunnels)" in *'"tunnel_limit"'*) true ;; *) false ;; 
 done
 ok "超限连接被拒并计入 dropped_by_reason.tunnel_limit"
 kill "$HOLD_PID" 2>/dev/null || true
+
+step "拒绝连接入表：deny 命中的连接落一行（60s 窗口内只落一行）"
+# 全局开关先用管理面打开（PATCH 会 notify，隧道立刻重算生效值；CLI 只能等 15s 轮询），
+# 再建一条「按来源拒绝自己」的隧道：来源规则是最容易确定性触发的拒绝。
+ok_switch=$(api PATCH /api/settings '{"log_denied_connections":"1"}') \
+  || die "打开 log_denied_connections 失败：$ok_switch"
+case "$ok_switch" in
+  *'"ok":true'*) : ;;
+  *) die "打开 log_denied_connections 失败：$ok_switch" ;;
+esac
+DENY_JSON=$(create_tunnel e2e-g t-deny tcp "127.0.0.1:$PORT_ECHO" "$PORT_T_DENY" \
+  '"deny_cidrs":"127.0.0.1/32"') || die "建拒绝入表隧道失败：$DENY_JSON"
+DENY_ID=$(printf '%s' "$DENY_JSON" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+[ -n "$DENY_ID" ] || die "未解析到 t-deny 的 id：$DENY_JSON"
+deadline=$((SECONDS + WAIT_SECS))
+until [ "$(metric frl_tunnels_running)" = "4" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "拒绝入表隧道未在 ${WAIT_SECS}s 内 running（当前 $(metric frl_tunnels_running)）"
+  sleep 0.3
+done
+wait_client_tunnels "$LOGS/client.log" 4 || die "客户端未在 ${WAIT_SECS}s 内拿到第 4 条隧道"
+ok "t-deny（deny 127.0.0.1/32，id=$DENY_ID）已 running"
+
+# 同一来源在窗口内连 5 次：TCP 层能建立（服务端 accept 后才判规则），随即被断开
+for _ in 1 2 3 4 5; do
+  ( exec 6<>"/dev/tcp/127.0.0.1/$PORT_T_DENY" ) 2>/dev/null || true
+done
+# 记录走「有界通道 + 500ms 批量刷盘」，所以先等它落库（等到 1 条就停），再断言「恰好 1 条」：
+# 直接查一次会撞上刷盘延迟，报「0 条」而不是真的有问题
+# grep 的 `|| true` 不能省：pipefail 下无匹配会让整条管道返回 1，
+# 赋值语句在 set -e 里直接退出（本段脚本此前从未运行过，第一次跑就踩在这里）
+COUNT=0
+deadline=$((SECONDS + 10))
+while :; do
+  DENIED=$(api GET "/api/logs/connections?stage=denied&tunnel_id=$DENY_ID&limit=50")
+  COUNT=$(printf '%s' "$DENIED" | { grep -o '"stage":"denied"' || true; } | wc -l | tr -d ' ')
+  [ "${COUNT:-0}" -ge 1 ] && break
+  [ "$SECONDS" -lt "$deadline" ] || die "拒绝记录未在 10s 内落库：$DENIED"
+  sleep 0.3
+done
+[ "$COUNT" = "1" ] || die "60s 窗口内应恰好 1 条拒绝记录，实际 $COUNT：$DENIED"
+case "$DENIED" in
+  *"127.0.0.1/32"*) : ;;
+  *) die "拒绝记录没写命中哪条规则：$DENIED" ;;
+esac
+# 没进转发，字节恒 0（两个字段分开查，不假设 JSON 的键顺序）
+printf '%s' "$DENIED" | grep -q '"bytes_in":0' || die "拒绝记录不该有入向字节：$DENIED"
+printf '%s' "$DENIED" | grep -q '"bytes_out":0' || die "拒绝记录不该有出向字节：$DENIED"
+RECORD_CLIENT=$(printf '%s' "$DENIED" | sed -n 's/.*"client_id":\([0-9]*\).*/\1/p' | head -n 1)
+[ -n "$RECORD_CLIENT" ] && [ "$RECORD_CLIENT" != "0" ] \
+  || die "拒绝记录必须带 client_id（否则日志页「客户端」列全是 0）：$DENIED"
+ok "5 次连接只落 1 行：$(printf '%s' "$DENIED" | sed -n 's/.*"error":"\([^"]*\)".*/\1/p' | head -n 1)"
+
+# 过滤下推的对照实验（缺了前一半，后一半是永真的）：
+#   a) 不带 stage 过滤时这条记录必须在 —— 证明它确实躺在同一张表里；
+#   b) 加上 stage=conn&errors=false 就看不到，且 items 为空 —— 证明过滤发生在 SQL。
+# 早先这里用 `*"$DENY_ID"*` 判断，而 `DENY_ID` 是纯数字，任何含该数字的字段都会命中，
+# 且 `tunnel_id` 已把它筛成空数组，断言永远通过、什么也没证明。
+ALL_OF_TUNNEL=$(api GET "/api/logs/connections?tunnel_id=$DENY_ID&limit=50")
+case "$ALL_OF_TUNNEL" in
+  *'"stage":"denied"'*) : ;;
+  *) die "不带 stage 过滤时应能看到这条拒绝记录：$ALL_OF_TUNNEL" ;;
+esac
+NORMAL=$(api GET "/api/logs/connections?stage=conn&errors=false&tunnel_id=$DENY_ID&limit=50")
+case "$NORMAL" in
+  *'"stage":"denied"'*) die "stage=conn 的视图里出现了拒绝记录：$NORMAL" ;;
+esac
+case "$NORMAL" in
+  *'"items":[]'*) : ;;
+  *) die "t-deny 没有正常连接，「正常」视图必须为空：$NORMAL" ;;
+esac
+ok "stage=conn&errors=false 只剩空 items（过滤已下推到 SQL）"
 
 step "fail2ban：fail_threshold=1，错 token 首次即封禁"
 # 正常客户端先下线，避免封禁期间它的重连干扰断言

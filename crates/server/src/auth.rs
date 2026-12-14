@@ -13,6 +13,8 @@ use anyhow::{Result, bail};
 
 /// 会话 Cookie 名
 pub const SESSION_COOKIE: &str = "frl_sid";
+/// CSRF 双提交 Cookie 名（非 HttpOnly，Schema 驱动的管理面由内核发请求、加不了自定义头）
+pub const CSRF_COOKIE: &str = "frl_csrf";
 /// 登录失败限流窗口
 const FAIL_WINDOW: Duration = Duration::from_secs(300);
 /// 窗口内允许的失败次数
@@ -196,6 +198,25 @@ pub fn session_cookie(session_id: &str, ttl_secs: u64, secure: bool, path: &str)
 pub fn clear_cookie(secure: bool, path: &str) -> String {
     let secure = if secure { "; Secure" } else { "" };
     format!("{SESSION_COOKIE}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+}
+
+/// CSRF 双提交 Cookie
+///
+/// 必须**非 HttpOnly**（页面脚本要读它？不——是内核发请求时浏览器自动带上，服务端读），
+/// `SameSite=Lax` 与 `Strict` 的差别只在「从外站点进管理面」时是否带 Cookie：
+/// 登录态本身由 `frl_sid`（Strict）控制，这里放宽到 `Lax` 只是让写操作的 cookie 回退
+/// 不会因为 `Strict` 在跨站跳转后缺失而误报 403。
+///
+/// 值的生命周期与会话一致：登出时一并清掉（否则留下一个无主 token）。
+pub fn csrf_cookie(token: &str, ttl_secs: u64, secure: bool, path: &str) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{CSRF_COOKIE}={token}; Path={path}; SameSite=Lax; Max-Age={ttl_secs}{secure}")
+}
+
+/// 清 CSRF Cookie（`Path` 与签发时一致）
+pub fn clear_csrf_cookie(secure: bool, path: &str) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{CSRF_COOKIE}=; Path={path}; SameSite=Lax; Max-Age=0{secure}")
 }
 
 #[cfg(test)]

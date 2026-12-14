@@ -161,6 +161,11 @@ pub struct TunnelRow {
     pub max_conns: i64,
     /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
     pub proxy_proto: String,
+    /// 拒绝连接入表三态：-1 跟随全局（默认）/ 0 强制不记 / 1 强制记录
+    ///
+    /// 生效值 = `log_denied == -1 ? 全局开关 : log_denied`；隧道只能覆盖自己，
+    /// 不能反向放宽全局。见 `docs/implementation-plan/15-denied-conn-logs.md`。
+    pub log_denied: i64,
 }
 
 /// 隧道端口/同名冲突（REST 需据此返回 409）
@@ -202,7 +207,15 @@ impl std::fmt::Display for ColumnConflict {
 
 impl std::error::Error for ColumnConflict {}
 
+/// 连接阶段：进过转发的真实连接（`connection_logs.stage`）
+pub const STAGE_CONN: &str = "conn";
+/// 连接阶段：没进转发、被闸门拒绝（拒绝记录固定 `bytes_* = 0`、起止同一时刻）
+pub const STAGE_DENIED: &str = "denied";
+
 /// 连接日志条目（数据面写、管理面读）
+///
+/// `stage` 用 `&'static str` 而不是 `String`：它只在两个常量之间摆动，这样结构体保持
+/// `Clone` 且组装时零分配，`push_bind` 直接可用（读出侧仍是 `String`，`FromRow` 要拥有数据）。
 #[derive(Debug, Clone)]
 pub struct ConnLogEntry {
     pub tunnel_id: i64,
@@ -213,6 +226,34 @@ pub struct ConnLogEntry {
     pub bytes_in: i64,
     pub bytes_out: i64,
     pub error: Option<String>,
+    /// [`STAGE_CONN`] 或 [`STAGE_DENIED`]
+    pub stage: &'static str,
+}
+
+impl ConnLogEntry {
+    /// 一条「被闸门拒绝」的记录（TCP / UDP 共用）
+    ///
+    /// 没进转发，因此字节恒 0、起止同一时刻。`client_id` 必须填该隧道的归属客户端：
+    /// 漏了它，日志页「客户端」列全是 0。
+    pub fn denied(
+        tunnel_id: i64,
+        client_id: i64,
+        peer: std::net::SocketAddr,
+        text: String,
+    ) -> Self {
+        let at = now_ms();
+        Self {
+            tunnel_id,
+            client_id,
+            remote: peer.to_string(),
+            started_at: at,
+            ended_at: at,
+            bytes_in: 0,
+            bytes_out: 0,
+            error: Some(text),
+            stage: STAGE_DENIED,
+        }
+    }
 }
 
 /// 连接日志记录
@@ -228,6 +269,8 @@ pub struct ConnLogRow {
     pub bytes_in: i64,
     pub bytes_out: i64,
     pub error: Option<String>,
+    /// `conn` / `denied`：界面据此把「拒绝」与「失败」分成两种说法
+    pub stage: String,
 }
 
 /// 存储句柄
@@ -344,12 +387,24 @@ pub struct TunnelExport {
     pub deny_countries: String,
     #[serde(default)]
     pub rate_kbps: i64,
-    // v7 新增：隧道级并发连接上限（0 = 不限；旧文件按 0 处理）
+    // v8 新增：隧道级并发连接上限（0 = 不限；旧文件按 0 处理）
     #[serde(default)]
     pub max_conns: i64,
+    // v9 新增：拒绝连接入表三态（-1 跟随全局 / 0 强制不记 / 1 强制记录）
+    //
+    // 必须用**自定义** default：裸 `#[serde(default)]` 对 i64 给的是 `0`，语义是
+    // 「强制不记」，正好与「跟随全局」相反——用旧 v8 文件导入会把开关静默钉死。
+    // `max_conns` 用裸 default 是对的（`0` = 不限，是中性值），这里不能照抄。
+    #[serde(default = "default_log_denied")]
+    pub log_denied: i64,
     // v6 新增：隧道级 PROXY protocol 注入模式（旧文件用 none）
     #[serde(default = "default_none")]
     pub proxy_proto: String,
+}
+
+/// 旧 bundle（v9 之前）没有这个键：按「跟随全局」处理，不改变旧配置的行为
+fn default_log_denied() -> i64 {
+    -1
 }
 
 fn default_none() -> String {
@@ -455,12 +510,21 @@ mod bundle;
 mod clients;
 mod endpoints;
 mod logs;
+mod schedules;
 mod settings;
 mod snapshots;
 mod traffic;
 mod tunnels;
 
 pub use endpoints::validate_methods;
+pub use logs::ConnLogFilter;
+// 生产消费方：调度器（第 2 步）与 REST（第 3 步）用 ScheduleAction/FireOutcome；
+// UI 接线后其余类型不再悬空，届时移除 allow
+#[allow(unused_imports)]
+pub use schedules::{
+    FireOutcome, MAX_SCHEDULES_PER_TUNNEL, ScheduleAction, SchedulePatch, ScheduleRow,
+    ScheduleSpec, schedule_next_runs,
+};
 pub use settings::{SETTING_KEYS, is_editable_setting, validate_setting_value};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficTier, floor_to as traffic_floor};
