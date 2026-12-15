@@ -560,7 +560,8 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
       return list.items.find((item) => item.name === "e2e-ssh")?.state;
     })
     .toBe("running");
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  // 页头与表格工具栏各有一个「刷新」：点表格工具栏里那个
+  await table.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(row()).toContainText("运行中");
 
   // 「定时」列的修改按钮 → 80% 宽抽屉；新增规则是表格工具栏按钮 → 弹窗
