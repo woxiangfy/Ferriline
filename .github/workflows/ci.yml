@@ -46,7 +46,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS 构建/测试暂时关闭（GitHub 托管 arm64 runner 排队/取消，耗时过大）；
+        # 恢复：把 macos-latest 加回本行（release.yml 对应矩阵与 expected 清单也要一起加回）。
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

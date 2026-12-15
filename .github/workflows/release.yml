@@ -87,8 +87,10 @@ jobs:
             musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          # macOS 暂时关闭（GitHub 托管 arm64 runner 长期排队/取消，耗时过大）；恢复时把
+          # 下面两行加回 matrix，并把 aarch64-apple-darwin 加回 publish 的 expected 清单。
+          # - os: macos-latest
+          #   target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -184,7 +186,7 @@ jobs:
           set -euo pipefail
           # 期望清单必须与上面 build.matrix 的 include 一一对应：加平台时两处一起改。
           # 不用「数量等于 N」是因为少了一个时数不出来是谁；按名字点验能直接说缺哪个。
-          expected="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin"
+          expected="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl x86_64-pc-windows-msvc"
           missing=0
           for t in $expected; do
             if [ ! -f "dist/frl-${VERSION}-${t}.tar.gz" ]; then

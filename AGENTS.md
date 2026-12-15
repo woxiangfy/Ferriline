@@ -27,7 +27,7 @@
 | `assets/ui-vendor/` | 前端运行时产物 | Budding 1.9.5 零构建发行版（`budding.js`/`css`、图标子集、`packs/echarts.mjs`、`SHA256SUMS`）。**入 git**，`include_bytes!` 编进 `frl`；升级 = 换版本目录 + 改 `admin::ui::VENDOR_VERSION`，不跟随 latest（见 16 册 §5.1） |
 | `docs/` | 全局文档 | 分层文档与变更记录，见第五、六节 |
 | `tests/` | 测试目录 | 集成 / e2e / 压测脚本与产物的落点；`tests/ui/` 是管理面 Playwright 冒烟，见 4.3 |
-| `.github/` | CI / 发布流程 | `gate.yml`（可复用门禁：fmt / clippy / 双平台测试 / MSRV / 脚本语法）、`ci.yml`（PR 与 push 调门禁 + 卫生检查 + 三平台构建 + **musl 静态构建** + 容器镜像冒烟）、`release.yml`（`v*` 标签，先过同一门禁再出包——Linux 出 **gnu + musl 两份**，Windows / macOS 各一份——并生成 `SHA256SUMS`）、`e2e.yml`（PR 最小子集 + 每日全量 + 手动指定承载 + Playwright UI 冒烟）、`geoip.yml`（每周校验 DB-IP Lite 抓取） |
+| `.github/` | CI / 发布流程 | `gate.yml`（可复用门禁：fmt / clippy / 双平台测试 / MSRV / 脚本语法）、`ci.yml`（PR 与 push 调门禁 + 卫生检查 + 双平台构建（ubuntu + windows；macOS 暂时关闭）+ **musl 静态构建** + 容器镜像冒烟）、`release.yml`（`v*` 标签，先过同一门禁再出包——Linux 出 **gnu + musl 两份**，Windows 一份（macOS 暂时关闭）——并生成 `SHA256SUMS`）、`e2e.yml`（PR 最小子集 + 每日全量 + 手动指定承载 + Playwright UI 冒烟）、`geoip.yml`（每周校验 DB-IP Lite 抓取） |
 | `data/` | 运行时数据 | `frl.db`（含 WAL）、`data/tls` 自签证书与 `data/backups` 每日快照；已 gitignore，**禁止提交** |
 | `target/` | 构建产物 | 已 gitignore |
 
@@ -56,7 +56,7 @@
 - **内置自测工具**（替代 `nc`，e2e 必用）：`frl echo --listen 127.0.0.1:19000 [--udp]`、`frl bench --addr … --bytes … --conns …`、`frl udp-bench --addr … --count … --sessions …`
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`（构建阶段固定 `rust:1.94-slim-bookworm` 并带 `--locked`；CI 的 `docker` job 会真构建并起容器校验 `/healthz`，本机无 Docker）
 - **管理面 UI 冒烟**：`cd tests/ui && npm ci && npx playwright install --with-deps chromium && npx playwright test`（需先 `cargo build --all`；用例自己拉起 `target/debug/frl`，端口 `FRL_UI_PORT` 可覆盖，默认 18087）
-- **CI / 发布**：`.github/workflows/gate.yml` 是可复用门禁（fmt / clippy / ubuntu+windows 双平台 `cargo test` / `rust-version` 的 MSRV `cargo check` / `bash -n` 校验 e2e 脚本），`ci.yml` 在 push / PR 上调用它并加三平台 release 构建、`x86_64-unknown-linux-musl` 静态构建（断言 `statically linked`）与容器镜像冒烟，`release.yml` 打 `v*` 标签时**先过同一门禁**再出 **4 份**压缩包（Linux 两份：`x86_64-unknown-linux-gnu` 动态链接 glibc、`x86_64-unknown-linux-musl` 全静态；外加 `x86_64-pc-windows-msvc`、`aarch64-apple-darwin`）并附 `SHA256SUMS`；musl 目标因 bundled SQLite 与 ring 要编 C 代码，必须装 `musl-tools` 并设 `CC_x86_64_unknown_linux_musl=musl-gcc`（选包与 DNS 差异见 `docs/deployment.md` 第 0 节）；`e2e.yml` 在 PR 上跑最小子集（`tls` 基础转发 + SNI/ACL/健康检查 + UI 冒烟），每日 UTC 18:00 跑全量（4 种常用承载 + 9 个专项场景），也可手动指定承载与并发数；`geoip.yml` 每周抓取并校验 DB-IP Lite（体积、署名文件），提前发现上游变更
+- **CI / 发布**：`.github/workflows/gate.yml` 是可复用门禁（fmt / clippy / ubuntu+windows 双平台 `cargo test` / `rust-version` 的 MSRV `cargo check` / `bash -n` 校验 e2e 脚本），`ci.yml` 在 push / PR 上调用它并加双平台 release 构建（ubuntu + windows；macOS 暂时关闭）、`x86_64-unknown-linux-musl` 静态构建（断言 `statically linked`）与容器镜像冒烟，`release.yml` 打 `v*` 标签时**先过同一门禁**再出 **3 份**压缩包（Linux 两份：`x86_64-unknown-linux-gnu` 动态链接 glibc、`x86_64-unknown-linux-musl` 全静态；外加 `x86_64-pc-windows-msvc`；macOS 暂时关闭）并附 `SHA256SUMS`；musl 目标因 bundled SQLite 与 ring 要编 C 代码，必须装 `musl-tools` 并设 `CC_x86_64_unknown_linux_musl=musl-gcc`（选包与 DNS 差异见 `docs/deployment.md` 第 0 节）；`e2e.yml` 在 PR 上跑最小子集（`tls` 基础转发 + SNI/ACL/健康检查 + UI 冒烟），每日 UTC 18:00 跑全量（4 种常用承载 + 9 个专项场景），也可手动指定承载与并发数；`geoip.yml` 每周抓取并校验 DB-IP Lite（体积、署名文件），提前发现上游变更
 
 > 注意：迁移通过 `sqlx::migrate!` 在**编译期**内嵌，改 `migrations/*.sql` 后必须重新编译才会生效。
 

@@ -126,13 +126,13 @@ tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接
 ```
 
 CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
-`ci.yml` 在 push / PR 上调用它，另加三平台构建与容器镜像 `/healthz` 冒烟；`e2e.yml` 在 PR 上跑最小子集
+`ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `/healthz` 冒烟；`e2e.yml` 在 PR 上跑最小子集
 （`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
-打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 4 份压缩包与 `SHA256SUMS`：
+打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 3 份压缩包与 `SHA256SUMS`：
 Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好，要求目标机 glibc 不低于构建机）
 与 `x86_64-unknown-linux-musl`（全静态，CentOS 7 / Ubuntu 20.04 这类老发行版直接能跑）；
-另有 `x86_64-pc-windows-msvc` 与 `aarch64-apple-darwin`。选哪个见
+另有 `x86_64-pc-windows-msvc`（macOS 构建暂时关闭，恢复时把 `macos-latest` 加回 workflow 即可）。选哪个见
 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 仓库结构
