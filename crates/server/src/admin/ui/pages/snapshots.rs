@@ -10,7 +10,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, clip, clip_mono, clip_muted_if, confirm, dismiss_layers, drawer_w, mono,
-    row_actions, row_button, stack_w, status, table,
+    query_table, refresh_button, row_actions, row_button, stack_w, status, table,
 };
 
 const LIMIT: i64 = 100;
@@ -36,6 +36,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "actor",
             "label": "操作者",
             "width": 130,
+            // 表头漏斗按去重值多选
+            "filterable": true,
             "body": clip("${record.actor || '-'}", 114),
         },
         {
@@ -87,10 +89,16 @@ pub fn schema(ctx: &UiCtx) -> Value {
         Node::new("card")
             .prop("title", "历史版本")
             .prop("subtitle", "${items.length + ' 条'}")
-            .body([table(columns, Some("还没有配置快照"))
-                .prop("items", "${items}")
-                .content("rowActions", [row_actions_cell(ctx)])
-                .test_id("snapshots-table")]),
+            .body([query_table(
+                columns,
+                Some("还没有配置快照"),
+                vec![refresh_button()],
+            )
+            // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
+            .prop("filters", json!({ "revision": "number-range" }))
+            .prop("items", "${items}")
+            .content("rowActions", [row_actions_cell(ctx)])
+            .test_id("snapshots-table")]),
     ];
 
     Node::new("page")

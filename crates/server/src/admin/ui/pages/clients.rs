@@ -22,13 +22,10 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, filter_select, filter_table, filter_text,
-    half, keyword_field, mono, muted_if, property, row_actions, row_button, stack_w, status,
-    tile_actions, tile_button,
+    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, half, mono, muted_if, property,
+    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
+    status, tile_actions, tile_button,
 };
-
-/// 与旧页同频：在线状态与 RTT 都是 15s 刷新一次
-const REFRESH_MS: u64 = 15_000;
 
 pub fn schema(ctx: &UiCtx) -> Value {
     let columns = json!([
@@ -42,6 +39,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "name",
             "label": "名称",
             "width": 170,
+            // 表头放大镜：名称 / 备注按行字段做包含匹配
+            "searchable": search_panel(vec![
+                search_field("name", "名称包含"),
+                search_field("remark", "备注包含"),
+            ]),
             "body": stack_w(vec![
                 clip("${record.local ? '服务端自身' : record.name}", 154),
                 // 内置归属不显示备注：名称 + 「服务端直连目标」已说清楚（与经典界面同口径）。
@@ -53,7 +55,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "status",
             "label": "状态",
             "width": 96,
-            // `mapping` 给导出等非 body 场景兜底文案；行内显示走 `status`（色点 + 文案）
+            // 表头漏斗按去重值多选；mapping 同时给选项文案与导出兜底
+            "filterable": true,
             "mapping": { "local": "内置", "online": "在线", "offline": "离线", "disabled": "已停用" },
             "body": status("${record.status}", json!({
                 "local": { "text": "内置", "color": "info" },
@@ -77,18 +80,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "body": clip_mono("${record.local ? '服务端直连目标' : (methodList(record.carriers, record.last_carrier) || '未接入过')}", 154),
         },
         {
-            "key": "client_hostname",
-            "label": "主机 / 版本",
-            "width": 130,
-            "body": stack_w(vec![
-                clip("${record.client_hostname || (record.local ? '本进程' : '未接入过')}", 114),
-                clip_muted_if("${record.client_version}", 114, "${record.client_version}"),
-            ], 114),
+            "key": "client_version",
+            "label": "版本",
+            "width": 96,
+            // 主机名不展示（用户要求）：列表只留版本，主机名仍在「管理」抽屉里
+            "body": clip("${record.client_version || '-'}", 80),
         },
         {
             "key": "last_peer",
             "label": "IP 地址",
             "width": 116,
+            // 表头放大镜：按行字段包含匹配（`1.2.3.4` 能命中 `1.2.3.4:5678`）
+            "searchable": search_panel(vec![search_field("last_peer", "IP 包含")]),
             "body": clip_mono("${peerIp(record.last_peer) || '-'}", 100),
         },
         {
@@ -97,55 +100,34 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "width": 76,
             "align": "end",
             "body": text("${record.rtt_ms ? record.rtt_ms + ' ms' : '-'}").build(),
-        },
-        {
-            "key": "token_expires_at",
-            "label": "凭据到期",
-            "width": 92,
-            "body": clip("${record.local ? '不适用' : (record.token_expires_at ? ago(record.token_expires_at) : '不限')}", 76),
         }
     ]);
 
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/clients"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
+        .source(ctx.url("/api/clients"))
         .body([Node::new("card")
             .prop("title", "客户端列表")
             .prop("subtitle", "${clientsSummary(items)}")
-            .body([filter_table(
+            .body([query_table(
                 columns,
                 Some("还没有登记任何客户端"),
-                vec![
-                    keyword_field("搜索名称、ID、主机或 IP"),
-                    filter_select(
-                        "status",
-                        "状态",
-                        json!([
-                            { "label": "在线", "value": "online" },
-                            { "label": "离线", "value": "offline" },
-                            { "label": "已停用", "value": "disabled" },
-                            { "label": "内置", "value": "local" },
-                        ]),
-                    ),
-                ],
+                vec![refresh_button(), create_button(ctx)],
             )
+            // IP 列的表头弹窗在列定义里（`searchable`）
             .prop("items", "${items}")
             .prop("rowKey", "id")
             .content("rowActions", [row_actions_cell(ctx)])
             .test_id("clients-table")])
             .test_id("clients-card")])
-        // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）。
-        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片的同名插槽会落到卡片底部。
-        .content("actions", [create_button(ctx)])
         .build()
 }
 
-/// 新建入口：页头按钮 → 弹窗表单
+/// 新建入口：表格工具栏按钮 → 弹窗表单
 fn create_button(ctx: &UiCtx) -> Node {
     chain_button("新建客户端", json!([create_dialog(ctx)]))
         .prop("prependIcon", "mdi-plus")
+        .prop("size", "small")
         .test_id("clients-create")
 }
 
@@ -602,10 +584,10 @@ fn policy_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 该客户端的隧道：抽屉里的本地筛选表
+/// 该客户端的隧道：抽屉里的表头筛选表
 ///
-/// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，用
-/// `query-table` 的本地筛选把「客户端」预填成这台机器——与列筛选是同一个内核能力，
+/// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，用表格的
+/// 初始筛选（`props.data`）把「客户端」预填成这台机器——与表头筛选是同一个内核能力，
 /// 不需要新接口；清空该字段就能看全部。
 fn detail_action(ctx: &UiCtx) -> Value {
     let columns = json!([
@@ -613,6 +595,11 @@ fn detail_action(ctx: &UiCtx) -> Value {
             "key": "name",
             "label": "隧道",
             "width": 170,
+            // 表头放大镜：隧道名 + 客户端名（两个条件同向叠加）
+            "searchable": search_panel(vec![
+                search_field("name", "隧道名包含"),
+                search_field("client_name", "客户端包含"),
+            ]),
             "body": stack_w(vec![
                 clip("${record.name}", 154),
                 clip_muted_if("${record.target}", 154, "${record.target}"),
@@ -628,6 +615,7 @@ fn detail_action(ctx: &UiCtx) -> Value {
             "key": "kind",
             "label": "协议",
             "width": 64,
+            "filterable": true,
             "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
         },
         {
@@ -640,6 +628,7 @@ fn detail_action(ctx: &UiCtx) -> Value {
             "key": "state",
             "label": "状态",
             "width": 100,
+            "filterable": true,
             "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
             "body": status("${record.state}", json!({
                 "running": { "text": "运行中", "color": "success" },
@@ -660,23 +649,18 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     "${record.local ? '服务端自身' : record.name} 的隧道",
                 )
                 .prop("subtitle", "默认只显示这台机器；清空「客户端」可看全部")
+                // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
+                // 抽屉卡片自己的 source（浏览器实测：新建的行在刷新后仍不出现）
                 .source_with(json!({
                     "url": ctx.url("/api/tunnels"),
                     "autoRefresh": 10_000,
                 }))
-                .body([filter_table(
-                    columns,
-                    Some("还没有任何隧道"),
-                    vec![
-                        keyword_field("搜索隧道名、地址或目标"),
-                        filter_text("client_name", "客户端", "清空 = 全部"),
-                    ],
-                )
-                .prop("items", "${items}")
-                .prop("rowKey", "id")
-                // 查询条件初始值：只显示这台机器（`client_name` 与 `/api/clients` 的 `name` 同值）
-                .prop("data", json!({ "client_name": "${record.name}" }))
-                .test_id("clients-detail-tunnels")]),
+                .body([query_table(columns, Some("还没有任何隧道"), vec![])
+                    .prop("items", "${items}")
+                    .prop("rowKey", "id")
+                    // 初始筛选：只显示这台机器（`client_name` 与 `/api/clients` 的 `name` 同值）
+                    .prop("data", json!({ "client_name": "${record.name}" }))
+                    .test_id("clients-detail-tunnels")]),
         ],
         vec![],
     )
@@ -795,15 +779,20 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：页头动作（`page.content.actions`）的第一个
+    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
     ///
-    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
+    /// 页头不放新建（用户要求：工具按钮贴表格右上），也绝不能挂到卡片上——
+    /// 卡片的 actions 插槽渲染在卡片底部（上一版被投诉过）。
     fn create_button(schema: &Value) -> &Value {
+        assert!(
+            schema["content"].get("actions").is_none(),
+            "页头没有动作：新建已移进表格工具栏"
+        );
         assert!(
             schema["body"][0]["content"].get("actions").is_none(),
             "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
         );
-        &schema["content"]["actions"][0]
+        &table_node(schema)["content"]["toolbar"][1]
     }
 
     /// 新建表单：新建弹窗 body 里的第一个节点
@@ -902,18 +891,45 @@ mod tests {
         );
     }
 
-    /// 列表自带本地筛选：关键字 + 状态下拉（上一版只有表头漏斗，没有搜索框）
+    /// 筛选全在表头弹窗里：名称列搜索面板 + 状态漏斗 + IP 列文本筛选；工具栏两个按钮
     #[test]
-    fn list_is_a_filter_table_with_keyword_and_status() {
+    fn list_filters_live_in_header_popups_with_a_toolbar() {
         let schema = schema();
         let table = table_node(&schema);
         assert_eq!(table["type"], "query-table");
-        // 本地模式：数据来自页面 source，卡片里不填高度
         assert_eq!(table["props"]["items"], "${items}");
-        assert_eq!(table["props"]["fillHeight"], false);
-        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
-        assert!(filter.contains("\"name\":\"keywords\""), "缺关键字搜索框");
-        assert!(filter.contains("\"name\":\"status\""), "缺状态筛选");
+        // fillHeight 走内核默认（true）：表头表尾固定、只滚中间
+        assert!(
+            table["props"].get("fillHeight").is_none(),
+            "不要显式关掉 fillHeight"
+        );
+        assert!(
+            table["content"].get("filter").is_none(),
+            "表格上方不再有筛选条"
+        );
+        assert!(
+            schema["source"].get("autoRefresh").is_none(),
+            "列表不自刷新"
+        );
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
+        assert_eq!(by_key("status")["filterable"], true);
+        // 搜索框的字段名必须是行字段（`keywords` 在本地模式下会被当成不存在的列）
+        let panel = serde_json::to_string(&by_key("name")["searchable"]).unwrap();
+        assert!(panel.contains("\"name\":\"name\""), "{panel}");
+        assert!(panel.contains("\"name\":\"remark\""), "{panel}");
+        assert!(
+            !panel.contains("keywords"),
+            "本地模式下 keywords 会筛掉所有行"
+        );
+        assert_eq!(
+            by_key("last_peer")["searchable"]["body"][0]["props"]["name"],
+            "last_peer"
+        );
     }
 
     /// 行内只有两个按钮；其余动作在「管理」抽屉里，内置归属看不到它们
@@ -1094,11 +1110,23 @@ mod tests {
         let card = &action["content"]["body"][0];
         let url = card["source"]["url"].as_str().unwrap();
         assert_eq!(url, "/api/tunnels");
+        assert!(
+            card["source"]["autoRefresh"].as_u64().unwrap() > 0,
+            "抽屉列表要自刷新（refreshPage 不会重拉抽屉 source）"
+        );
         let table = &card["body"][0];
         assert_eq!(table["type"], "query-table");
         assert_eq!(table["props"]["data"]["client_name"], "${record.name}");
-        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
-        assert!(filter.contains("client_name"), "筛选区缺「客户端」字段");
+        // 表头筛选：名称列的搜索面板里带「客户端包含」，初值由上面的 data 预填
+        let panel = serde_json::to_string(&table["props"]["columns"][0]["searchable"]).unwrap();
+        assert!(
+            panel.contains("client_name"),
+            "表头搜索面板缺「客户端」字段"
+        );
+        assert!(
+            table["content"].get("filter").is_none(),
+            "抽屉里也不再有筛选条"
+        );
     }
 
     #[test]

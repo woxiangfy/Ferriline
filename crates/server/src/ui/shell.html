@@ -252,6 +252,30 @@
   function splitList(value) {
     return String(value || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
   }
+  /**
+   * 逗号 / 空白分隔的国家码串 → 数组（大写、去重）。
+   *
+   * 三态编辑器里国家名单是单个多选字段（`country_list`），初值来自库里的一列字符串，
+   * 表单的 `data` 求值后要直接喂给 `autocomplete` 的 `multiple` 值，所以必须是数组。
+   */
+  function splitCodes(value) {
+    var parts = String(value || "").split(/[\s,，;；]+/);
+    var seen = {};
+    var out = [];
+    parts.forEach(function (part) {
+      var code = String(part || "").trim().toUpperCase();
+      if (code && !seen[code]) { seen[code] = true; out.push(code); }
+    });
+    return out;
+  }
+  /**
+   * 国家多选（数组）→ 逗号名单（去重、大写）。
+   *
+   * 服务端仍会再归一化一次（这里只做展示层去重）。
+   */
+  function joinCountries(picks) {
+    return splitCodes((Array.isArray(picks) ? picks : []).join(",")).join(",");
+  }
   function briefList(value) {
     var parts = splitList(value);
     return parts.length > 6 ? parts.slice(0, 6).join(",") + " 等 " + parts.length + " 个" : parts.join(",");
@@ -421,6 +445,8 @@
     logResultText: logResultText,
     logResultColor: logResultColor,
     logFilterQuery: logFilterQuery,
+    joinCountries: joinCountries,
+    splitCodes: splitCodes,
     entryUrl: entryUrl
   };
 

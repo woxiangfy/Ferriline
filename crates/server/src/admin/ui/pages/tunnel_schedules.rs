@@ -12,17 +12,22 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    confirm, dialog, dismiss, drawer, mono, muted, muted_if, row_actions, row_button, stack, table,
+    confirm, dialog, dismiss, drawer_pct, mono, muted, muted_if, row_actions, row_button, stack,
+    table,
 };
 
 /// 抽屉里规则列表的自刷新周期：写操作后最迟这个时间看到新列表
 const DRAWER_REFRESH_MS: u64 = 4_000;
 
 /// 「定时」行按钮的动作链（隧道表格 rowActions 里用）
+///
+/// 抽屉占 80% 视口宽：规则表有五列 + 行操作，460px 会把「表达式 / 接下来」挤成竖排。
+/// 新增规则走弹窗（抽屉页脚的「新增规则」），不再把表单塞在列表下面。
 pub(super) fn drawer_action(ctx: &UiCtx) -> Value {
-    drawer(
+    drawer_pct(
         "定时规则",
-        // 把隧道行带进抽屉作用域：卡片 source 与新增表单的 URL 都要用 record.id
+        80,
+        // 把隧道行带进抽屉作用域：卡片 source 与新增弹窗的 URL 都要用 record.id
         json!({ "record": "${record}" }),
         vec![
             Node::new("card")
@@ -35,9 +40,15 @@ pub(super) fn drawer_action(ctx: &UiCtx) -> Value {
                     "url": ctx.url("/api/tunnels/${record.id}/schedules"),
                     "autoRefresh": DRAWER_REFRESH_MS,
                 }))
-                .body([rules_table(ctx), add_form(ctx)]),
+                .body([rules_table(ctx)]),
         ],
-        vec![],
+        vec![
+            Node::new("button")
+                .prop("text", "新增规则")
+                .prop("prependIcon", "mdi-plus")
+                .prop("color", "primary")
+                .on("click", json!([add_dialog(ctx)])),
+        ],
     )
 }
 
@@ -177,46 +188,44 @@ fn last_text_expr() -> String {
         .to_string()
 }
 
-/// 新增规则：抽屉里的折叠卡表单，POST 到当前隧道的规则集合
-fn add_form(ctx: &UiCtx) -> Node {
-    Node::from(json!({
-        "type": "collapse",
-        "items": [{ "key": "add", "title": "新增规则", "body": [rule_form(ctx).build()] }],
-        "testId": "schedule-add",
-    }))
-}
-
-/// 新增 / 编辑共用表单构造（编辑在外面包 dialog 并改 API 与初值）
-fn rule_form(ctx: &UiCtx) -> Node {
-    Node::new("form")
-        .prop("layout", "grid")
-        .prop("columns", 2)
-        .prop("actionsAlign", "end")
-        .prop(
-            "api",
-            json!({ "method": "POST", "url": ctx.url("/api/tunnels/${record.id}/schedules") }),
-        )
-        .prop("successMessage", "规则已创建")
-        .prop(
-            "errorMessage",
-            "创建失败：表达式无法解析、永远不会触发、备注过长或该隧道已有同样的规则",
-        )
-        .body(schedule_fields())
-        .content(
-            "actions",
-            [
-                Node::new("button")
-                    .prop("text", "创建")
-                    .prop("color", "primary")
-                    .action(json!({ "type": "submit" })),
-                Node::new("button")
-                    .prop("text", "重置")
-                    .prop("variant", "outlined")
-                    .action(json!({ "type": "reset" })),
-            ],
-        )
-        // 列表 4s 自刷新；页面级刷新让隧道表格的「定时」列同步
-        .prop("onSuccess", json!([{ "type": "refreshPage" }]))
+/// 新增规则：抽屉页脚按钮打开弹窗，POST 到当前隧道的规则集合
+///
+/// 弹窗叠在「定时规则」抽屉上面；成功后 `dismiss()` 关掉弹窗并刷新页面
+/// （抽屉自己的列表 4s 自刷新兜底）。
+fn add_dialog(ctx: &UiCtx) -> Value {
+    dialog(
+        "新增定时规则",
+        json!({ "record": "${record}" }),
+        vec![Node::new("form")
+            .prop("layout", "grid")
+            .prop("columns", 2)
+            .prop("actionsAlign", "end")
+            .prop(
+                "api",
+                json!({ "method": "POST", "url": ctx.url("/api/tunnels/${record.id}/schedules") }),
+            )
+            .prop("successMessage", "规则已创建")
+            .prop(
+                "errorMessage",
+                "创建失败：表达式无法解析、永远不会触发、备注过长或该隧道已有同样的规则",
+            )
+            .body(schedule_fields())
+            .content(
+                "actions",
+                [
+                    Node::new("button")
+                        .prop("text", "取消")
+                        .prop("variant", "outlined")
+                        .action(super::super::parts::close()),
+                    Node::new("button")
+                        .prop("text", "创建")
+                        .prop("color", "primary")
+                        .action(json!({ "type": "submit" })),
+                ],
+            )
+            .prop("onSuccess", json!([dismiss()]))],
+        vec![],
+    )
 }
 
 /// 动作 / 表达式 / 备注 / 启用 四个字段（新增与编辑共用）
@@ -281,7 +290,8 @@ fn edit_dialog(ctx: &UiCtx) -> Value {
             Node::new("form")
                 .prop("layout", "grid")
                 .prop("columns", 2)
-                .prop("initialValues", "${record}")
+                // 初值走节点级 data：initialValues 不接受字符串表达式（16 册 §19.2）
+                .data(json!("${record}"))
                 .prop(
                     "api",
                     json!({
@@ -332,8 +342,9 @@ mod tests {
         &card(schema)["body"][0]
     }
 
-    fn add_form(schema: &Value) -> &Value {
-        &card(schema)["body"][1]["items"][0]["body"][0]
+    /// 抽屉页脚的「新增规则」按钮打开的新增弹窗
+    fn add_dialog(schema: &Value) -> &Value {
+        &schema["content"]["footer"][0]["onEvent"]["click"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -360,20 +371,34 @@ mod tests {
     }
 
     #[test]
-    fn drawer_sources_the_tunnel_schedule_api() {
+    fn drawer_is_wide_and_add_rule_is_a_dialog() {
         let schema = drawer();
         assert_eq!(schema["type"], "drawer");
+        // 80% 视口宽
+        assert_eq!(schema["props"]["width"], "80%");
         // 隧道行作用域传进来：卡片 source 与新增表单都靠 record.id
         assert_eq!(schema["props"]["data"]["record"], "${record}");
         let source = card(&schema)["source"].clone();
         assert_eq!(source["url"], "/api/tunnels/${record.id}/schedules");
         assert!(source["autoRefresh"].as_u64().unwrap() > 0, "列表要自刷新");
+        // 新增规则是抽屉页脚按钮 → 弹窗（不是列表下面的折叠表单）
+        let open = add_dialog(&schema);
+        assert_eq!(open["type"], "dialog");
+        assert_eq!(open["content"]["body"][0]["type"], "form");
+        assert!(
+            card(&schema)["body"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["type"] != "collapse"),
+            "抽屉里不再有折叠表单"
+        );
     }
 
     #[test]
     fn rule_form_posts_to_the_tunnel_scope() {
         let schema = drawer();
-        let form = add_form(&schema);
+        let form = &add_dialog(&schema)["content"]["body"][0];
         assert_eq!(form["type"], "form");
         assert_eq!(form["props"]["api"]["method"], "POST");
         assert_eq!(
@@ -394,6 +419,8 @@ mod tests {
             .find(|node| node["props"]["name"] == "enabled")
             .unwrap();
         assert_eq!(switch["props"]["defaultValue"], true);
+        // 成功后关弹窗 + 刷新页面（parallel 避免 close 截断动作链）
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
     }
 
     #[test]
@@ -431,7 +458,9 @@ mod tests {
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/schedules/${record.id}");
-        assert_eq!(form["props"]["initialValues"], "${record}");
+        // 初值走节点级 data（initialValues 不接受字符串表达式）
+        assert_eq!(form["data"], "${record}");
+        assert!(form["props"].get("initialValues").is_none());
         // 编辑复用同一组字段；收尾并发（close 截断动作链）
         assert!(field_names(form).contains(&"cron".to_string()));
         assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");

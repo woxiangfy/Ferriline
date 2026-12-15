@@ -13,18 +13,19 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half,
-    row_actions, row_button, stack_w, status, table,
+    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
+    status,
 };
 
-/// 接入点变化由管理面写接口触发，页面本身低频；30s 只用来兜住 CLI 改动
-const REFRESH_MS: u64 = 30_000;
-
+/// 接入点变化由管理面写接口触发，页面不再定时自刷新
 pub fn schema(ctx: &UiCtx) -> Value {
     let columns = json!([
         {
             "key": "name",
             "label": "名称",
             "width": 200,
+            // 表头放大镜：名称包含
+            "searchable": search_panel(vec![search_field("name", "名称包含")]),
             "body": stack_w(vec![
                 clip_mono("${record.name}", 184),
                 clip_muted("${record.active_listen ? '实际监听 ' + record.active_listen : '尚未监听'}", 184),
@@ -34,6 +35,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "listen",
             "label": "监听地址",
             "width": 180,
+            "searchable": search_panel(vec![search_field("listen", "监听地址包含")]),
             "body": clip_mono("${record.listen}", 164),
         },
         {
@@ -48,6 +50,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "status",
             "label": "状态",
             "width": 110,
+            // 表头漏斗按去重值多选；mapping 同时给选项文案
+            "filterable": true,
             "mapping": { "running": "生效中", "stopped": "未监听", "disabled": "已停用" },
             "body": status("${record.status}", json!({
                 "running": { "text": "生效中", "color": "success" },
@@ -75,32 +79,26 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 "subtitle",
                 "一个接入点 = 一个监听端口 + 它允许的接入方式；${endpointsSummary(items)}",
             )
-            .body([
-                table(columns, Some("还没有接入点，服务端不会接受任何客户端接入"))
-                    .prop("items", "${items}")
-                    .prop("rowKey", "id")
-                    .content("rowActions", [row_actions_cell(ctx)])
-                    .test_id("endpoints-table"),
-            ])
+            .body([query_table(
+                columns,
+                Some("还没有接入点，服务端不会接受任何客户端接入"),
+                vec![refresh_button(), create_button(ctx)],
+            )
+            // 监听地址列的筛选在列定义的 `searchable` 里
+            .prop("items", "${items}")
+            .prop("rowKey", "id")
+            .content("rowActions", [row_actions_cell(ctx)])
+            .test_id("endpoints-table")])
             .test_id("endpoints-card"),
     ];
 
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/endpoints"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
+        .source(ctx.url("/api/endpoints"))
         .body(body)
-        // 页头动作：新增 / 重载 / 换握手路径。必须挂在 `page` 的 `content.actions` 上——
-        // 挂在卡片的同名插槽会落到卡片底部。
-        .content(
-            "actions",
-            [
-                create_button(ctx),
-                reload_button(ctx),
-                rotate_path_button(ctx),
-            ],
-        )
+        // 页头只留页面级动作（重载 / 换握手路径）；新增在表格工具栏里。
+        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片的同名插槽会落到卡片底部。
+        .content("actions", [reload_button(ctx), rotate_path_button(ctx)])
         .build()
 }
 
@@ -174,10 +172,11 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 新建入口：页头按钮 → 弹窗表单（所有新增动作一律弹窗）
+/// 新建入口：表格工具栏按钮 → 弹窗表单（所有新增动作一律弹窗）
 fn create_button(ctx: &UiCtx) -> Node {
     chain_button("新增接入点", json!([create_dialog(ctx)]))
         .prop("prependIcon", "mdi-plus")
+        .prop("size", "small")
         .test_id("endpoints-create")
 }
 
@@ -402,15 +401,13 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：页头动作（`page.content.actions`）的第一个
-    ///
-    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
+    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
     fn create_button(schema: &Value) -> &Value {
         assert!(
             schema["body"][1]["content"].get("actions").is_none(),
             "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
         );
-        &schema["content"]["actions"][0]
+        &table_node(schema)["content"]["toolbar"][1]
     }
 
     fn create_form(schema: &Value) -> Value {
@@ -495,18 +492,48 @@ mod tests {
     #[test]
     fn rotate_path_is_confirmed_because_invites_die() {
         let schema = schema();
-        // 页头动作挂在 `page` 上（`content.actions`）：新增 / 重载 / 换握手路径
+        // 页头动作挂在 `page` 上（`content.actions`）：重载 / 换握手路径（新增在工具栏）
         let actions = schema["content"]["actions"].as_array().expect("页头有动作");
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 2);
         // 重载：直接请求 + 刷新，不需要确认
-        assert_eq!(actions[1]["props"]["text"], "重载监听");
-        assert_eq!(chain(&actions[1])[0]["type"], "request");
+        assert_eq!(actions[0]["props"]["text"], "重载监听");
+        assert_eq!(chain(&actions[0])[0]["type"], "request");
         // 换握手路径会让旧接入码失效，必须先确认
-        assert_eq!(actions[2]["props"]["text"], "换握手路径");
-        assert_eq!(chain(&actions[2])[0]["type"], "confirm");
+        assert_eq!(actions[1]["props"]["text"], "换握手路径");
+        assert_eq!(chain(&actions[1])[0]["type"], "confirm");
         assert_eq!(
-            chain(&actions[2])[1]["props"]["api"]["url"],
+            chain(&actions[1])[1]["props"]["api"]["url"],
             "/api/endpoints/rotate-path"
+        );
+    }
+
+    /// 列表筛选在表头弹窗里；工具栏 = 刷新 + 新增；页面不自刷新
+    #[test]
+    fn list_filters_live_in_header_popups_with_a_toolbar() {
+        let schema = schema();
+        let table = table_node(&schema);
+        assert_eq!(table["type"], "query-table");
+        assert!(
+            table["props"].get("fillHeight").is_none(),
+            "不要显式关掉 fillHeight"
+        );
+        assert!(
+            table["content"].get("filter").is_none(),
+            "表格上方不再有筛选条"
+        );
+        assert!(
+            schema["source"].get("autoRefresh").is_none(),
+            "列表不自刷新"
+        );
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新增");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
+        assert_eq!(by_key("status")["filterable"], true);
+        assert_eq!(
+            by_key("listen")["searchable"]["body"][0]["props"]["name"],
+            "listen"
         );
     }
 }

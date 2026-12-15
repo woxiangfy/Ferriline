@@ -1,18 +1,24 @@
 //! 安全策略页：预设切换、全局覆盖（继承基线或写死）、国家名单。
 //!
+//! 交互按用户要求改写（2026-12-15）：
+//!
+//! - **预设切换走弹窗**：右上角「切换预设」→ 弹窗里选三档 + 勾「同时清除覆盖」→
+//!   提交成功后关弹窗并刷新页面；
+//! - **控制段用竖向标签页**：访问控制 / 容量上限 / 限流与封禁 / 凭据与接入 / 来源与国家，
+//!   每段一张卡，竖向标签比五张长卡片顺序堆叠更好找；
+//! - **国家限制是三态**（不启用 / 白名单 / 黑名单）+ 输入框，并提供常用国家快捷选择
+//!   （对齐经典页 `ruleEditor`）。
+//!
 //! 与经典页的草稿模型（每字段「继承 / 覆盖」徽标 + 单字段恢复按钮）不同，这里回归
 //! 「一张表单一张卡」：初值是生效值，提交全量字段，**继承语义由服务端归一化承担**
 //! （`security::normalize_ui_patch`：等于基线的值自动并入 `reset` 回到继承）。
 //! 这样经典界面与 SDUI 共用同一个 `PATCH /api/security`，两边语义不会漂移。
-//!
-//! 严格收紧的前端预检不做：`rules.validator` 够不着三档基线数据（作用域只有本表单），
-//! 服务端的 `check_strict_tightening` 是唯一裁决者，422 的静态错误文案负责把原因说清。
 
 use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::Node;
-use super::super::parts::{confirm, half};
+use super::super::parts::{close, confirm, country_options, dialog_w, dismiss, half};
 
 /// 策略改动由管理面写接口触发；30s 只用来兜住 CLI / 经典界面的改动
 const REFRESH_MS: u64 = 30_000;
@@ -27,18 +33,14 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .prop("variant", "tonal")
             .prop(
                 "text",
-                "三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。输入框显示的是生效值；\
+                "三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。当前预设 ${preset}，\
+                 ${override_keys.length} 项显式覆盖。输入框显示的是生效值；\
                  把字段改回预设基线值即回到「继承」，不会留下覆盖。\
                  每次保存会清空 fail2ban 封禁状态，新策略立即生效；\
                  allow_insecure 与 allow_plaintext_token 只能在 TOML 修改，管理面不允许放宽。",
             )
             .test_id("security-note"),
-        preset_card(ctx),
-        access_card(ctx),
-        capacity_card(ctx),
-        limit_card(ctx),
-        cred_card(ctx),
-        geo_card(ctx),
+        tabs(ctx),
     ];
 
     Node::new("page")
@@ -47,100 +49,158 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "autoRefresh": REFRESH_MS,
         }))
         .body(body)
+        .content(
+            "actions",
+            [clear_overrides_button(ctx), switch_preset_button(ctx)],
+        )
         .build()
 }
 
-/// 预设卡：radio 三档 + 「同时清除覆盖」勾选 + 「清除全部覆盖」。
-///
-/// radio 不设 defaultValue——字段值回退链的第一级是数据域同名标识符，页面 source
-/// 里正好有 `preset`，选中态天然跟随当前预设。
-fn preset_card(ctx: &UiCtx) -> Node {
-    Node::new("card")
-        .prop("title", "安全预设")
-        .prop("subtitle", "预设决定所有「继承」项的基线；显式覆盖不受切换影响")
-        .body([Node::new("form")
-            .prop(
-                "api",
-                json!({ "method": "PATCH", "url": ctx.url("/api/security") }),
-            )
-            .prop("submitMode", "api")
-            // 提交体是内核的 dirty values：radio 勾了新档、checkbox 勾了清除，就发什么。
-            // 「同时清除覆盖」用字段 `clear_overrides` 携带（服务端展开成完整 reset 清单）——
-            // api.data 的表达式作用域里没有 values（实测只发 `{preset}` 之外的死数据），
-            // 表单值只有随默认提交体这一条路
-            .prop("successMessage", "预设已切换，继承项已跟随新基线")
-            .prop("errorMessage", SAVE_ERROR)
-            .prop("actionsAlign", "end")
-            .body([
-                Node::new("radio")
-                    .prop("name", "preset")
-                    .prop("label", "预设")
-                    .prop("inline", true)
-                    .prop(
-                        "items",
-                        json!([
-                            { "label": "strict — 只放行加密接入，白名单强制", "value": "strict" },
-                            { "label": "balanced — 加密与明文都可用（推荐）", "value": "balanced" },
-                            { "label": "compat — 放宽限流，迁移期临时用", "value": "compat" },
-                        ]),
-                    ),
-                // 有显式覆盖才出现。strict 的收紧校验针对「合并后的生效值」：
-                // 覆盖里若已有放宽项，不勾这个直接切 strict 会 422——提示写明因果
-                Node::new("checkbox")
-                    .prop("name", "clear_overrides")
-                    .prop("label", "同时清除全部覆盖")
-                    .prop(
-                        "hint",
-                        "不清除时这些项会保留当前值；若覆盖与 strict 冲突，切换会被拒绝",
-                    )
-                    .visible_on("${override_keys.length > 0}")
-                    .test_id("security-clear-on-switch"),
-            ])
-            .content(
-                "actions",
-                [
-                    // 独立的「清除全部覆盖」按钮：动作链里发 request，作用域是页面数据域
-                    // （override_keys 可达），不依赖表单 values
-                    Node::new("button")
-                        .prop("text", "清除全部覆盖")
-                        .prop("variant", "outlined")
-                        .prop("color", "error")
-                        .visible_on("${override_keys.length > 0}")
-                        .test_id("security-clear-overrides")
-                        .on(
-                            "click",
+/// 五个控制段做成竖向标签页
+fn tabs(ctx: &UiCtx) -> Node {
+    Node::new("tabs")
+        .prop("direction", "vertical")
+        .items(json!([
+            {
+                "key": "access",
+                "label": "访问控制",
+                "body": [access_card(ctx).build()],
+            },
+            {
+                "key": "capacity",
+                "label": "容量上限",
+                "body": [capacity_card(ctx).build()],
+            },
+            {
+                "key": "limit",
+                "label": "限流与封禁",
+                "body": [limit_card(ctx).build()],
+            },
+            {
+                "key": "cred",
+                "label": "凭据与接入",
+                "body": [cred_card(ctx).build()],
+            },
+            {
+                "key": "geo",
+                "label": "来源与国家",
+                "body": [geo_card(ctx).build()],
+            },
+        ]))
+        .test_id("security-tabs")
+}
+
+/// 页头「切换预设」：弹窗里选档 + 可选清除覆盖，成功后关弹窗并刷新页面
+fn switch_preset_button(ctx: &UiCtx) -> Node {
+    Node::new("button")
+        .prop("text", "切换预设")
+        .prop("color", "primary")
+        .on("click", json!([preset_dialog(ctx)]))
+        .test_id("security-switch-preset")
+}
+
+fn preset_dialog(ctx: &UiCtx) -> Value {
+    dialog_w(
+        "切换安全预设",
+        560,
+        // 弹窗作用域带上当前预设与覆盖清单，radio 初值与「清除覆盖」可见性都要用
+        json!({ "preset": "${preset}", "override_keys": "${override_keys}" }),
+        vec![
+            Node::new("alert")
+                .prop("type", "info")
+                .prop("variant", "tonal")
+                .prop("density", "compact")
+                .prop(
+                    "text",
+                    "预设决定所有「继承」项的基线；显式覆盖不受切换影响。\
+                     若覆盖与 strict 冲突，切换会被拒绝——可以勾选「同时清除全部覆盖」。",
+                ),
+            Node::new("form")
+                .prop(
+                    "api",
+                    json!({ "method": "PATCH", "url": ctx.url("/api/security") }),
+                )
+                // 提交体是内核的 dirty values：radio 勾了新档、checkbox 勾了清除，就发什么
+                .prop("successMessage", "预设已切换，继承项已跟随新基线")
+                .prop("errorMessage", SAVE_ERROR)
+                .prop("actionsAlign", "end")
+                .body([
+                    Node::new("radio")
+                        .prop("name", "preset")
+                        .prop("label", "预设")
+                        .prop("inline", true)
+                        .prop(
+                            "items",
                             json!([
-                                confirm(
-                                    "清除全部覆盖？",
-                                    "所有显式覆盖会回到当前预设的基线值，本页参数随后完全由预设决定。",
-                                    "清除覆盖",
-                                    "error",
-                                ),
-                                json!({
-                                    "type": "request",
-                                    "props": {
-                                        // 请求体必须是 `api.data` 的**单个模板**（对象字面量）：
-                                        // request 动作 props 下的 data 不求值，实测发出 `{}`（§16.2-6）
-                                        "api": {
-                                            "method": "PATCH",
-                                            "url": ctx.url("/api/security"),
-                                            "data": "${ {preset: preset, reset: override_keys} }",
-                                        },
-                                        "successMessage": "已回到预设基线",
-                                        "errorMessage": SAVE_ERROR,
-                                    },
-                                }),
-                                { "type": "refreshPage" },
+                                { "label": "strict — 只放行加密接入，白名单强制", "value": "strict" },
+                                { "label": "balanced — 加密与明文都可用（推荐）", "value": "balanced" },
+                                { "label": "compat — 放宽限流，迁移期临时用", "value": "compat" },
                             ]),
                         ),
-                    Node::new("button")
-                        .prop("text", "切换预设")
-                        .prop("color", "primary")
-                        .action(json!({ "type": "submit" })),
-                ],
-            )
-            .prop("onSuccess", json!([{ "type": "refreshPage" }]))])
-        .test_id("security-preset")
+                    // 有显式覆盖才出现；strict 的收紧校验针对「合并后的生效值」
+                    Node::new("checkbox")
+                        .prop("name", "clear_overrides")
+                        .prop("label", "同时清除全部覆盖")
+                        .prop(
+                            "hint",
+                            "不清除时这些项会保留当前值；若覆盖与 strict 冲突，切换会被拒绝",
+                        )
+                        .visible_on("${override_keys.length > 0}")
+                        .test_id("security-clear-on-switch"),
+                ])
+                .content(
+                    "actions",
+                    [
+                        Node::new("button")
+                            .prop("text", "取消")
+                            .prop("variant", "outlined")
+                            .action(close()),
+                        Node::new("button")
+                            .prop("text", "切换预设")
+                            .prop("color", "primary")
+                            .action(json!({ "type": "submit" })),
+                    ],
+                )
+                // 成功后关弹窗 + 刷新页面（串行会被 close 截断）
+                .prop("onSuccess", json!([dismiss()])),
+        ],
+        vec![],
+    )
+}
+
+/// 页头「清除全部覆盖」：有覆盖才出现；动作链 = 确认 → PATCH(reset) → 刷新
+fn clear_overrides_button(ctx: &UiCtx) -> Node {
+    Node::new("button")
+        .prop("text", "清除全部覆盖")
+        .prop("variant", "outlined")
+        .prop("color", "error")
+        .visible_on("${override_keys.length > 0}")
+        .test_id("security-clear-overrides")
+        .on(
+            "click",
+            json!([
+                confirm(
+                    "清除全部覆盖？",
+                    "所有显式覆盖会回到当前预设的基线值，本页参数随后完全由预设决定。",
+                    "清除覆盖",
+                    "error",
+                ),
+                json!({
+                    "type": "request",
+                    "props": {
+                        // 请求体必须是 `api.data` 的单个模板（对象字面量）
+                        "api": {
+                            "method": "PATCH",
+                            "url": ctx.url("/api/security"),
+                            "data": "${ {preset: preset, reset: override_keys} }",
+                        },
+                        "successMessage": "已回到预设基线",
+                        "errorMessage": SAVE_ERROR,
+                    },
+                }),
+                { "type": "refreshPage" },
+            ]),
+        )
 }
 
 /// 数值字段：字符串进出，服务端归一化负责转回数字（见文件头注释）
@@ -316,32 +376,100 @@ fn cred_card(ctx: &UiCtx) -> Node {
     )
 }
 
-/// 国家名单：一对字符串键，「清空」必须显式发空串（null = 不修改），所以服务端
-/// 归一化跳过这两项；GeoIP 库不可用时保存会被 422 挡住
+/// 国家名单：三态（不启用 / 白名单 / 黑名单）+ 单个自动补全多选
+///
+/// 全局只存 allow / deny 两列；三态是互斥表达——提交时把选中的那一列写成名单，
+/// 另一列显式发空串（`null` 在服务端是「不修改」，清不掉旧名单）。
+/// 名单只有**一个**输入框（候选是全部 ISO 码），上一版「常用国家多选 + 文本补充」
+/// 是两个入口表达同一个值，用户明确要求合并。
 fn geo_card(ctx: &UiCtx) -> Node {
-    policy_card(
-        ctx,
-        "security-geo",
-        "来源与国家",
-        "全局是下限，隧道只能更严",
-        vec![
-            Node::new("textarea")
-                .prop("name", "allow_countries")
-                .prop("label", "仅允许来源国家/地区")
-                .prop("placeholder", "CN, JP（留空 = 不按国家限制）")
-                .prop("rows", 2)
-                .prop(
-                    "hint",
-                    "ISO 3166-1 两位码，逗号分隔；与隧道同时配置时取交集——隧道不能放宽全局",
+    Node::new("card")
+        .prop("title", "来源与国家")
+        .prop("subtitle", "全局是下限，隧道只能更严")
+        .body([Node::new("form")
+            .prop("layout", "grid")
+            .prop("columns", 2)
+            // 数据到达才渲染（表单 setup 早于 source 会把空值写进表单值）
+            .visible_on("${effective !== undefined}")
+            // 初值里带上三态字段（`data` 在 setup 快照；这里被 visibleOn 门控，effective 已就绪）
+            .data(json!({
+                "country_mode": "${effective.allow_countries ? 'allow' : (effective.deny_countries ? 'deny' : 'none')}",
+                "country_list": "${splitCodes(effective.allow_countries || effective.deny_countries || '')}",
+            }))
+            .prop("submitMode", "event")
+            .prop("actionsAlign", "end")
+            .body([
+                half(
+                    Node::new("radio")
+                        .prop("name", "country_mode")
+                        .prop("label", "国家 / 地区限制")
+                        .prop("inline", true)
+                        .prop(
+                            "items",
+                            json!([
+                                { "label": "不启用", "value": "none" },
+                                { "label": "黑名单", "value": "deny" },
+                                { "label": "白名单", "value": "allow" },
+                            ]),
+                        )
+                        .prop(
+                            "hint",
+                            "白名单只放行名单内国家；黑名单拒绝名单内国家，其余放行",
+                        ),
                 ),
-            Node::new("textarea")
-                .prop("name", "deny_countries")
-                .prop("label", "拒绝来源国家/地区")
-                .prop("placeholder", "RU（留空 = 不拒绝）")
-                .prop("rows", 2)
-                .prop("hint", "拒绝名单优先，且与隧道的拒绝名单取并集"),
-        ],
-    )
+                Node::new("autocomplete")
+                    .prop("name", "country_list")
+                    .prop(
+                        "label",
+                        "${country_mode === 'deny' ? '拒绝国家 / 地区' : '允许国家 / 地区'}",
+                    )
+                    .prop("multiple", true)
+                    .prop("chips", true)
+                    .prop("clearable", true)
+                    .prop("items", country_options())
+                    .prop(
+                        "hint",
+                        "ISO 3166-1 两位码，输入即筛；点选或回车加入，可逐个移除",
+                    )
+                    .visible_on("${country_mode !== 'none'}"),
+            ])
+            .content(
+                "actions",
+                [
+                    Node::new("button")
+                        .prop("text", "保存")
+                        .prop("color", "primary")
+                        .action(json!({ "type": "submit" })),
+                    Node::new("button")
+                        .prop("text", "重置")
+                        .prop("variant", "outlined")
+                        .action(json!({ "type": "reset" })),
+                ],
+            )
+            .on(
+                "submit",
+                json!({
+                    "actions": [
+                        {
+                            "type": "request",
+                            "props": {
+                                "api": {
+                                    "method": "PATCH",
+                                    "url": ctx.url("/api/security"),
+                                    // 三态折算：只写选中的一列，另一列显式清空
+                                    "data": "${ {allow_countries: values.country_mode === 'allow' ? joinCountries(values.country_list) : '', deny_countries: values.country_mode === 'deny' ? joinCountries(values.country_list) : ''} }",
+                                },
+                                "messages": {
+                                    "success": "策略已保存（已清空 fail2ban 状态）",
+                                    "error": SAVE_ERROR,
+                                },
+                            },
+                        },
+                        { "type": "refreshPage" },
+                    ],
+                }),
+            )])
+        .test_id("security-geo")
 }
 
 #[cfg(test)]
@@ -352,14 +480,24 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
+    /// 在整棵 Schema 里按 testId 找节点（控制段现在在 tabs.items[].body 里）
+    fn find_by_id<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+        if node.get("testId").and_then(Value::as_str) == Some(id) {
+            return Some(node);
+        }
+        match node {
+            Value::Object(map) => map.values().find_map(|child| find_by_id(child, id)),
+            Value::Array(items) => items.iter().find_map(|child| find_by_id(child, id)),
+            _ => None,
+        }
+    }
+
+    fn card<'a>(schema: &'a Value, key: &str) -> &'a Value {
+        find_by_id(schema, key).unwrap_or_else(|| panic!("找不到卡片 {key}"))
+    }
+
     fn form_of<'a>(schema: &'a Value, key: &str) -> &'a Value {
-        let card = schema["body"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| node["testId"] == key)
-            .unwrap_or_else(|| panic!("找不到卡片 {key}"));
-        &card["body"][0]
+        &card(schema, key)["body"][0]
     }
 
     #[test]
@@ -370,15 +508,12 @@ mod tests {
             "security-capacity",
             "security-limit",
             "security-cred",
-            "security-geo",
         ] {
             let form = form_of(&schema, key);
             assert_eq!(form["type"], "form", "{key}");
             assert_eq!(form["props"]["api"]["method"], "PATCH", "{key}");
             assert_eq!(form["props"]["api"]["url"], "/api/security", "{key}");
-            // 初值就是生效值；提交全量字段，「改回基线值 = 继承」由服务端归一化承担
             assert_eq!(form["dataExp"], "${effective}", "{key}");
-            // 数据到达前不渲染表单，否则字段会把「空」写进表单值
             assert_eq!(form["visibleOn"], "${effective !== undefined}", "{key}");
             assert!(
                 form["props"].get("initialValues").is_none(),
@@ -426,77 +561,99 @@ mod tests {
             names("security-cred"),
             vec!["token_ttl_days", "token_grace_hours", "enroll_ttl_hours"]
         );
-        assert_eq!(
-            names("security-geo"),
-            vec!["allow_countries", "deny_countries"]
-        );
+        assert_eq!(names("security-geo"), vec!["country_mode", "country_list"]);
     }
 
     #[test]
-    fn preset_card_submits_dirty_values_and_offers_bulk_reset() {
+    fn switch_preset_is_a_dialog_that_refreshes_after_success() {
         let schema = schema();
-        let form = form_of(&schema, "security-preset");
-        // 提交体走内核默认（dirty values）：radio 与「同时清除覆盖」勾选都靠它上送；
-        // api.data 的表达式作用域里没有 values（实测），所以请求体不能在这里拼
-        assert_eq!(form["props"]["data"], Value::Null);
-        assert_eq!(form["props"]["api"]["data"], Value::Null);
+        let button = find_by_id(&schema, "security-switch-preset").expect("切换预设按钮");
+        let dialog = &button["onEvent"]["click"][0];
+        assert_eq!(dialog["type"], "dialog");
+        assert_eq!(dialog["props"]["data"]["preset"], "${preset}");
+        let form = &dialog["content"]["body"][1];
+        assert_eq!(form["type"], "form");
+        assert_eq!(form["props"]["api"]["url"], "/api/security");
         let radio = &form["body"][0];
         assert_eq!(radio["type"], "radio");
         assert_eq!(radio["props"]["items"].as_array().unwrap().len(), 3);
-        // 「同时清除覆盖」勾选只在有覆盖时出现；服务端把 clear_overrides 展开成 reset
-        let clear_on_switch = &form["body"][1];
-        assert_eq!(clear_on_switch["type"], "checkbox");
-        assert_eq!(clear_on_switch["props"]["name"], "clear_overrides");
-        assert_eq!(clear_on_switch["visibleOn"], "${override_keys.length > 0}");
-        // 清除覆盖按钮：只在有覆盖时可见，动作链是确认框 → PATCH(reset) → 刷新
-        let clear = form["content"]["actions"]
+        // 成功后关弹窗 + 刷新页面（parallel 避免 close 截断动作链）
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
+        let close = form["props"]["onSuccess"][0]["props"]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(close[0]["type"], "close");
+        assert_eq!(close[1]["type"], "refreshPage");
+    }
+
+    #[test]
+    fn sections_are_vertical_tabs() {
+        let schema = schema();
+        let tabs = find_by_id(&schema, "security-tabs").expect("竖向标签页");
+        assert_eq!(tabs["type"], "tabs");
+        assert_eq!(tabs["props"]["direction"], "vertical");
+        let labels: Vec<&str> = tabs["items"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|node| node["testId"] == "security-clear-overrides")
-            .expect("清除覆盖按钮存在");
-        assert_eq!(clear["visibleOn"], "${override_keys.length > 0}");
-        let chain = clear["onEvent"]["click"]
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "访问控制",
+                "容量上限",
+                "限流与封禁",
+                "凭据与接入",
+                "来源与国家"
+            ]
+        );
+    }
+
+    /// 国家限制：三态 radio + 单个自动补全多选（候选是全部 ISO 码）
+    #[test]
+    fn geo_is_three_state_with_one_country_input() {
+        let schema = schema();
+        let form = form_of(&schema, "security-geo");
+        let radio = &form["body"][0];
+        assert_eq!(radio["type"], "radio");
+        assert_eq!(radio["props"]["name"], "country_mode");
+        let values: Vec<&str> = radio["props"]["items"]
             .as_array()
-            .expect("清除覆盖是动作链");
+            .unwrap()
+            .iter()
+            .map(|item| item["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["none", "deny", "allow"]);
+        let countries = &form["body"][1];
+        assert_eq!(countries["type"], "autocomplete");
+        assert_eq!(countries["props"]["name"], "country_list");
+        assert_eq!(countries["props"]["multiple"], true);
+        let items = countries["props"]["items"].as_array().unwrap();
+        assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
+        // 上一版的两个输入必须彻底消失
+        let text = serde_json::to_string(&form).unwrap();
+        assert!(!text.contains("country_picks"), "{text}");
+        assert!(!text.contains("country_text"), "{text}");
+        // 提交时把三态折算成两列，另一列显式清空
+        let data = form["onEvent"]["submit"]["actions"][0]["props"]["api"]["data"]
+            .as_str()
+            .unwrap();
+        assert!(data.contains("allow_countries"), "{data}");
+        assert!(data.contains("deny_countries"), "{data}");
+    }
+
+    #[test]
+    fn clear_overrides_only_shows_with_overrides() {
+        let schema = schema();
+        let clear = find_by_id(&schema, "security-clear-overrides").expect("清除覆盖按钮");
+        assert_eq!(clear["visibleOn"], "${override_keys.length > 0}");
+        let chain = clear["onEvent"]["click"].as_array().unwrap();
         assert_eq!(chain[0]["type"], "confirm");
-        assert_eq!(chain[1]["type"], "request");
-        // 请求体在 api.data（单个模板对象字面量）里，不在 props.data
         assert_eq!(
             chain[1]["props"]["api"]["data"],
             "${ {preset: preset, reset: override_keys} }"
         );
         assert_eq!(chain[2]["type"], "refreshPage");
-        // 提交按钮没有条件禁用：恒等提交交给服务端幂等（disabledOn 求值够不着 values）
-        let submit = form["content"]["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| node["action"]["type"] == "submit")
-            .expect("提交按钮存在");
-        assert_eq!(submit["props"].get("disabledOn"), None);
-    }
-
-    #[test]
-    fn card_order_follows_the_classic_page_sections() {
-        let schema = schema();
-        let ids: Vec<&str> = schema["body"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|node| node["testId"].as_str())
-            .collect();
-        assert_eq!(
-            ids,
-            vec![
-                "security-note",
-                "security-preset",
-                "security-access",
-                "security-capacity",
-                "security-limit",
-                "security-cred",
-                "security-geo",
-            ]
-        );
     }
 }

@@ -42,6 +42,17 @@ impl Node {
         self
     }
 
+    /// 节点级 `items`（`tabs` / `collapse` / `steps` 的条目数组）
+    ///
+    /// 条目形状是 `{ key?, label?, body }`：`label` 是标签文案，`body` 是**子节点数组**。
+    /// 它不能写进 `props.items`（1.9.4 已迁到节点级，写进 props 会直接编译报错）。
+    pub fn items(mut self, value: Value) -> Self {
+        if let Value::Object(map) = &mut self.0 {
+            map.insert("items".to_string(), value);
+        }
+        self
+    }
+
     /// 具名插槽（`content.body` / `content.actions` / `content.tabs` …）
     pub fn content<I>(mut self, slot: &str, children: I) -> Self
     where

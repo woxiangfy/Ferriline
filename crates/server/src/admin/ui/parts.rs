@@ -7,6 +7,20 @@ use serde_json::{Value, json};
 
 use super::node::{Node, text};
 
+/// 全部国家 / 地区码（ISO 3166-1 alpha-2 + XK），供国家名单的自动补全用
+///
+/// 选项形状按 `autocomplete` 的口径：`title` 是显示文本、`value` 是提交值
+/// （内核默认 `itemTitle = "title"` / `itemValue = "value"`，与 `select` 的
+/// `label` / `value` 不同，写成 label 会渲染成一列空白选项）。
+pub fn country_options() -> Value {
+    Value::Array(
+        crate::geo::ISO_ALPHA2
+            .iter()
+            .map(|code| json!({ "title": code, "value": code }))
+            .collect(),
+    )
+}
+
 /// 只读表格：`columns` 显式写出（不猜字段），`items` / `source` 由调用方补
 pub fn table(columns: Value, empty: Option<&str>) -> Node {
     let mut node = Node::new("table").props(json!({
@@ -21,87 +35,75 @@ pub fn table(columns: Value, empty: Option<&str>) -> Node {
     node
 }
 
-/// 带本地筛选区的只读表格（`query-table` 的本地模式）
+/// 列表页的查询表格（本地模式 + 表头弹窗筛选）
 ///
-/// 与 [`table`] 的差别只有一处：多一个 `content.filter` 插槽。字段名 `keywords` 是关键字
-/// （内核对整行所有字符串值做包含匹配），其余字段名按行字段做包含 / 等值匹配
-/// （1.9.4 `bK`）；数据不过百条，过滤全在前端做，不给后端加查询参数。
-/// `fillHeight: false` 必须显式写——它默认让表格撑满内容区并自带滚动，卡片里会变形。
-pub fn filter_table(columns: Value, empty: Option<&str>, filter: Vec<Node>) -> Node {
+/// 与 [`table`] 的差别：
+///
+/// - 筛选全部收进表头弹窗（列级 `filterable` / `searchable`，见各页列定义），
+///   不再占用表格上方一整行；
+/// - `fillHeight` 走内核默认（`true`）：表头与表尾固定、只滚中间，页面不会因为
+///   表格变长而整体滚动；
+/// - `content.toolbar` 放刷新与新建按钮（`margin-inline-start: auto`，自动贴右）。
+///
+/// 数据不过百条，过滤全在前端做，不给后端加查询参数。
+pub fn query_table(columns: Value, empty: Option<&str>, toolbar: Vec<Node>) -> Node {
     let mut node = Node::new("query-table").props(json!({
         "columns": columns,
+        // 经典页的表格是密排的；comfortable 的行高在 1440 宽下会把十列挤到横向滚动
         "density": "compact",
         "pagination": false,
-        "fillHeight": false,
-        "filterActionsLayout": "inline",
-        "queryText": "搜索",
-        "resetText": "清空",
     }));
     if let Some(empty) = empty {
         node = node.prop("emptyText", empty);
     }
-    if !filter.is_empty() {
-        node = node.content(
-            "filter",
-            [Node::new("flex")
-                .prop("gap", 12)
-                .prop("align", "center")
-                .prop("wrap", true)
-                .body(filter)],
-        );
+    if !toolbar.is_empty() {
+        node = node.content("toolbar", toolbar);
     }
     node
 }
 
-/// 筛选区里的关键字输入框
-pub fn keyword_field(placeholder: &str) -> Node {
-    Node::new("input-text")
-        .prop("name", "keywords")
-        .prop("placeholder", placeholder)
-        // 图标名要带 `mdi-` 前缀：内核把名字原样当类名用（渲染成 `class="magnify mdi"`），
-        // 少了前缀就没有字形——按钮还在、图标是空的
-        .prop("prependInnerIcon", "mdi-magnify")
-        .prop("density", "compact")
-        .prop("clearable", true)
-        .prop("hideDetails", true)
-        .style(json!({ "minWidth": "260px" }))
+/// 表格工具栏的「刷新」按钮
+///
+/// 列表页不再定时自刷新（用户要求：定时刷新会把正在看的行换掉），改为手动刷新。
+/// 图标只能用 vendor 子集里有的字形（`budding-icons.css` 只带 83 个）。
+pub fn refresh_button() -> Node {
+    Node::new("button")
+        .prop("text", "刷新")
+        .prop("variant", "text")
+        .prop("size", "small")
+        .prop("prependIcon", "mdi-cached")
+        .action(json!({ "type": "refreshPage" }))
 }
 
-/// 筛选区里的下拉（按行字段等值筛；`clearable` 清空即不过滤）
-pub fn filter_select(name: &str, label: &str, items: Value) -> Node {
-    Node::new("select")
-        .prop("name", name)
-        .prop("label", label)
-        .prop("items", items)
-        .prop("density", "compact")
-        .prop("clearable", true)
-        .prop("hideDetails", true)
-        .style(json!({ "minWidth": "150px" }))
+/// 表头弹窗里的搜索框（列级 `searchable` 的字段）
+///
+/// **字段名必须是行字段**：内核把弹窗里的每个字段都当查询条件，在本地模式下按键名取行值
+/// 做包含匹配（`_K("text", row[键], 值)`）。保留键 `keywords` 的「整行包含」语义只在内核的
+/// `bK` 路径生效（那是上方筛选条的旧形态），出现在 `searchable` 里会被当成一个不存在的
+/// 行字段，把所有行都筛掉——所以这里只提供「按行字段搜」，整行搜索请列出具体字段。
+pub fn search_field(name: &str, label: &str) -> Value {
+    json!({
+        "type": "input-text",
+        "props": {
+            "name": name,
+            "label": label,
+            "prependInnerIcon": "mdi-magnify",
+            "density": "compact",
+            "clearable": true,
+            "hideDetails": true
+        }
+    })
 }
 
-/// 筛选区里的下拉，选项来自接口（`itemTitle` / `itemValue` 指到响应行的字段上）
-pub fn filter_select_of(
-    name: &str,
-    label: &str,
-    url: &str,
-    item_title: &str,
-    item_value: &str,
-) -> Node {
-    filter_select(name, label, Value::String(url.to_string()))
-        .prop("itemTitle", item_title)
-        .prop("itemValue", item_value)
-}
-
-/// 筛选区里的文本框（按行字段做包含匹配；清空即不过滤）
-pub fn filter_text(name: &str, label: &str, placeholder: &str) -> Node {
-    Node::new("input-text")
-        .prop("name", name)
-        .prop("label", label)
-        .prop("placeholder", placeholder)
-        .prop("density", "compact")
-        .prop("clearable", true)
-        .prop("hideDetails", true)
-        .style(json!({ "minWidth": "180px" }))
+/// 表头弹窗的多字段面板（`columns[].searchable` 的容器）
+///
+/// 弹窗里的「清空 / 取消 / 搜索」由内核渲染，这里只排字段，不要自带动作按钮。
+pub fn search_panel(fields: Vec<Value>) -> Value {
+    Node::new("flex")
+        .prop("direction", "column")
+        .prop("gap", 8)
+        .body(fields.into_iter().map(Node::from).collect::<Vec<_>>())
+        .build()
 }
 
 /// 等宽文本（监听地址、动作名这类结构化字符串）
@@ -310,7 +312,25 @@ pub fn drawer(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> V
 
 /// 指定宽度的抽屉（放表格的抽屉要更宽，否则列会被挤成竖排）
 pub fn drawer_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("drawer", title, width, data, body, footer)
+    layer("drawer", title, json!(width), data, body, footer)
+}
+
+/// 按视口百分比取宽的抽屉（如「定时规则」管理要 80% 宽）
+pub fn drawer_pct(
+    title: &str,
+    percent: u32,
+    data: Value,
+    body: Vec<Node>,
+    footer: Vec<Node>,
+) -> Value {
+    layer(
+        "drawer",
+        title,
+        json!(format!("{percent}%")),
+        data,
+        body,
+        footer,
+    )
 }
 
 /// 居中弹窗图层（动作对象）
@@ -320,13 +340,13 @@ pub fn dialog(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> V
 
 /// 指定宽度的弹窗
 pub fn dialog_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("dialog", title, width, data, body, footer)
+    layer("dialog", title, json!(width), data, body, footer)
 }
 
 fn layer(
     kind: &str,
     title: &str,
-    width: u32,
+    width: Value,
     data: Value,
     body: Vec<Node>,
     footer: Vec<Node>,

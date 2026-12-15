@@ -13,15 +13,13 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm, dialog_w,
-    dismiss, dismiss_layers, drawer_w, filter_select, filter_select_of, filter_table, half,
-    keyword_field, mono, muted_if, property, row_actions, row_button, stack, stack_w, status,
-    table, tile_actions, tile_button,
+    chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
+    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted_if, property,
+    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack,
+    stack_w, status, tile_actions, tile_button,
 };
 
-/// 与总览同频：`/api/tunnels` 的 stats 由服务端实时拼装，5s 足够
-const REFRESH_MS: u64 = 5_000;
-/// 抽屉里最近连接的自刷新周期：与日志页同频
+/// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
 const CONNECTIONS_REFRESH_MS: u64 = 10_000;
 
 pub fn schema(ctx: &UiCtx) -> Value {
@@ -30,6 +28,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "name",
             "label": "隧道",
             "width": 176,
+            // 表头放大镜：隧道名 + 归属客户端（字段必须是行字段，不能写 keywords）
+            "searchable": search_panel(vec![
+                search_field("name", "隧道名包含"),
+                search_field("client_name", "归属客户端包含"),
+            ]),
             "body": stack_w(vec![
                 clip("${record.name}", 160),
                 clip_muted("${tunnelSub(record)}", 160),
@@ -41,24 +44,30 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "kind",
             "label": "协议",
             "width": 72,
+            // 表头漏斗按去重值多选；mapping 同时给选项文案
+            "filterable": true,
             "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
         },
         {
             "key": "public_addr",
-            "label": "公网地址",
-            "width": 150,
-            "body": clip_mono("${record.public_addr}", 134),
-        },
-        {
-            "key": "target",
-            "label": "目标",
-            "width": 150,
-            "body": clip_mono("${record.target}", 134),
+            "label": "公网地址 / 目标",
+            "width": 176,
+            // 表头放大镜：公网地址与目标各一个包含匹配
+            "searchable": search_panel(vec![
+                search_field("public_addr", "公网地址包含"),
+                search_field("target", "目标包含"),
+            ]),
+            // 上下结构：上行公网地址、下行内网目标（用户要求合并成一列）
+            "body": stack_w(vec![
+                clip_mono("${record.public_addr}", 160),
+                clip_mono("${record.target}", 160),
+            ], 160),
         },
         {
             "key": "state",
             "label": "状态",
             "width": 110,
+            "filterable": true,
             "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
             "body": stack_w(vec![
                 status("${record.state}", json!({
@@ -94,65 +103,33 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/tunnels"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        .source(ctx.url("/api/tunnels"))
         .body([Node::new("card")
             .prop("title", "隧道列表")
             .prop("subtitle", "${tunnelsSummary(items)}")
-            .body([filter_table(
+            // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里，正在看的行不会被换掉
+            .body([query_table(
                 columns,
                 Some("还没有隧道"),
-                vec![
-                    keyword_field("搜索名称、地址、目标或客户端"),
-                    filter_select(
-                        "state",
-                        "状态",
-                        json!([
-                            { "label": "运行中", "value": "running" },
-                            { "label": "已停止", "value": "stopped" },
-                            { "label": "错误", "value": "error" },
-                            { "label": "已禁用", "value": "disabled" },
-                        ]),
-                    ),
-                    filter_select(
-                        "kind",
-                        "协议",
-                        json!([
-                            { "label": "TCP", "value": "tcp" },
-                            { "label": "UDP", "value": "udp" },
-                            { "label": "SNI", "value": "sni" },
-                        ]),
-                    ),
-                    filter_select_of(
-                        "client_name",
-                        "客户端",
-                        &ctx.url("/api/clients"),
-                        "name",
-                        "name",
-                    ),
-                ],
+                vec![refresh_button(), create_button(ctx)],
             )
             .prop("items", "${items}")
             .prop("rowKey", "id")
             .content("rowActions", [row_actions_cell(ctx)])
             .test_id("tunnels-table")])
             .test_id("tunnels-card")])
-        // 页头动作：新建是弹窗（所有新增动作一律弹窗，不再用折叠卡内联表单）。
-        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片上会落到卡片底部。
-        .content("actions", [create_button(ctx)])
+        // 新建移进表格工具栏（用户要求）：页头只留页面级动作，这里已经没有别的动作
         .build()
 }
 
-/// 行操作只有两个：「连接」与「管理」
+/// 行操作：连接记录 / 定时规则 / 管理
 ///
-/// 上一版七个动作平铺在行内，「操作」列把数据列挤成竖排（16 册 §19.1）。现在与经典页
-/// `openTunnelActions` 同构：连接记录进抽屉，其余动作收进「管理」抽屉。
+/// 定时规则从「管理」抽屉里提出来做成独立入口（用户要求）：它是最常用的附属操作，
+/// 藏在管理抽屉里要多点一次。三个按钮仍然远少于上一版的七个。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
-        // 最近连接的抽屉（15 册 §5.3）：单隧道视图，正常与拒绝一起看
         row_button("连接", json!([connections_action(ctx)])),
+        row_button("定时", json!([super::tunnel_schedules::drawer_action(ctx)])),
         row_button("管理", json!([manage_action(ctx)])),
     ])
 }
@@ -208,11 +185,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                         "props": { "text": "${record.public_addr}", "message": "公网地址已复制" },
                     }]),
                 ),
-                // 定时规则的抽屉（17 册 §8）：列表、新增、编辑都在抽屉里完成
-                tile_button(
-                    "定时规则",
-                    json!([super::tunnel_schedules::drawer_action(ctx)]),
-                ),
+                // 定时规则已提为行内「定时」按钮（用户要求），管理抽屉里不再重复
                 tile_button("停用", disable_chain(ctx)).visible_on("${record.enabled}"),
                 tile_button("启用", enable_chain(ctx)).visible_on("${!record.enabled}"),
                 tile_button("删除", delete_chain(ctx)).prop("color", "error"),
@@ -281,10 +254,12 @@ fn delete_chain(ctx: &UiCtx) -> Value {
     ])
 }
 
-/// 新建入口：页头按钮 → 弹窗表单（所有新增动作一律弹窗）
+/// 新建入口：表格工具栏按钮 → 弹窗表单（所有新增动作一律弹窗）
 fn create_button(ctx: &UiCtx) -> Node {
     chain_button("新建隧道", json!([create_dialog(ctx)]))
         .prop("prependIcon", "mdi-plus")
+        // 工具栏里的按钮与「刷新」同高（表格工具栏的间距由内核给）
+        .prop("size", "small")
         .test_id("tunnels-create")
 }
 
@@ -303,6 +278,9 @@ fn create_form(ctx: &UiCtx) -> Node {
         .prop("layout", "grid")
         .prop("columns", 2)
         .prop("actionsAlign", "end")
+        // 三态规则编辑的初值（新建没有旧记录）与提交映射
+        .data(rule_initial_data())
+        .prop("submitData", rule_submit_data())
         .prop(
             "api",
             json!({ "method": "POST", "url": ctx.url("/api/tunnels") }),
@@ -366,9 +344,10 @@ fn edit_action(ctx: &UiCtx) -> Value {
             Node::new("form")
                 .prop("layout", "grid")
                 .prop("columns", 2)
-                // 行作用域里的 record 当初始值：走节点级 `data`——内核 Form 对
-                // `initialValues` 做**原始值**的 `typeof == 'object'` 检查，字符串表达式会被跳过
-                .data(json!("${record}"))
+                // 行作用域里的 record 当初始值；三态规则再补三个派生键。
+                // 走节点级 `data`（`&` 是展开键：把 record 整块并入后覆盖派生键）。
+                .data(rule_initial_data_from_record())
+                .prop("submitData", rule_submit_data())
                 .prop(
                     "api",
                     json!({
@@ -442,6 +421,8 @@ fn connections_action(ctx: &UiCtx) -> Value {
             Node::new("card")
                 .prop("title", "最近连接")
                 .prop("subtitle", "${record.name} · 入=用户→目标，出=目标→用户")
+                // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
+                // 抽屉卡片自己的 source（浏览器实测：新建的行在刷新后仍不出现）
                 .source_with(json!({
                     "url": ctx.url("/api/logs/connections?tunnel_id=${record.id}&limit=200"),
                     "autoRefresh": CONNECTIONS_REFRESH_MS,
@@ -490,7 +471,7 @@ fn connections_table() -> Node {
             ]),
         },
     ]);
-    table(columns, Some("还没有连接记录"))
+    query_table(columns, Some("还没有连接记录"), vec![])
         .prop("items", "${items}")
         .prop("density", "compact")
 }
@@ -631,34 +612,115 @@ fn limit_fields() -> Vec<Node> {
     ]
 }
 
-/// 来源与国家限制：四个文本框，语义由服务端归一化（与 CLI 同一套规则）
+/// 来源 IP / 国家限制：三态（不启用 / 白名单 / 黑名单）+ 输入框（旧版 ruleEditor 口径）
+///
+/// 后端只认 `allow_cidrs` / `deny_cidrs` / `allow_countries` / `deny_countries` 四列；
+/// 三态是 UI 的互斥表达，提交时由 [`rule_submit_data`] 折算成「只写选中的那一列，
+/// 另一列显式发空串」——切到「不启用」必须能清空旧名单。
+///
+/// 国家只给**一个**输入框（自动补全多选，候选是全部 ISO 码）：上一版的「常用国家多选 +
+/// 补充文本域」是两个输入表达同一个值，用户明确要求合并。
 fn rule_fields() -> Vec<Node> {
     vec![
+        half(
+            Node::new("radio")
+                .prop("name", "ip_mode")
+                .prop("label", "来源 IP 限制")
+                .prop("inline", true)
+                .prop(
+                    "items",
+                    json!([
+                        { "label": "不启用", "value": "none" },
+                        { "label": "黑名单", "value": "deny" },
+                        { "label": "白名单", "value": "allow" },
+                    ]),
+                )
+                .prop(
+                    "hint",
+                    "白名单只放行名单内的来源；黑名单拒绝名单内的来源，其余放行",
+                ),
+        ),
         Node::new("textarea")
-            .prop("name", "allow_cidrs")
-            .prop("label", "允许来源")
-            .prop("rows", 1)
-            .prop("placeholder", "10.0.0.0/8, 192.168.1.5")
-            .prop("hint", "逗号或换行分隔；留空 = 不限"),
-        Node::new("textarea")
-            .prop("name", "deny_cidrs")
-            .prop("label", "拒绝来源")
-            .prop("rows", 1)
-            .prop("placeholder", "1.2.3.4/32")
-            .prop("hint", "优先级高于允许来源"),
-        Node::new("textarea")
-            .prop("name", "allow_countries")
-            .prop("label", "允许国家")
-            .prop("rows", 1)
-            .prop("placeholder", "CN, HK")
-            .prop("hint", "ISO 3166-1 alpha-2，逗号分隔；留空 = 不限"),
-        Node::new("textarea")
-            .prop("name", "deny_countries")
-            .prop("label", "拒绝国家")
-            .prop("rows", 1)
-            .prop("placeholder", "KP")
-            .prop("hint", "需要 GeoIP 库，缺失时服务端会拒绝写入"),
+            .prop("name", "ip_text")
+            .prop(
+                "label",
+                "${ip_mode === 'deny' ? '拒绝来源 CIDR' : '允许来源 CIDR'}",
+            )
+            .prop("rows", 2)
+            .prop(
+                "placeholder",
+                "${ip_mode === 'deny' ? '203.0.113.0/24\\n198.51.100.7/32' : '192.168.1.0/24\\n10.0.0.0/8'}",
+            )
+            .prop("hint", "逗号或换行分隔；留空 = 不限制（等同不启用）")
+            .visible_on("${ip_mode !== 'none'}"),
+        half(
+            Node::new("radio")
+                .prop("name", "country_mode")
+                .prop("label", "国家 / 地区限制")
+                .prop("inline", true)
+                .prop(
+                    "items",
+                    json!([
+                        { "label": "不启用", "value": "none" },
+                        { "label": "黑名单", "value": "deny" },
+                        { "label": "白名单", "value": "allow" },
+                    ]),
+                )
+                .prop(
+                    "hint",
+                    "需要服务端在 data_dir/geoip/ 放好国家库；全局名单仍然生效，隧道不能放宽全局",
+                ),
+        ),
+        Node::new("autocomplete")
+            .prop("name", "country_list")
+            .prop(
+                "label",
+                "${country_mode === 'deny' ? '拒绝国家 / 地区' : '允许国家 / 地区'}",
+            )
+            .prop("multiple", true)
+            .prop("chips", true)
+            .prop("clearable", true)
+            .prop("items", country_options())
+            .prop(
+                "hint",
+                "ISO 3166-1 两位码，输入即筛；点选或回车加入，可逐个移除",
+            )
+            .visible_on("${country_mode !== 'none'}"),
     ]
+}
+
+/// 三态编辑 → 后端四列的提交映射（`submitData` 只覆盖这四列，其余照常随表单提交）
+///
+/// 注意 api 模式的 `submitData` 作用域是**表单值平铺**（`ip_mode` / `ip_text`），
+/// 不是事件模式的 `values.xxx`——两种作用域形状不一样，写错会静默提交空串。
+fn rule_submit_data() -> Value {
+    json!({
+        "allow_cidrs": "${ip_mode === 'allow' ? (ip_text || '') : ''}",
+        "deny_cidrs": "${ip_mode === 'deny' ? (ip_text || '') : ''}",
+        "allow_countries": "${country_mode === 'allow' ? joinCountries(country_list) : ''}",
+        "deny_countries": "${country_mode === 'deny' ? joinCountries(country_list) : ''}",
+    })
+}
+
+/// 新建表单的三态初值（没有旧记录，统一从不启用开始）
+fn rule_initial_data() -> Value {
+    json!({
+        "ip_mode": "none",
+        "ip_text": "",
+        "country_mode": "none",
+        "country_list": [],
+    })
+}
+
+/// 编辑表单的三态初值：按已有 allow / deny 反推模式与名单
+fn rule_initial_data_from_record() -> Value {
+    json!({
+        "&": "${record}",
+        "ip_mode": "${record.allow_cidrs ? 'allow' : (record.deny_cidrs ? 'deny' : 'none')}",
+        "ip_text": "${record.allow_cidrs || record.deny_cidrs || ''}",
+        "country_mode": "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}",
+        "country_list": "${splitCodes(record.allow_countries || record.deny_countries || '')}",
+    })
 }
 
 /// 拒绝入表三态（15 册 §5.3）：`-1` 跟随全局 / `1` 总是记录 / `0` 永不记录
@@ -714,15 +776,20 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：页头动作（`page.content.actions`）的第一个
+    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
     ///
-    /// 挂在卡片上会落到卡片底部（上一版就是这样被用户投诉的），所以这条断言守着位置。
+    /// 页头不放新建（用户要求：工具按钮贴表格右上），页头挂在卡片上会落到卡片底部，
+    /// 所以这条断言同时守着「不在页头、也不在卡片 actions」。
     fn create_button(schema: &Value) -> &Value {
+        assert!(
+            schema["content"].get("actions").is_none(),
+            "页头没有动作：新建已移进表格工具栏"
+        );
         assert!(
             schema["body"][0]["content"].get("actions").is_none(),
             "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
         );
-        &schema["content"]["actions"][0]
+        &table_node(schema)["content"]["toolbar"][1]
     }
 
     fn create_form(schema: &Value) -> Value {
@@ -731,7 +798,8 @@ mod tests {
 
     /// 「管理」抽屉里的操作按钮（按文案找）
     fn manage_button(schema: &Value, label: &str) -> Value {
-        let manage = &chain(&row_buttons(schema)[1])[0];
+        // 行内按钮顺序：连接 / 定时 / 管理
+        let manage = &chain(&row_buttons(schema)[2])[0];
         assert_eq!(manage["type"], "drawer");
         manage["content"]["body"]
             .as_array()
@@ -781,10 +849,10 @@ mod tests {
             "rate_kbps",
             "max_conns",
             "proxy_proto",
-            "allow_cidrs",
-            "deny_cidrs",
-            "allow_countries",
-            "deny_countries",
+            "ip_mode",
+            "ip_text",
+            "country_mode",
+            "country_list",
             "log_denied",
         ] {
             assert!(
@@ -792,6 +860,58 @@ mod tests {
                 "缺字段 {required}：{names:?}"
             );
         }
+        // 三态规则：新建从不启用开始；提交映射只写选中的一列、另一列显式清空
+        assert_eq!(form["data"]["ip_mode"], "none");
+        assert_eq!(form["data"]["country_mode"], "none");
+        let submit = &form["props"]["submitData"];
+        assert!(submit["allow_cidrs"].as_str().unwrap().contains("ip_mode"));
+        assert!(
+            submit["deny_countries"]
+                .as_str()
+                .unwrap()
+                .contains("country_mode")
+        );
+    }
+
+    /// 来源 IP / 国家是三态编辑器（不启用 / 白名单 / 黑名单），国家是单个多选输入
+    #[test]
+    fn rule_editor_is_three_state_with_one_country_input() {
+        let schema = schema();
+        let form = create_form(&schema);
+        let field = |name: &str| {
+            form["body"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["props"]["name"] == name)
+                .unwrap_or_else(|| panic!("缺字段 {name}"))
+                .clone()
+        };
+        for name in ["ip_mode", "country_mode"] {
+            let radio = field(name);
+            assert_eq!(radio["type"], "radio");
+            let values: Vec<&str> = radio["props"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["value"].as_str().unwrap())
+                .collect();
+            assert_eq!(values, vec!["none", "deny", "allow"], "{name}");
+        }
+        // 输入框只在选中白/黑名单时出现
+        assert_eq!(field("ip_text")["visibleOn"], "${ip_mode !== 'none'}");
+        // 国家只留一个自动补全多选：候选是全部 ISO 码，选项形状是 autocomplete 的 title/value
+        let countries = field("country_list");
+        assert_eq!(countries["type"], "autocomplete");
+        assert_eq!(countries["visibleOn"], "${country_mode !== 'none'}");
+        assert_eq!(countries["props"]["multiple"], true);
+        let items = countries["props"]["items"].as_array().unwrap();
+        assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
+        assert_eq!(items[0]["title"], items[0]["value"]);
+        // 上一版的两个输入必须彻底消失（同一个值不要两个入口）
+        let text = serde_json::to_string(&form).unwrap();
+        assert!(!text.contains("country_picks"), "{text}");
+        assert!(!text.contains("country_text"), "{text}");
     }
 
     /// 拒绝入表下拉：三态、缺省跟随全局（15 册 §5.3）
@@ -845,23 +965,49 @@ mod tests {
         assert_eq!(sni["visibleOn"], "${values.kind === 'sni'}");
     }
 
-    /// 列表自带本地筛选：关键字 + 状态 / 协议 / 客户端（上一版只有表头漏斗，没有搜索框）
+    /// 列表筛选全在表头弹窗里：名称列搜索面板（关键字 + 客户端）、协议 / 状态漏斗
     #[test]
-    fn list_is_a_filter_table_with_keyword_and_three_selects() {
+    fn list_filters_live_in_header_popups_with_a_toolbar() {
         let schema = schema();
         let table = table_node(&schema);
         assert_eq!(table["type"], "query-table");
         assert_eq!(table["props"]["items"], "${items}");
-        assert_eq!(table["props"]["fillHeight"], false);
-        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
-        for field in ["keywords", "state", "kind", "client_name"] {
+        // fillHeight 走内核默认（true）：表头表尾固定、只滚中间
+        assert!(
+            table["props"].get("fillHeight").is_none(),
+            "不要显式关掉 fillHeight"
+        );
+        assert!(
+            table["content"].get("filter").is_none(),
+            "表格上方不再有筛选条"
+        );
+        // 列表不自刷新（用户要求），刷新按钮在工具栏里
+        assert!(schema["source"].get("autoRefresh").is_none());
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
+        assert_eq!(by_key("kind")["filterable"], true);
+        assert_eq!(by_key("state")["filterable"], true);
+        // 搜索框字段名必须是行字段（`keywords` 在本地模式下会被当成不存在的列）
+        let panel = serde_json::to_string(&by_key("name")["searchable"]).unwrap();
+        for field in ["name", "client_name"] {
             assert!(
-                filter.contains(&format!("\"name\":\"{field}\"")),
-                "筛选区缺 {field}"
+                panel.contains(&format!("\"name\":\"{field}\"")),
+                "表头搜索面板缺 {field}"
             );
         }
-        // 客户端下拉的选项来自接口（表达式不在 `items` 的可选形态里）
-        assert!(filter.contains("\"items\":\"/api/clients\""));
+        assert!(
+            !panel.contains("keywords"),
+            "本地模式下 keywords 会筛掉所有行"
+        );
+        // 公网地址 / 目标合并列也有自己的搜索面板（两个行字段）
+        let addr = serde_json::to_string(&by_key("public_addr")["searchable"]).unwrap();
+        assert!(addr.contains("\"name\":\"public_addr\""), "{addr}");
+        assert!(addr.contains("\"name\":\"target\""), "{addr}");
     }
 
     #[test]
@@ -871,8 +1017,9 @@ mod tests {
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/tunnels/${record.id}");
-        // 初值走节点级 data（内核 Form 的 initialValues 不接受字符串表达式）
-        assert_eq!(form["data"], "${record}");
+        // 初值走节点级 data（`&` 把 record 整块并入，再覆盖三态派生键）
+        assert_eq!(form["data"]["&"], "${record}");
+        assert!(form["data"]["ip_mode"].is_string());
         assert!(form["props"].get("initialValues").is_none());
         // 协议与 SNI 都是创建时定死的：编辑表单里没有 kind，SNI 只读展示
         let names = field_names(form);
@@ -909,7 +1056,11 @@ mod tests {
             !url.contains("stage"),
             "单隧道视图不带 stage，正常与拒绝一起看: {url}"
         );
-        assert!(source["autoRefresh"].as_u64().unwrap() > 0, "列表要自刷新");
+        // 抽屉里的连接表靠定时刷新（`refreshPage` 不会重拉抽屉的 source）
+        assert!(
+            source["autoRefresh"].as_u64().unwrap() > 0,
+            "抽屉列表要自刷新"
+        );
         // 结果列：chip + 完整原因副行（拒绝/失败都能看到为什么）
         let table = &card["body"][0];
         let columns = table["props"]["columns"].as_array().unwrap();
@@ -929,7 +1080,7 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["连接", "管理"]);
+        assert_eq!(labels, vec!["连接", "定时", "管理"]);
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(button["props"].get("action").is_none(), "action 不进 props");
@@ -938,10 +1089,14 @@ mod tests {
         let copy = chain(&manage_button(&schema, "复制地址"));
         assert_eq!(copy[0]["type"], "copy");
         assert_eq!(copy[0]["props"]["text"], "${record.public_addr}");
-        // 「定时规则」打开规则抽屉
-        assert_eq!(
-            chain(&manage_button(&schema, "定时规则"))[0]["type"],
-            "drawer"
+        // 定时规则已提为行内「定时」按钮：打开 80% 宽的抽屉，管理抽屉里不再有它
+        let schedule = &chain(&buttons[1])[0];
+        assert_eq!(schedule["type"], "drawer");
+        assert_eq!(schedule["props"]["width"], "80%");
+        let manage_text = chain(&buttons[2])[0].to_string();
+        assert!(
+            !manage_text.contains("定时规则"),
+            "管理抽屉里不该再有定时规则"
         );
         // 停用与启用互斥，且停用前要确认；收尾关「管理」抽屉并刷新
         let disable = manage_button(&schema, "停用");

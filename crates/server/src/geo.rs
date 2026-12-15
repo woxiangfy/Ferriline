@@ -44,7 +44,9 @@ pub(crate) fn resolve_file(dir: &Path, base: &str) -> Option<PathBuf> {
 }
 
 /// ISO 3166-1 alpha-2（含 `XK`），必须保持字典序以支持二分查找
-static ISO_ALPHA2: &[&str] = &[
+///
+/// 管理面也用它生成国家名单的候选（`parts::country_options`），两边只有这一份清单。
+pub(crate) static ISO_ALPHA2: &[&str] = &[
     "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU", "AW", "AX", "AZ",
     "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS",
     "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN",

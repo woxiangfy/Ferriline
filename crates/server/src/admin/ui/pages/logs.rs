@@ -3,21 +3,18 @@
 //! 结果三档（正常 / 失败 / 拒绝）由服务端给的 `result` 单值字段驱动：
 //! `stage` 与 `error` 两个字段拼不出可筛选的列。
 //!
-//! 四态筛选（15 册 §5.3）下推给 SQL：radio 改选 → `setValue` 写进页面数据域 →
-//! source 的 `reloadOn` 触发重取。「正常 / 失败」是 `stage = conn` 下 `error` 有无，
-//! 「拒绝」才是 `stage = denied`；默认选中「正常」，因为拒绝记录是异常洪水，
-//! 默认页被它刷满会让人以为隧道在正常服务。
+//! 筛选与搜索走 `query-table` 的**表头弹窗**（用户要求）：结果 / 隧道 / 客户端是单值列，
+//! 表头漏斗点开是多选；来源列点开是搜索框（`keywords` 对整行字符串做包含匹配）。
+//! 不再在表格上方放一个独立筛选条——那一行会吃掉首屏高度，而日志是高频页面。
 
 use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chip, clip_mono, clip_muted_if, filter_table, keyword_field, mono, muted, stack_w,
+    chip, clip_mono, clip_muted_if, mono, muted, query_table, refresh_button, stack_w,
 };
 
-/// 与旧页一致：10s 自动刷新
-const REFRESH_MS: u64 = 10_000;
 /// 一次取多少条（旧页 200，前端分页 25）
 const LIMIT: i64 = 200;
 
@@ -33,18 +30,50 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "tunnel_id",
             "label": "隧道",
             "width": 80,
+            "filterable": true,
             "body": mono("${'#' + record.tunnel_id}"),
         },
         {
             "key": "client_id",
             "label": "客户端",
             "width": 80,
+            "filterable": true,
             "body": mono("${'#' + record.client_id}"),
         },
         {
             "key": "remote",
             "label": "来源",
             "width": 170,
+            // 表头弹出搜索框：来源 IP 与失败原因各一个包含匹配
+            // （字段名必须是行字段——`keywords` 的整行包含只在内核的筛选条路径生效）
+            "searchable": {
+                "type": "flex",
+                "props": { "direction": "column", "gap": 8 },
+                "body": [
+                    {
+                        "type": "input-text",
+                        "props": {
+                            "name": "remote",
+                            "label": "来源包含",
+                            "prependInnerIcon": "mdi-magnify",
+                            "density": "compact",
+                            "clearable": true,
+                            "hideDetails": true
+                        }
+                    },
+                    {
+                        "type": "input-text",
+                        "props": {
+                            "name": "error",
+                            "label": "错误信息包含",
+                            "prependInnerIcon": "mdi-magnify",
+                            "density": "compact",
+                            "clearable": true,
+                            "hideDetails": true
+                        }
+                    }
+                ]
+            },
             "body": clip_mono("${record.remote}", 154),
         },
         {
@@ -65,7 +94,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "result",
             "label": "结果",
             "width": 200,
-            // 三档文案与筛选值一一对应（筛选在上面的 radio 里，这里只管导出兜底）
+            // 表头漏斗按去重值多选；mapping 同时给选项文案与导出兜底
+            "filterable": true,
             "mapping": { "ok": "正常", "error": "失败", "denied": "拒绝" },
             "body": stack_w(vec![
                 chip("${logResultText(record)}", "${logResultColor(record)}"),
@@ -80,96 +110,35 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .prop("title", "连接日志")
             .prop("subtitle", "${logsSummary(items)}")
             .body([
-                Node::from(filter_bar().build()),
-                Node::from(tunnel_filter(ctx).build()),
                 Node::from(muted(throttle_hint())),
-                filter_table(
-                    columns,
-                    Some("还没有连接记录"),
-                    vec![keyword_field("搜索来源 IP、隧道或错误")],
-                )
-                .prop("items", "${items}")
-                .prop("pagination", true)
-                .prop("perPage", 25)
-                .prop("perPageOptions", json!([25, 50, 100]))
-                // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
-                .prop("exportable", true)
-                .prop("exportName", "connections.csv"),
+                query_table(columns, Some("还没有连接记录"), vec![refresh_button()])
+                    .prop("items", "${items}")
+                    .prop("pagination", true)
+                    .prop("perPage", 25)
+                    .prop("perPageOptions", json!([25, 50, 100]))
+                    // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
+                    .prop("exportable", true)
+                    .prop("exportName", "connections.csv"),
             ])
             .test_id("logs-table"),
     ];
 
-    // URL 表达式里的筛选参数由 shell 的 logFilterQuery 生成（15 册 §5.3 的四态映射
-    // + 本轮补齐的隧道下推）：radio / select 改选 → `setValue` 写进页面数据域 →
-    // source 的 `reloadOn` 触发重取
-    let url = format!("/api/logs/connections?limit={LIMIT}")
-        + "${logFilterQuery(logFilter, tunnelFilter)}";
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url(&url),
-            "autoRefresh": REFRESH_MS,
-            // 两个筛选键任何一个变化都重取（reloadOn 接受数组，1.9.4 实测）
-            "reloadOn": ["logFilter", "tunnelFilter"],
-        }))
+        // 不自刷新（用户要求）：手动点表格工具栏的「刷新」
+        .source(ctx.url(&format!("/api/logs/connections?limit={LIMIT}")))
         .body(body)
         .build()
 }
 
-/// 结果四态筛选（全部 / 正常 / 失败 / 拒绝）
-///
-/// `change` 载荷 `{ value, item }` 展开进动作作用域；`setValue` 写页面数据域，
-/// 既驱动 `reloadOn` 重取，也让 radio 的选中态（字段值回退链第一级是数据域同名
-/// 标识符）跟着显示。
-fn filter_bar() -> Node {
-    Node::new("radio")
-        .prop("name", "logFilter")
-        .prop("label", "结果")
-        .prop("inline", true)
-        .prop("defaultValue", "ok")
-        .prop("hideDetails", "auto")
-        .prop(
-            "items",
-            json!([
-                { "label": "正常", "value": "ok" },
-                { "label": "失败", "value": "error" },
-                { "label": "拒绝", "value": "denied" },
-                { "label": "全部", "value": "all" },
-            ]),
-        )
-        .on(
-            "change",
-            json!({ "actions": [
-                { "type": "setValue", "props": { "target": "logFilter", "value": "${event.value}" } },
-            ]}),
-        )
-        .test_id("logs-filter")
-}
-
-/// 隧道筛选下拉（补齐旧版工具栏的隧道过滤）：选项取 `/api/tunnels`，
-/// 选值写进页面数据域 `tunnelFilter`，随 `reloadOn` 重取（服务端 SQL 下推）
-fn tunnel_filter(ctx: &UiCtx) -> Node {
-    Node::new("select")
-        .prop("name", "tunnelFilter")
-        .prop("label", "隧道")
-        .prop("items", ctx.url("/api/tunnels"))
-        .prop("itemTitle", "name")
-        .prop("itemValue", "id")
-        .prop("clearable", true)
-        .prop("hideDetails", "auto")
-        .prop("hint", "只看这条隧道的连接；清空 = 全部隧道")
-        .on(
-            "change",
-            json!({ "actions": [
-                { "type": "setValue", "props": { "target": "tunnelFilter", "value": "${event.value}" } },
-            ]}),
-        )
-        .test_id("logs-tunnel-filter")
-}
-
 /// 节流口径提示（15 册 §12.5）：同一事件有两个数字，必须写清不然会被当成 bug
+///
+/// 同时把「为什么看不到拒绝记录」的两个前提写在页面上：拒绝入表默认关，
+/// fail2ban 拦截发生在知道隧道之前、不进这张表。
 fn throttle_hint() -> &'static str {
     "拒绝记录按规则汇总：一行 = 一个 60s 窗口，行内次数是上一窗口的合并数；\
-     指标里的 drops 是次数口径，两处数字不对应是正常的"
+     指标里的 drops 是次数口径，两处数字不对应是正常的。\
+     拒绝入表默认关（设置 · 拒绝连接入表，隧道可单独强制）；\
+     fail2ban 封禁拦截不在本表，看服务端日志或 /api/metrics 的 blocked_conns"
 }
 
 #[cfg(test)]
@@ -180,57 +149,38 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 卡片 body[0] 是筛选 radio
-    fn filter(schema: &Value) -> &Value {
-        &schema["body"][0]["body"][0]
-    }
-
-    fn source(schema: &Value) -> &Value {
-        &schema["source"]
+    /// 表格节点：卡片 body[1]（body[0] 是节流提示）
+    fn table(schema: &Value) -> &Value {
+        &schema["body"][0]["body"][1]
     }
 
     #[test]
-    fn filter_defaults_to_ok_and_drives_the_source() {
+    fn table_uses_header_popup_filters_instead_of_a_filter_bar() {
         let schema = schema();
-        let radio = filter(&schema);
-        assert_eq!(radio["type"], "radio");
-        assert_eq!(radio["props"]["name"], "logFilter");
-        assert_eq!(radio["props"]["defaultValue"], "ok", "默认视图是「正常」");
-        assert_eq!(radio["props"]["items"].as_array().unwrap().len(), 4);
-        // 改选要写进页面数据域，reloadOn 才能感知
-        let actions = &radio["onEvent"]["change"]["actions"];
-        assert_eq!(actions[0]["type"], "setValue");
-        assert_eq!(actions[0]["props"]["target"], "logFilter");
-        // 隧道筛选：选项取 /api/tunnels，选值同样写数据域驱动重取
-        let tunnel = &schema["body"][0]["body"][1];
-        assert_eq!(tunnel["type"], "select");
-        assert_eq!(tunnel["props"]["name"], "tunnelFilter");
-        assert_eq!(tunnel["props"]["items"], "/api/tunnels");
-        assert_eq!(tunnel["props"]["itemValue"], "id");
-        let tunnel_actions = &tunnel["onEvent"]["change"]["actions"];
-        assert_eq!(tunnel_actions[0]["props"]["target"], "tunnelFilter");
-        // source 盯着两个筛选键重取；URL 是表达式（每轮渲染重算参数）
-        assert_eq!(
-            source(&schema)["reloadOn"],
-            json!(["logFilter", "tunnelFilter"])
-        );
-        let url = source(&schema)["url"].as_str().unwrap();
+        let table = table(&schema);
+        assert_eq!(table["type"], "query-table");
+        // 不再有 content.filter 筛选区
+        assert!(table["content"].get("filter").is_none(), "筛选条已移除");
+        let columns = table["props"]["columns"].as_array().unwrap();
+        let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
+        // 单值列走表头漏斗
+        assert_eq!(by_key("tunnel_id")["filterable"], true);
+        assert_eq!(by_key("client_id")["filterable"], true);
+        assert_eq!(by_key("result")["filterable"], true);
+        // 来源列的表头弹窗是两个搜索框（来源 / 错误原因）
+        let search = serde_json::to_string(&by_key("remote")["searchable"]).unwrap();
+        assert!(search.contains("\"name\":\"remote\""), "{search}");
+        assert!(search.contains("\"name\":\"error\""), "{search}");
+        // source 不再带服务端筛选参数
+        let url = schema["source"]["url"].as_str().unwrap();
         assert!(url.contains("limit=200"), "{url}");
-        assert!(
-            url.contains("logFilterQuery(logFilter, tunnelFilter)"),
-            "{url}"
-        );
+        assert!(!url.contains("logFilterQuery"), "{url}");
     }
 
     #[test]
     fn result_column_maps_all_three_stages() {
         let schema = schema();
-        // 卡片 body：[radio, 隧道下拉, 提示, 表格]
-        let table = &schema["body"][0]["body"][3];
-        // 本地关键字搜索（旧版工具栏的搜索框）：整行字符串包含匹配
-        assert_eq!(table["type"], "query-table");
-        let filter = serde_json::to_string(&table["content"]["filter"]).unwrap();
-        assert!(filter.contains("\"name\":\"keywords\""), "缺关键字搜索框");
+        let table = table(&schema);
         let columns = table["props"]["columns"].as_array().unwrap();
         let result = columns
             .iter()

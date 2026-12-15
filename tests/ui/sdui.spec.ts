@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -119,38 +120,64 @@ test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」
   await expect(table).toContainText("服务端自身");
   await expect(table).toContainText("e2e-filter");
 
-  // 筛选区是表单式的：选完要按「搜索」才应用
-  await table.locator(".v-select .v-field").first().click();
-  const overlay = page.locator(".v-overlay-container").last();
+  await expect(table).toContainText("版本");
+  await expect(table).not.toContainText("主机 / 版本");
+  await expect(table).not.toContainText("凭据到期");
+
+  // 筛选全在表头弹窗里（用户要求）：状态列漏斗 → 选「离线」→ 搜索；不再有表格上方的筛选条
+  await expect(table.locator(".bud-query-table-filter")).toHaveCount(0);
+  await table.locator("th", { hasText: "状态" }).locator(".bud-table-filter-trigger").click();
+  const overlay = page.locator(".bud-table-filter-popover").last();
   await expect(overlay).toContainText("在线");
   await expect(overlay).toContainText("离线");
   await overlay.getByText("离线", { exact: true }).click();
-  await table.getByRole("button", { name: "搜索", exact: true }).click();
+  await overlay.getByRole("button", { name: "搜索", exact: true }).click();
 
   await expect(table).not.toContainText("服务端自身");
   await expect(table).toContainText("e2e-filter");
 
-  // 关键字搜索：整行字符串包含匹配（搜 ID / 备注 / 主机都走这一条）
-  await table.getByRole("button", { name: "清空", exact: true }).click();
-  await expect(table).toContainText("服务端自身");
-  await table.getByPlaceholder("搜索名称、ID、主机或 IP").fill("e2e-filter");
-  await table.getByRole("button", { name: "搜索", exact: true }).click();
+  // 关键字搜索在名称列的表头弹窗里：按行字段（名称 / 备注）做包含匹配
+  await table.locator("th", { hasText: "名称" }).locator(".bud-table-filter-trigger").click();
+  const searchPopover = page.locator(".bud-table-filter-popover").last();
+  await searchPopover
+    .getByRole("textbox", { name: "名称包含" })
+    .fill("e2e-filter");
+  await searchPopover.getByRole("button", { name: "搜索", exact: true }).click();
   await expect(table).not.toContainText("服务端自身");
   await expect(table).toContainText("e2e-filter");
 });
 
-test("安全策略已迁移：预设卡就位；经典页还在，两边能互相跳", async ({ page }) => {
+test("安全策略已迁移：竖向标签页就位；经典页还在，两边能互相跳", async ({ page }) => {
   await page.goto(`http://127.0.0.1:${PORT}/`);
   await page.fill("#login-user", "admin");
   await page.fill("#login-pass", PASSWORD);
   await page.click("#login-btn");
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
-  // 菜单进安全策略：已经是 Schema 页面（三层合并的说明条 + 预设卡）
+  // 菜单进安全策略：已经是 Schema 页面（三层合并的说明条 + 五个控制段的竖向标签页）
   await page.locator("aside").first().getByText("安全策略", { exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`:${PORT}/#/security$`));
   await expect(page.getByTestId("security-note")).toBeVisible();
-  await expect(page.getByTestId("security-preset")).toBeVisible();
+  const tabs = page.getByTestId("security-tabs");
+  await expect(tabs).toBeVisible();
+  for (const label of ["访问控制", "容量上限", "限流与封禁", "凭据与接入", "来源与国家"]) {
+    await expect(tabs).toContainText(label);
+  }
+  // 国家三态表单在最后一个竖向标签里，切过去要能渲染（单个自动补全输入，不是两个输入）
+  await tabs.getByRole("tab", { name: "来源与国家", exact: true }).click();
+  const geo = page.getByTestId("security-geo");
+  await expect(geo).toBeVisible();
+  await expect(geo).toContainText("国家 / 地区限制");
+  await expect(geo).toContainText("不启用");
+  await expect(geo).toContainText("黑名单");
+  await expect(geo).toContainText("白名单");
+  // 选「白名单」后才出现唯一一个国家输入框（多选自动补全）
+  await geo.getByRole("radio", { name: "白名单", exact: true }).check();
+  await expect(geo.getByRole("combobox", { name: "允许国家 / 地区" })).toBeVisible();
+  // 「黑名单」只是换标签，输入框仍然只有一个
+  await geo.getByRole("radio", { name: "黑名单", exact: true }).check();
+  await expect(geo.getByRole("combobox", { name: "拒绝国家 / 地区" })).toBeVisible();
+  await expect(geo.getByRole("combobox", { name: "允许国家 / 地区" })).toHaveCount(0);
 
   // 经典界面深链仍然有效（双轨期同一份策略两个界面都能改）
   await page.goto(`http://127.0.0.1:${PORT}/legacy#/security`);
@@ -202,6 +229,118 @@ test("六个只读页：菜单切过去就是表格，控制台无报错", async
   await expect(clients).toContainText("内置");
 
   expect(errors, `控制台报错：${errors.join(" | ")}`).toEqual([]);
+});
+
+test("连接日志与审计：筛选和搜索都在表头弹窗里", async ({ page }) => {
+  await page.goto(`http://127.0.0.1:${PORT}/`);
+  await page.fill("#login-user", "admin");
+  await page.fill("#login-pass", PASSWORD);
+  await page.click("#login-btn");
+  await expect(page.getByText("近 24 小时流量")).toBeVisible();
+
+  // 连接日志：结果列表头漏斗 → 三档选项；不再有表格上方的筛选条
+  await page.goto(`http://127.0.0.1:${PORT}/#/logs`);
+  const logs = page.getByTestId("logs-table");
+  await expect(logs).toBeVisible();
+  await expect(logs.locator(".bud-table-filter-trigger").first()).toBeVisible();
+  await logs.locator("th", { hasText: "结果" }).locator(".bud-table-filter-trigger").click();
+  const resultPopover = page.locator(".bud-table-filter-popover").last();
+  for (const label of ["正常", "失败", "拒绝"]) {
+    await expect(resultPopover).toContainText(label);
+  }
+
+  // 审计：详情列的表头是搜索框（magnify），弹窗里能输入
+  await page.goto(`http://127.0.0.1:${PORT}/#/audit`);
+  const audit = page.getByTestId("audit-table");
+  await expect(audit).toBeVisible();
+  await audit.locator("th", { hasText: "详情" }).locator(".bud-table-filter-trigger").click();
+  const searchPopover = page.locator(".bud-table-filter-popover").last();
+  await expect(searchPopover.locator("input")).toBeVisible();
+});
+
+test("被拒绝的访问能在连接日志里看到（结果=拒绝，带原因）", async ({ page }) => {
+  await page.goto(`http://127.0.0.1:${PORT}/`);
+  await page.fill("#login-user", "admin");
+  await page.fill("#login-pass", PASSWORD);
+  await page.click("#login-btn");
+  await expect(page.getByText("近 24 小时流量")).toBeVisible();
+
+  // 造一条本机归属隧道：拒绝 127.0.0.1，并强制把拒绝记进连接日志（tunnel 级三态 = 1）
+  const created = await page.request.post(`http://127.0.0.1:${PORT}/api/tunnels`, {
+    data: {
+      client_name: "server-self",
+      name: "e2e-denied",
+      kind: "tcp",
+      target_host: "127.0.0.1",
+      target_port: 9,
+      deny_cidrs: "127.0.0.1/32",
+      log_denied: 1,
+    },
+  });
+  expect(created.ok()).toBeTruthy();
+  const tunnel = await created.json();
+  const tunnelId: number = tunnel.id;
+  const publicPort: number = tunnel.public_port;
+
+  try {
+    // 等目标端口起监听（本机隧道的公网端口由服务端自己 bind）
+    await expect
+      .poll(
+        async () => {
+          const list = await (
+            await page.request.get(`http://127.0.0.1:${PORT}/api/tunnels`)
+          ).json();
+          return list.items.find((item: { id: number }) => item.id === tunnelId)?.state;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe("running");
+
+    // 从 127.0.0.1 连一下公网端口：来源命中拒绝名单，连接会被闸门拒掉
+    await new Promise<void>((resolve) => {
+      const socket = net.connect({ host: "127.0.0.1", port: publicPort }, () => {
+        socket.destroy();
+        resolve();
+      });
+      socket.on("error", () => resolve());
+      socket.setTimeout(1500, () => {
+        socket.destroy();
+        resolve();
+      });
+    });
+
+    // API 侧先确认拒绝记录已落库（stage=denied 与 result=denied 同时成立）
+    let row:
+      | { stage: string; result: string; error: string | null }
+      | undefined;
+    await expect
+      .poll(
+        async () => {
+          const res = await (
+            await page.request.get(
+              `http://127.0.0.1:${PORT}/api/logs/connections?limit=50&tunnel_id=${tunnelId}`,
+            )
+          ).json();
+          row = res.items.find((item: { stage: string }) => item.stage === "denied");
+          return row?.result;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe("denied");
+    expect(row?.error).toContain("拒绝");
+
+    // UI：日志页能看到「拒绝」；表头「结果」漏斗也能筛出它
+    await page.goto(`http://127.0.0.1:${PORT}/#/logs`);
+    const table = page.getByTestId("logs-table");
+    await expect(table).toContainText("拒绝");
+    await table.locator("th", { hasText: "结果" }).locator(".bud-table-filter-trigger").click();
+    const popover = page.locator(".bud-table-filter-popover").last();
+    await popover.getByText("拒绝", { exact: true }).click();
+    await popover.getByRole("button", { name: "搜索", exact: true }).click();
+    await expect(table).toContainText("拒绝");
+  } finally {
+    await page.request.delete(`http://127.0.0.1:${PORT}/api/tunnels/${tunnelId}`);
+  }
 });
 
 // P2 第一条写操作链路：客户端新建 → 接入码 → 停用 → 改名 → 删除。
@@ -320,7 +459,22 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await expect(row()).toContainText("127.0.0.1:22");
   await expect(row()).toContainText("运行中");
 
-  // 行内只有「连接 / 管理」两个按钮，动作在「管理」抽屉里
+  // 行内「定时」→ 80% 宽抽屉；新增规则是弹窗（不再把表单塞在列表下面）
+  await row().getByRole("button", { name: "定时", exact: true }).click();
+  const scheduleDrawer = page.getByRole("dialog").last();
+  await expect(scheduleDrawer).toContainText("定时规则");
+  const box = await scheduleDrawer.boundingBox();
+  const viewport = page.viewportSize()!;
+  expect(box!.width).toBeGreaterThan(viewport.width * 0.7);
+  await scheduleDrawer.getByRole("button", { name: "新增规则", exact: true }).click();
+  const addRule = page.getByRole("dialog").last();
+  await expect(addRule).toContainText("新增定时规则");
+  await addRule.getByRole("button", { name: "取消", exact: true }).click();
+  // 关掉下面的「定时规则」抽屉，回到干净的隧道页继续后面的写操作
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 行内有「连接 / 定时 / 管理」三个按钮，其余动作在「管理」抽屉里
   const manage = async () => {
     await row().getByRole("button", { name: "管理", exact: true }).click();
     const drawer = page.getByRole("dialog").last();
@@ -336,9 +490,19 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   // 协议是创建时定死的：编辑表单里没有「协议」字段
   await expect(edit.getByText("协议", { exact: true })).toHaveCount(0);
   await edit.getByLabel("名称").fill("e2e-ssh-2");
+  // 来源 IP 三态：选「白名单」→ 输入框出现 → 填 CIDR（提交时折算成 allow_cidrs，deny 显式清空）
+  await edit.getByRole("radio", { name: "白名单", exact: true }).first().check();
+  await edit.getByLabel("允许来源 CIDR").fill("10.0.0.0/8");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(table).toContainText("e2e-ssh-2");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // 三态映射落库：只写 allow_cidrs，deny_cidrs 为空
+  const tunnelList = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/tunnels`)
+  ).json();
+  const saved = tunnelList.items.find((item: { name: string }) => item.name === "e2e-ssh-2");
+  expect(saved.allow_cidrs).toBe("10.0.0.0/8");
+  expect(saved.deny_cidrs).toBe("");
 
   // 3) 停用：确认框 → 状态变「已停止 / 已禁用」，「管理」抽屉里按钮变「启用」
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-ssh-2" });
@@ -465,9 +629,18 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/security`);
-  const presetCard = page.getByTestId("security-preset");
-  const capacity = page.getByTestId("security-capacity");
-  await expect(capacity).toBeVisible();
+  const clearOverrides = page.getByTestId("security-clear-overrides");
+  // 控制段在竖向标签页里：先切到「容量上限」
+  const openCapacity = async () => {
+    await page
+      .getByTestId("security-tabs")
+      .getByRole("tab", { name: "容量上限", exact: true })
+      .click();
+    const capacity = page.getByTestId("security-capacity");
+    await expect(capacity).toBeVisible();
+    return capacity;
+  };
+  let capacity = await openCapacity();
 
   const readSecurity = async () =>
     (await page.request.get(`http://127.0.0.1:${PORT}/api/security`)).json();
@@ -480,9 +653,10 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   expect(security.effective.max_clients).toBe(600);
   expect(security.overrides.max_clients).toBe(600);
   expect(security.override_keys).toContain("max_clients");
-  await expect(presetCard.getByTestId("security-clear-overrides")).toBeVisible();
+  await expect(clearOverrides).toBeVisible();
 
   // 2) 改回基线值 → 服务端归一化把它并进 reset，覆盖消失（继承语义在浏览器里只表现为「填回基线」）
+  capacity = await openCapacity();
   await capacity.getByLabel("客户端总数").fill("500");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("策略已保存").first()).toBeVisible();
@@ -491,11 +665,13 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   expect(security.overrides.max_clients).toBeUndefined();
   expect(security.override_keys).not.toContain("max_clients");
 
-  // 3) 再造一个覆盖 → 「清除全部覆盖」确认后回到基线，按钮随 override_keys 消失
+  // 3) 再造一个覆盖 → 页头「清除全部覆盖」确认后回到基线，按钮随 override_keys 消失
+  capacity = await openCapacity();
   await capacity.getByLabel("客户端总数").fill("600");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("策略已保存").first()).toBeVisible();
-  await presetCard.getByTestId("security-clear-overrides").click();
+  await expect(clearOverrides).toBeVisible();
+  await clearOverrides.click();
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("清除全部覆盖？");
   await confirm.getByRole("button", { name: "清除覆盖", exact: true }).click();
@@ -504,16 +680,22 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   expect(security.effective.max_clients).toBe(500);
   expect(security.override_keys).toEqual([]);
 
-  // 4) 切预设：先造一个覆盖 → 选 strict → 勾「同时清除全部覆盖」
+  // 4) 切预设走弹窗：先造一个覆盖 → 「切换预设」→ 选 strict + 勾「同时清除全部覆盖」
   //    → 提交后 preset 变了、覆盖也归零（clear_overrides 由服务端展开成 reset）
+  capacity = await openCapacity();
   await capacity.getByLabel("客户端总数").fill("600");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("策略已保存").first()).toBeVisible();
-  const switchBtn = presetCard.getByRole("button", { name: "切换预设", exact: true });
-  await presetCard.getByText("strict — 只放行加密接入，白名单强制").click();
+  await page.getByTestId("security-switch-preset").click();
+  const presetDialog = page.getByRole("dialog").last();
+  await expect(presetDialog).toContainText("切换安全预设");
+  await presetDialog.getByText("strict — 只放行加密接入，白名单强制").click();
   // checkbox 点容器中心不切换（中心落在空白处），要点 label 文本
-  await presetCard.getByTestId("security-clear-on-switch").getByText("同时清除全部覆盖", { exact: true }).click();
-  await switchBtn.click();
+  await presetDialog
+    .getByTestId("security-clear-on-switch")
+    .getByText("同时清除全部覆盖", { exact: true })
+    .click();
+  await presetDialog.getByRole("button", { name: "切换预设", exact: true }).click();
   await expect(page.getByText("预设已切换").first()).toBeVisible();
   security = await readSecurity();
   expect(security.preset).toBe("strict");
@@ -522,6 +704,7 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
 
   // 5) strict 下放宽（基线并发流 1024 → 99999）→ 422，内核读不到响应体，
   //    提示是静态文案；「保存失败」出现在 snackbar 里
+  capacity = await openCapacity();
   await capacity.getByLabel("单客户端并发流").fill("99999");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(
