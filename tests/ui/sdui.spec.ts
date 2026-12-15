@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -39,6 +39,12 @@ test.beforeAll(async () => {
   writeFileSync(
     config,
     `data_dir = "data"\n\n[admin]\nbind = "127.0.0.1:${PORT}"\npath = "/"\nui = "sdui"\n\n[log]\nlevel = "info"\n`,
+  );
+  // 国家名单的写入要求 GeoIP 库可用：给一份最小库，安全策略页才能回显已保存的名单
+  mkdirSync(path.join(workDir, "data", "geoip"), { recursive: true });
+  writeFileSync(
+    path.join(workDir, "data", "geoip", "country-v4.csv"),
+    "1.0.0.0,1.0.0.255,US\n2.0.0.0,2.0.0.255,JP\n",
   );
   execFileSync(FRL, ["--config", config, "admin", "set-password", "--password", PASSWORD], {
     cwd: workDir,
@@ -178,6 +184,28 @@ test("安全策略已迁移：竖向标签页就位；经典页还在，两边�
   await geo.getByRole("radio", { name: "黑名单", exact: true }).check();
   await expect(geo.getByRole("combobox", { name: "拒绝国家 / 地区" })).toBeVisible();
   await expect(geo.getByRole("combobox", { name: "允许国家 / 地区" })).toHaveCount(0);
+
+  // 回归（用户截图报过）：已保存的全局白名单必须回显成「白名单 + 国家 chip」，
+  // 且「只点保存」不能把两条名单一起清空（事件模式的 values 只有动过的字段）。
+  await page.request.patch(`http://127.0.0.1:${PORT}/api/security`, {
+    data: { allow_countries: "US,JP", deny_countries: "" },
+  });
+  // 同 URL 的 goto 不会重新加载文档（只有 hash 变化），必须整页刷新拿新 source
+  await page.reload();
+  await page.getByRole("tab", { name: "来源与国家", exact: true }).click();
+  await expect(geo.getByRole("radio", { name: "白名单", exact: true })).toBeChecked();
+  await expect(geo.locator(".v-chip")).toHaveText(["US", "JP"]);
+  await geo.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByText("策略已保存（已清空 fail2ban 状态）")).toBeVisible();
+  const saved = (await (await page.request.get(`http://127.0.0.1:${PORT}/api/security`)).json()) as {
+    effective: { allow_countries: string; deny_countries: string };
+  };
+  expect(saved.effective.allow_countries).toBe("US,JP");
+  expect(saved.effective.deny_countries).toBe("");
+  // 收尾恢复基线（等于基线的值会被归一化回「继承」），后面的写操作用例从零覆盖开始
+  await page.request.patch(`http://127.0.0.1:${PORT}/api/security`, {
+    data: { allow_countries: "", deny_countries: "" },
+  });
 
   // 经典界面深链仍然有效（双轨期同一份策略两个界面都能改）
   await page.goto(`http://127.0.0.1:${PORT}/legacy#/security`);
@@ -418,6 +446,44 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   await expect(table).toContainText("e2e-write-2");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
+  // 4.5) 策略抽屉回显：`/api/clients` 随行下发 policy；只点保存不能把名单清空
+  //      （PUT 是整体替换语义，事件模式的 values 只含动过的字段——曾因此清空过）
+  const clientsList = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/clients`)
+  ).json();
+  const clientId = clientsList.items.find((c: { name: string }) => c.name === "e2e-write-2").id;
+  await page.request.put(`http://127.0.0.1:${PORT}/api/clients/${clientId}/policy`, {
+    data: {
+      allowed_carriers: ["wss"],
+      allowed_kinds: ["tcp"],
+      ip_allowlist: ["10.0.0.0/8"],
+      target_allowlist: ["nas.local:22"],
+      max_streams: 64,
+    },
+  });
+  await page.reload();
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "策略", exact: true }).click();
+  const policyDrawer = page.getByRole("dialog").last();
+  await expect(policyDrawer.locator(".v-chip")).toHaveText(["WSS", "TCP"]);
+  await expect(policyDrawer.getByLabel("IP 白名单")).toHaveValue("10.0.0.0/8");
+  await expect(policyDrawer.getByLabel("目标白名单")).toHaveValue("nas.local:22");
+  await expect(policyDrawer.getByLabel("并发流上限")).toHaveValue("64");
+  await policyDrawer.getByRole("button", { name: "保存策略", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const keptPolicy = (
+    await (
+      await page.request.get(`http://127.0.0.1:${PORT}/api/clients/${clientId}/policy`)
+    ).json()
+  ).policy;
+  expect(keptPolicy).toMatchObject({
+    allowed_carriers: ["wss"],
+    allowed_kinds: ["tcp"],
+    ip_allowlist: ["10.0.0.0/8"],
+    target_allowlist: ["nas.local:22"],
+    max_streams: 64,
+  });
+
   // 5) 删除：确认后行消失（隧道随外键级联，提示里写清楚了）
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-write-2" });
   drawer = await manage();
@@ -503,6 +569,39 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const saved = tunnelList.items.find((item: { name: string }) => item.name === "e2e-ssh-2");
   expect(saved.allow_cidrs).toBe("10.0.0.0/8");
   expect(saved.deny_cidrs).toBe("");
+
+  // 2.5) 重开编辑：IP 三态必须回显；国家三态加一条名单保存后再回显，且不改直接保存
+  //      不会清空规则（初值走 dataExp + 提交回退，别退回「对象里塞表达式」）
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
+  const edit2 = page.getByRole("dialog").last();
+  await expect(edit2.getByRole("radio", { name: "白名单", exact: true }).first()).toBeChecked();
+  await expect(edit2.getByLabel("允许来源 CIDR")).toHaveValue("10.0.0.0/8");
+  await edit2.getByRole("radio", { name: "白名单", exact: true }).nth(1).check();
+  const country = edit2.getByRole("combobox", { name: "允许国家 / 地区" });
+  await country.fill("US");
+  await page.getByRole("option", { name: "US", exact: true }).click();
+  await edit2.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const listUrl = `http://127.0.0.1:${PORT}/api/tunnels`;
+  let savedRules = (await (await page.request.get(listUrl)).json()).items.find(
+    (item: { name: string }) => item.name === "e2e-ssh-2",
+  );
+  expect(savedRules.allow_countries).toBe("US");
+  expect(savedRules.allow_cidrs).toBe("10.0.0.0/8");
+
+  drawer = await manage();
+  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
+  const edit3 = page.getByRole("dialog").last();
+  await expect(edit3.getByRole("radio", { name: "白名单", exact: true }).nth(1)).toBeChecked();
+  await expect(edit3.locator(".v-chip")).toHaveText(["US"]);
+  await edit3.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  savedRules = (await (await page.request.get(listUrl)).json()).items.find(
+    (item: { name: string }) => item.name === "e2e-ssh-2",
+  );
+  expect(savedRules.allow_countries).toBe("US");
+  expect(savedRules.allow_cidrs).toBe("10.0.0.0/8");
 
   // 3) 停用：确认框 → 状态变「已停止 / 已禁用」，「管理」抽屉里按钮变「启用」
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-ssh-2" });

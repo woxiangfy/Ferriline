@@ -22,7 +22,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, half, mono, muted_if, property,
+    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, half, mono, muted, muted_if, property,
     query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
     status, tile_actions, tile_button,
 };
@@ -106,20 +106,22 @@ pub fn schema(ctx: &UiCtx) -> Value {
     Node::new("page")
         // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
         .source(ctx.url("/api/clients"))
-        .body([Node::new("card")
-            .prop("title", "客户端列表")
-            .prop("subtitle", "${clientsSummary(items)}")
-            .body([query_table(
-                columns,
-                Some("还没有登记任何客户端"),
-                vec![refresh_button(), create_button(ctx)],
-            )
-            // IP 列的表头弹窗在列定义里（`searchable`）
-            .prop("items", "${items}")
-            .prop("rowKey", "id")
-            .content("rowActions", [row_actions_cell(ctx)])
-            .test_id("clients-table")])
-            .test_id("clients-card")])
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带的 title，摘要进工具栏
+        .body([query_table(
+            columns,
+            Some("还没有登记任何客户端"),
+            vec![
+                Node::from(muted("${clientsSummary(items)}")),
+                refresh_button(),
+                create_button(ctx),
+            ],
+        )
+        // IP 列的表头弹窗在列定义里（`searchable`）
+        .prop("title", "客户端列表")
+        .prop("items", "${items}")
+        .prop("rowKey", "id")
+        .content("rowActions", [row_actions_cell(ctx)])
+        .test_id("clients-table")])
         .build()
 }
 
@@ -471,9 +473,6 @@ fn policy_action(ctx: &UiCtx) -> Value {
                     "subtitle",
                     "留空 = 不限制；只能比全局安全策略更严。改 IP 白名单会断开当前会话",
                 )
-                .source_with(json!({
-                    "url": ctx.url("/api/clients/${record.id}/policy"),
-                }))
                 .body([policy_form(ctx)]),
         ],
         vec![],
@@ -482,11 +481,17 @@ fn policy_action(ctx: &UiCtx) -> Value {
 
 fn policy_form(ctx: &UiCtx) -> Node {
     Node::new("form")
-        // GET 响应里的 `policy` 就是初值：数组字段给多选、名单给文本域（数组会被
-        // 文本域显示成逗号连接，编辑后变字符串——两种形状服务端都接受）。
-        // 注意必须走节点级 `data`：内核 Form 对 `initialValues` 做**原始值**的
-        // `typeof == 'object'` 检查，字符串表达式会被直接跳过（读 1.9.4 源码核实）
-        .data(json!("${policy}"))
+        // 初值走节点级 `dataExp`（逐键求值、字段按同名标识符回退）：Form 的 `data`
+        // 快照只在 setup 取一次，而图层/卡片的 scope 在 setup 时还未必就绪——快照
+        // 会永久是空（同安全策略「来源与国家」的坑）。`record` 由行数据带出，
+        // `policy` 已随 `/api/clients` 下发。
+        .data_exp(json!({
+            "allowed_carriers": "${record.policy ? record.policy.allowed_carriers : []}",
+            "allowed_kinds": "${record.policy ? record.policy.allowed_kinds : []}",
+            "ip_allowlist": "${record.policy ? record.policy.ip_allowlist : []}",
+            "target_allowlist": "${record.policy ? record.policy.target_allowlist : []}",
+            "max_streams": "${record.policy ? record.policy.max_streams : 0}",
+        }))
         .prop("submitMode", "event")
         .prop("actionsAlign", "end")
         .body([
@@ -571,8 +576,10 @@ fn policy_form(ctx: &UiCtx) -> Node {
                             "api": {
                                 "method": "PUT",
                                 "url": ctx.url("/api/clients/${record.id}/policy"),
-                                // 整体替换语义：必须全量上送（见函数注释）
-                                "data": "${values}",
+                                // 整体替换语义：必须全量上送。事件模式的 `values` 只含
+                                // 用户动过的字段，没动的回退到 dataExp 初值，否则「只点
+                                // 保存」会把所有名单与接入方式一起清空。
+                                "data": "${ {allowed_carriers: values.allowed_carriers === undefined ? allowed_carriers : values.allowed_carriers, allowed_kinds: values.allowed_kinds === undefined ? allowed_kinds : values.allowed_kinds, ip_allowlist: values.ip_allowlist === undefined ? ip_allowlist : values.ip_allowlist, target_allowlist: values.target_allowlist === undefined ? target_allowlist : values.target_allowlist, max_streams: values.max_streams === undefined ? max_streams : values.max_streams} }",
                             },
                             "messages": { "success": "策略已保存" },
                         },
@@ -760,9 +767,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是列表卡片，卡片里第一个子节点是筛选表
+    /// 表格节点：`body[0]` 就是表格（不再套 card，避免多画一圈边框）
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][0]["body"][0]
+        &schema["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -779,20 +786,18 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
-    ///
-    /// 页头不放新建（用户要求：工具按钮贴表格右上），也绝不能挂到卡片上——
-    /// 卡片的 actions 插槽渲染在卡片底部（上一版被投诉过）。
+    /// 新建按钮：表格工具栏里文案为「新建客户端」的那个（前面还有摘要文字与「刷新」）
     fn create_button(schema: &Value) -> &Value {
         assert!(
             schema["content"].get("actions").is_none(),
             "页头没有动作：新建已移进表格工具栏"
         );
-        assert!(
-            schema["body"][0]["content"].get("actions").is_none(),
-            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
-        );
-        &table_node(schema)["content"]["toolbar"][1]
+        table_node(schema)["content"]["toolbar"]
+            .as_array()
+            .expect("表格有工具栏")
+            .iter()
+            .find(|node| node["props"]["text"] == "新建客户端")
+            .expect("工具栏里有「新建客户端」")
     }
 
     /// 新建表单：新建弹窗 body 里的第一个节点
@@ -839,7 +844,7 @@ mod tests {
         assert_eq!(submit[1]["type"], "dialog");
         // 新建表单本身在弹窗图层里，不再有页内折叠卡
         assert!(
-            schema["body"][0]["body"]
+            schema["body"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -912,8 +917,11 @@ mod tests {
             "列表不自刷新"
         );
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
-        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        // 工具栏 = 摘要文字 + 刷新 + 新建（卡片已去掉，摘要改挂这里）
+        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新建");
+        assert_eq!(toolbar[0]["type"], "text");
+        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[2]["props"]["text"], "新建客户端");
 
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
@@ -1063,10 +1071,30 @@ mod tests {
         let action = &chain(&manage_button(&schema(), "策略"))[0];
         assert_eq!(action["type"], "drawer");
         let card = &action["content"]["body"][0];
-        assert_eq!(card["source"]["url"], "/api/clients/${record.id}/policy");
+        // 初值来自行数据（不再挂异步 source：表单 setup 早于响应会把空值写死）
+        assert!(card.get("source").is_none());
         let form = &card["body"][0];
-        // 初值走节点级 data（内核 Form 的 initialValues 不接受字符串表达式）
-        assert_eq!(form["data"], "${policy}");
+        // 初值走 dataExp（Form 的 data 快照会被 setup 时机写死为空）
+        assert!(
+            form["data"].is_null(),
+            "策略表单不要用 data：{}",
+            form["data"]
+        );
+        let exp = form["dataExp"].as_object().expect("初值在 dataExp 里");
+        for key in [
+            "allowed_carriers",
+            "allowed_kinds",
+            "ip_allowlist",
+            "target_allowlist",
+            "max_streams",
+        ] {
+            assert!(
+                exp[key]
+                    .as_str()
+                    .is_some_and(|text| text.contains("record.policy")),
+                "dataExp 缺 {key}：{exp:?}"
+            );
+        }
         assert!(form["props"].get("initialValues").is_none());
         assert_eq!(form["props"]["submitMode"], "event");
         let names: Vec<&str> = form["body"]
@@ -1094,8 +1122,18 @@ mod tests {
             submit["props"]["api"]["url"],
             "/api/clients/${record.id}/policy"
         );
-        // 全量上送：values 是完整的字段集合，不是 dirty diff
-        assert_eq!(submit["props"]["api"]["data"], "${values}");
+        // 全量上送：没动过的字段回退到 dataExp 初值（只发 dirty 会把名单清空）
+        let data = submit["props"]["api"]["data"].as_str().unwrap();
+        for key in [
+            "allowed_carriers",
+            "allowed_kinds",
+            "ip_allowlist",
+            "target_allowlist",
+            "max_streams",
+        ] {
+            assert!(data.contains(key), "全量上送缺 {key}：{data}");
+        }
+        assert!(data.contains("values."), "事件模式要读 values：{data}");
         // 收尾：关两层（策略抽屉 + 管理抽屉）+ 刷新
         let closing = &submit_chain[1];
         assert_eq!(closing["type"], "parallel");

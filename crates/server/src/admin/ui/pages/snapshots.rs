@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, clip, clip_mono, clip_muted_if, confirm, dismiss_layers, drawer_w, mono,
+    chain_button, clip, clip_mono, clip_muted_if, confirm, dismiss_layers, drawer_w, mono, muted,
     query_table, refresh_button, row_actions, row_button, stack_w, status, table,
 };
 
@@ -86,19 +86,21 @@ pub fn schema(ctx: &UiCtx) -> Value {
                  回滚本身也会产生一条新快照，所以「回滚的回滚」可用。回滚前请先看差异。",
             )
             .test_id("snapshots-warn"),
-        Node::new("card")
-            .prop("title", "历史版本")
-            .prop("subtitle", "${items.length + ' 条'}")
-            .body([query_table(
-                columns,
-                Some("还没有配置快照"),
-                vec![refresh_button()],
-            )
-            // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
-            .prop("filters", json!({ "revision": "number-range" }))
-            .prop("items", "${items}")
-            .content("rowActions", [row_actions_cell(ctx)])
-            .test_id("snapshots-table")]),
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        query_table(
+            columns,
+            Some("还没有配置快照"),
+            vec![
+                Node::from(muted("${items.length + ' 条'}")),
+                refresh_button(),
+            ],
+        )
+        // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
+        .prop("title", "历史版本")
+        .prop("filters", json!({ "revision": "number-range" }))
+        .prop("items", "${items}")
+        .content("rowActions", [row_actions_cell(ctx)])
+        .test_id("snapshots-table"),
     ];
 
     Node::new("page")
@@ -209,7 +211,8 @@ mod tests {
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
-        schema["body"][2]["body"][0]["content"]["rowActions"][0]["body"]
+        // body = [说明, 警告, 表格]（表格不再套 card）
+        schema["body"][2]["content"]["rowActions"][0]["body"]
             .as_array()
             .expect("表格 rowActions 里有一排按钮")
             .clone()

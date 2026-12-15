@@ -191,3 +191,89 @@
   自动补全输入（黑/白名单只换标签）」。
 - 单测补了三条位置锚：工具栏按钮顺序（刷新 → 新建）、`fillHeight` 不得显式关闭、
   表头搜索面板字段名不得是 `keywords`。
+
+## 9. 第五轮：国家名单回显修复（2026-12-15 晚）
+
+用户截图：安全策略「来源与国家」已保存白名单，但 radio 三个都不选中、国家输入框里
+是一串 `${splitCodes(...)}` 原文（经典页没有这个问题）。浏览器复现后确认是**初值
+求值方式**错了，`data` 与 `dataExp` 的差别比 §8 记录的更细：
+
+### 9.1 内核行为（这次读 1.9.4 源码逐条核实）
+
+- 节点级 `data` 是 `eval: raw`：对象里的 `${}` **不入数据域求值**，原样成为数据域
+  同名标识符——字段回退链读到的是表达式原文（多选框于是把原文渲染成一个 chip），
+  radio 值对不上任何 item，表现就是「全不选中」。
+- `Form` 组件会自己再对 `schema.data` 调一次 `expr.value`（深层求值），但那份快照
+  **只在 setup 时取一次**，而页面表单 setup 早于页面 `source` 返回：此时 `effective`
+  还是 `undefined`，表达式抛错被 `expr.value` 吞掉后返回 `undefined`，初值就永久是空。
+  所以上一轮「`visibleOn` 门控到数据到达再 setup」并不成立（visibleOn 挡不住 setup）。
+- 弹窗 / 抽屉里的表单没有这个问题：`record` 在打开时已经就位，`data: "${record}"`
+  的单条字符串表达式能正常深层求值并种进表单值。
+- 事件模式提交的 payload 是 `{values}`，`values` **只含用户动过的字段**；拿它直接算
+  白 / 黑名单映射，等于「什么都没改就点保存」也会把另一列清空（本次实测确实清空过）。
+
+### 9.2 落地
+
+- 安全策略「来源与国家」：初值改走 `dataExp`（逐键求值、随 source 到达响应式更新），
+  表达式对 `effective` 未到的情况给默认分支；字段按「数据域同名标识符」实时回退，
+  所以 radio / 多选框都能正确回显。
+- 提交映射回退：`values.country_mode === undefined ? country_mode : values.country_mode`
+  （`country_list` 同理），没动过的字段取数据域初值，只点保存不会再清空名单。
+- 隧道编辑抽屉：`data` 保留 `${record}`（整块种进表单值），三态派生键
+  （`ip_mode` / `ip_text` / `country_mode` / `country_list`）改走 `dataExp`——原先
+  「对象里塞 `${}`」的写法同样会把表达式原文当值。
+- **客户端「策略」抽屉**（同病最重，整体替换语义）：卡片 source 是异步的，表单
+  setup 早于响应 → 初值全空，而 PUT 是全量替换，**只点「保存策略」就把名单全清空**。
+  改法：`/api/clients` 行数据随带 `policy`（新增字段），表单初值改走 `dataExp`
+  读 `record.policy.*`，提交映射对没动过的字段回退到初值；卡片自己的 source 删掉。
+- 校验了一遍其余同类表单：设置页（页面级 source，已是 `dataExp`）、隧道新建
+  （纯字面量初值，raw `data` 可用）、接入点 / 定时 / 编辑客户端抽屉（`${record}`，
+  抽屉打开时数据已就绪，实测可回显）。
+
+### 9.3 验证
+
+- **浏览器实测**：安全策略页白名单选中 + chip `US` / `JP`；只点保存后 `/api/security`
+  仍是 `allow_countries=US,JP`；隧道编辑抽屉两组三态都选中、CIDR 与 chip 正常；
+  客户端「策略」抽屉回显 `WSS`/`TCP` chip、`10.0.0.0/8`、`nas.local:22`、`64`，
+  只点「保存策略」后接口值原样保留；隧道**新建**选双白名单（IP + 国家）能落库，
+  编辑重开后 chip / CIDR 回显，不改直接保存不会清空。
+- **Playwright**：安全策略用例新增回归——PATCH 白名单 → `page.reload()`（同 URL 的
+  `goto` 只有 hash 变化，不会重拉 source）→ 断言 radio 选中 + chip 文本 → 点保存后
+  接口值不变；客户端写操作用例补「策略抽屉回显 + 只点保存不清空」；隧道写操作用例
+  补「三态回显 + 加国家 chip + 不改保存不清空」。用例的临时库预置一份最小 GeoIP 库，
+  否则 PATCH 国家名单会被 422 拒绝。
+- **单测**：`geo_is_three_state_with_one_country_input` 与
+  `edit_drawer_patches_and_never_sends_readonly_kind` 改为锚定新初值方式（`dataExp`），
+  防止回退成「对象里写表达式」；`policy_form_submits_all_fields_via_event_mode`
+  锚定客户端策略的 `dataExp` + 提交回退。
+
+## 10. 第六轮：列表页去掉外层 card（2026-12-15 晚）
+
+用户反馈：页面的表格外面都套了一层 card，多出一圈边框；表格本身有 `title` 字段，
+直接用即可。
+
+### 10.1 做法
+
+- 六个列表页（客户端 / 隧道 / 接入点 / 连接日志 / 审计 / 配置快照）去掉 `card` 包裹，
+  标题改走 `query-table` 自带的 `.prop("title", ...)`；卡片原来的 `subtitle` 摘要挪到
+  表格工具栏（`muted` 文本），较长的口径说明（入/出方向、明文不入审计）挪到表格上方一行。
+- 页头不再挂任何动作（新建/刷新本来就在表格工具栏里），工具栏顺序固定为
+  「摘要文字 → 刷新 → 新建」；单测同步锚定这个顺序。
+- **总览页保留 card**：那两张表与「管理接入点 / 全部审计」链接共同组成一张内容卡，
+  且用的是 plain `table`（没有 title 字段），不属于「给表格套壳」的场景。
+
+### 10.2 内核对齐（这一轮新核实）
+
+- `query-table` 的 head 是 `[title][toolbar]`：`title` 是 `flex:auto`，会吃掉剩余宽度，
+  工具栏只剩收缩后的宽度（实测 1440 宽下约 150px）——**别把长摘要塞进工具栏**，
+  会把按钮挤成两行；摘要短（`0 在线 / 1 总计`、`1 / 1 监听中`、`最近 N 条`）没问题。
+- `exportable` 生成的「导出 CSV」不在 head 里，而在表格自带的 `bud-table-toolbar`
+  （表格上方独立一行，右对齐）——这是内核行为，经典页同样如此。
+- `query-table` 没有 `subtitle`，卡片 slogan 类文案要么进 title、要么放表格上方。
+
+### 10.3 验证
+
+- 浏览器逐页截图（1440×900）：六页 DOM 里已无 `.v-card`（`hasVCard: false`），
+  标题 / 摘要 / 刷新 / 新建在同一行，页头无多余动作。
+- `cargo test --all`：**418 passed / 6 ignored**（页面 Schema 单测 49 passed）；
+  `npx playwright test`：**14 passed**。

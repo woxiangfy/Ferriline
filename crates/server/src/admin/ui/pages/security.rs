@@ -6,8 +6,8 @@
 //!   提交成功后关弹窗并刷新页面；
 //! - **控制段用竖向标签页**：访问控制 / 容量上限 / 限流与封禁 / 凭据与接入 / 来源与国家，
 //!   每段一张卡，竖向标签比五张长卡片顺序堆叠更好找；
-//! - **国家限制是三态**（不启用 / 白名单 / 黑名单）+ 输入框，并提供常用国家快捷选择
-//!   （对齐经典页 `ruleEditor`）。
+//! - **国家限制是三态**（不启用 / 白名单 / 黑名单）+ 一个自动补全多选输入框
+//!   （对齐经典页 `ruleEditor`；初值走 `dataExp` + 提交回退，见 `geo_card`）。
 //!
 //! 与经典页的草稿模型（每字段「继承 / 覆盖」徽标 + 单字段恢复按钮）不同，这里回归
 //! 「一张表单一张卡」：初值是生效值，提交全量字段，**继承语义由服务端归一化承担**
@@ -389,12 +389,15 @@ fn geo_card(ctx: &UiCtx) -> Node {
         .body([Node::new("form")
             .prop("layout", "grid")
             .prop("columns", 2)
-            // 数据到达才渲染（表单 setup 早于 source 会把空值写进表单值）
+            // 数据到达前不渲染（纯展示层门控；初值可靠性靠下面的 dataExp 回退）
             .visible_on("${effective !== undefined}")
-            // 初值里带上三态字段（`data` 在 setup 快照；这里被 visibleOn 门控，effective 已就绪）
-            .data(json!({
-                "country_mode": "${effective.allow_countries ? 'allow' : (effective.deny_countries ? 'deny' : 'none')}",
-                "country_list": "${splitCodes(effective.allow_countries || effective.deny_countries || '')}",
+            // 初值走节点级 `dataExp`（按值求值、随 source 到达响应式更新）：表单在
+            // source 到达前就会 setup，`data` 那份快照会在此时抛错并把「空」写死，
+            // 之后 radio 全不选中、多选框只剩表达式原文。表达式里 `effective` 未到时
+            // 走默认分支，字段按「数据域同名标识符」实时回退。
+            .data_exp(json!({
+                "country_mode": "${effective ? (effective.allow_countries ? 'allow' : (effective.deny_countries ? 'deny' : 'none')) : 'none'}",
+                "country_list": "${splitCodes(effective ? (effective.allow_countries || effective.deny_countries || '') : '')}",
             }))
             .prop("submitMode", "event")
             .prop("actionsAlign", "end")
@@ -456,8 +459,10 @@ fn geo_card(ctx: &UiCtx) -> Node {
                                 "api": {
                                     "method": "PATCH",
                                     "url": ctx.url("/api/security"),
-                                    // 三态折算：只写选中的一列，另一列显式清空
-                                    "data": "${ {allow_countries: values.country_mode === 'allow' ? joinCountries(values.country_list) : '', deny_countries: values.country_mode === 'deny' ? joinCountries(values.country_list) : ''} }",
+                                    // 三态折算：只写选中的一列，另一列显式清空。
+                                    // `values` 只有用户动过的字段，没动的回退到 dataExp
+                                    // 的初值——否则「只点保存」会把两条名单一起清掉。
+                                    "data": "${ {allow_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'allow') ? joinCountries(values.country_list === undefined ? country_list : values.country_list) : '', deny_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'deny') ? joinCountries(values.country_list === undefined ? country_list : values.country_list) : ''} }",
                                 },
                                 "messages": {
                                     "success": "策略已保存（已清空 fail2ban 状态）",
@@ -631,6 +636,20 @@ mod tests {
         assert_eq!(countries["props"]["multiple"], true);
         let items = countries["props"]["items"].as_array().unwrap();
         assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
+        // 初值必须走节点级 `dataExp`（逐键求值、随 source 响应式更新）：`data` 是原样
+        // 键值对，对象里的 `${}` 不会被求值，页面表单 setup 又早于 source 到达
+        assert!(
+            form["data"].is_null(),
+            "不要用 data 种子化页面表单：{}",
+            form["data"]
+        );
+        let exp = form["dataExp"].as_object().expect("初值必须在 dataExp 里");
+        assert_eq!(exp.len(), 2, "{exp:?}");
+        for key in ["country_mode", "country_list"] {
+            let value = exp[key].as_str().unwrap_or_else(|| panic!("{key} 缺失"));
+            assert!(value.contains("effective"), "{key}: {value}");
+        }
+        assert!(exp["country_list"].as_str().unwrap().contains("splitCodes"));
         // 上一版的两个输入必须彻底消失
         let text = serde_json::to_string(&form).unwrap();
         assert!(!text.contains("country_picks"), "{text}");

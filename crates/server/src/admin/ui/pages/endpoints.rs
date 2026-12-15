@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half,
+    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half, muted,
     query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
     status,
 };
@@ -69,27 +69,27 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .prop("density", "compact")
             .prop(
                 "text",
-                "保存后立即重建监听，不需重启；改动监听地址或接入方式会断开该端口上的在线会话\
+                "一个接入点 = 一个监听端口 + 它允许的接入方式。\
+                 保存后立即重建监听，不需重启；改动监听地址或接入方式会断开该端口上的在线会话\
                  （客户端会自行重连到其余接入点），所以建议先加新接入点、再停旧的。",
             )
             .test_id("endpoints-note"),
-        Node::new("card")
-            .prop("title", "接入点列表")
-            .prop(
-                "subtitle",
-                "一个接入点 = 一个监听端口 + 它允许的接入方式；${endpointsSummary(items)}",
-            )
-            .body([query_table(
-                columns,
-                Some("还没有接入点，服务端不会接受任何客户端接入"),
-                vec![refresh_button(), create_button(ctx)],
-            )
-            // 监听地址列的筛选在列定义的 `searchable` 里
-            .prop("items", "${items}")
-            .prop("rowKey", "id")
-            .content("rowActions", [row_actions_cell(ctx)])
-            .test_id("endpoints-table")])
-            .test_id("endpoints-card"),
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        query_table(
+            columns,
+            Some("还没有接入点，服务端不会接受任何客户端接入"),
+            vec![
+                Node::from(muted("${endpointsSummary(items)}")),
+                refresh_button(),
+                create_button(ctx),
+            ],
+        )
+        // 监听地址列的筛选在列定义的 `searchable` 里
+        .prop("title", "接入点列表")
+        .prop("items", "${items}")
+        .prop("rowKey", "id")
+        .content("rowActions", [row_actions_cell(ctx)])
+        .test_id("endpoints-table"),
     ];
 
     Node::new("page")
@@ -384,7 +384,7 @@ mod tests {
     }
 
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][1]["body"][0]
+        &schema["body"][1]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -401,13 +401,14 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
+    /// 新增按钮：表格工具栏里文案为「新增接入点」的那个（前面还有摘要与「刷新」）
     fn create_button(schema: &Value) -> &Value {
-        assert!(
-            schema["body"][1]["content"].get("actions").is_none(),
-            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
-        );
-        &table_node(schema)["content"]["toolbar"][1]
+        table_node(schema)["content"]["toolbar"]
+            .as_array()
+            .expect("表格有工具栏")
+            .iter()
+            .find(|node| node["props"]["text"] == "新增接入点")
+            .expect("工具栏里有「新增接入点」")
     }
 
     fn create_form(schema: &Value) -> Value {
@@ -526,8 +527,11 @@ mod tests {
             "列表不自刷新"
         );
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新增");
-        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        // 工具栏 = 摘要文字 + 刷新 + 新增（卡片已去掉，摘要改挂这里）
+        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新增");
+        assert_eq!(toolbar[0]["type"], "text");
+        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[2]["props"]["text"], "新增接入点");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
         assert_eq!(by_key("status")["filterable"], true);

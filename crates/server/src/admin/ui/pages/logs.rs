@@ -106,21 +106,22 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     let body = vec![
-        Node::new("card")
-            .prop("title", "连接日志")
-            .prop("subtitle", "${logsSummary(items)}")
-            .body([
-                Node::from(muted(throttle_hint())),
-                query_table(columns, Some("还没有连接记录"), vec![refresh_button()])
-                    .prop("items", "${items}")
-                    .prop("pagination", true)
-                    .prop("perPage", 25)
-                    .prop("perPageOptions", json!([25, 50, 100]))
-                    // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
-                    .prop("exportable", true)
-                    .prop("exportName", "connections.csv"),
-            ])
-            .test_id("logs-table"),
+        Node::from(muted(throttle_hint())),
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        query_table(
+            columns,
+            Some("还没有连接记录"),
+            vec![Node::from(muted("${logsSummary(items)}")), refresh_button()],
+        )
+        .prop("title", "连接日志")
+        .prop("items", "${items}")
+        .prop("pagination", true)
+        .prop("perPage", 25)
+        .prop("perPageOptions", json!([25, 50, 100]))
+        // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
+        .prop("exportable", true)
+        .prop("exportName", "connections.csv")
+        .test_id("logs-table"),
     ];
 
     Node::new("page")
@@ -138,7 +139,8 @@ fn throttle_hint() -> &'static str {
     "拒绝记录按规则汇总：一行 = 一个 60s 窗口，行内次数是上一窗口的合并数；\
      指标里的 drops 是次数口径，两处数字不对应是正常的。\
      拒绝入表默认关（设置 · 拒绝连接入表，隧道可单独强制）；\
-     fail2ban 封禁拦截不在本表，看服务端日志或 /api/metrics 的 blocked_conns"
+     fail2ban 封禁拦截不在本表，看服务端日志或 /api/metrics 的 blocked_conns。\
+     列口径：入 = 用户→目标，出 = 目标→用户"
 }
 
 #[cfg(test)]
@@ -149,9 +151,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：卡片 body[1]（body[0] 是节流提示）
+    /// 表格节点：`body[1]`（`body[0]` 是节流提示；表格不再套 card）
     fn table(schema: &Value) -> &Value {
-        &schema["body"][0]["body"][1]
+        &schema["body"][1]
     }
 
     #[test]

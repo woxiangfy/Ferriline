@@ -588,6 +588,9 @@ P2 后半程把剩下的写操作页全部迁完，双轨期自此 SDUI 十页�
     节点作用域、不进请求体；`api.data` 与按钮 `disabledOn` 里 `${values.preset}` 实测取不到
     （只有页面数据域可达）。想随提交上送一个表单字段（如「同时清除覆盖」的勾选），
     唯一的路是让它做正常字段、随 dirty values 走，服务端拿到后自行展开。
+   **例外：事件模式**（`submitMode: "event"`）的内核分发会把 `{values}` 并入作用域，
+   所以 `onEvent.submit` 里的 `api.data` 能读到 `values.xxx`——但那份 `values` 仍然
+   只含动过的字段，整体替换接口要自己回退到初值（见 18 册 §9.2）。
 11. **`disabledOn` 是 `props` 字段**（顶层没注册这个键，写了会 `SCHEMA_INVALID`）；
     与 `visibleOn`（顶层）不对称。且因 10，它引用不到 `values`，做不了「值没变就禁用
     提交」这类表单内条件。

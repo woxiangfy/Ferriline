@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{clip, clip_mono, mono, query_table, refresh_button};
+use super::super::parts::{clip, clip_mono, mono, muted, query_table, refresh_button};
 
 /// 旧页 300 条、前端分页 25
 const LIMIT: i64 = 300;
@@ -74,19 +74,25 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     let body = vec![
-        Node::new("card")
-            .prop("title", "审计记录")
-            .prop("subtitle", "${auditSummary(items)}")
-            .body([
-                query_table(columns, Some("还没有审计记录"), vec![refresh_button()])
-                    .prop("items", "${items}")
-                    .prop("pagination", true)
-                    .prop("perPage", 25)
-                    .prop("perPageOptions", json!([25, 50, 100]))
-                    .prop("exportable", true)
-                    .prop("exportName", "audit.csv"),
-            ])
-            .test_id("audit-table"),
+        // 原卡片 subtitle 的口径说明改挂表格上方一行
+        Node::from(muted("接入码与 token 明文不会写入审计记录")),
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        query_table(
+            columns,
+            Some("还没有审计记录"),
+            vec![
+                Node::from(muted("${auditSummary(items)}")),
+                refresh_button(),
+            ],
+        )
+        .prop("title", "审计记录")
+        .prop("items", "${items}")
+        .prop("pagination", true)
+        .prop("perPage", 25)
+        .prop("perPageOptions", json!([25, 50, 100]))
+        .prop("exportable", true)
+        .prop("exportName", "audit.csv")
+        .test_id("audit-table"),
     ];
 
     Node::new("page")
@@ -106,7 +112,7 @@ mod tests {
     #[test]
     fn table_uses_header_popup_filters_instead_of_a_filter_bar() {
         let schema = schema();
-        let table = &schema["body"][0]["body"][0];
+        let table = &schema["body"][1];
         assert_eq!(table["type"], "query-table");
         assert!(table["content"].get("filter").is_none(), "筛选条已移除");
         let columns = table["props"]["columns"].as_array().unwrap();

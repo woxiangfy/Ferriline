@@ -120,7 +120,10 @@ impl Node {
     /// - `dataExp` 由内核作用域层求值并**响应式**地并入节点作用域，页面级 source 的数据
     ///   晚到也能补上：表单字段的值回退链第一级就是「数据域同名标识符」。
     ///
-    /// 所以：弹窗 / 抽屉里的表单用 `data`；页面里依赖异步 source 的表单用 `dataExp`。
+    /// 所以：弹窗 / 抽屉里数据同步可得时用 `data`（可写成单条字符串表达式）；
+    /// 页面等依赖异步 source 的表单用 `dataExp`——`data` 的快照在 setup 取，
+    /// 早于 source 到达时会被写死为空，`visibleOn` 挡不住 setup。
+    /// 事件模式提交还要对没动过的字段做初值回退（`values` 只含 dirty 字段）。
     pub fn data_exp(mut self, value: Value) -> Self {
         if let Value::Object(map) = &mut self.0 {
             map.insert("dataExp".to_string(), value);

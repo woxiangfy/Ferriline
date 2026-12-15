@@ -14,9 +14,9 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
-    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted_if, property,
-    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack,
-    stack_w, status, tile_actions, tile_button,
+    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if,
+    property, query_table, refresh_button, row_actions, row_button, search_field, search_panel,
+    stack, stack_w, status, tile_actions, tile_button,
 };
 
 /// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
@@ -104,20 +104,21 @@ pub fn schema(ctx: &UiCtx) -> Value {
 
     Node::new("page")
         .source(ctx.url("/api/tunnels"))
-        .body([Node::new("card")
-            .prop("title", "隧道列表")
-            .prop("subtitle", "${tunnelsSummary(items)}")
-            // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里，正在看的行不会被换掉
-            .body([query_table(
-                columns,
-                Some("还没有隧道"),
-                vec![refresh_button(), create_button(ctx)],
-            )
-            .prop("items", "${items}")
-            .prop("rowKey", "id")
-            .content("rowActions", [row_actions_cell(ctx)])
-            .test_id("tunnels-table")])
-            .test_id("tunnels-card")])
+        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        .body([query_table(
+            columns,
+            Some("还没有隧道"),
+            vec![
+                Node::from(muted("${tunnelsSummary(items)}")),
+                refresh_button(),
+                create_button(ctx),
+            ],
+        )
+        .prop("title", "隧道列表")
+        .prop("items", "${items}")
+        .prop("rowKey", "id")
+        .content("rowActions", [row_actions_cell(ctx)])
+        .test_id("tunnels-table")])
         // 新建移进表格工具栏（用户要求）：页头只留页面级动作，这里已经没有别的动作
         .build()
 }
@@ -344,9 +345,11 @@ fn edit_action(ctx: &UiCtx) -> Value {
             Node::new("form")
                 .prop("layout", "grid")
                 .prop("columns", 2)
-                // 行作用域里的 record 当初始值；三态规则再补三个派生键。
-                // 走节点级 `data`（`&` 是展开键：把 record 整块并入后覆盖派生键）。
-                .data(rule_initial_data_from_record())
+                // 行作用域里的 record 当初始值：`data` 写成**字符串表达式**（内核 Form
+                // 只对 `data` 整体求值一次，对象里的 `${}` 不会逐项求值）；三态规则的
+                // 派生键走 `dataExp`，字段按「数据域同名标识符」回退拿到初值。
+                .data(json!("${record}"))
+                .data_exp(rule_initial_rules())
                 .prop("submitData", rule_submit_data())
                 .prop(
                     "api",
@@ -712,10 +715,13 @@ fn rule_initial_data() -> Value {
     })
 }
 
-/// 编辑表单的三态初值：按已有 allow / deny 反推模式与名单
-fn rule_initial_data_from_record() -> Value {
+/// 编辑表单的三态派生键：按已有 allow / deny 反推模式与名单
+///
+/// 放在节点级 `dataExp`（按值求值、响应式并入作用域）：表单的 `data` 已经把
+/// `record` 整块种子化，这里只补 `ip_mode` / `ip_text` / `country_mode` /
+/// `country_list` 四个派生键，字段按「数据域同名标识符」回退取初值。
+fn rule_initial_rules() -> Value {
     json!({
-        "&": "${record}",
         "ip_mode": "${record.allow_cidrs ? 'allow' : (record.deny_cidrs ? 'deny' : 'none')}",
         "ip_text": "${record.allow_cidrs || record.deny_cidrs || ''}",
         "country_mode": "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}",
@@ -757,9 +763,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[0]` 是列表卡片，卡片里第一个子节点是筛选表
+    /// 表格节点：`body[0]` 就是表格（不再套 card，避免多画一圈边框）
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][0]["body"][0]
+        &schema["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -776,20 +782,20 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：表格工具栏里的第二个（第一个是「刷新」）
+    /// 新建按钮：表格工具栏里文案为「新建隧道」的那个（前面还有摘要文字与「刷新」）
     ///
-    /// 页头不放新建（用户要求：工具按钮贴表格右上），页头挂在卡片上会落到卡片底部，
-    /// 所以这条断言同时守着「不在页头、也不在卡片 actions」。
+    /// 页头不放新建（用户要求：工具按钮贴表格右上），所以这条断言守着「不在页头」。
     fn create_button(schema: &Value) -> &Value {
         assert!(
             schema["content"].get("actions").is_none(),
             "页头没有动作：新建已移进表格工具栏"
         );
-        assert!(
-            schema["body"][0]["content"].get("actions").is_none(),
-            "页头动作不能挂在卡片上：卡片 actions 插槽渲染在卡片底部"
-        );
-        &table_node(schema)["content"]["toolbar"][1]
+        table_node(schema)["content"]["toolbar"]
+            .as_array()
+            .expect("表格有工具栏")
+            .iter()
+            .find(|node| node["props"]["text"] == "新建隧道")
+            .expect("工具栏里有「新建隧道」")
     }
 
     fn create_form(schema: &Value) -> Value {
@@ -984,9 +990,12 @@ mod tests {
         // 列表不自刷新（用户要求），刷新按钮在工具栏里
         assert!(schema["source"].get("autoRefresh").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
-        assert_eq!(toolbar[0]["props"]["text"], "刷新");
-        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        // 工具栏 = 摘要文字 + 刷新 + 新建（卡片已去掉，摘要改挂这里）
+        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新建");
+        assert_eq!(toolbar[0]["type"], "text");
+        assert_eq!(toolbar[1]["props"]["text"], "刷新");
+        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[2]["props"]["text"], "新建隧道");
 
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
@@ -1017,9 +1026,14 @@ mod tests {
         let form = &edit["content"]["body"][0];
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/tunnels/${record.id}");
-        // 初值走节点级 data（`&` 把 record 整块并入，再覆盖三态派生键）
-        assert_eq!(form["data"]["&"], "${record}");
-        assert!(form["data"]["ip_mode"].is_string());
+        // 初值必须是**字符串表达式**：内核 Form 只对 `data` 整体求值一次，对象里的
+        // `${}` 不逐项求值（会原样显示成表达式原文）；三态派生键走 dataExp
+        assert_eq!(form["data"], "${record}");
+        assert_eq!(
+            form["dataExp"]["country_mode"],
+            "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}"
+        );
+        assert!(form["dataExp"]["country_list"].is_string());
         assert!(form["props"].get("initialValues").is_none());
         // 协议与 SNI 都是创建时定死的：编辑表单里没有 kind，SNI 只读展示
         let names = field_names(form);

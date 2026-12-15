@@ -61,6 +61,10 @@ pub(super) fn client_json(
         // 不可考，宁可不给，也不报一个 `created_at` 的假值。
         // 「服务端自身」没有凭据，哈希是空串，返回 null
         "token_fingerprint": token_fingerprint(&client.token_hash),
+        // 策略随行下发：编辑抽屉的初值要同步可得（抽屉打开时行数据已就绪），
+        // 否则表单 setup 早于异步 source 会把空值写进表单值
+        "policy": serde_json::from_str::<Value>(&client.policy_json)
+            .unwrap_or_else(|_| json!({})),
         "created_at": client.created_at,
         "tunnels": tunnel_count,
     })
