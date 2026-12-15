@@ -361,7 +361,9 @@ async fn token_rotation_grace_period() {
             .unwrap()
             .is_some()
     );
-    // 宽限期为 0 时同一旧码不再命中（模拟宽限期已过）
+    // 宽限期为 0 时同一旧码不再命中（模拟宽限期已过）。
+    // 回归：轮换与本断言常落在同一毫秒，grace=0 必须按「不给宽限」处理，
+    // 不能退化成 `token_prev_at >= now` 的毫秒级比较（CI 上偶发失败过）
     assert!(
         store
             .find_client_by_token_hash(&old_hash, 0)

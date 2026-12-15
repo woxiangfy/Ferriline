@@ -110,7 +110,13 @@ impl Store {
         hash: &str,
         grace_ms: i64,
     ) -> Result<Option<ClientRow>> {
-        let deadline = now_ms() - grace_ms;
+        // 0 = 完全不接受旧哈希。不要退化成 `now_ms() - 0`：轮换与查找落在同一毫秒时
+        // `token_prev_at >= now` 仍成立，会让「不给宽限」偶发失效（CI 上真踩到过）。
+        let deadline = if grace_ms > 0 {
+            now_ms() - grace_ms
+        } else {
+            i64::MAX
+        };
         let row = sqlx::query_as::<_, ClientRow>(
             "SELECT id, name, kind, token_hash, token_prev_hash, token_prev_at, enroll_expires_at,
                     enrolled_at, token_expires_at, policy_json, enabled, remark, client_version,
