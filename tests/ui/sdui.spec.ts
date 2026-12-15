@@ -550,6 +550,17 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
 
   const row = () => table.locator("tbody tr", { hasText: "e2e-ssh" });
   await expect(row()).toContainText("127.0.0.1:22");
+  // 监听器由 supervisor 异步绑定：新建响应里的 state 仍可能是 stopped，
+  // 且列表按用户要求不自动轮询。先等后端状态变成 running，再点工具栏「刷新」。
+  await expect
+    .poll(async () => {
+      const list = (await (
+        await page.request.get(`http://127.0.0.1:${PORT}/api/tunnels`)
+      ).json()) as { items: { name: string; state: string }[] };
+      return list.items.find((item) => item.name === "e2e-ssh")?.state;
+    })
+    .toBe("running");
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(row()).toContainText("运行中");
 
   // 「定时」列的修改按钮 → 80% 宽抽屉；新增规则是表格工具栏按钮 → 弹窗
