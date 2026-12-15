@@ -838,15 +838,25 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
     await expect(capacity).toBeVisible();
     return capacity;
   };
-  let capacity = await openCapacity();
+  // 保存容量卡的一项：先等本次 PATCH 落定再断言提示与读回。
+  // 成功提示条会停留数秒，连续两次保存时上一条「策略已保存」还在页面上，
+  // 只等文案会在 PATCH 返回前就通过，紧接着的 GET 读到旧值（CI 曾偶发 600≠500）。
+  const saveCapacity = async (value: string) => {
+    const capacity = await openCapacity();
+    await capacity.getByLabel("客户端总数").fill(value);
+    const saved = page.waitForResponse(
+      (r) => r.url().endsWith("/api/security") && r.request().method() === "PATCH",
+    );
+    await capacity.getByRole("button", { name: "保存", exact: true }).click();
+    expect((await saved).ok()).toBe(true);
+    await expect(page.getByText("策略已保存").first()).toBeVisible();
+  };
 
   const readSecurity = async () =>
     (await page.request.get(`http://127.0.0.1:${PORT}/api/security`)).json();
 
   // 1) 改一项（balanced 基线 500）→ 显式覆盖进 overrides，清覆盖按钮出现
-  await capacity.getByLabel("客户端总数").fill("600");
-  await capacity.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(page.getByText("策略已保存").first()).toBeVisible();
+  await saveCapacity("600");
   let security = await readSecurity();
   expect(security.effective.max_clients).toBe(600);
   expect(security.overrides.max_clients).toBe(600);
@@ -854,20 +864,14 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   await expect(clearOverrides).toBeVisible();
 
   // 2) 改回基线值 → 服务端归一化把它并进 reset，覆盖消失（继承语义在浏览器里只表现为「填回基线」）
-  capacity = await openCapacity();
-  await capacity.getByLabel("客户端总数").fill("500");
-  await capacity.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(page.getByText("策略已保存").first()).toBeVisible();
+  await saveCapacity("500");
   security = await readSecurity();
   expect(security.effective.max_clients).toBe(500);
   expect(security.overrides.max_clients).toBeUndefined();
   expect(security.override_keys).not.toContain("max_clients");
 
   // 3) 再造一个覆盖 → 页头「清除全部覆盖」确认后回到基线，按钮随 override_keys 消失
-  capacity = await openCapacity();
-  await capacity.getByLabel("客户端总数").fill("600");
-  await capacity.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(page.getByText("策略已保存").first()).toBeVisible();
+  await saveCapacity("600");
   await expect(clearOverrides).toBeVisible();
   await clearOverrides.click();
   const confirm = page.getByRole("alertdialog");
@@ -880,10 +884,7 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
 
   // 4) 切预设走弹窗：先造一个覆盖 → 「切换预设」→ 选 strict + 勾「同时清除全部覆盖」
   //    → 提交后 preset 变了、覆盖也归零（clear_overrides 由服务端展开成 reset）
-  capacity = await openCapacity();
-  await capacity.getByLabel("客户端总数").fill("600");
-  await capacity.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(page.getByText("策略已保存").first()).toBeVisible();
+  await saveCapacity("600");
   await page.getByTestId("security-switch-preset").click();
   const presetDialog = page.getByRole("dialog").last();
   await expect(presetDialog).toContainText("切换安全预设");
@@ -902,7 +903,7 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
 
   // 5) strict 下放宽（基线并发流 1024 → 99999）→ 422，内核读不到响应体，
   //    提示是静态文案；「保存失败」出现在 snackbar 里
-  capacity = await openCapacity();
+  const capacity = await openCapacity();
   await capacity.getByLabel("单客户端并发流").fill("99999");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(

@@ -161,8 +161,9 @@ fn cell_with_edit(body: Value, action: Value, test_id: &str) -> Value {
         .prop("align", "center")
         // 摘要超宽时截断（clip 的 maxWidth），按钮保持在同一行（rowActions 同款）
         .prop("wrap", false)
-        // 单元格里的 Flex 根节点自带 `mb-4`（16px），会把内容整体上顶、行高变大
-        .style(json!({ "marginBottom": "0" }))
+        // 单元格里的 Flex 默认带 `mb-4`（16px），会把内容整体上顶、行高变大；
+        // 用 1.9.5 的 `noMargin` 关掉
+        .prop("noMargin", true)
         .body([
             Node::from(body),
             row_button("修改", json!([action])).test_id(test_id),
@@ -1340,9 +1341,10 @@ mod tests {
             serde_json::to_string(&columns.iter().find(|c| c["key"] == "policy").unwrap()).unwrap();
         assert!(policy.contains("tunnelPolicyBrief"), "{policy}");
         assert!(!policy.contains("tunnelPolicy(record)"), "{policy}");
-        // 单元格 Flex 清掉内核自带 mb-4（否则内容偏上、同列错位）
+        // 单元格 Flex 用 noMargin 关掉内核默认 mb-4（否则内容偏上、同列错位）
         let policy_col = columns.iter().find(|c| c["key"] == "policy").unwrap();
-        assert_eq!(policy_col["body"]["style"]["marginBottom"], "0");
+        assert_eq!(policy_col["body"]["props"]["noMargin"], true);
+        assert!(policy_col["body"]["style"].get("marginBottom").is_none());
         // 定时列：摘要 + 修改按钮打开 80% 宽的规则抽屉
         let drawer = schedule_drawer(&schema);
         assert_eq!(drawer["props"]["width"], "80%");

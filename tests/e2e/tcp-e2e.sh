@@ -196,8 +196,10 @@ RTT=""
 # 排在其后的 `rtt_ms` 就再也匹配不到（曾因此在 CI 上恒定失败）。
 # `server-self` 的 `rtt_ms` 恒为 null（不是数字），所以第一个数值一定属于远端客户端。
 for _ in $(seq 1 60); do
+  # 首轮可能还是 null（grep 无匹配返回 1）：必须 `|| true`，否则 pipefail + set -e
+  # 会在命令替换处直接退出，后面的重试循环永远走不到
   RTT=$(api GET /api/clients \
-    | grep -o '"rtt_ms":[0-9][0-9]*' | head -1 | cut -d: -f2)
+    | grep -o '"rtt_ms":[0-9][0-9]*' | head -1 | cut -d: -f2 || true)
   [ -n "$RTT" ] && break
   sleep 0.25
 done

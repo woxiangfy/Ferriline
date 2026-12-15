@@ -164,12 +164,12 @@ pub fn stack_w(items: Vec<Value>, max_px: u32) -> Value {
     Node::new("flex")
         .prop("direction", "column")
         .prop("gap", 0)
-        // 内核 Flex 根节点自带 `mb-4`（16px 下外边距）。表格单元格里这会把内容
-        // 往上顶 8px 并在下方多出空白（同一行各列错位），必须清掉。
+        // 内核 Flex 根节点默认带 `mb-4`（16px 下外边距），表格单元格里会把内容
+        // 往上顶 8px 并在下方多出空白（同一行各列错位）；1.9.5 起用 `noMargin` 关掉。
+        .prop("noMargin", true)
         .style(json!({
             "maxWidth": format!("{max_px}px"),
             "overflow": "hidden",
-            "marginBottom": "0",
         }))
         .body(items.into_iter().map(Node::from).collect::<Vec<_>>())
         .build()
@@ -232,8 +232,8 @@ pub fn stack(items: Vec<Value>) -> Value {
     Node::new("flex")
         .prop("direction", "column")
         .prop("gap", 0)
-        // 同 [`stack_w`]：清掉 Flex 根节点的 `mb-4`，否则单元格内容被顶到上方
-        .style(json!({ "marginBottom": "0" }))
+        // 同 [`stack_w`]：用 `noMargin` 关掉 Flex 默认的 `mb-4`，否则单元格内容被顶到上方
+        .prop("noMargin", true)
         .body(items.into_iter().map(Node::from).collect::<Vec<_>>())
         .build()
 }
@@ -286,8 +286,8 @@ pub fn row_actions(items: Vec<Node>) -> Node {
         .prop("align", "center")
         .prop("justify", "end")
         .prop("wrap", false)
-        // 行操作直接落在表格单元格里：同样清掉 Flex 自带的 `mb-4`
-        .style(json!({ "marginBottom": "0" }))
+        // 行操作直接落在表格单元格里：同样用 `noMargin` 关掉 Flex 默认的 `mb-4`
+        .prop("noMargin", true)
         .body(items)
 }
 
@@ -470,16 +470,19 @@ pub fn code_block(expr: &str) -> Node {
 mod tests {
     use super::*;
 
-    /// 表格单元格里的 Flex 不能留内核的 `mb-4`（16px 下边距）：会把内容上顶、
-    /// 行高虚增，并与同行的普通文本列错位。
+    /// 表格单元格里的 Flex 不能留内核默认的 `mb-4`（16px 下边距）：会把内容上顶、
+    /// 行高虚增，并与同行普通文本列错位；统一用 `noMargin: true` 关闭。
     #[test]
     fn cell_stacks_clear_flex_bottom_margin() {
         let col = stack(vec![json!({"type": "text", "props": {"text": "a"}})]);
-        assert_eq!(col["style"]["marginBottom"], "0");
+        assert_eq!(col["props"]["noMargin"], true);
+        assert!(col.get("style").is_none());
         let wide = stack_w(vec![json!({"type": "text", "props": {"text": "a"}})], 120);
-        assert_eq!(wide["style"]["marginBottom"], "0");
+        assert_eq!(wide["props"]["noMargin"], true);
         assert_eq!(wide["style"]["maxWidth"], "120px");
+        assert!(wide["style"].get("marginBottom").is_none());
         let actions = row_actions(vec![Node::new("button")]).build();
-        assert_eq!(actions["style"]["marginBottom"], "0");
+        assert_eq!(actions["props"]["noMargin"], true);
+        assert!(actions.get("style").is_none());
     }
 }

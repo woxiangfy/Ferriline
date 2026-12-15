@@ -233,7 +233,7 @@ pub struct UiCtx {
 
 ```
 assets/ui-vendor/1.9.5/
-├── budding.js             1 120 823 B（gzip ≈ 400 KB）
+├── budding.js             1 121 360 B（gzip ≈ 400 KB）
 ├── budding.css              592 995 B（gzip ≈ 79 KB）
 ├── budding-icons.css          4 747 B
 ├── budding-icons.woff2        4 048 B
@@ -244,7 +244,7 @@ assets/ui-vendor/1.9.5/
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.5.zip`（4 381 352 B，解压即用）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.5.zip`（重建后 4 381 889 B，解压即用；2026-12-16 上游未升版本号重建，补 `flex` 等 `noMargin`）。**只解出用得到的 8 个文件**，
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。

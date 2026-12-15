@@ -51,22 +51,26 @@
 3. **`query-table` 本地模式**：`content.filter` 里的字段名 `keywords` = 对整行所有字符串值做大小写不敏感包含匹配，其余字段名按行字段做包含/等值匹配；
    `fillHeight` 默认 **true**（卡片里必须显式 `false`，否则表格撑满内容区并自带滚动）；选完要按「搜索」才应用。
    独立 `table` 的 `props.keywords` 只发远端参数、**不过滤本地行**。
-4. **表单初值三件套**：`initialValues` 做**原始值** `typeof == 'object'` 检查（字符串表达式被跳过）；节点级 `data` 是原样字面量（`${}` 不求值）；
+4. **表单初值三件套**：`props.initialValues` 做**原始值** `typeof == 'object'` 检查（字符串表达式被跳过），
+   字面量对象会进表单 `values` 并随 api 提交；节点级 `data` 是原样字面量（`${}` 不求值），在 1.9.5 的 Form api 模式只并入作用域、不会让未改动字段出现在提交载荷里；
    `dataExp` 按值求值并入节点作用域（字段按「数据域同名标识符」回退）。页面 source 异步到达前表单已 setup 时，字段会把空值写进表单值——
    所以必须 `visibleOn` 门控到数据到达。`dataExp` 的键 **`&`** 是展开键：把求值得到的对象整块并入合成层。
 5. **api 模式只提交 dirty 值**（浏览器实测：设置页只改两栏时请求体是 `{"public_host":"…","port_range_start":"12000"}`，空表单是 `{}`）。
    所以「一张卡一个保存按钮」不会误提交别的卡；但 `PUT` 这类**整体替换**语义的接口（客户端策略）必须走事件模式全量上送（16 册 §18.3）。
-   同理，**接口必填而仅靠 `defaultValue` 兜底的字段**（下拉 / 开关没动过时不在 `values` 里）必须在表单节点 `data` 里给初值，
-   否则请求体缺字段被后端 422 拒绝，界面只显示静态 `errorMessage`（定时规则新建的 `action` 即此坑）。
+   同理，**接口必填而仅靠 `defaultValue` 兜底的字段**（下拉 / 开关没动过时不在 `values` 里）必须写进表单组件的
+   `props.initialValues`（字面量对象；节点级 `data` 不会进入提交载荷，1.9.5 实测），否则请求体缺字段被后端 422 拒绝，
+   界面只显示静态 `errorMessage`（定时规则新建的 `action` 即此坑）。
 6. **`hint` 默认只在聚焦时显示**（Vuetify `persistentHint`）：`budding.js` 里 `w = errorMessages.length || (!isDirty && messages.length) ? messages : (hint && (persistentHint || focused) ? hint : messages)`。
    出口统一打开（`parts::show_hints`）比在三十多个字段上各写一遍可靠；只认带 `type` 的节点。
 7. **图标名要带 `mdi-` 前缀**且必须在字形子集内，否则空白不报错。
 8. **表达式里 `Number()` 未注册**（`function Number is not registered`）：比较用 `record.revision === current`。
 9. **`dismiss_layers(n)`**（`close × n` + `refreshPage` 并发）能一次关多层；串行写法会被第一层关闭截断（16 册 §18.2）。
-10. **`flex` 布局根节点自带 `mb-4`（`margin-bottom:16px`）**：放进表格单元格会把内容往上顶 8px、
+10. **`flex` 布局根节点默认带 `mb-4`（`margin-bottom:16px`）**：放进表格单元格会把内容往上顶 8px、
     行高虚增 16px，与同行的普通文本列（td 默认垂直居中）错位——看起来就是「内容偏上、下方空白多」。
-    单元格里的 flex（`stack` / `stack_w` / `row_actions` / `cell_with_edit`）必须用节点级
-    `style: { marginBottom: 0 }` 清掉。
+    上游 2026-12-16 重建 1.9.5 给 `flex`（以及 `row` / `card` / `grid` / `alert` / `redirect` /
+    `tabs` / `collapse` / `steps`）加了 `noMargin` 布尔属性（默认 `false`，语义即去掉根元素 `mb-4`）。
+    单元格里的 flex（`stack` / `stack_w` / `row_actions` / `cell_with_edit`）统一写
+    `.prop("noMargin", true)`；旧的 `style: { marginBottom: 0 }` 绕过写法已移除。
 
 ## 4. 服务端新增接口（只读，additive）
 
@@ -396,3 +400,45 @@
   `npx playwright test` **14 passed**。
 - 浏览器实测（临时实例 18097，1.9.5）：带筛选列的隧道抽屉 / 节点级 action 纯文本
   抽屉 / 名称编辑弹窗三个场景 Esc 全部可关；图层打开时 `inspectLayers()` 报告单层。
+
+## 14. 上游 1.9.5 重建：`flex` 等容器新增 `noMargin`（2026-12-16）
+
+上游未升版本号，重建了 1.9.5 交付包（清单 `builtAt = 2026-12-15T22:03:32.397Z`）：
+`flex` / `row` / `card` / `grid` / `alert` / `redirect` / `tabs` / `collapse` / `steps`
+新增布尔属性 `noMargin`（默认 `false`），开启后根元素不再带 `mb-4`；`flex` 源码由
+固定 `mb-4` 改为 `noMargin === true ? [] : ['mb-4']`。内核契约以 `/catalog.json` 为准。
+
+### 14.1 同步内容
+
+- `assets/ui-vendor/1.9.5/`：替换重建后的 `budding.js`（1 120 823 → 1 121 360 B，
+  sha256 `851745d1…`）与 `budding.css`（仅 Vue scope id 哈希重排，规则逐字节等价）；
+  其余 6 个文件（图标子集 css/woff2/json、echarts Pack 与清单、README）不变；
+  `SHA256SUMS` 重算。取包 `/download/budding-web-1.9.5.zip`（4 381 889 B）。
+- 表格单元格里的 Flex 去掉 `style.marginBottom: "0"` 绕过，统一改 `.prop("noMargin", true)`：
+  `parts.rs` 的 `stack` / `stack_w` / `row_actions` 与 `pages/tunnels.rs` 的 `cell_with_edit`；
+  保留 `stack_w` 原有的 `maxWidth` / `overflow` 样式。
+- 单测改断言 `props.noMargin === true` 且不再带 `style.marginBottom`
+  （`parts::tests::cell_stacks_clear_flex_bottom_margin`、`tunnels::tests::policy_and_schedule_columns_have_inline_edit_buttons`）。
+- 未改接口、迁移、页面结构或 `VENDOR_VERSION`（上游未升版本号；目录与常量仍为 `1.9.5`）。
+
+### 14.2 验证
+
+- `sha256sum -c assets/ui-vendor/1.9.5/SHA256SUMS` 全部 OK。
+- 门禁见 `docs/changes/2026-12-16.md`；未新起本地服务 / 浏览器（按项目约定）。
+
+## 15. 更正：定时规则新增失败改走 `props.initialValues`（2026-12-16）
+
+用户复测「新增定时规则」仍报「创建失败：表达式无法解析、永远不会触发、备注过长或该隧道已有同样的规则」。
+按表单默认值提交链路复核并做隔离实测（Budding 1.9.5）：
+
+- 现象只在动作保持默认「关」、填合法 cron 点创建时出现；改成「开」则成功——因为下拉
+  只有发生 change 才会把 `action` 写进表单 `values`；默认「关」时 `values` 里没有 `action`，
+  请求体缺必填字段，后端返回 422，界面只能显示静态 `errorMessage`。
+- 1.9.5 的 Form（api 模式）提交的 `values` 只含「已写入初值或被用户改动」的字段；
+  节点级 `data` 只并入作用域，不进入 `values`（上一版把 `{action:"off",enabled:true}`
+  挂在 `data` 上，故单测过而运行仍失败）。只有表单组件的字面量对象 `props.initialValues`
+  会被 Form 读入 `values`。
+- 修复：`pages/tunnel_schedules.rs` 的新增规则表单改 `.prop("initialValues", { "action": "off", "enabled": true })`；
+  单测 `rule_form_posts_to_the_tunnel_scope` 断言 `props.initialValues` 且节点无 `data`。
+  编辑规则仍保留 `.data("${record}")`（`initialValues` 不接受字符串表达式）。
+- 未改后端接口、迁移与页面结构。
