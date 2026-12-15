@@ -190,10 +190,14 @@ step "会话延迟（RTT）：服务端旁路心跳实测"
 # 这里只要「有值且合理」——真值取决于本机回环，不做时间断言（CI 上会抖）。
 RTT=""
 # 会话建立时就会探一次，正常首轮即有数；给到 15s 是为了容忍慢机器与一次丢包
+#
+# 取法用 `grep -o` 直接在整段 JSON 里捞第一个数值型 `rtt_ms`，**不要**按 `{` 拆对象：
+# `/api/clients` 的元素里带嵌套对象（`policy`），`tr '{'` 会在嵌套的 `{` 处把行截断，
+# 排在其后的 `rtt_ms` 就再也匹配不到（曾因此在 CI 上恒定失败）。
+# `server-self` 的 `rtt_ms` 恒为 null（不是数字），所以第一个数值一定属于远端客户端。
 for _ in $(seq 1 60); do
   RTT=$(api GET /api/clients \
-    | tr '{' '\n' | grep -F '"name":"e2e-a"' \
-    | sed -n 's/.*"rtt_ms":\([0-9][0-9]*\).*/\1/p' | head -1)
+    | grep -o '"rtt_ms":[0-9][0-9]*' | head -1 | cut -d: -f2)
   [ -n "$RTT" ] && break
   sleep 0.25
 done
