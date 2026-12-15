@@ -525,6 +525,21 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   //    页面筛选区也有 .v-select，必须把定位限定在弹窗里
   await page.getByRole("button", { name: "新建隧道", exact: true }).click();
   const create = page.getByRole("dialog").last();
+
+  // 0) 回归：类型切到「域名（HTTP / HTTPS）」后必须出现「域名」与「协议」字段。
+  //    `sni_host` 的 visibleOn 曾误写成 `values.kind`，切了也不显示，等于 UI 建不出域名隧道。
+  //    弹窗里的 v-select 依次是：客户端(0) / 类型(1) / 协议(2) / PROXY(3)（协议仅在域名下出现）。
+  const kindSelect = create.locator(".v-select").nth(1);
+  await kindSelect.locator(".v-field").click();
+  await page.locator(".v-overlay-container .v-list-item", { hasText: "域名（HTTP / HTTPS）" }).first().click();
+  await expect(create.getByLabel("域名", { exact: true })).toBeVisible();
+  await expect(create.locator(".v-select")).toHaveCount(4);
+  // 切回 TCP，后面的用例继续建普通隧道
+  await kindSelect.locator(".v-field").click();
+  await page.locator(".v-overlay-container .v-list-item", { hasText: "TCP" }).first().click();
+  await expect(create.getByLabel("域名", { exact: true })).toHaveCount(0);
+  await expect(create.locator(".v-select")).toHaveCount(3);
+
   await create.locator(".v-select .v-field").first().click();
   await expect(page.locator(".v-overlay-container .v-list-item").first()).toBeVisible();
   await page.locator(".v-overlay-container .v-list-item").first().click();
@@ -566,8 +581,8 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await drawer.getByRole("button", { name: "编辑", exact: true }).click();
   const edit = page.getByRole("dialog").last();
   await expect(edit.getByLabel("名称")).toHaveValue("e2e-ssh");
-  // 协议是创建时定死的：编辑表单里没有「协议」字段
-  await expect(edit.getByText("协议", { exact: true })).toHaveCount(0);
+  // 类型是创建时定死的：编辑表单里没有「类型」字段（域名隧道多出可改的「协议」）
+  await expect(edit.getByText("类型", { exact: true })).toHaveCount(0);
   await expect(edit.getByLabel("允许来源 CIDR")).toHaveCount(0);
   await edit.getByLabel("名称").fill("e2e-ssh-2");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
@@ -637,6 +652,69 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const drop = page.getByRole("alertdialog");
   await expect(drop).toContainText("删除这条隧道？");
   await drop.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(table).toContainText("还没有隧道");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 5) 域名隧道（19 册 / ADR-019）：选「域名（HTTP / HTTPS）」→ 出现域名与协议（默认 both）
+  //    → 创建成功、列表显示「域名」→ 编辑抽屉改协议并回显/落库
+  await page.getByRole("button", { name: "新建隧道", exact: true }).click();
+  const domain = page.getByRole("dialog").last();
+  const domainKind = domain.locator(".v-select").nth(1);
+  await domainKind.locator(".v-field").click();
+  await page.locator(".v-overlay-container .v-list-item", { hasText: "域名（HTTP / HTTPS）" }).first().click();
+  await expect(domain.getByLabel("域名", { exact: true })).toBeVisible();
+  // 协议下拉（默认「两者都接受」）出现：弹窗 v-select 依次 客户端(0) / 类型(1) / 协议(2) / PROXY(3)
+  const domainProtocol = domain.locator(".v-select").nth(2);
+  await expect(domainProtocol).toBeVisible();
+  await domainProtocol.locator(".v-field").click();
+  await expect(page.locator(".v-overlay-container .v-list-item")).toHaveCount(3);
+  // 默认选中「两者都接受」（点一次关闭下拉，保留默认）
+  await page.locator(".v-overlay-container .v-list-item", { hasText: "两者都接受" }).first().click();
+  // 客户端选第一项（远程选项）
+  await domain.locator(".v-select .v-field").first().click();
+  await expect(page.locator(".v-overlay-container .v-list-item").first()).toBeVisible();
+  await page.locator(".v-overlay-container .v-list-item").first().click();
+  await domain.getByLabel("隧道名称").fill("e2e-domain");
+  await domain.getByLabel("内网地址").fill("127.0.0.1");
+  await domain.getByLabel("内网端口").fill("22");
+  await domain.getByLabel("公网端口").fill("18777");
+  await domain.getByLabel("域名", { exact: true }).fill("e2e.example.com");
+  await domain.getByRole("button", { name: "创建", exact: true }).click();
+  const domainRow = () => table.locator("tbody tr", { hasText: "e2e-domain" });
+  await expect(domainRow()).toContainText("域名");
+  await expect(domainRow()).toContainText("127.0.0.1:22");
+
+  // 编辑抽屉：域名只读回显、协议可改 → 保存后接口返回 protocol=http
+  await domainRow().getByRole("button", { name: "管理", exact: true }).click();
+  await page.getByRole("dialog").last().getByRole("button", { name: "编辑", exact: true }).click();
+  const domainEdit = page.getByRole("dialog").last();
+  await expect(domainEdit.getByLabel("域名", { exact: true })).toHaveValue("e2e.example.com");
+  const editProtocol = domainEdit.locator(".v-select").first();
+  await expect(editProtocol).toContainText("两者都接受");
+  await editProtocol.locator(".v-field").click();
+  await page.locator(".v-overlay-container .v-list-item", { hasText: "HTTP（按 Host）" }).first().click();
+  await domainEdit.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const domainList = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/tunnels`)
+  ).json();
+  const savedDomain = domainList.items.find((item: { name: string }) => item.name === "e2e-domain");
+  expect(savedDomain.protocol).toBe("http");
+
+  // 重开编辑抽屉回显改后的协议
+  await domainRow().getByRole("button", { name: "管理", exact: true }).click();
+  await page.getByRole("dialog").last().getByRole("button", { name: "编辑", exact: true }).click();
+  const domainEdit2 = page.getByRole("dialog").last();
+  await expect(domainEdit2.locator(".v-select").first()).toContainText("HTTP（按 Host）");
+  await domainEdit2.getByRole("button", { name: "取消", exact: true }).click();
+  // 关掉下面的「管理」抽屉
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 收尾：删除域名隧道，回到空列表
+  await domainRow().getByRole("button", { name: "管理", exact: true }).click();
+  await page.getByRole("dialog").last().getByRole("button", { name: "删除", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "删除", exact: true }).click();
   await expect(table).toContainText("还没有隧道");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });

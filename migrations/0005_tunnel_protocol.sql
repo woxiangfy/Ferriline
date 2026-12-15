@@ -1,0 +1,12 @@
+-- 19 册（ADR-019）：域名隧道新增协议口径
+--
+-- 复用 `kind='sni'` + `sni_host` 作为域名分流键，只新增 `protocol` 决定该域名接受
+-- 哪种协议：`tls`（HTTPS 按 SNI）/ `http`（HTTP 按 Host）/ `both`。
+--
+-- 默认 `tls` 只服务迁移存量：存量 sni 隧道行为不变。
+-- 新建语义由 `Store::add_tunnel_full` 决定——`kind='sni'` 且未传 protocol 时填
+-- `both`（拍板 D2）；只靠 DB 默认会让漏传字段的调用方静默建出仅 HTTPS 的隧道。
+--
+-- 与 0003 `log_denied` 一致不在迁移里加 CHECK：值域由 store 统一校验（CLI 与快照
+-- 导入都绕不过）；SQLite 加带 CHECK 的列会引发表重建判断，得不偿失。
+ALTER TABLE tunnels ADD COLUMN protocol TEXT NOT NULL DEFAULT 'tls';

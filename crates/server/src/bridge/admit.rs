@@ -90,7 +90,7 @@ pub(super) async fn quic_accept_loop(
     ctx: Arc<BridgeCtx>,
     quic: frl_transport::quic::Endpoint,
     name: String,
-    promised: Vec<String>,
+    promised: Arc<[String]>,
     cancel: CancellationToken,
 ) {
     let listen = quic
@@ -109,7 +109,7 @@ pub(super) async fn quic_accept_loop(
             continue;
         };
         let ctx = Arc::clone(&ctx);
-        let promised = promised.clone();
+        let promised = Arc::clone(&promised);
         tokio::spawn(async move {
             let conn = match timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(Ok(conn)) => conn,
@@ -142,7 +142,7 @@ pub(super) async fn tcp_endpoint_loop(
     ctx: Arc<BridgeCtx>,
     endpoint: String,
     listener: TcpListener,
-    plan: EndpointPlan,
+    plan: Arc<EndpointPlan>,
     cancel: CancellationToken,
 ) {
     let listen = listener
@@ -152,7 +152,7 @@ pub(super) async fn tcp_endpoint_loop(
     tracing::info!(
         endpoint = %endpoint,
         %listen,
-        carriers = ?plan.carrier_names(),
+        carriers = ?plan.carrier_names,
         "接入点开始接受连接（TCP，方式按连接内容协商）"
     );
     loop {
@@ -169,12 +169,12 @@ pub(super) async fn tcp_endpoint_loop(
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                // 每个连接重新取一次计划：服务器级握手路径或方式改了，新连接立刻按新值协商，
-                // 不必重绑监听（重绑会短暂停掉 accept，且对路径这种纯判定参数没有必要）。
+                // 每连接取一次计划快照（指针克隆）：服务器级握手路径或方式改了，新连接
+                // 立刻按新值协商，不必重绑监听（重绑会短暂停掉 accept）。
                 // 接入点被删除时本循环会随 reload 取消，这里的 fallback 只兜竞态。
-                let current = ctx.plan(&endpoint).unwrap_or_else(|| plan.clone());
-                let allowed = Arc::new(current.tcp_allowed.clone());
-                let promised = current.carrier_names();
+                let current = ctx.plan(&endpoint).unwrap_or_else(|| Arc::clone(&plan));
+                let allowed = Arc::clone(&current.tcp_allowed);
+                let promised = Arc::clone(&current.carrier_names);
                 let decoy = decoy_of(&ctx);
                 tokio::spawn(async move {
                     if let Err(err) =
@@ -234,7 +234,7 @@ async fn serve_endpoint(
     socket: TcpStream,
     peer: SocketAddr,
     allowed: Arc<Vec<Allowed>>,
-    promised: Vec<String>,
+    promised: Arc<[String]>,
     decoy: frl_transport::Decoy,
     _slot: ConnectionGuard,
 ) -> Result<()> {

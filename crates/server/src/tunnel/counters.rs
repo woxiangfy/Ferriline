@@ -40,10 +40,12 @@ pub(crate) enum DropReason {
     OpenStream,
     /// 隧道级并发连接上限（`tunnels.max_conns`）已满
     TunnelLimit,
+    /// 域名已命中但该隧道不接受此协议（TLS / HTTP 与 protocol 不符）
+    Protocol,
 }
 
 impl DropReason {
-    const COUNT: usize = 11;
+    const COUNT: usize = 12;
 
     const ALL: [Self; Self::COUNT] = [
         Self::RateLimit,
@@ -57,6 +59,7 @@ impl DropReason {
         Self::Oversize,
         Self::OpenStream,
         Self::TunnelLimit,
+        Self::Protocol,
     ];
 
     /// 指标标签值（`frl_tunnel_dropped_reason_total{reason=...}`）
@@ -73,6 +76,7 @@ impl DropReason {
             Self::Oversize => "oversize",
             Self::OpenStream => "open_stream",
             Self::TunnelLimit => "tunnel_limit",
+            Self::Protocol => "protocol",
         }
     }
 

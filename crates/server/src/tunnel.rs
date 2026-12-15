@@ -318,7 +318,19 @@ impl Supervisor {
             .lock()
             .await
             .values()
-            .map(|port| port.unmatched.load(Ordering::Relaxed))
+            .map(|port| port.shared.unmatched.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// SNI 端口累计「嗅探并发达到上限被立即断开」的连接数
+    ///
+    /// 大于 0 说明慢连接/扫描已经顶到每端口的 sniff 并发闸门，需要看是否被攻击或调高上限。
+    pub async fn sni_sniff_limited_total(&self) -> u64 {
+        self.sni_ports
+            .lock()
+            .await
+            .values()
+            .map(|port| port.shared.sniff_limited.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -529,6 +541,7 @@ impl Supervisor {
                             local: meta.local,
                             target: Arc::clone(&target),
                             reject_log: Arc::clone(&reject_log),
+                            max_conns: Arc::clone(&limit),
                         });
                         tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
                         Ok(())
@@ -719,4 +732,4 @@ pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};
 pub(crate) use policy::{CountryGate, SourcePolicy};
 pub(crate) use reject::{RejectKey, RejectLog};
-pub(crate) use tcp::ActiveGuard;
+pub(crate) use tcp::{ActiveGuard, AdmitSlot, OpenError, open_tunnel_stream};

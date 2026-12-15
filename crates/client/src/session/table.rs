@@ -1,8 +1,124 @@
 //! 本地隧道表与计数（随 `ConfigSync` 全量替换，按 id 保留计数句柄）。
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Mutex as StdMutex;
+use std::sync::RwLock as StdRwLock;
+use std::time::{Duration, Instant};
+
 use frl_proto::msg::health;
+use frl_proto::rule::TargetRule;
 
 use super::*;
+
+/// DNS 解析缓存有效期
+const DNS_TTL: Duration = Duration::from_secs(30);
+/// DNS 缓存条目上限（超过时先清过期项，仍满则整体清空）
+const DNS_CACHE_MAX: usize = 256;
+
+/// 服务端下发的策略（预编译：目标白名单在配置到达时解析一次）
+pub(super) struct CompiledPolicy {
+    allowed_kinds: Vec<String>,
+    /// 目标白名单：`Ok(空)` = 不限；`Ok(规则)` = 任一命中；`Err` = 规则非法（全部拒绝）
+    target_rules: Result<Vec<TargetRule>, String>,
+}
+
+impl CompiledPolicy {
+    fn compile(policy: &PolicyView) -> Self {
+        let target_rules = if policy.target_allowlist.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let parsed: Result<Vec<TargetRule>, String> = policy
+                .target_allowlist
+                .iter()
+                .map(|rule| TargetRule::parse(rule))
+                .collect();
+            if let Err(err) = &parsed {
+                // 只在配置到达时告警一次：早先逐流解析 + 逐流 warn，异常配置下就是
+                // 日志放大器，每条新连接都重复打一行
+                tracing::warn!(error = %err, "目标白名单规则非法，客户端将拒绝全部目标");
+            }
+            parsed
+        };
+        Self {
+            allowed_kinds: policy.allowed_kinds.clone(),
+            target_rules,
+        }
+    }
+
+    pub(super) fn target_allowed(&self, host: &str, port: u16) -> bool {
+        match &self.target_rules {
+            Ok(rules) if rules.is_empty() => true,
+            Ok(rules) => rules.iter().any(|rule| rule.matches(host, port)),
+            // 规则非法时拒绝，不静默放行
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn kind_allowed(&self, kind: &str) -> bool {
+        self.allowed_kinds.is_empty() || self.allowed_kinds.iter().any(|item| item == kind)
+    }
+}
+
+/// 目标地址解析缓存（`host:port → SocketAddr 列表`，带 TTL）
+///
+/// 早先每条新数据流都 `TcpStream::connect("host:port")`，等于逐连接查一次系统
+/// 解析器：首包延迟随 DNS 抖动，还会给解析器制造额外压力。缓存解析结果后同目标
+/// 的连接直接复用 `SocketAddr`；解析失败不缓存，下次连接会重试。
+struct DnsCache {
+    entries: StdMutex<HashMap<(String, u16), DnsEntry>>,
+}
+
+struct DnsEntry {
+    addrs: Arc<[SocketAddr]>,
+    expires_at: Instant,
+}
+
+impl DnsCache {
+    fn new() -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Arc<[SocketAddr]>> {
+        let key = (host.to_ascii_lowercase(), port);
+        {
+            let map = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(entry) = map.get(&key)
+                && Instant::now() < entry.expires_at
+            {
+                return Ok(Arc::clone(&entry.addrs));
+            }
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("目标 {host}:{port} 没有可用地址"),
+            ));
+        }
+        let addrs: Arc<[SocketAddr]> = addrs.into();
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            if map.len() >= DNS_CACHE_MAX {
+                let now = Instant::now();
+                map.retain(|_, entry| entry.expires_at > now);
+                if map.len() >= DNS_CACHE_MAX {
+                    map.clear();
+                }
+            }
+            map.insert(
+                key,
+                DnsEntry {
+                    addrs: Arc::clone(&addrs),
+                    expires_at: Instant::now() + DNS_TTL,
+                },
+            );
+        }
+        Ok(addrs)
+    }
+}
 
 /// 连续多少次真实连接失败判定 `down`（中间成功一次即清零）
 ///
@@ -95,9 +211,12 @@ pub(super) struct TunnelEntry {
 /// 替换时按 id 保留计数句柄，避免每次配置推送都把累计字节清零。
 #[derive(Clone)]
 pub(super) struct TunnelTable {
-    pub(super) inner: Arc<RwLock<HashMap<u32, TunnelEntry>>>,
-    /// 服务端下发的策略（目标白名单 / 允许的类型），数据面强制执行
-    pub(super) policy: Arc<RwLock<PolicyView>>,
+    pub(super) inner: Arc<StdRwLock<HashMap<u32, TunnelEntry>>>,
+    /// 服务端下发的策略（目标白名单 / 允许的类型），数据面强制执行；
+    /// 以编译后的 `Arc` 快照供数据面热路径读取（单次读锁 + 指针克隆）
+    policy: Arc<StdRwLock<Arc<CompiledPolicy>>>,
+    /// 目标 DNS 解析缓存
+    dns: Arc<DnsCache>,
     /// 健康状态变化信号：数据面发现状态变了就往这里丢一个标记，
     /// 控制面收到后立即补发一次 `StatsSync`（满则丢，30s 周期上报兜底）
     health_tx: mpsc::Sender<()>,
@@ -109,7 +228,11 @@ impl TunnelTable {
         let (health_tx, health_rx) = mpsc::channel(1);
         let table = Self {
             inner: Arc::default(),
-            policy: Arc::default(),
+            policy: Arc::new(StdRwLock::new(Arc::new(CompiledPolicy {
+                allowed_kinds: Vec::new(),
+                target_rules: Ok(Vec::new()),
+            }))),
+            dns: Arc::new(DnsCache::new()),
             health_tx,
         };
         (table, health_rx)
@@ -120,33 +243,29 @@ impl TunnelTable {
         let _ = self.health_tx.try_send(());
     }
 
-    /// 更新策略视图
+    /// 更新策略视图（在控制面任务里预编译，数据面不再逐流解析规则）
     pub(super) async fn set_policy(&self, policy: &PolicyView) {
-        *self.policy.write().await = policy.clone();
+        let compiled = Arc::new(CompiledPolicy::compile(policy));
+        *self.policy.write().unwrap_or_else(|err| err.into_inner()) = compiled;
     }
 
-    /// 目标是否被策略允许（空白名单 = 不限制）
-    pub(super) async fn target_allowed(&self, host: &str, port: u16) -> bool {
-        let policy = self.policy.read().await;
-        match frl_proto::rule::target_allowed(&policy.target_allowlist, host, port) {
-            Ok(allowed) => allowed,
-            Err(err) => {
-                // 规则非法时拒绝，不静默放行
-                tracing::warn!(error = %err, "目标白名单规则非法，拒绝该目标");
-                false
-            }
-        }
+    /// 当前策略快照（一次指针克隆，数据面随后在同一快照上核对类型与目标白名单）
+    pub(super) fn policy_snapshot(&self) -> Arc<CompiledPolicy> {
+        Arc::clone(&self.policy.read().unwrap_or_else(|err| err.into_inner()))
     }
 
-    /// 隧道类型是否被策略允许
-    pub(super) async fn kind_allowed(&self, kind: &str) -> bool {
-        let policy = self.policy.read().await;
-        policy.allowed_kinds.is_empty() || policy.allowed_kinds.iter().any(|item| item == kind)
+    /// 解析目标地址（带 TTL 缓存）
+    pub(super) async fn resolve_target(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<Arc<[SocketAddr]>> {
+        self.dns.resolve(host, port).await
     }
 
     /// 用服务端下发的全量快照替换本地表（已禁用的条目不进数据面）
     pub(super) async fn replace(&self, defs: &[TunnelDef]) {
-        let mut current = self.inner.write().await;
+        let mut current = self.inner.write().unwrap_or_else(|err| err.into_inner());
         let mut next = HashMap::with_capacity(defs.len());
         let mut health_reset = false;
         for def in defs {
@@ -196,14 +315,18 @@ impl TunnelTable {
     }
 
     pub(super) async fn get(&self, tunnel_id: u32) -> Option<TunnelEntry> {
-        self.inner.read().await.get(&tunnel_id).cloned()
+        self.inner
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&tunnel_id)
+            .cloned()
     }
 
     /// 当前统计快照（供 `StatsSync` 上报）
     pub(super) async fn snapshot(&self) -> Vec<TunnelStats> {
         self.inner
             .read()
-            .await
+            .unwrap_or_else(|err| err.into_inner())
             .iter()
             .map(|(id, entry)| TunnelStats {
                 tunnel_id: *id as i64,
@@ -265,6 +388,34 @@ mod tests {
             },
             counters: Arc::default(),
         }
+    }
+
+    /// 目标白名单在配置到达时预编译：命中/端口不符/非法规则三种结论都要正确
+    #[test]
+    fn compiled_policy_enforces_target_allowlist() {
+        let view = PolicyView {
+            target_allowlist: vec!["10.0.0.0/8:22".into()],
+            max_streams: 0,
+            allowed_kinds: vec![],
+        };
+        let compiled = CompiledPolicy::compile(&view);
+        assert!(compiled.target_allowed("10.1.2.3", 22));
+        assert!(!compiled.target_allowed("10.1.2.3", 23), "端口不符应拒绝");
+        assert!(
+            !compiled.target_allowed("192.168.1.1", 22),
+            "网段不符应拒绝"
+        );
+        assert!(compiled.kind_allowed("tcp"), "空类型列表表示不限");
+
+        let unrestricted = CompiledPolicy::compile(&PolicyView::default());
+        assert!(unrestricted.target_allowed("example.com", 80));
+
+        // 非法规则：整份白名单按拒绝处理（不静默放行）
+        let invalid = CompiledPolicy::compile(&PolicyView {
+            target_allowlist: vec!["10.0.0.0/99".into()],
+            ..view
+        });
+        assert!(!invalid.target_allowed("10.1.2.3", 22));
     }
 
     /// 从未连接 = unknown；一次成功 = up；连续两次失败 = down；再成功 = up

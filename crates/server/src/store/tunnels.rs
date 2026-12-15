@@ -22,6 +22,9 @@ pub struct TunnelSpec<'a> {
     pub proxy_proto: &'a str,
     /// 拒绝连接入表三态：-1 跟随全局 / 0 强制不记 / 1 强制记录
     pub log_denied: i64,
+    /// 域名隧道协议：tls / http / both；`None` 表示按默认（sni 新建 = both，
+    /// 其余 = tls）
+    pub protocol: Option<&'a str>,
 }
 
 /// 隧道并发连接上限的取值上界
@@ -63,6 +66,39 @@ fn check_log_denied(value: i64) -> Result<i64> {
     Ok(value)
 }
 
+/// 归一化并校验域名隧道协议
+///
+/// 值域 tls / http / both；只有 `sni`（域名）隧道能选 http / both，其它类型传非 tls
+/// 一律拒绝而不是静默忽略（校验在 store，CLI 与快照导入都绕不过）。
+fn check_protocol(kind: &str, value: &str) -> Result<&'static str> {
+    let value = value.trim();
+    let protocol = match value {
+        "tls" => "tls",
+        "http" => "http",
+        "both" => "both",
+        _ => {
+            return Err(invalid(&format!(
+                "protocol 非法: {value}（可选 tls / http / both）"
+            )));
+        }
+    };
+    if kind != "sni" && protocol != "tls" {
+        return Err(invalid(&format!(
+            "只有域名隧道（sni）能设置 protocol={protocol}，非 sni 固定为 tls"
+        )));
+    }
+    Ok(protocol)
+}
+
+/// 新建时的协议口径（默认值双轨）：sni 未传填 both（拍板 D2），其余恒 tls
+fn protocol_for_create(kind: &str, value: Option<&str>) -> Result<&'static str> {
+    match (kind, value) {
+        ("sni", None) => Ok("both"),
+        (_, None) => Ok("tls"),
+        (kind, Some(value)) => check_protocol(kind, value),
+    }
+}
+
 /// 隧道更新请求：只改传入的字段，`None` 表示不变
 ///
 /// 三组字段各有各的校验（端口/名称冲突、来源策略与限速、PROXY 模式），由
@@ -84,6 +120,8 @@ pub struct TunnelPatch<'a> {
     /// 拒绝连接入表三态；`None` 表示不变
     pub log_denied: Option<i64>,
     pub proxy_proto: Option<&'a str>,
+    /// 域名隧道协议；`None` 表示不变（D5-B：PATCH 可改，不重建监听）
+    pub protocol: Option<&'a str>,
 }
 
 impl TunnelPatch<'_> {
@@ -95,6 +133,11 @@ impl TunnelPatch<'_> {
     /// 是否带了拒绝入表字段（同样是单独一条 UPDATE）
     fn touches_log_denied(&self) -> bool {
         self.log_denied.is_some()
+    }
+
+    /// 是否带了协议字段（同样是单独一条 UPDATE）
+    fn touches_protocol(&self) -> bool {
+        self.protocol.is_some()
     }
 
     /// 是否带了来源策略 / 限速字段（都没带就不必多一条 UPDATE）
@@ -112,18 +155,7 @@ impl TunnelPatch<'_> {
 /// 不做「尽力猜测」是有意的：`*.example.com`、`a.example.com:443` 这类写法在路由
 /// 表里按精确匹配查，永远匹配不到——建成功了却是一条静默不工作的隧道（复审 R8）。
 fn is_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.contains('/') || host.contains(':') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    frl_proto::http::is_hostname(host)
 }
 
 /// 参数非法（管理面映射为 422）
@@ -180,8 +212,8 @@ fn merge_net_policy(
 impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+            "SELECT id, client_id, name, kind, public_port, sni_host, protocol, target_host,
+                    target_port, enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
                     allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels ORDER BY id",
         )
@@ -202,8 +234,8 @@ impl Store {
     /// 某客户端的隧道
     pub async fn tunnels_for_client(&self, client_id: i64) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+            "SELECT id, client_id, name, kind, public_port, sni_host, protocol, target_host,
+                    target_port, enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
                     allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels WHERE client_id = ? ORDER BY id",
         )
@@ -356,6 +388,7 @@ impl Store {
             .map_err(|err| invalid(&err.to_string()))?;
         let max_conns = check_max_conns(spec.kind, spec.max_conns)?;
         let log_denied = check_log_denied(spec.log_denied)?;
+        let protocol = protocol_for_create(spec.kind, spec.protocol)?;
         let sni_host = spec.sni_host.trim().to_ascii_lowercase();
 
         // 冲突判定（按四层协议区分）见 `port_conflict`
@@ -405,16 +438,17 @@ impl Store {
 
         let id = sqlx::query(
             "INSERT INTO tunnels
-                (client_id, name, kind, public_port, sni_host, target_host, target_port,
+                (client_id, name, kind, public_port, sni_host, protocol, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
                  deny_countries, rate_kbps, max_conns, log_denied, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(spec.client_id)
         .bind(name)
         .bind(spec.kind)
         .bind(spec.public_port as i64)
         .bind(&sni_host)
+        .bind(protocol)
         .bind(spec.target_host)
         .bind(spec.target_port as i64)
         .bind(now_ms())
@@ -465,6 +499,7 @@ impl Store {
             // 简化外壳不指定「拒绝入表」：跟随全局开关
             log_denied: -1,
             proxy_proto: "none",
+            protocol: None,
         })
         .await
     }
@@ -557,6 +592,27 @@ impl Store {
         let value = check_max_conns(&current.kind, value)?;
         let affected = sqlx::query("UPDATE tunnels SET max_conns = ? WHERE id = ?")
             .bind(value)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 更新域名隧道协议（tls / http / both）；返回是否命中
+    ///
+    /// 与 `set_tunnel_log_denied` 同构：单独一条 UPDATE，不参与端口/名称冲突校验；
+    /// 值域与「仅 sni 有效」校验必须在写库前做（D5-B：改协议只影响路由过滤，不重建监听）。
+    pub async fn set_tunnel_protocol(&self, id: i64, protocol: Option<&str>) -> Result<bool> {
+        let Some(value) = protocol else {
+            return Ok(false);
+        };
+        let Some(current) = self.tunnel_by_id(id).await? else {
+            return Ok(false);
+        };
+        let protocol = check_protocol(&current.kind, value)?;
+        let affected = sqlx::query("UPDATE tunnels SET protocol = ? WHERE id = ?")
+            .bind(protocol)
             .bind(id)
             .execute(&self.pool)
             .await?
@@ -682,8 +738,8 @@ impl Store {
     /// 按 id 查隧道
     pub async fn tunnel_by_id(&self, id: i64) -> Result<Option<TunnelRow>> {
         let row = sqlx::query_as::<_, TunnelRow>(
-            "SELECT id, client_id, name, kind, public_port, sni_host, target_host, target_port,
-                    enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
+            "SELECT id, client_id, name, kind, public_port, sni_host, protocol, target_host,
+                    target_port, enabled, state, last_error, created_at, allow_cidrs, deny_cidrs,
                     allow_countries, deny_countries, rate_kbps, max_conns, log_denied, proxy_proto
              FROM tunnels WHERE id = ? LIMIT 1",
         )
@@ -824,6 +880,9 @@ impl Store {
         if let Some(value) = patch.log_denied {
             check_log_denied(value)?;
         }
+        if let Some(value) = patch.protocol {
+            check_protocol(&current.kind, value)?;
+        }
         if let Some(mode) = patch.proxy_proto {
             self.check_proxy_proto(
                 id,
@@ -881,6 +940,9 @@ impl Store {
             return Ok(false);
         }
         if patch.touches_log_denied() && !self.set_tunnel_log_denied(id, patch.log_denied).await? {
+            return Ok(false);
+        }
+        if patch.touches_protocol() && !self.set_tunnel_protocol(id, patch.protocol).await? {
             return Ok(false);
         }
         Ok(true)

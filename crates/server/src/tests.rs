@@ -75,6 +75,7 @@ async fn sni_tunnel_change_bumps_config_revision() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .expect("新增 SNI 隧道");
@@ -83,6 +84,28 @@ async fn sni_tunnel_change_bumps_config_revision() {
     assert!(
         after > before,
         "SNI 隧道新增没有递增配置版本（{before} -> {after}）：快照与下发都会漏掉它"
+    );
+
+    // 19 册：只改 protocol 也必须置 structural（否则只改内存、不递增 revision/不记快照）
+    let latest = store
+        .tunnels()
+        .await
+        .expect("读隧道")
+        .into_iter()
+        .max_by_key(|row| row.id)
+        .expect("刚建的隧道");
+    assert_eq!(latest.protocol, "both", "新建域名隧道默认 both");
+    assert!(
+        store
+            .set_tunnel_protocol(latest.id, Some("tls"))
+            .await
+            .expect("改协议")
+    );
+    supervisor.reconcile().await.expect("协议变更对齐");
+    let after_protocol = store.config_revision().await.expect("读版本号");
+    assert!(
+        after_protocol > after,
+        "域名协议变更没有递增配置版本（{after} -> {after_protocol}）"
     );
 
     cancel.cancel();
@@ -162,6 +185,7 @@ async fn disabling_tunnel_closes_inflight_connections() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .expect("新增本机隧道");
@@ -444,6 +468,7 @@ async fn idle_reconcile_consumes_pending_actor() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .expect("新增隧道");

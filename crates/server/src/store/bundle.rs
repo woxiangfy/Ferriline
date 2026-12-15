@@ -87,7 +87,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     .collect();
     let tunnels = sqlx::query_as::<_, TunnelExportRow>(
         "SELECT c.name AS client, t.name AS name, t.kind AS kind, t.public_port AS public_port,
-                t.sni_host AS sni_host, t.target_host AS target_host,
+                t.sni_host AS sni_host, t.protocol AS protocol, t.target_host AS target_host,
                 t.target_port AS target_port, t.enabled AS enabled,
                 t.allow_cidrs AS allow_cidrs, t.deny_cidrs AS deny_cidrs,
                 t.allow_countries AS allow_countries, t.deny_countries AS deny_countries,
@@ -104,6 +104,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         kind: row.kind,
         public_port: row.public_port,
         sni_host: row.sni_host,
+        protocol: row.protocol,
         target_host: row.target_host,
         target_port: row.target_port,
         enabled: row.enabled,
@@ -119,6 +120,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
     .collect();
 
     Ok(ConfigBundle {
+        // v10：隧道条目补 `protocol`（域名隧道协议 tls / http / both；旧文件按 tls）。
         // v9：隧道条目补 `log_denied`（拒绝连接入表三态，-1 = 跟随全局）。
         // v8：隧道条目补 `max_conns`（隧道级并发上限，0 = 不限）。
         // v7：客户端条目补 `kind`——`local`（服务端自身）不进 bundle，导入端跳过
@@ -133,7 +135,7 @@ pub(super) async fn export_config_on(conn: &mut SqliteConnection) -> Result<Conf
         // v2：隧道条目补上 sni_host / allow_cidrs / deny_cidrs / rate_kbps。
         // v1 文件照样能读（新字段 serde default），但 v1 的导出**不含**这些字段，
         // 用它回滚会把 sni 隧道的分流与 ACL 抹掉。
-        version: 9,
+        version: 10,
         exported_at: now_ms(),
         settings,
         endpoints,
@@ -153,6 +155,7 @@ struct TunnelExportRow {
     kind: String,
     public_port: i64,
     sni_host: String,
+    protocol: String,
     target_host: String,
     target_port: i64,
     enabled: i64,
@@ -290,13 +293,13 @@ pub(super) async fn import_config_on(
         };
         let result = sqlx::query(
             "INSERT INTO tunnels
-                (client_id, name, kind, public_port, sni_host, target_host, target_port,
+                (client_id, name, kind, public_port, sni_host, protocol, target_host, target_port,
                  enabled, state, created_at, allow_cidrs, deny_cidrs, allow_countries,
                  deny_countries, rate_kbps, max_conns, log_denied, proxy_proto)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(client_id, name) DO UPDATE SET
                  kind = excluded.kind, public_port = excluded.public_port,
-                 sni_host = excluded.sni_host,
+                 sni_host = excluded.sni_host, protocol = excluded.protocol,
                  target_host = excluded.target_host, target_port = excluded.target_port,
                  enabled = excluded.enabled,
                  allow_cidrs = excluded.allow_cidrs, deny_cidrs = excluded.deny_cidrs,
@@ -314,6 +317,16 @@ pub(super) async fn import_config_on(
         // 与 `add_tunnel_full` 同一口径：写入前归一化大小写，否则两条只差大小写的
         // sni 隧道会互相覆盖路由（复审 R9）
         .bind(tunnel.sni_host.trim().to_ascii_lowercase())
+        .bind(if tunnel.kind == "sni" {
+            match tunnel.protocol.trim() {
+                "http" => "http",
+                "both" => "both",
+                _ => "tls",
+            }
+        } else {
+            // 非 sni 隧道协议恒 tls；旧 bundle 缺该键经 serde 默认也是 tls
+            "tls"
+        })
         .bind(&tunnel.target_host)
         .bind(tunnel.target_port)
         .bind(tunnel.enabled)

@@ -141,6 +141,8 @@ pub struct TunnelRow {
     pub public_port: i64,
     /// `sni` 隧道的分流主机名；其它类型为空串
     pub sni_host: String,
+    /// 域名隧道接受的协议：tls / http / both（非 sni 恒为 tls）
+    pub protocol: String,
     pub target_host: String,
     pub target_port: i64,
     pub enabled: i64,
@@ -400,6 +402,14 @@ pub struct TunnelExport {
     // v6 新增：隧道级 PROXY protocol 注入模式（旧文件用 none）
     #[serde(default = "default_none")]
     pub proxy_proto: String,
+    // v10 新增：域名隧道协议（tls / http / both）；旧文件按 tls 还原，行为不变
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+}
+
+/// v10 之前没有 `protocol` 键：旧快照按 `tls` 还原（存量 sni 隧道行为不变）
+fn default_protocol() -> String {
+    "tls".to_string()
 }
 
 /// 旧 bundle（v9 之前）没有这个键：按「跟随全局」处理，不改变旧配置的行为

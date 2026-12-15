@@ -139,6 +139,8 @@ pub struct NewTunnel<'a> {
     pub log_denied: i64,
     /// `none` / `v1` / `v2`（仅 tcp、sni 有效）
     pub proxy_proto: &'a str,
+    /// 域名隧道协议：tls / http / both；`None` 按默认（sni = both，其余 = tls）
+    pub protocol: Option<&'a str>,
 }
 
 /// 隧道创建入口：把「分配端口」与「写库」收进同一临界区
@@ -185,6 +187,7 @@ impl TunnelWriter {
                 max_conns: new.max_conns,
                 log_denied: new.log_denied,
                 proxy_proto: new.proxy_proto,
+                protocol: new.protocol,
             })
             .await?;
         Ok((id, port))

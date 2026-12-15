@@ -10,7 +10,7 @@
 | 分册 | 内容 | 何时读 |
 | --- | --- | --- |
 | [00-overview.md](implementation-plan/00-overview.md) | 定位、目标与非目标、与 nps / frp / sing-box 的对标结论 | 接手项目时先读 |
-| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~018 全部理由 | 改动前确认约束来源 |
+| [01-architecture.md](implementation-plan/01-architecture.md) | 三段式职责边界、拓扑与接入时序、ADR-001~019 全部理由 | 改动前确认约束来源 |
 | [02-protocol.md](implementation-plan/02-protocol.md) | 分层、帧格式、消息集、错误码、承载一致性契约 | 改协议 / 加承载前必读 |
 | [03-server-design.md](implementation-plan/03-server-design.md) | 模块划分、端口分配、隧道 supervisor、管理面与数据模型 | 改服务端前必读 |
 | [04-client-design.md](implementation-plan/04-client-design.md) | 零配置接入码、端点回退、重连与本地目标校验 | 改客户端前必读 |
@@ -28,6 +28,7 @@
 | [16-ui-sdui.md](implementation-plan/16-ui-sdui.md) | 管理面改为 Schema 驱动（SDUI）：薄 shell + `/api/ui/{shell,routes,pages/*}` 每请求返回 JSON、Budding 1.9.4 运行时编译期嵌入（零 Node 构建）、CSRF 双提交回退、P0–P3 分期与双轨开关 `[admin] ui` | 动管理面前端 / 加页面 / 加字段前必读（**P0–P2 已落地**：九页全部迁移，写操作在浏览器完成；P3 删旧页） |
 | [17-tunnel-schedule.md](implementation-plan/17-tunnel-schedule.md) | 第六梯队：隧道定时开关（cron 规则）——`tunnel_schedules` 表、`on`/`off`/`toggle` 三动作、`next_run_at` 门闩与「错过不补」、全局暂停（默认关）、REST / CLI / SDUI（规则不进 bundle） | 做定时开停、营业时间窗口前读（**D1–D7 已全部拍板，实施中**，见该册 §11–12） |
 | [18-ui-interaction-alignment.md](implementation-plan/18-ui-interaction-alignment.md) | 管理面交互对齐轮（二）：逐页截图对照经典页的退步清单与处理——深色主题、去页签条、页头主操作、行操作抽屉、`query-table` 本地筛选、表格列宽、表单初值（`visibleOn` + `dataExp`）、说明常显、快照差异与回滚，以及本轮新核实的 Budding 1.9.4 行为 | 动管理面交互 / 写 Schema 字段前读（**已实施**） |
+| [19-domain-tunnel.md](implementation-plan/19-domain-tunnel.md) | 第七梯队：**域名隧道**——一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中/非所选协议直接断开；复用 `kind='sni'` + 新增 `protocol`（tls/http/both），80/443 不特殊处理、新建默认 both、不做通配符 | 做「按域名匹配 / 隐藏入口 / 域名白名单」前读（**已实施**，2026-12-15，迁移 0005、bundle v10，ADR-019） |
 
 ## 阅读顺序建议
 
@@ -41,5 +42,6 @@
 8. `16` 是管理面 UI 的**路线改写**（2026-12-14）：ADR-006 从「单文件内嵌 HTML」改回「Schema 驱动 SDUI」——页面结构每请求由服务端返回，运行时编译期嵌入、仍不需要 Node。改 UI、加页面、加字段前先读它。**P0–P2 已落地**（vendor 入 git、九页全部迁移、`[admin] ui` 双轨开关与 `/sdui`、`/legacy` 双入口）；P3 才删旧 `ui/index.html`。拍板结果与实现记录见该册 §11、§13–18。
 9. `17` 是隧道定时开关的设计稿：按 cron 自动开关隧道，`on` / `off` / `toggle` 三动作、`next_run_at` 门闩与停机「错过不补」（D3）、无时区列一律进程本地时区（D2）、全局暂停默认关（D6）、规则不进 bundle（D4）、UI 只做 SDUI（D5）；D1–D7 已全部拍板（见该册 §12），按该册 §11 的 5 步实施。
 10. `18` 是管理面**交互对齐轮（二）**的实现记录：逐页截图对照经典页找退步并修（深色主题、页头主操作、行操作抽屉、列表筛选、表格列宽、表单初值与常显说明、快照差异与回滚），并记下这一轮新核实的 Budding 行为——写 Schema 字段前先读它的 §3，能省掉一轮「为什么没生效」。
+11. `19` 是**域名隧道**的实现记录（**已实施**，2026-12-15，ADR-019，迁移 0005、bundle v10）：一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中直接断开；复用 `kind='sni'` + 新增 `protocol` 列。五项决策已全部拍板（80/443 不特殊处理、新建默认 both、未命中直接断开、通配符本轮不做、协议创建后可 PATCH 修改）；实现记录见该册 §12，后续方向见该册 §11。注意未命中没有隧道归属，不入拒绝日志、只计数——别按「可选入表」设计。
 
 相关文档：[里程碑验收手册](milestone-acceptance.md)、[全面审查报告](full-review.md)、[M8 压测结果](stress-test-m8.txt)。

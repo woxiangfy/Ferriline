@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -61,7 +61,7 @@ pub struct BridgeCtx {
     /// 数据面证书：新增 udp 接入点时要就地起 quinn 端点
     cert_pem: String,
     key_pem: String,
-    routing: StdMutex<Routing>,
+    routing: StdRwLock<Arc<Routing>>,
 }
 
 /// 接入面上「能被协商出来」的承载集合
@@ -70,15 +70,20 @@ pub struct BridgeCtx {
 /// （会话的承载在握手时就定了，中途改集合只该影响后来者）。
 #[derive(Clone, Default)]
 struct Routing {
-    /// 端点名 → 该端点的协商计划
-    endpoints: HashMap<String, EndpointPlan>,
+    /// 端点名 → 该端点的协商计划（整份不可变，热更新时整体换 `Arc`）
+    endpoints: HashMap<String, Arc<EndpointPlan>>,
 }
 
 /// 单个接入点允许谈什么（ADR-015：方式跟着端点走，不再是全局一套）
 #[derive(Clone, Default)]
 struct EndpointPlan {
     /// tcp 侧候选（按 rank 排序：日志、`HelloAck`、协商判定三处同序）
-    tcp_allowed: Vec<Allowed>,
+    ///
+    /// 用 `Arc` 共享：每条新连接只克隆指针，不再深拷贝整个候选列表
+    tcp_allowed: Arc<Vec<Allowed>>,
+    /// `HelloAck` 承诺的方式名单（构造期预生成，派生自 `tcp_allowed`）
+    /// 用不可变 `Arc` 共享：每条新连接只克隆指针，零拷贝
+    carrier_names: Arc<[String]>,
     /// 是否接受 quic（占 UDP 端口）
     quic: bool,
 }
@@ -88,26 +93,13 @@ impl EndpointPlan {
     fn listens(&self) -> bool {
         !self.tcp_allowed.is_empty() || self.quic
     }
-
-    /// tcp 侧可服务的方式名单（`HelloAck` 只承诺这些）
-    ///
-    /// 由候选派生而不是另存一份：两份列表一旦不同步，会出现「承诺了却不接受」的握手
-    fn carrier_names(&self) -> Vec<String> {
-        self.tcp_allowed
-            .iter()
-            .map(|item| item.carrier.clone())
-            .collect()
-    }
 }
 
 impl BridgeCtx {
-    fn routing_guard(&self) -> std::sync::MutexGuard<'_, Routing> {
-        self.routing.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
     /// 取某个接入点的协商计划（每次 accept 取一次快照，改配置立刻影响新连接）
-    fn plan(&self, endpoint: &str) -> Option<EndpointPlan> {
-        self.routing_guard().endpoints.get(endpoint).cloned()
+    fn plan(&self, endpoint: &str) -> Option<Arc<EndpointPlan>> {
+        let routing = self.routing.read().unwrap_or_else(|err| err.into_inner());
+        routing.endpoints.get(endpoint).cloned()
     }
 }
 
@@ -194,7 +186,7 @@ pub async fn start(
         limiter: ConnectionLimiter::new(),
         cert_pem: cert_pem.to_string(),
         key_pem: key_pem.to_string(),
-        routing: StdMutex::new(Routing::default()),
+        routing: StdRwLock::new(Arc::new(Routing::default())),
     });
     let bridge = Arc::new(Bridge {
         ctx: Arc::clone(&ctx),
@@ -266,12 +258,16 @@ impl Bridge {
 
         // 协商计划先换：新连接立刻按新集合协商，已有会话不受影响
         let names_changed = {
-            let mut guard = self.ctx.routing_guard();
+            let mut guard = self
+                .ctx
+                .routing
+                .write()
+                .unwrap_or_else(|err| err.into_inner());
             let mut before: Vec<String> = guard.endpoints.keys().cloned().collect();
             before.sort();
-            *guard = routing;
-            let mut after: Vec<String> = guard.endpoints.keys().cloned().collect();
+            let mut after: Vec<String> = routing.endpoints.keys().cloned().collect();
             after.sort();
+            *guard = Arc::new(routing);
             before != after
         };
         if names_changed {
@@ -347,7 +343,7 @@ impl Bridge {
         let rows = self.ctx.store.bridge_endpoints().await?;
         // 握手路径是服务器级设置：所有接入点共用同一条，客户端切换地址后仍用接入码里的 `p`
         let path = self.ctx.store.bridge_path().await?;
-        let mut endpoints: HashMap<String, EndpointPlan> = HashMap::new();
+        let mut endpoints: HashMap<String, Arc<EndpointPlan>> = HashMap::new();
         for row in rows.iter().filter(|row| row.enabled != 0) {
             let methods = frl_proto::carrier::normalize(&row.method_list());
             if methods.is_empty() {
@@ -369,11 +365,15 @@ impl Bridge {
             let quic = methods
                 .iter()
                 .any(|method| frl_proto::carrier::is_udp(method));
-            let plan = EndpointPlan { tcp_allowed, quic };
+            let plan = EndpointPlan {
+                tcp_allowed: Arc::new(tcp_allowed),
+                carrier_names: tcp_names.into(),
+                quic,
+            };
             if !plan.listens() {
                 continue;
             }
-            endpoints.insert(row.name.clone(), plan);
+            endpoints.insert(row.name.clone(), Arc::new(plan));
         }
         if endpoints.is_empty() {
             return Err(anyhow!(
@@ -427,7 +427,7 @@ impl Bridge {
                 Arc::clone(&ctx),
                 quic,
                 endpoint.name.clone(),
-                vec!["quic".to_string()],
+                Arc::from(["quic".to_string()]),
                 cancel.clone(),
             )));
         }

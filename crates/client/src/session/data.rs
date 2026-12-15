@@ -7,6 +7,43 @@
 
 use super::*;
 
+/// 数据流失败日志的汇总窗口（60s）
+const STREAM_FAIL_LOG_WINDOW_MS: i64 = 60_000;
+/// 窗口内累计的数据流失败条数（被合并的条数）
+static STREAM_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 上次输出失败 warn 的墙上时间（ms）；0 = 尚未输出
+static LAST_STREAM_FAIL_WARN_MS: AtomicI64 = AtomicI64::new(0);
+
+/// 记录一条数据流失败：同窗口只打首条 warn（带累计条数），其余降为 debug
+///
+/// 早先每条失败流都 `warn!`（目标不可达 / 白名单拒绝 / PROXY 模式不符都会走到），
+/// 坏目标或扫描时客户端日志会被逐条刷爆、把有效记录冲掉。改为按窗口汇总：首条
+/// 立刻可见，窗口内其余只累计，下一窗口首条带出上一窗口被合并的条数。
+fn warn_stream_failure(err: &anyhow::Error) {
+    let now = now_ms();
+    STREAM_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+    let last = LAST_STREAM_FAIL_WARN_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= STREAM_FAIL_LOG_WINDOW_MS
+        && LAST_STREAM_FAIL_WARN_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let suppressed = STREAM_FAIL_COUNT
+            .swap(0, Ordering::Relaxed)
+            .saturating_sub(1);
+        tracing::warn!(
+            error = %format!("{err:#}"),
+            suppressed,
+            interval_secs = STREAM_FAIL_LOG_WINDOW_MS / 1000,
+            "数据流失败（同一窗口后续只累计）"
+        );
+        return;
+    }
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!(error = %format!("{err:#}"), "数据流失败");
+    }
+}
+
 /// 数据面：接受服务端开的流，按流头找到目标并双向转发
 pub(super) async fn data_plane(
     session: Arc<dyn frl_transport::Session>,
@@ -30,7 +67,7 @@ pub(super) async fn data_plane(
             if let Err(err) = handle_data_stream(stream, &table).await {
                 // `{err:#}` 会把 anyhow 的上下文链一并打出来：只看最外层
                 // 「连接目标 … 失败」会把「临时端口用尽」这类系统原因藏掉
-                tracing::warn!(error = %format!("{err:#}"), "数据流结束");
+                warn_stream_failure(&err);
             }
         });
     }
@@ -70,14 +107,14 @@ pub(super) async fn handle_data_stream(
         StreamKind::Tcp => "tcp",
         StreamKind::Udp => "udp",
     };
-    if !table.kind_allowed(kind).await {
+    // 类型白名单与目标白名单在同一份策略快照上核对（一次读锁 + 指针克隆，
+    // 不再逐流解析规则、也不再取两次锁）
+    let policy = table.policy_snapshot();
+    if !policy.kind_allowed(kind) {
         bail!("隧道 {} 的类型 {kind} 未被策略允许", head.tunnel_id);
     }
     // 目标白名单：客户端侧是最后一道闸门（服务端被改坏也越不过）
-    if !table
-        .target_allowed(&entry.def.target_host, entry.def.target_port)
-        .await
-    {
+    if !policy.target_allowed(&entry.def.target_host, entry.def.target_port) {
         bail!(
             "目标 {}:{} 不在 target_allowlist 内，已拒绝",
             entry.def.target_host,
@@ -126,8 +163,40 @@ pub(super) async fn handle_tcp_stream(
             configured.as_str()
         );
     }
-    // 连目标的成败就是健康证据：成功一次即 up，连续失败即 down（只认网络层原因）
-    let mut upstream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
+    // 目标地址解析结果带 TTL 缓存：同目标的后续连接不再逐次查 DNS。
+    // 解析与拨号共用同一份 `CONNECT_TIMEOUT` 预算（单一 deadline），
+    // 最坏首连耗时仍是一次超时，不会叠加成 2×。
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let addrs = match timeout_at(
+        deadline,
+        table.resolve_target(&entry.def.target_host, entry.def.target_port),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(err)) => return Err(err).with_context(|| format!("解析目标 {target} 失败")),
+        Err(_) => {
+            // 解析超时同样算网络层不可达证据
+            note_connect_fail(entry, table);
+            return Err(anyhow!("解析目标 {target} 超时"));
+        }
+    };
+    // 连目标的成败就是健康证据：成功一次即 up，连续失败即 down（只认网络层原因）。
+    // 解析出多个地址时按序尝试，任一个成功即连上；整体受同一个 deadline 约束。
+    let connected = timeout_at(deadline, async {
+        let mut last_err = None;
+        for addr in addrs.iter() {
+            match TcpStream::connect(*addr).await {
+                Ok(upstream) => return Ok(upstream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "目标没有可用地址")
+        }))
+    })
+    .await;
+    let mut upstream = match connected {
         Ok(Ok(upstream)) => {
             note_connect_ok(entry, table);
             upstream

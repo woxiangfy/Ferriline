@@ -69,13 +69,15 @@ impl Drop for Inflight {
 
 /// 一条本机隧道的公网连接：读当前目标 → 拨号 → PROXY 前缀 → 双向转发
 ///
-/// 返回 `(公网→目标字节, 目标→公网字节, 结果)`：字节数在失败时也要如实返回，
-/// 由调用方统一结算（与远端路径一致，RST 打断的长连接不能按 0 记账）。
+/// 返回 `(公网→目标字节, 目标→公网字节, 是否进入转发, 结果)`：字节数在失败时也要
+/// 如实返回，由调用方统一结算（与远端路径一致，RST 打断的长连接不能按 0 记账）；
+/// 第三项决定调用方是否写连接日志（没能连上目标 / 被并发闸门拒绝的连接只进指标）。
 pub(super) async fn forward(
     ctx: &TunnelCtx,
     public: tokio::net::TcpStream,
     peer: SocketAddr,
-) -> (u64, u64, Result<()>) {
+    slot: super::tcp::AdmitSlot,
+) -> (u64, u64, bool, Result<()>) {
     // 并发闸门：远端隧道的配额按客户端会话结算（`registry::try_acquire_stream`），
     // 本机归属没有会话，不设闸门就会成为唯一不受并发约束的形态——一个公网端口
     // 打满 fd 足以拖垮整个进程。这里复用同一个设置值，只把计数维度换成「这条隧道」。
@@ -84,6 +86,7 @@ pub(super) async fn forward(
         return (
             0,
             0,
+            false,
             Err(anyhow!(
                 "本机隧道在途连接已达上限（max_streams_per_client={}）",
                 ctx.security.current().settings.max_streams_per_client
@@ -110,19 +113,20 @@ pub(super) async fn forward(
             return (
                 0,
                 0,
+                false,
                 Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
             );
         }
         Err(_) => {
             // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
             ctx.health.note_connect_fail();
-            return (0, 0, Err(anyhow!("连接本机目标 {target} 超时")));
+            return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
         }
     };
     upstream.set_nodelay(true).ok();
 
     let Ok(tunnel_id) = u32::try_from(ctx.tunnel_id) else {
-        return (0, 0, Err(anyhow!("隧道 id 超出 u32 范围")));
+        return (0, 0, false, Err(anyhow!("隧道 id 超出 u32 范围")));
     };
     // 与远端路径同一套地址：访客实际连到的地址（NAT 后也准确），失败时退回监听端口
     let local = public
@@ -132,11 +136,12 @@ pub(super) async fn forward(
     if let Some(prefix) = prefix
         && let Err(err) = upstream.write_all(&prefix).await
     {
-        return (0, 0, Err(err).context("写入 PROXY 协议头失败"));
+        return (0, 0, false, Err(err).context("写入 PROXY 协议头失败"));
     }
 
     // 到这里才算「真的开了一条流」：目标已连上才计入 active/total
-    let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
+    // （active 已在准入时预占，这里接管并补计 total）
+    let _active = slot.into_active();
 
     // a = 公网连接，b = 目标：`a_to_b` 是用户上传，`b_to_a` 是回给用户的字节
     // 取消令牌与远端路径同一语义：隧道停用 / 删除时立刻收尾在途连接
@@ -173,7 +178,7 @@ pub(super) async fn forward(
             super::describe_relay_failure("访客侧", "本机目标", &failure)
         )),
     };
-    (bytes_in, bytes_out, result)
+    (bytes_in, bytes_out, true, result)
 }
 
 /// 本机归属的 UDP 会话：把「上游」从客户端流换成本地 connected socket

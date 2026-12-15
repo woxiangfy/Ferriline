@@ -13,10 +13,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use frl_proto::msg::ConfigSync;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -155,7 +154,7 @@ pub struct Registry {
     /// 派生。早先另存一张按 `session_id` 的表，两表必须同写，于是不得不约定加锁顺序
     /// （`inner` → `sessions`）防死锁，而且释放路径一漏就是「展示有、选路无」的漂移。
     /// 会话数在单机是几十到几百，扁平化遍历的代价远小于维护两张表。
-    sessions: Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
+    sessions: Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     /// 每个客户端当前在途的数据流数（含 UDP 会话），用于 `max_streams` 配额
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
     /// 选路策略，管理面改设置后热切换
@@ -184,6 +183,15 @@ struct SessionSlot {
 pub struct StreamSlot {
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
     client_id: i64,
+}
+
+/// 合并「选路 + 配额申请」的失败原因（调用方据此区分离线与超配额）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickError {
+    /// 客户端当前没有任何在线会话
+    Offline,
+    /// 该客户端并发流已达上限
+    Quota,
 }
 
 impl Drop for StreamSlot {
@@ -257,7 +265,7 @@ impl Registry {
         };
 
         let replaced: Vec<(u64, CancellationToken)> = {
-            let mut map = self.sessions.lock().await;
+            let mut map = self.sessions.write().unwrap_or_else(|err| err.into_inner());
             let slots = map.entry(client.id).or_default();
             let replaced: Vec<(u64, CancellationToken)> = slots
                 .iter()
@@ -298,7 +306,7 @@ impl Registry {
     /// 当前在线会话（同一客户端可能出现多条）
     pub async fn snapshot(&self) -> Vec<OnlineSession> {
         let mut list: Vec<OnlineSession> = {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             map.values()
                 .flatten()
                 .map(|slot| slot.info.clone())
@@ -310,20 +318,29 @@ impl Registry {
 
     /// 在线会话数（同一客户端的多条会话分别计数）
     pub async fn len(&self) -> usize {
-        self.sessions.lock().await.values().map(Vec::len).sum()
+        self.sessions
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     /// 在线客户端数（按客户端去重）
     pub async fn client_count(&self) -> usize {
-        self.sessions.lock().await.len()
+        self.sessions
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
     }
 
     /// 取客户端某条会话的句柄（按 [`Selection`] 选路；不在线时返回 `None`）
     ///
     /// 选路在「开一条新数据流」时发生，已在转发的流继续用它当初选中的会话——
     /// 中途把流搬到另一条会话会丢字节，收益远小于代价。
+    #[cfg(test)]
     pub async fn session_of(&self, client_id: i64) -> Option<Arc<dyn frl_transport::Session>> {
-        let map = self.sessions.lock().await;
+        let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
         let slots = map.get(&client_id)?;
         let picked = match self.selection() {
             Selection::PrimaryBackup => 0,
@@ -334,9 +351,91 @@ impl Registry {
         Some(Arc::clone(&slot.session))
     }
 
+    /// 选路并在同一次会话表读内申请流配额
+    ///
+    /// 开流热路径原来要进两次会话表锁（`try_acquire_stream` 查上限、`session_of` 选路）：
+    /// 高并发建连时两把锁串行化所有客户端。合并成一次读锁后，选路、上限读取与配额
+    /// 检查只取一次快照；`routed` 只在配额真的申请到时才累加。
+    ///
+    /// 返回 `(会话 id, 会话句柄, 流配额槽)`。`exclude` 是调用方要跳过的会话 id：
+    /// 开流/写流头失败后摘除该会话，再带它重试一次，避免重试选到刚判定坏掉的那条。
+    pub async fn pick_session_and_acquire(
+        &self,
+        client_id: i64,
+        exclude: &[u64],
+    ) -> Result<(u64, Arc<dyn frl_transport::Session>, StreamSlot), PickError> {
+        let (session_id, session, limit, routed) = {
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
+            let slots = map.get(&client_id).ok_or(PickError::Offline)?;
+            let candidates: Vec<&SessionSlot> = slots
+                .iter()
+                .filter(|slot| !exclude.contains(&slot.info.session_id))
+                .collect();
+            if candidates.is_empty() {
+                return Err(PickError::Offline);
+            }
+            let picked = match self.selection() {
+                Selection::PrimaryBackup => 0,
+                Selection::RoundRobin => {
+                    self.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len()
+                }
+            };
+            let slot = candidates.get(picked).ok_or(PickError::Offline)?;
+            (
+                slot.info.session_id,
+                Arc::clone(&slot.session),
+                slot.max_streams.load(Ordering::Relaxed),
+                Arc::clone(&slot.info.routed),
+            )
+        };
+        let mut streams = self.streams.lock().unwrap_or_else(|err| err.into_inner());
+        let count = streams.entry(client_id).or_insert(0);
+        if *count >= limit {
+            return Err(PickError::Quota);
+        }
+        *count += 1;
+        drop(streams);
+        routed.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            session_id,
+            session,
+            StreamSlot {
+                streams: Arc::clone(&self.streams),
+                client_id,
+            },
+        ))
+    }
+
+    /// 摘除一条在开流阶段失败的会话：移出选路表并取消它的控制面令牌
+    ///
+    /// 「尚未写出任何业务字节就失败」说明承载已经不可用（对端已死 / 驱动停滞 / 连接关闭）。
+    /// 留在表里的话主备会一直选中它，后续每条新连接都要先失败一次，直到 45s 看门狗判死；
+    /// 移出选路表立刻生效，取消令牌让该会话的控制面循环收尾并触发客户端重连。
+    pub async fn mark_failed(&self, client_id: i64, session_id: u64) -> bool {
+        let kick = {
+            let mut map = self.sessions.write().unwrap_or_else(|err| err.into_inner());
+            let Some(slots) = map.get_mut(&client_id) else {
+                return false;
+            };
+            let Some(pos) = slots
+                .iter()
+                .position(|slot| slot.info.session_id == session_id)
+            else {
+                return false;
+            };
+            let slot = slots.remove(pos);
+            if slots.is_empty() {
+                map.remove(&client_id);
+            }
+            slot.kick
+        };
+        kick.cancel();
+        true
+    }
+
     /// 某客户端当前各条会话的承载名（按建立顺序，管理面展示与排障用）
     pub async fn sessions_of(&self, client_id: i64) -> Vec<String> {
-        let map = self.sessions.lock().await;
+        let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
         match map.get(&client_id) {
             Some(slots) => slots.iter().map(|slot| slot.info.carrier.clone()).collect(),
             None => Vec::new(),
@@ -345,7 +444,12 @@ impl Registry {
 
     /// 在线客户端列表（用于配置变更后广播）
     pub async fn client_ids(&self) -> Vec<i64> {
-        self.sessions.lock().await.keys().cloned().collect()
+        self.sessions
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// 向在线客户端的所有会话推送配置快照；至少一条送成功即算成功
@@ -354,7 +458,7 @@ impl Registry {
     /// 通道满或会话已结束的丢弃即可，下次握手会带来最新快照。
     pub async fn push_config(&self, client_id: i64, sync: ConfigSync) -> bool {
         let senders: Vec<mpsc::Sender<ConfigSync>> = {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             match map.get(&client_id) {
                 Some(slots) => slots.iter().map(|slot| slot.config_tx.clone()).collect(),
                 None => return false,
@@ -376,7 +480,7 @@ impl Registry {
     /// （仍在注册表里计数，却不再响应）。
     pub async fn kick(&self, client_id: i64) -> bool {
         let kicks: Vec<CancellationToken> = {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             match map.get(&client_id) {
                 Some(slots) => slots.iter().map(|slot| slot.kick.clone()).collect(),
                 None => return false,
@@ -391,7 +495,7 @@ impl Registry {
     /// 更新某客户端生效的并发流上限（单客户端策略变更后调用）
     pub async fn set_max_streams(&self, client_id: i64, max_streams: u32) {
         let limits: Vec<Arc<AtomicUsize>> = {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             match map.get(&client_id) {
                 Some(slots) => slots
                     .iter()
@@ -409,13 +513,14 @@ impl Registry {
     ///
     /// 配额按客户端计（不是按会话）：同一个客户端的多条会话共用一份上限，
     /// 否则并行接入两条会话会把 `max_streams_per_client` 变相翻倍。
+    #[cfg(test)]
     pub async fn try_acquire_stream(
         &self,
         client_id: i64,
         fallback_max: u32,
     ) -> Option<StreamSlot> {
         let limit = {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             match map.get(&client_id).and_then(|slots| slots.first()) {
                 Some(slot) => slot.max_streams.load(Ordering::Relaxed),
                 None => fallback_max as usize,
@@ -435,14 +540,14 @@ impl Registry {
 }
 
 /// 从注册表移除一条会话，返回「该客户端是否已完全离线」
-async fn release(
-    sessions: &Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
+fn release(
+    sessions: &Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     streams: &Arc<StdMutex<HashMap<i64, usize>>>,
     session_id: u64,
     client_id: i64,
 ) -> bool {
     let offline = {
-        let mut map = sessions.lock().await;
+        let mut map = sessions.write().unwrap_or_else(|err| err.into_inner());
         match map.get_mut(&client_id) {
             Some(slots) => {
                 slots.retain(|slot| slot.info.session_id != session_id);
@@ -468,7 +573,7 @@ async fn release(
 
 /// 会话守卫：随会话结束自动从注册表移除自己那一条
 pub struct SessionGuard {
-    sessions: Arc<Mutex<HashMap<i64, Vec<SessionSlot>>>>,
+    sessions: Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     streams: Arc<StdMutex<HashMap<i64, usize>>>,
     session_id: u64,
     client_id: i64,
@@ -501,7 +606,6 @@ impl SessionGuard {
             self.session_id,
             self.client_id,
         )
-        .await
     }
 }
 
@@ -516,7 +620,7 @@ impl Drop for SessionGuard {
         let client_id = self.client_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                release(&sessions, &streams, session_id, client_id).await;
+                release(&sessions, &streams, session_id, client_id);
             });
         }
     }
@@ -804,5 +908,67 @@ mod tests {
         let sample = RttSample::default();
         sample.record(15, 100_000);
         assert_eq!(sample.fresh(90_000), Some(15));
+    }
+
+    /// 选路排除：重试时跳过已失败的会话，主备与轮转都只在剩余候选里选
+    #[tokio::test]
+    async fn pick_session_skips_excluded() {
+        let registry = Registry::new();
+        let (_first_guard, first) = add(&registry, 21, "tls", 8).await;
+        let (_second_guard, second) = add(&registry, 21, "quic", 8).await;
+        let first_id = registry.snapshot().await[0].session_id;
+
+        // 不带排除 → 主备取最早一条
+        let (id, session, _slot) = registry
+            .pick_session_and_acquire(21, &[])
+            .await
+            .expect("应有可用会话");
+        assert_eq!(id, first_id);
+        assert!(Arc::ptr_eq(&session, &first));
+
+        // 排除第一条 → 落到备线
+        let (id, session, _slot) = registry
+            .pick_session_and_acquire(21, &[first_id])
+            .await
+            .expect("排除后应选到另一条");
+        assert_ne!(id, first_id);
+        assert!(Arc::ptr_eq(&session, &second));
+
+        // 全部排除 → Offline 而不是继续选到坏会话
+        let all = vec![first_id, registry.snapshot().await[1].session_id];
+        assert!(matches!(
+            registry.pick_session_and_acquire(21, &all).await,
+            Err(PickError::Offline)
+        ));
+    }
+
+    /// 坏会话摘除：立即移出在线列表并取消控制面令牌（触发客户端重连）
+    #[tokio::test]
+    async fn mark_failed_removes_session_and_kicks_loop() {
+        let registry = Registry::new();
+        let handle: Arc<dyn frl_transport::Session> = Arc::new(FakeSession);
+        let (tx, rx) = mpsc::channel(1);
+        let (guard, kick) = registry
+            .insert(
+                &client(29),
+                "tls",
+                "127.0.0.1:1",
+                Arc::clone(&handle),
+                tx,
+                8,
+            )
+            .await;
+        drop(rx);
+        let session_id = registry.snapshot().await[0].session_id;
+
+        assert!(registry.mark_failed(29, session_id).await);
+        assert!(kick.is_cancelled(), "摘除必须取消控制面令牌让连接收尾");
+        assert_eq!(registry.len().await, 0);
+        assert!(registry.session_of(29).await.is_none());
+        // 重复摘除 / 未知会话 id 都不应报错或影响别人
+        assert!(!registry.mark_failed(29, session_id).await);
+        assert!(!registry.mark_failed(29, 9_999).await);
+        // 守卫收尾时该客户端已无会话 → 返回 true（写回离线）
+        assert!(guard.finish().await);
     }
 }

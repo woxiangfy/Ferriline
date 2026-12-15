@@ -131,8 +131,14 @@ pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoRespons
     );
     counter(
         &mut out,
+        "frl_sni_sniff_limited_total",
+        "域名隧道端口因首字节等待 / 嗅探解析阶段并发达到上限被立即断开的连接数（慢连接占满每端口名额）",
+        state.tunnels.sni_sniff_limited_total().await.to_string(),
+    );
+    counter(
+        &mut out,
         "frl_sni_unmatched_total",
-        "SNI 端口上没有匹配路由被断开的连接数",
+        "域名隧道端口上没有匹配路由被断开的连接数（TLS SNI / HTTP Host 共用）",
         state.tunnels.sni_unmatched_total().await.to_string(),
     );
     counter(

@@ -52,6 +52,13 @@ const RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 /// 同时把每条连接的发送侧内存上界压到默认值的五分之一。
 const SEND_WINDOW: u64 = 2 * 1024 * 1024;
 
+/// 单条 QUIC 会话允许的并发双向流上限
+///
+/// quinn 默认 100：第 101 条流会在 `open_bi().await` 里静默等待直到有流释放，
+/// 公网连接与任务会被无限期占用。按单连接高并发目标放宽到 4096（单流窗口 256 KiB，
+/// 最坏受连接级 `receive_window` 兜底）。
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 4096;
+
 /// 统一的传输参数：空闲超时 + keep-alive + 显式流控窗口
 ///
 /// 必须两端都设：QUIC 的真空闲超时取双方通告值的**较小者**，只设一端等于没设。
@@ -67,6 +74,7 @@ fn transport_config() -> Result<quinn::TransportConfig, Error> {
     transport.stream_receive_window(STREAM_RECEIVE_WINDOW.into());
     transport.receive_window(RECEIVE_WINDOW.into());
     transport.send_window(SEND_WINDOW);
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS));
     Ok(transport)
 }
 
@@ -299,6 +307,12 @@ mod tests {
         };
         // 连接级窗口至少要容得下两条满窗流，否则并发流会互相卡住
         assert!(RECEIVE_WINDOW as u64 >= 2 * STREAM_RECEIVE_WINDOW as u64);
+        const {
+            assert!(
+                MAX_CONCURRENT_BIDI_STREAMS >= 1024,
+                "并发流上限不应退回 quinn 默认的 100"
+            )
+        };
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

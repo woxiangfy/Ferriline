@@ -10,8 +10,90 @@ use anyhow::{Context, Result, anyhow, bail};
 use frl_proto::stream::StreamHead;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 use crate::store::{ConnLogEntry, now_ms};
+
+/// 在会话上开流并写入流头的整体超时
+///
+/// yamux driver 停滞、ack backlog 满或 QUIC 并发流上限满时 `open_stream` 会无限等待，
+/// 公网连接与 fd / 配额会被永久占住。与目标连接超时（`CONNECT_TIMEOUT`）同档即可。
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 开流接入阶段的失败原因（与 [`crate::registry::PickError`] 分开：后者是选路/配额）
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// 客户端没有任何在线会话
+    Offline,
+    /// 并发流配额已满
+    Quota,
+    /// 会话上开流 / 写流头失败（已摘除坏会话，必要时换另一条会话重试过一次）
+    OpenStream(anyhow::Error),
+}
+
+/// 在客户端会话上开流并写流头；尚未写出业务字节前失败会摘除该会话并换另一条重试一次
+///
+/// 选路 + 配额由 [`crate::registry::Registry::pick_session_and_acquire`] 原子完成。
+/// 若 `open_stream` 或写流头失败（含整体超时），这条承载已不可靠（半开 / 驱动停滞 /
+/// 对端已死），继续留着只会让主备永远选到坏会话：摘除它并在同客户端其它会话上重试一次；
+/// 若没有其它会话则直接失败，由客户端 supervisor 重连。
+///
+/// 重试只发生在「没写出任何业务字节」之前，不存在把同一条连接的字节拆到两条流上的问题。
+pub(crate) async fn open_tunnel_stream(
+    registry: &Registry,
+    client_id: i64,
+    head: &[u8],
+) -> Result<(frl_transport::BoxStream, crate::registry::StreamSlot), OpenError> {
+    let mut tried: Vec<u64> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    for _ in 0..2 {
+        let (session_id, session, slot) =
+            match registry.pick_session_and_acquire(client_id, &tried).await {
+                Ok(picked) => picked,
+                Err(crate::registry::PickError::Quota) => return Err(OpenError::Quota),
+                Err(crate::registry::PickError::Offline) => {
+                    // 首次选路就离线 → Offline；重试时已无其它会话 → 返回上次失败原因
+                    return Err(match last_err {
+                        Some(err) => OpenError::OpenStream(err),
+                        None => OpenError::Offline,
+                    });
+                }
+            };
+        // 开流 + 写流头是一个整体：任一步卡住都会占着配额，统一加超时兜住
+        let opened = timeout(STREAM_OPEN_TIMEOUT, async {
+            let mut stream = session
+                .open_stream()
+                .await
+                .map_err(|err| anyhow!("会话上开流失败：{err}"))?;
+            stream.write_all(head).await.context("写流头失败")?;
+            stream.flush().await.context("刷新流头失败")?;
+            Ok::<_, anyhow::Error>(stream)
+        })
+        .await;
+        match opened {
+            Ok(Ok(stream)) => return Ok((stream, slot)),
+            Ok(Err(err)) => {
+                // 先归还款配额槽再摘除会话/重试
+                drop(slot);
+                registry.mark_failed(client_id, session_id).await;
+                tried.push(session_id);
+                last_err = Some(err);
+            }
+            Err(_) => {
+                drop(slot);
+                registry.mark_failed(client_id, session_id).await;
+                tried.push(session_id);
+                last_err = Some(anyhow!(
+                    "会话上开流/写流头超时（{}s）",
+                    STREAM_OPEN_TIMEOUT.as_secs()
+                ));
+            }
+        }
+    }
+    Err(OpenError::OpenStream(
+        last_err.unwrap_or_else(|| anyhow!("没有可用会话")),
+    ))
+}
 
 /// 一条隧道监听的上下文
 pub(super) struct TunnelCtx {
@@ -50,8 +132,8 @@ pub(super) struct TunnelCtx {
 pub(crate) struct ActiveGuard(Arc<TunnelCounters>);
 
 impl ActiveGuard {
-    pub(crate) fn new(counters: Arc<TunnelCounters>) -> Self {
-        counters.active.fetch_add(1, Ordering::Relaxed);
+    /// 接管 [`AdmitSlot`] 已预占的 active 槽：这里只补计 `total`
+    fn adopted(counters: Arc<TunnelCounters>) -> Self {
         counters.total.fetch_add(1, Ordering::Relaxed);
         Self(counters)
     }
@@ -60,6 +142,59 @@ impl ActiveGuard {
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 准入预占的并发槽：从 `admit` 起就计入 `active`，未走到转发就被 drop 自动归还
+///
+/// 早先 `admit` 只读快照判断 `active >= max`，真正 +1 要等流建好之后：高并发 accept
+/// 下会有一批连接同时通过检查，实际并发小幅突破上限。改成进入转发前原子预占，
+/// 失败路径（ACL / 限速 / 开流失败等）靠 RAII 归还。
+pub(crate) struct AdmitSlot {
+    counters: Option<Arc<TunnelCounters>>,
+}
+
+impl AdmitSlot {
+    /// 原子申请一个并发槽（`max == 0` 表示不限）；超限返回 `None`
+    pub(crate) fn reserve(counters: Arc<TunnelCounters>, max: usize) -> Option<Self> {
+        if max == 0 {
+            counters.active.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // 手写 CAS 循环（`fetch_update` 在 MSRV 1.94 上被标为已弃用，改名后的
+            // `try_update` 需要 1.95）
+            let mut current = counters.active.load(Ordering::Relaxed);
+            loop {
+                if current >= max {
+                    return None;
+                }
+                match counters.active.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        Some(Self {
+            counters: Some(counters),
+        })
+    }
+
+    /// 这条连接真的建立了：转为常规在途守卫（补计 `total`，drop 时释放 `active`）
+    pub(crate) fn into_active(mut self) -> ActiveGuard {
+        let counters = self.counters.take().expect("AdmitSlot 只能 commit 一次");
+        ActiveGuard::adopted(counters)
+    }
+}
+
+impl Drop for AdmitSlot {
+    fn drop(&mut self) {
+        if let Some(counters) = &self.counters {
+            counters.active.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -226,15 +361,15 @@ pub(super) async fn accept_loop(
         match accepted {
             Ok((socket, peer)) => {
                 // 三条接入闸门（限速 / 来源 / 健康）在 admit 里，分流路径也必须过它
-                if !admit(&ctx, peer) {
+                let Some(slot) = admit(&ctx, peer) else {
                     continue;
-                }
+                };
                 if let Err(err) = socket.set_nodelay(true) {
                     tracing::debug!(error = %err, "设置 TCP_NODELAY 失败");
                 }
                 let ctx = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    if let Err(err) = forward(&ctx, socket, peer).await {
+                    if let Err(err) = forward(&ctx, socket, peer, slot).await {
                         tracing::debug!(
                             tunnel_id = ctx.tunnel_id,
                             %peer,
@@ -282,33 +417,70 @@ impl Gate {
     }
 }
 
-/// 接入决策：来源 ACL → 国家名单 → 目标健康 → accept 限速
+/// 接入决策：来源 ACL → 国家名单 → 目标健康 → 并发槽预占 → accept 限速
 ///
 /// 四道必须放在同一个函数里，因为**监听不一定归单条隧道所有**：SNI 分流端口由路由表
 /// 共享，连接在 `sni::handle` 里直接进入 `forward`，根本走不到 per-tunnel 的 accept
-/// 循环。初版把三道闸门写在 accept 循环里，结果 SNI 隧道的 ACL、accept 限速与
-/// 健康摘除全部静默失效（复审 R1）——配置看着生效，实际谁都能连。
+/// 循环。
+///
+/// 顺序理由：
+/// 1. 纯策略判定（ACL / 国家 / 健康）放最前：被拒连接不占并发槽、不消耗 accept 令牌，
+///    否则被拒洪水会在 ACL/健康拒绝前先把合法连接挤成 `tunnel_limit`（旧实现先预占槽）；
+/// 2. 并发槽原子预占：失败同样不消耗 accept 令牌；
+/// 3. accept 限速最后：只统计真正会进入转发的连接。
+pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> Option<AdmitSlot> {
+    let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
+    let max = ctx.max_conns.load(Ordering::Relaxed);
+    if let Some(gate) = policy_gate(&ctx.policy, &ctx.health, &ctx.geo, &ctx.security, peer) {
+        reject_gate(ctx, peer, gate, max, per_sec);
+        return None;
+    }
+    let Some(slot) = AdmitSlot::reserve(Arc::clone(&ctx.counters), max) else {
+        reject_gate(ctx, peer, Gate::TunnelLimit, max, per_sec);
+        return None;
+    };
+    if !ctx.rate.allow(per_sec) {
+        // slot 随作用域丢弃归还预占的 active
+        reject_gate(ctx, peer, Gate::RateLimit, max, per_sec);
+        return None;
+    }
+    Some(slot)
+}
+
+/// 纯策略判定：ACL → 国家名单 → 目标健康（不占任何名额、不消耗限速令牌）
 ///
 /// 顺序理由：被来源规则拒绝的连接不能消耗 accept 配额，否则持续扫描可以把合法访客
-/// 挡在限速之外；目标已判死时同样不消耗配额。限速只统计真正会进入转发的连接。
-pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
-    let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
-    let limit = ConnLimit {
-        max: ctx.max_conns.load(Ordering::Relaxed),
-        active: ctx.counters.active.load(Ordering::Relaxed),
-    };
-    let Some(gate) = gate(&GateInput {
-        per_sec,
-        rate: &ctx.rate,
-        policy: &ctx.policy,
-        health: &ctx.health,
-        geo: &ctx.geo,
-        security: &ctx.security,
-        peer,
-        limit,
-    }) else {
-        return true;
-    };
+/// 挡在限速之外；目标已判死时同样不消耗配额。
+fn policy_gate(
+    policy: &SourcePolicy,
+    health: &super::health::HealthCell,
+    geo: &crate::geo::GeoStore,
+    security: &Security,
+    peer: SocketAddr,
+) -> Option<Gate> {
+    // 来源白/黑名单：不匹配就直接断开。判定结果带出「命中哪一条规则」，
+    // 拒绝入表要用它写文案。
+    if let Some(verdict) = policy.acl_verdict(peer.ip())
+        && verdict != crate::acl::AclVerdict::Allow
+    {
+        // 直接丢弃即可：不写流头，客户端侧不会为此建流
+        return Some(Gate::Acl(verdict));
+    }
+    // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库
+    let verdict = policy.country_gate(peer.ip(), geo, security.global_geo());
+    if verdict != super::policy::CountryGate::Allow {
+        return Some(Gate::Geo(verdict));
+    }
+    // 目标已被客户端判定不可达：握手照收再立刻断开，用户侧表现为「秒失败」
+    // 而不是等到超时。这里读的是最近一次上报的聚合值，过期会自动回到 unknown。
+    if health.is_down() {
+        return Some(Gate::TargetDown);
+    }
+    None
+}
+
+/// 被闸门拒绝的连接：计数、按原因打日志、按开关注入拒绝日志
+fn reject_gate(ctx: &TunnelCtx, peer: SocketAddr, gate: Gate, max: usize, per_sec: u32) {
     ctx.counters.drop_inc(gate.reason());
     match gate {
         Gate::Acl(verdict) => {
@@ -348,8 +520,8 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
         Gate::TunnelLimit => tracing::debug!(
             tunnel_id = ctx.tunnel_id,
             %peer,
-            max = limit.max,
-            active = limit.active,
+            max,
+            active = ctx.counters.active.load(Ordering::Relaxed),
             "隧道并发连接已达上限，已拒绝连接"
         ),
         // 与 TargetDown / TunnelLimit 同档：accept 限速默认 200/秒（`Balanced` 预设），
@@ -362,7 +534,6 @@ pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> bool {
             "公网 accept 速率超限，已丢弃连接"
         ),
     }
-    false
 }
 
 /// 一条「被闸门拒绝」的连接日志
@@ -372,10 +543,11 @@ pub(super) fn denied_entry(ctx: &TunnelCtx, peer: SocketAddr, text: String) -> C
     ConnLogEntry::denied(ctx.tunnel_id, ctx.client_id, peer, text)
 }
 
-/// 闸门输入
+/// 闸门测试输入（把生产里分成三步的「策略判定 → 并发槽 → 限速」串起来做单测）
 ///
 /// 参数多且分两类（策略 vs 运行态），打包成结构体：散着传既触发 clippy 的
 /// `too_many_arguments`，也看不出哪个值是配置、哪个是当场快照。
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct GateInput<'a> {
     pub per_sec: u32,
@@ -390,6 +562,7 @@ pub(super) struct GateInput<'a> {
 }
 
 /// 隧道级并发上限的当场快照
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ConnLimit {
     /// `0` = 不限（`tunnels.max_conns` 的默认值）
@@ -398,6 +571,7 @@ pub(super) struct ConnLimit {
     pub active: usize,
 }
 
+#[cfg(test)]
 impl ConnLimit {
     fn exceeded(self) -> bool {
         self.max > 0 && self.active >= self.max
@@ -407,7 +581,9 @@ impl ConnLimit {
 /// 闸门判定；`None` 表示放行
 ///
 /// 抽出来是为了让单测能钉住顺序：ACL/Geo/健康/连接上限拒绝后，accept 限速的令牌
-/// 必须原样保留——否则扫描流量能把合法访客挡在限速之外。
+/// 必须原样保留——否则扫描流量能把合法访客挡在限速之外。生产路径的等价顺序在
+/// [`admit`] 里逐步执行（策略判定 → 并发槽预占 → 限速），这里按同一顺序串起来测。
+#[cfg(test)]
 fn gate(input: &GateInput<'_>) -> Option<Gate> {
     let GateInput {
         per_sec,
@@ -419,23 +595,8 @@ fn gate(input: &GateInput<'_>) -> Option<Gate> {
         peer,
         limit,
     } = *input;
-    // 来源白/黑名单：不匹配就直接断开。放在限速之前，被拒来源不消耗配额。
-    // 判定结果带出「命中哪一条规则」，拒绝入表要用它写文案。
-    if let Some(verdict) = policy.acl_verdict(peer.ip())
-        && verdict != crate::acl::AclVerdict::Allow
-    {
-        // 直接丢弃即可：不写流头，客户端侧不会为此建流
-        return Some(Gate::Acl(verdict));
-    }
-    // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库
-    let verdict = policy.country_gate(peer.ip(), geo, security.global_geo());
-    if verdict != super::policy::CountryGate::Allow {
-        return Some(Gate::Geo(verdict));
-    }
-    // 目标已被客户端判定不可达：握手照收再立刻断开，用户侧表现为「秒失败」
-    // 而不是等到超时。这里读的是最近一次上报的聚合值，过期会自动回到 unknown。
-    if health.is_down() {
-        return Some(Gate::TargetDown);
+    if let Some(gate) = policy_gate(policy, health, geo, security, peer) {
+        return Some(gate);
     }
     // 隧道级并发上限：单条热门隧道不能吃掉整个客户端的流配额（噪声邻居）。
     // 在 accept 限速之前判：超限的连接不该再消耗每秒新建配额
@@ -450,52 +611,63 @@ fn gate(input: &GateInput<'_>) -> Option<Gate> {
 }
 
 /// 一条公网连接：开流 → 写流头 → 双向转发 → 结算统计与连接日志
-pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr) -> Result<()> {
+///
+/// 只有真正进入转发（开流成功 / 本机目标连上，`AdmitSlot::into_active` 之后）的连接
+/// 才写 `connection_logs`；在闸门之后、转发之前就失败的（客户端离线、配额满、开流失败、
+/// 本机目标连不上）只计入 `dropped_by_reason` / `failed`，不再各占一行日志——
+/// 否则扫描与目标故障会把 200 万行上限刷满，把真正有用的连接记录挤掉。
+pub(super) async fn forward(
+    ctx: &TunnelCtx,
+    public: TcpStream,
+    peer: SocketAddr,
+    slot: AdmitSlot,
+) -> Result<()> {
     let started = Instant::now();
     let started_at = now_ms();
     let mut bytes_in = 0u64;
     let mut bytes_out = 0u64;
+    let mut entered = false;
 
     let result = async {
         // 本机归属：没有客户端会话可开，服务端自己连目标（`tunnel/local.rs`）
         if ctx.local {
-            let (copied_in, copied_out, outcome) = super::local::forward(ctx, public, peer).await;
+            let (copied_in, copied_out, local_entered, outcome) =
+                super::local::forward(ctx, public, peer, slot).await;
             bytes_in = copied_in;
             bytes_out = copied_out;
+            entered = local_entered;
             return outcome;
         }
-        // 并发流配额：超出单客户端上限时拒绝，不占用会话资源
-        let global_max = ctx.security.current().settings.max_streams_per_client;
-        let Some(_slot) = ctx
-            .registry
-            .try_acquire_stream(ctx.client_id, global_max)
-            .await
-        else {
-            bail!("客户端 {} 并发流已达上限", ctx.client_name);
-        };
-        let Some(session) = ctx.registry.session_of(ctx.client_id).await else {
-            bail!("客户端 {} 不在线", ctx.client_name);
-        };
-        let mut tunnel = session.open_stream().await.context("会话上开流失败")?;
-
         let tunnel_id = u32::try_from(ctx.tunnel_id).context("隧道 id 超出 u32 范围")?;
         // 真实来源地址随流头下发：客户端据此在连上内网目标后写一段 PROXY 前缀。
         // `local_addr` 是访客实际连到的地址（NAT 后也准确），失败时退回监听端口。
         let local = public
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.public_port)));
-        let head = StreamHead::tcp(tunnel_id, ctx.policy.proxy_mode(), peer, local);
-        // 必须在写流头这一步就把首帧发出去：yamux 惰性建流，不写对端永远 accept 不到
-        tunnel
-            .write_all(&head.encode())
-            .await
-            .context("写流头失败")?;
-        tunnel.flush().await.context("刷新流头失败")?;
+        let head = StreamHead::tcp(tunnel_id, ctx.policy.proxy_mode(), peer, local).encode();
+        // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条重试一次。
+        // 此处失败都还没写出任何业务字节，因此能安全重试；对应原因计入 dropped。
+        let (tunnel, _slot) = match open_tunnel_stream(&ctx.registry, ctx.client_id, &head).await {
+            Ok(opened) => opened,
+            Err(OpenError::Offline) => {
+                ctx.counters.drop_inc(DropReason::Offline);
+                bail!("客户端 {} 不在线", ctx.client_name)
+            }
+            Err(OpenError::Quota) => {
+                ctx.counters.drop_inc(DropReason::Quota);
+                bail!("客户端 {} 并发流已达上限", ctx.client_name)
+            }
+            Err(OpenError::OpenStream(err)) => {
+                ctx.counters.drop_inc(DropReason::OpenStream);
+                return Err(err.context(format!("客户端 {} 开流失败", ctx.client_name)));
+            }
+        };
 
         // 到这里才算「真的开了一条流」：`active`/`total` 从这一刻开始计。
         // 放在函数开头会把「客户端离线、配额用尽、开流失败」也当成连接，
-        // 让「累计连接数」变成「尝试数」。
-        let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
+        // 让「累计连接数」变成「尝试数」。active 已在准入时预占，这里接管并补计 total。
+        let _active = slot.into_active();
+        entered = true;
 
         // 双向转发交给 `relay`：语义与 `copy_bidirectional` 一致，另加「一侧
         // 半关闭后另一侧静默超时」的兜底。对端迟迟不回 FIN 时由我们主动收尾，
@@ -553,17 +725,20 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         // 失败连接不抬高 total，但要单独计数：流量聚合的成功率曲线靠它
         ctx.counters.fail_inc();
     }
-    ctx.connlog.record(ConnLogEntry {
-        tunnel_id: ctx.tunnel_id,
-        client_id: ctx.client_id,
-        remote: peer.to_string(),
-        started_at,
-        ended_at: now_ms(),
-        bytes_in: bytes_in as i64,
-        bytes_out: bytes_out as i64,
-        error: result.as_ref().err().map(|err| err.to_string()),
-        stage: crate::store::STAGE_CONN,
-    });
+    // 只有进入转发的连接才写连接日志：未进入转发的失败只进指标（见函数文档）
+    if entered {
+        ctx.connlog.record(ConnLogEntry {
+            tunnel_id: ctx.tunnel_id,
+            client_id: ctx.client_id,
+            remote: peer.to_string(),
+            started_at,
+            ended_at: now_ms(),
+            bytes_in: bytes_in as i64,
+            bytes_out: bytes_out as i64,
+            error: result.as_ref().err().map(|err| err.to_string()),
+            stage: crate::store::STAGE_CONN,
+        });
+    }
     // 每条连接一行，量大时开 debug 才可见
     tracing::debug!(
         tunnel_id = ctx.tunnel_id,
@@ -571,6 +746,7 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         secs = started.elapsed().as_secs(),
         bytes_in,
         bytes_out,
+        entered,
         "公网连接结束"
     );
     result
@@ -960,6 +1136,38 @@ mod tests {
             crate::tunnel::describe_relay_failure("访客侧", "本机目标", &other).contains("9999"),
             "未知错误码要带上原文与错误码"
         );
+    }
+
+    /// 准入预占必须原子生效：超限直接拒绝，失败/未建流路径归还 active，只有建流才计 total
+    #[test]
+    fn admit_slot_reserves_active_atomically() {
+        let counters = Arc::new(TunnelCounters::default());
+        let first = AdmitSlot::reserve(Arc::clone(&counters), 2).expect("第一个槽应成功");
+        let second = AdmitSlot::reserve(Arc::clone(&counters), 2).expect("第二个槽应成功");
+        assert_eq!(counters.active.load(Ordering::Relaxed), 2);
+        assert!(
+            AdmitSlot::reserve(Arc::clone(&counters), 2).is_none(),
+            "达到上限后必须直接拒绝（不再先查后加）"
+        );
+        drop(first);
+        assert_eq!(
+            counters.active.load(Ordering::Relaxed),
+            1,
+            "未建流归还 active"
+        );
+        assert_eq!(counters.total.load(Ordering::Relaxed), 0, "预占不计 total");
+        let active = second.into_active();
+        assert_eq!(
+            counters.total.load(Ordering::Relaxed),
+            1,
+            "建流后补计 total"
+        );
+        drop(active);
+        assert_eq!(counters.active.load(Ordering::Relaxed), 0);
+        // 0 = 不限：再多也放行
+        let unbounded = AdmitSlot::reserve(Arc::clone(&counters), 0).expect("不限应放行");
+        drop(unbounded);
+        assert_eq!(counters.active.load(Ordering::Relaxed), 0);
     }
 
     /// S3：隧道级并发上限满了就拒，且不消耗 accept 配额（与 ACL/Geo/健康同口径）

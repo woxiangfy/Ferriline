@@ -635,6 +635,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
             kind: "sni",
             public_port: 31_010,
             sni_host: "Site.Example.COM",
+            protocol: Some("http"),
             target_host: "127.0.0.1",
             target_port: 8443,
             allow_cidrs: "10.0.0.0/8",
@@ -665,6 +666,7 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
     assert_eq!(row.deny_countries, "RU");
     assert_eq!(row.rate_kbps, 512);
     assert_eq!(row.proxy_proto, "v1", "PROXY 模式要随快照一起回滚");
+    assert_eq!(row.protocol, "http", "域名协议要随快照一起回滚");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -693,6 +695,7 @@ async fn concurrent_net_policy_updates_keep_both_fields() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .unwrap();
@@ -862,6 +865,7 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
         proxy_proto: "none",
         max_conns: 0,
         log_denied: -1,
+        protocol: None,
     };
     let tcp = store
         .add_tunnel(owner, "ssh", "tcp", 20_030, "127.0.0.1", 22)
@@ -970,6 +974,7 @@ async fn tunnel_param_validation_is_store_side() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         }
     }
 
@@ -1038,6 +1043,7 @@ async fn tunnel_proxy_proto_is_validated_and_target_consistent() {
             proxy_proto: proxy,
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         }
     }
 
@@ -1239,6 +1245,7 @@ async fn tunnel_patch_validates_everything_before_writing() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .unwrap();
@@ -1335,6 +1342,7 @@ async fn tunnel_patch_checks_proxy_mode_against_the_new_target() {
         proxy_proto: proxy,
         max_conns: 0,
         log_denied: -1,
+        protocol: None,
     };
     store
         .add_tunnel_full(spec("web", 20_070, 8080, "v1"))
@@ -1412,6 +1420,7 @@ async fn tunnel_max_conns_round_trip_and_guards() {
         rate_kbps: 0,
         max_conns,
         log_denied: -1,
+        protocol: None,
         proxy_proto: "none",
     };
 
@@ -1478,7 +1487,7 @@ async fn tunnel_max_conns_round_trip_and_guards() {
             .unwrap()
     );
     let bundle = store.export_config().await.unwrap();
-    assert_eq!(bundle.version, 9);
+    assert_eq!(bundle.version, 10);
     let exported = bundle
         .tunnels
         .iter()
@@ -1515,6 +1524,7 @@ async fn tunnel_log_denied_round_trip_and_bundle() {
             proxy_proto: "none",
             max_conns: 0,
             log_denied: -1,
+            protocol: None,
         })
         .await
         .unwrap();
@@ -2070,5 +2080,208 @@ async fn schedule_pause_window_never_fires() {
         1
     );
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 19 册（ADR-019）：域名隧道 protocol 默认值双轨、校验、PATCH 与 bundle v10
+#[tokio::test]
+async fn domain_tunnel_protocol_defaults_validation_patch_and_bundle() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+
+    let spec = |name: &'static str,
+                kind: &'static str,
+                host: &'static str,
+                port: u16,
+                protocol: Option<&'static str>| TunnelSpec {
+        client_id: client,
+        name,
+        kind,
+        public_port: port,
+        sni_host: host,
+        target_host: "127.0.0.1",
+        target_port: 8080,
+        allow_cidrs: "",
+        deny_cidrs: "",
+        allow_countries: "",
+        deny_countries: "",
+        rate_kbps: 0,
+        max_conns: 0,
+        log_denied: -1,
+        proxy_proto: "none",
+        protocol,
+    };
+
+    // D2：sni 未传 protocol 时新建填 both；显式传值按值落库
+    let default_sni = store
+        .add_tunnel_full(spec("site-default", "sni", "a.example.com", 20_100, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .tunnel_by_id(default_sni)
+            .await
+            .unwrap()
+            .unwrap()
+            .protocol,
+        "both",
+        "新建域名隧道缺省必须两者都接受，不能退回 DB 默认 tls"
+    );
+    let http_sni = store
+        .add_tunnel_full(spec(
+            "site-http",
+            "sni",
+            "b.example.com",
+            20_100,
+            Some("http"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .tunnel_by_id(http_sni)
+            .await
+            .unwrap()
+            .unwrap()
+            .protocol,
+        "http"
+    );
+
+    // 非 sni：默认/显式 tls 通过，传非 tls 一律 422（TunnelInvalid）
+    let tcp = store
+        .add_tunnel_full(spec("ssh", "tcp", "", 20_101, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tunnel_by_id(tcp).await.unwrap().unwrap().protocol,
+        "tls"
+    );
+    assert!(
+        store
+            .add_tunnel_full(spec("tcp-tls", "tcp", "", 20_102, Some("tls")))
+            .await
+            .is_ok()
+    );
+    for bad in ["http", "both"] {
+        let err = store
+            .add_tunnel_full(spec("tcp-bad", "tcp", "", 20_103, Some(bad)))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+    }
+    let err = store
+        .add_tunnel_full(spec(
+            "site-bad",
+            "sni",
+            "c.example.com",
+            20_100,
+            Some("udp"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
+
+    // D5-B：PATCH 可改协议（只影响路由过滤）；非法值/非 sni 改 http 拒绝且不留半更新
+    assert!(
+        store
+            .patch_tunnel(
+                http_sni,
+                TunnelPatch {
+                    protocol: Some("tls"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .tunnel_by_id(http_sni)
+            .await
+            .unwrap()
+            .unwrap()
+            .protocol,
+        "tls"
+    );
+    let err = store
+        .patch_tunnel(
+            http_sni,
+            TunnelPatch {
+                protocol: Some("bogus"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("protocol"), "{err}");
+    let err = store
+        .patch_tunnel(
+            tcp,
+            TunnelPatch {
+                protocol: Some("http"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("protocol"), "{err}");
+    assert_eq!(
+        store
+            .tunnel_by_id(http_sni)
+            .await
+            .unwrap()
+            .unwrap()
+            .protocol,
+        "tls"
+    );
+
+    // bundle v10 导出带 protocol；导入保持；旧 bundle 缺该键按 tls 还原
+    assert!(
+        store
+            .set_tunnel_protocol(http_sni, Some("http"))
+            .await
+            .unwrap()
+    );
+    let bundle = store.export_config().await.unwrap();
+    assert_eq!(bundle.version, 10);
+    let exported = bundle
+        .tunnels
+        .iter()
+        .find(|tunnel| tunnel.name == "site-http")
+        .expect("导出应包含 site-http");
+    assert_eq!(exported.protocol, "http");
+
+    let (other_store, other_dir) = temp_store().await;
+    other_store.import_config(&bundle).await.unwrap();
+    let imported = other_store
+        .tunnels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "site-http")
+        .expect("导入应恢复 site-http");
+    assert_eq!(imported.protocol, "http");
+
+    let mut old = serde_json::to_value(&bundle).unwrap();
+    for tunnel in old["tunnels"].as_array_mut().unwrap() {
+        tunnel.as_object_mut().unwrap().remove("protocol");
+    }
+    let old_bundle: ConfigBundle = serde_json::from_value(old).unwrap();
+    let (old_store, old_dir_2) = temp_store().await;
+    old_store.import_config(&old_bundle).await.unwrap();
+    let restored = old_store
+        .tunnels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "site-http")
+        .expect("旧 bundle 导入应恢复 site-http");
+    assert_eq!(
+        restored.protocol, "tls",
+        "旧 bundle 缺 protocol 按 tls 还原"
+    );
+
+    let _ = std::fs::remove_dir_all(other_dir);
+    let _ = std::fs::remove_dir_all(old_dir_2);
     let _ = std::fs::remove_dir_all(dir);
 }

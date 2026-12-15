@@ -50,7 +50,7 @@ pub(super) async fn serve_session(
     peer: SocketAddr,
     carrier: String,
     secure: bool,
-    promised: Vec<String>,
+    promised: Arc<[String]>,
 ) -> Result<()> {
     // 首条入站流固定为控制流
     let mut ctrl = timeout(HELLO_TIMEOUT, session.accept_stream())
@@ -121,7 +121,8 @@ pub(super) async fn serve_session(
             config_revision: 0,
             max_streams,
             // 只承诺这个端口真能服务的方式：客户端据此不再白试不支持的那些
-            carriers: promised,
+            // 在这里（鉴权通过、会话真正建立）才落成 `Vec`，接入阶段只传共享切片
+            carriers: promised.to_vec(),
         },
     )
     .await?;

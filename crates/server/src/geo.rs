@@ -682,10 +682,9 @@ impl GeoStore {
         }
     }
 
-    /// 库快照代际：每成功加载一次 +1（状态展示用；上层如有按 IP 的缓存须以它为键之一）
-    #[cfg(test)]
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+    /// 库快照代际：每成功加载一次 +1（展示与按 IP 缓存校验用）
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// 加载（或重载）库文件；成功后整体替换快照，失败保留上一份

@@ -22,6 +22,7 @@ PORT_TCP=${PORT_TCP:-10012}
 PORT_TCP2=${PORT_TCP2:-10013}
 PORT_DEAD=${PORT_DEAD:-10014}
 PORT_SNI_GUARD=${PORT_SNI_GUARD:-18444}
+PORT_HTTP=${PORT_HTTP:-18445}
 PORT_UDP=${PORT_UDP:-10015}
 PORT_UDP_GUARD=${PORT_UDP_GUARD:-10016}
 PORT_UDP_ECHO=${PORT_UDP_ECHO:-19013}
@@ -149,6 +150,28 @@ create_tunnel sni-a udp-plain udp "127.0.0.1:$PORT_UDP_ECHO" "$PORT_UDP" >"$LOGS
 create_tunnel sni-a udp-guarded udp "127.0.0.1:$PORT_UDP_ECHO" "$PORT_UDP_GUARD" \
   '"allow_cidrs":"10.0.0.0/8"' >"$LOGS/t8.log" 2>&1 || die "新增带 ACL 的 udp 隧道失败"
 
+# 19 册（ADR-019）：域名隧道协议过滤用
+# 9 = 只接受 HTTP（Host），10 = 缺省 both（按 SNI 或 Host 均可），11 = 只接受 TLS（SNI）
+out=$(create_tunnel sni-a http-site sni "127.0.0.1:$PORT_ECHO" "$PORT_HTTP" \
+  '"sni_host":"http.example.com","protocol":"http"') || die "新增 http 域名隧道失败：$out"
+case "$out" in
+  *'"protocol":"http"'*) : ;;
+  *) die "http-site 协议应回显 http：$out" ;;
+esac
+out=$(create_tunnel sni-a both-site sni "127.0.0.1:$PORT_ECHO" "$PORT_HTTP" \
+  '"sni_host":"both.example.com"') || die "新增默认协议域名隧道失败：$out"
+case "$out" in
+  *'"protocol":"both"'*) : ;;
+  *) die "新建域名隧道缺省协议必须是 both（D2）：$out" ;;
+esac
+out=$(create_tunnel sni-a tls-only sni "127.0.0.1:$PORT_ECHO" "$PORT_SNI" \
+  '"sni_host":"tls.example.com","protocol":"tls"') || die "新增 tls 域名隧道失败：$out"
+case "$out" in
+  *'"protocol":"tls"'*) : ;;
+  *) die "tls-only 协议应回显 tls：$out" ;;
+esac
+ok "新增 3 条域名隧道（HTTP 专用 / 默认 both / TLS 专用）"
+
 # 明确拒绝「配了不会生效」的写法：udp 限速、通配符 sni_host（复审 R3 / R8）
 out=$(create_tunnel sni-a udp-rate udp "127.0.0.1:$PORT_UDP_ECHO" 10017 '"rate_kbps":64')
 case "$out" in
@@ -179,20 +202,24 @@ while :; do
     *'frl_clients_online 1'*) ready=$((ready + 1)) ;;
   esac
   case "$metrics" in
-    *'frl_tunnels_running 8'*) ready=$((ready + 1)) ;;
+    *'frl_tunnels_running 11'*) ready=$((ready + 1)) ;;
   esac
   if [ "$ready" -eq 2 ]; then break; fi
-  [ "$SECONDS" -lt "$deadline" ] || die "客户端或 8 条隧道未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "客户端或 11 条隧道未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
-ok "客户端上线，8 条隧道 running（含 3 条 sni、2 条 udp）"
-wait_client_tunnels "$LOGS/client.log" 8 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
+ok "客户端上线，11 条隧道 running（含 6 条域名、2 条 udp）"
+wait_client_tunnels "$LOGS/client.log" 11 || die "客户端未在 ${WAIT_SECS}s 内应用隧道表"
 
 # 后续 SNI 断言靠它发 ClientHello：缺了会表现为「计数一直是 0」，先给个明确报错
 command -v openssl >/dev/null 2>&1 || die "缺少 openssl（sni 分流验收要用它发 ClientHello）"
 
 metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | head -1; }
 total_of() { metric "frl_tunnel_total{tunnel=\"$1\"" | awk '{print $2}'; }
+metric_num() {
+  body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | grep -v '^#' | head -1 | awk '{print $2}'
+}
+reason_count() { metric_num "frl_tunnel_dropped_reason_total{tunnel=\"$1\",kind=\"sni\",reason=\"$2\"}"; }
 
 step "SNI 分流：alpha / beta 各自的计数"
 # 只发 ClientHello 就走：对端是 echo 而非 TLS，握手必然失败，但分流已经发生
@@ -215,6 +242,65 @@ openssl s_client -connect "127.0.0.1:$PORT_SNI" -servername nobody.example.com -
 sleep 0.4
 [ "$(total_of 1)" = "1" ] && [ "$(total_of 2)" = "1" ] || die "无匹配流量污染了隧道计数"
 ok "无匹配连接被丢弃（两条 sni 计数均未增长）"
+
+step "域名隧道（19 册）：HTTP 按 Host 命中 / 未命中只计数 / 协议不符按隧道丢弃"
+# 缺省协议的域名隧道（id 10，both）收到 HTTP：计数 +1
+curl -s -o /dev/null --max-time 3 -H 'Host: both.example.com' "http://127.0.0.1:$PORT_HTTP/" \
+  >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 10)" = "1" ] || die "both.example.com HTTP 应命中隧道 10，实际 $(total_of 10)"
+ok "HTTP Host both.example.com → 隧道 10（缺省 both）"
+
+# protocol=http（id 9）收到 HTTP：命中计数 +1
+curl -s -o /dev/null --max-time 3 -H 'Host: http.example.com' "http://127.0.0.1:$PORT_HTTP/" \
+  >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 9)" = "1" ] || die "http.example.com HTTP 应命中隧道 9，实际 $(total_of 9)"
+ok "HTTP Host http.example.com → 隧道 9（protocol=http）"
+
+# 同端口另一域名走 TLS（both）：按 SNI 命中隧道 10，计数 +1
+openssl s_client -connect "127.0.0.1:$PORT_HTTP" -servername both.example.com -quiet \
+  </dev/null >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 10)" = "2" ] || die "both.example.com TLS 应再命中隧道 10，实际 $(total_of 10)"
+ok "TLS SNI both.example.com → 隧道 10（同端口 http / tls 各自命中）"
+
+# protocol=http 收到 TLS：协议不符，按隧道计 reason=protocol，不建流
+openssl s_client -connect "127.0.0.1:$PORT_HTTP" -servername http.example.com -quiet \
+  </dev/null >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 9)" = "1" ] || die "协议不符不应建流，隧道 9 计数变了：$(total_of 9)"
+[ "$(reason_count 9 protocol)" = "1" ] \
+  || die "隧道 9 应计协议不符 1 次，实际 $(reason_count 9 protocol)"
+ok "protocol=http 的域名收到 TLS → 断开并计 reason=protocol"
+
+# protocol=tls（id 11）收到明文 HTTP：协议不符；收到 TLS：正常命中
+curl -s -o /dev/null --max-time 3 -H 'Host: tls.example.com' "http://127.0.0.1:$PORT_SNI/" \
+  >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 11)" = "0" ] || die "protocol=tls 收到 HTTP 不应建流：$(total_of 11)"
+[ "$(reason_count 11 protocol)" = "1" ] \
+  || die "隧道 11 应计协议不符 1 次，实际 $(reason_count 11 protocol)"
+openssl s_client -connect "127.0.0.1:$PORT_SNI" -servername tls.example.com -quiet \
+  </dev/null >/dev/null 2>&1 || true
+sleep 0.5
+[ "$(total_of 11)" = "1" ] || die "tls.example.com TLS 应命中隧道 11，实际 $(total_of 11)"
+ok "protocol=tls 的域名收到 HTTP → 断开并计 reason=protocol；TLS 正常命中"
+
+# 未命中域名（HTTP）：不落到任何隧道，只加 frl_sni_unmatched_total
+before_unmatched=$(metric_num frl_sni_unmatched_total)
+curl -s -o /dev/null --max-time 3 -H 'Host: nobody.example.com' "http://127.0.0.1:$PORT_HTTP/" \
+  >/dev/null 2>&1 || true
+# 4 KiB 非 HTTP 字节同样按未命中断开，计数不变
+"$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_HTTP" --bytes 4096 --conns 1 \
+  >/dev/null 2>&1 || true
+sleep 0.6
+after_unmatched=$(metric_num frl_sni_unmatched_total)
+[ "$after_unmatched" -ge "$((before_unmatched + 2))" ] \
+  || die "未命中域名/非 HTTP 字节应各加 1（$before_unmatched → $after_unmatched）"
+[ "$(total_of 9)" = "1" ] && [ "$(total_of 10)" = "2" ] && [ "$(total_of 11)" = "1" ] \
+  || die "未命中流量污染了域名隧道计数: 9=$(total_of 9) 10=$(total_of 10) 11=$(total_of 11)"
+ok "未命中域名与非 HTTP 流量被丢弃，只计 frl_sni_unmatched_total"
 
 step "隧道级 ACL：白名单不含本机时必须拒绝"
 code=$("$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP2" --bytes 4096 --conns 1 >/dev/null 2>&1; echo $?)

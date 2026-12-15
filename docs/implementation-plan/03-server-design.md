@@ -92,6 +92,7 @@ CREATE TABLE tunnels (
   kind         TEXT    NOT NULL CHECK (kind IN ('tcp','udp','sni')),
   public_port  INTEGER NOT NULL,
   sni_host     TEXT    NOT NULL DEFAULT '',  -- sni 隧道必填，其它类型为空串
+  protocol     TEXT    NOT NULL DEFAULT 'tls', -- ADR-019 域名隧道接受协议：tls/http/both（迁移 0005；非 sni 恒为 tls）
   target_host  TEXT    NOT NULL,
   target_port  INTEGER NOT NULL,
   allow_cidrs  TEXT    NOT NULL DEFAULT '',  -- 来源白名单（逗号分隔，空 = 不限）
@@ -179,6 +180,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ### 6.5 TCP 转发要点
 
 - `accept` → 准入闸门 → 查路由 → 取会话句柄。闸门顺序固定为「来源 ACL → 国家名单 → 目标健康 → **隧道级并发上限** → accept 速率」：前三道拒绝的流量不消耗 accept 令牌，隧道级上限同样在限速之前判；被上限拒绝计入 `dropped_by_reason.tunnel_limit`（`frl_tunnel_dropped_reason_total{reason="tunnel_limit"}`）。
+- **域名隧道路由（ADR-019，`kind='sni'` + `protocol`）**：同一端口的路由表条目为 `Route { ctx, protocol }`。`handle()` 先 peek 1 字节再分配缓冲：`0x16` → TLS 取 SNI（4 KiB），其余 → HTTP/1.x 取 `Host`（8 KiB），共用 3 s deadline；域名归一化后 `route_lookup` 判三种结果——命中 → 进 `admit` 原样转发；域名命中但 `protocol` 不接受该协议 → 按该隧道计 `reason="protocol"`（`RejectKey::Protocol`，受拒绝入表三态控制）；未命中 → 只加 `frl_sni_unmatched_total`（无隧道归属，不入拒绝日志）。`reconcile_sni` 比较 `protocol` 变化时置 `structural`。
 - **隧道级并发上限（`tunnels.max_conns`）**：0 = 不限，按公网侧在途连接数（TCP）/ 会话数计，SNI 隧道也各算一份；只拦单条热门隧道吃掉整个客户端 `max_streams_per_client` 的情况。UDP 隧道不用这一列（容量单位是会话，见 `max_udp_sessions_per_tunnel`），写入非 0 会被 422 拒绝。
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
@@ -280,7 +282,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ### 6.8 可观测性
 
 - 日志：`tracing` + 可选 JSON，默认 info；连接级 trace 需 `--log-level debug`。输出到非终端时自动关闭 ANSI 颜色码，便于 grep。
-- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total` / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total` / `frl_connlog_dropped_total`、按接入方式与失败原因的握手失败计数 `frl_carrier_handshake_failed_total{carrier,reason}`（`carrier` 取已实现方式名或 `unknown`，`reason` 取 `timeout` / `tls` / `http` / `ws` / `http_upgrade` / `rejected` / `io`）、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_failed_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}` 与按原因拆分的 `frl_tunnel_dropped_reason_total{tunnel,kind,reason}`（`rate_limit` / `acl` / `target_down` / `table_full` / `queue_full` / `offline` / `quota` / `oversize` / `open_stream`）。无 histogram（延迟分位靠外部计时）。
+- 指标（`/metrics`，Prometheus 文本，免鉴权）：`frl_up`、`frl_uptime_seconds`、`frl_sessions_online`（会话数）、`frl_clients_online`（客户端数，去重）、`frl_active_streams`、`frl_tunnels_running`、`frl_bytes_in_total` / `frl_bytes_out_total`、`frl_config_revision`、`frl_security_blocked_ips`、`frl_security_blocked_conns_total`、`frl_security_probe_limited_total`、`frl_security_preset{preset}`（三档各一条）、兜底计数 `frl_sni_unmatched_total`（域名端口上没有匹配路由，TLS / HTTP 共用） / `frl_relay_stalled_total` / `frl_admin_miss_total` / `frl_proto_reject_total` / `frl_proto_legacy_total` / `frl_connlog_dropped_total`、按接入方式与失败原因的握手失败计数 `frl_carrier_handshake_failed_total{carrier,reason}`（`carrier` 取已实现方式名或 `unknown`，`reason` 取 `timeout` / `tls` / `http` / `ws` / `http_upgrade` / `rejected` / `io`）、逐隧道 `frl_tunnel_active` / `frl_tunnel_total` / `frl_tunnel_failed_total` / `frl_tunnel_healthy` / `frl_tunnel_dropped_total{tunnel,kind}` 与按原因拆分的 `frl_tunnel_dropped_reason_total{tunnel,kind,reason}`（`rate_limit` / `acl` / `protocol` / `geo` / `target_down` / `table_full` / `queue_full` / `offline` / `quota` / `oversize` / `open_stream` / `tunnel_limit`）。无 histogram（延迟分位靠外部计时）。
 - 累计流量的口径：`frl_bytes_in_total` / `frl_bytes_out_total` 与 `/api/overview` 的 `bytes_in` / `bytes_out` 读**进程级**单调计数器；逐隧道 `bytes_in` / `bytes_out` 表示「自该监听建立起」，隧道禁用 / 改端口 / 重建监听会归零，因此不能求和当作累计值。
 - 健康检查：`/healthz`（进程 + DB）、`/readyz`（承载与监听就绪），均免鉴权。
 - 优雅退出：`ready=false` → 取消监听与会话循环（写 `GoAway{retry_after_ms:3000}`）→ 轮询会话数直到 0 或 5s（`SHUTDOWN_GRACE`）→ 留 300ms 给连接日志刷盘 → 退出。Unix 监听 SIGTERM，Windows 只监听 Ctrl-C。

@@ -7,9 +7,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use frl_proto::stream::{
@@ -17,19 +16,39 @@ use frl_proto::stream::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::connlog::ConnLogger;
 use crate::registry::{Registry, StreamSlot};
 use crate::security::Security;
 use crate::store::{ConnLogEntry, now_ms};
-use crate::tunnel::{ActiveGuard, DropReason, RejectKey, TunnelCounters};
+use crate::tunnel::{
+    ActiveGuard, AdmitSlot, CountryGate, DropReason, OpenError, RejectKey, TunnelCounters,
+    open_tunnel_stream,
+};
 
 /// 会话空闲检查间隔
 const JANITOR_INTERVAL: Duration = Duration::from_secs(1);
 /// 单会话发送队列长度，满即丢包（UDP 没有重传语义，积压只会放大延迟）
 const SESSION_QUEUE: usize = 256;
+/// 每会话复用的空闲载荷缓冲个数
+const POOL_SPARE_MAX: usize = 8;
+/// 超过这个容量（约 16 KiB）的缓冲不再回池，避免大包把每会话内存钉在高位
+const POOL_KEEP_CAP: usize = 16 * 1024;
+/// 同一来源的建连占位租约：覆盖一次建会话的最长耗时
+/// （选路 + 开流失败重试一次最坏 2×10s；本机连目标 10s）
+const PENDING_LEASE_MS: i64 = 22_000;
+/// 建连失败后的同源冷却：避免高 pps 下每个包都触发一次建连任务
+const PENDING_FAIL_COOLDOWN_MS: i64 = 1_000;
+/// 同时在建立中的来源数上限（与连接总量同一量级，防建连任务暴涨）
+const PENDING_MAX: usize = 1024;
+
+/// 建连占位表：`peer → 允许再次尝试建会话的时刻（ms）`
+///
+/// 主循环在锁外 `spawn` 建会话任务，期间同源的新包按本表丢弃（UDP 允许丢包，
+/// 源端会重传），避免同一个包流触发多个并发建连；失败留冷却，避免高 pps 刷任务。
+type PendingMap = StdRwLock<HashMap<SocketAddr, i64>>;
 
 /// 一条 UDP 隧道的运行上下文
 pub struct UdpCtx {
@@ -54,6 +73,9 @@ pub struct UdpCtx {
     pub target: Arc<StdRwLock<(String, u16)>>,
     /// 拒绝连接入表：开关与 60s 汇总窗口（与 TCP 同一个实现，按隧道各自一份）
     pub reject_log: Arc<crate::tunnel::RejectLog>,
+    /// 隧道级并发上限（`tunnels.max_conns`，`0` = 不限）：按 UDP 会话数生效，
+    /// 与 TCP 连接共用同一个开关与同一套原子预占语义
+    pub max_conns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// 单会话计数
@@ -61,6 +83,61 @@ pub struct UdpCtx {
 struct UdpStats {
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+}
+
+/// 来源判定的缓存键：ACL / 全局国家规则 / GeoIP 库任一变化都会让旧结论失效
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerdictKey {
+    policy: u64,
+    global: u64,
+    geo: u64,
+}
+
+/// 来源判定结论（放行，或命中的拒绝类别与归因）
+#[derive(Debug, Clone, Copy)]
+enum SourceVerdict {
+    Allow,
+    Acl(crate::acl::AclVerdict),
+    Geo(CountryGate),
+}
+
+/// 会话级来源判定缓存
+///
+/// UDP 会话按源地址建立且源地址不变，同一个来源的判断结果在配置/库未变化时恒定；
+/// 早先每个包都取策略锁 + 查 GeoIP 库，高 pps 下锁切换先于带宽成为瓶颈。
+#[derive(Debug, Clone, Copy)]
+struct CachedVerdict {
+    key: VerdictKey,
+    verdict: SourceVerdict,
+}
+
+type VerdictCache = StdRwLock<CachedVerdict>;
+
+/// 每会话复用的载荷缓冲池（`Vec<u8>` 通道逐包分配改为复用）
+#[derive(Default)]
+struct VecPool {
+    spare: StdMutex<Vec<Vec<u8>>>,
+}
+
+impl VecPool {
+    fn take(&self) -> Vec<u8> {
+        self.spare
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > POOL_KEEP_CAP {
+            return;
+        }
+        buf.clear();
+        let mut spare = self.spare.lock().unwrap_or_else(|err| err.into_inner());
+        if spare.len() < POOL_SPARE_MAX {
+            spare.push(buf);
+        }
+    }
 }
 
 /// 会话表条目
@@ -71,16 +148,43 @@ struct Session {
     last_active: Arc<AtomicU64>,
     stats: Arc<UdpStats>,
     started_at: i64,
+    /// 来源判定缓存（随策略/库代际校验）
+    verdict: Arc<VerdictCache>,
+    /// 发送载荷缓冲池
+    pool: Arc<VecPool>,
     /// 在途会话计数：随条目移除自动减一
     _guard: ActiveGuard,
     /// 并发流配额：随条目移除自动归还（本机归属没有客户端会话，因此没有配额）
     _stream_slot: Option<StreamSlot>,
 }
 
+/// 每包快路径从会话表取出的一组句柄（拿到即释放会话表读锁）
+struct SessionHandle {
+    tx: mpsc::Sender<Vec<u8>>,
+    stats: Arc<UdpStats>,
+    last_active: Arc<AtomicU64>,
+    verdict: Arc<VerdictCache>,
+    pool: Arc<VecPool>,
+}
+
+impl SessionHandle {
+    fn of(session: &Session) -> Self {
+        Self {
+            tx: session.tx.clone(),
+            stats: Arc::clone(&session.stats),
+            last_active: Arc::clone(&session.last_active),
+            verdict: Arc::clone(&session.verdict),
+            pool: Arc::clone(&session.pool),
+        }
+    }
+}
+
 /// 启动 UDP 隧道监听
 pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken) {
     let socket = Arc::new(socket);
-    let sessions: Arc<Mutex<HashMap<SocketAddr, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Arc<StdRwLock<HashMap<SocketAddr, Session>>> =
+        Arc::new(StdRwLock::new(HashMap::new()));
+    let pending: Arc<PendingMap> = Arc::new(StdRwLock::new(HashMap::new()));
     let epoch = Arc::new(AtomicU64::new(0));
 
     tracing::info!(
@@ -94,6 +198,7 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
     let janitor = tokio::spawn(janitor_loop(
         Arc::clone(&ctx),
         Arc::clone(&sessions),
+        Arc::clone(&pending),
         cancel.clone(),
     ));
 
@@ -116,14 +221,178 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
             tracing::warn!(tunnel_id = ctx.tunnel_id, len, "UDP 包超出上限，已丢弃");
             continue;
         }
-        // 来源规则：每个包都判一次，比「建会话时判一次」更可靠——UDP 源地址可以
-        // 伪造，会话随着源地址走，按包判定才不会漏。初版完全没接这条规则，导致
-        // UDP 隧道的 allow_cidrs/deny_cidrs 配了等于没配（复审 R2）。
-        //
-        // 判定只做一次：verdict 同时供放行判断与拒绝归因——为拿文案再查一遍规则
-        // 表要在 policy 的 Mutex 里排队，被扫时万级 pps 不可接受（15 册阶段 3）。
-        let acl_verdict = ctx.policy.acl_verdict(peer.ip());
-        if !matches!(acl_verdict, None | Some(crate::acl::AclVerdict::Allow)) {
+
+        // 已建会话：来源判定走会话缓存（只在策略或库变化时重算），每包只取一次
+        // 会话表读锁；尚无会话才走完整判定再建会话（建会话慢不拖住快路径）。
+        let handle = match lookup_session(&sessions, peer) {
+            Some(handle) => {
+                let verdict = cached_verdict(&ctx, &handle.verdict, peer);
+                if !matches!(verdict, SourceVerdict::Allow) {
+                    deny_packet(&ctx, peer, verdict);
+                    continue;
+                }
+                handle
+            }
+            None => {
+                let verdict = evaluate_source(&ctx, peer);
+                if !matches!(verdict, SourceVerdict::Allow) {
+                    deny_packet(&ctx, peer, verdict);
+                    continue;
+                }
+                // 慢路径（选路 / 开流最长 10s，本机连目标同理）绝不在收包循环里 await：
+                // 早先同步 await 会让整条 UDP 隧道在新会话建立期间不回收任何包。
+                // 这里只登记占位并 spawn；同源在建期间的包直接丢弃（UDP 本就允许丢包），
+                // 失败留 1s 冷却，避免高 pps 下每个包都触发一次建连任务。
+                if !claim_pending(&pending, peer) {
+                    ctx.counters.drop_inc(DropReason::OpenStream);
+                    continue;
+                }
+                let first_packet = buf[..len].to_vec();
+                let key = verdict_key(&ctx);
+                let task_ctx = Arc::clone(&ctx);
+                let task_sessions = Arc::clone(&sessions);
+                let task_socket = Arc::clone(&socket);
+                let task_epoch = Arc::clone(&epoch);
+                let task_pending = Arc::clone(&pending);
+                let task_cancel = cancel.clone();
+                tokio::spawn(async move {
+                    let built = create_session(
+                        &task_ctx,
+                        &task_sessions,
+                        &task_socket,
+                        &task_epoch,
+                        peer,
+                        key,
+                        verdict,
+                        Some(first_packet),
+                        &task_cancel,
+                    )
+                    .await
+                    .is_some();
+                    let mut map = task_pending.write().unwrap_or_else(|err| err.into_inner());
+                    if built {
+                        map.remove(&peer);
+                    } else {
+                        map.insert(peer, now_ms() + PENDING_FAIL_COOLDOWN_MS);
+                    }
+                });
+                continue;
+            }
+        };
+
+        handle.last_active.store(now_ms() as u64, Ordering::Relaxed);
+        let mut payload = handle.pool.take();
+        payload.clear();
+        payload.extend_from_slice(&buf[..len]);
+        if let Err(err) = handle.tx.try_send(payload) {
+            match err {
+                mpsc::error::TrySendError::Full(payload)
+                | mpsc::error::TrySendError::Closed(payload) => handle.pool.put(payload),
+            }
+            // 队列满说明该会话下游已经跟不上；丢弃并计数，不能阻塞其它会话
+            ctx.counters.drop_inc(DropReason::QueueFull);
+            tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "UDP 会话发送队列已满，丢包");
+        } else {
+            // 只结算真正进入转发队列的字节，口径与 TCP（写成功才计数）保持一致。
+            // 早先这里只写会话级 `UdpStats`，隧道级 `counters.bytes_*` 从未累加，
+            // 于是 UDP 隧道在管理面/指标里的流量恒为 0。
+            handle
+                .stats
+                .bytes_in
+                .fetch_add(len as u64, Ordering::Relaxed);
+            ctx.counters.add_in(len as u64);
+        }
+    }
+
+    sessions
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+    pending
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+    janitor.abort();
+    tracing::info!(tunnel_id = ctx.tunnel_id, "UDP 隧道监听已停止");
+}
+
+/// 尝试为某来源占一个建连名额：已在建立中 / 冷却中 / 名额已满时返回 `false`
+fn claim_pending(pending: &PendingMap, peer: SocketAddr) -> bool {
+    let now = now_ms();
+    let mut map = pending.write().unwrap_or_else(|err| err.into_inner());
+    if let Some(&until) = map.get(&peer)
+        && now < until
+    {
+        return false;
+    }
+    // 过期条目由 janitor 回收；已有同源条目的覆盖不会增大表
+    if map.len() >= PENDING_MAX && !map.contains_key(&peer) {
+        return false;
+    }
+    map.insert(peer, now + PENDING_LEASE_MS);
+    true
+}
+
+/// 取已建立且仍存活的会话句柄（不创建）
+fn lookup_session(
+    sessions: &StdRwLock<HashMap<SocketAddr, Session>>,
+    peer: SocketAddr,
+) -> Option<SessionHandle> {
+    let map = sessions.read().unwrap_or_else(|err| err.into_inner());
+    let session = map.get(&peer)?;
+    if session.tx.is_closed() {
+        return None;
+    }
+    Some(SessionHandle::of(session))
+}
+
+/// 当前来源判定的缓存键（三次原子读）
+fn verdict_key(ctx: &UdpCtx) -> VerdictKey {
+    VerdictKey {
+        policy: ctx.policy.revision(),
+        global: ctx.security.global_geo().generation(),
+        geo: ctx.geo.generation(),
+    }
+}
+
+/// 完整来源判定：ACL → 国家名单
+fn evaluate_source(ctx: &UdpCtx, peer: SocketAddr) -> SourceVerdict {
+    let acl_verdict = ctx.policy.acl_verdict(peer.ip());
+    if !matches!(acl_verdict, None | Some(crate::acl::AclVerdict::Allow))
+        && let Some(verdict) = acl_verdict
+    {
+        return SourceVerdict::Acl(verdict);
+    }
+    // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库。
+    // 与 TCP 走同一个判定入口，日志、指标与拒绝记录口径也一致（含全局/隧道归属）。
+    let verdict = ctx
+        .policy
+        .country_gate(peer.ip(), &ctx.geo, ctx.security.global_geo());
+    if verdict != CountryGate::Allow {
+        return SourceVerdict::Geo(verdict);
+    }
+    SourceVerdict::Allow
+}
+
+/// 取会话级来源判定；缓存键过期（策略 / 全局规则 / GeoIP 库变了）时重算并写回
+fn cached_verdict(ctx: &UdpCtx, cache: &VerdictCache, peer: SocketAddr) -> SourceVerdict {
+    let key = verdict_key(ctx);
+    {
+        let cached = cache.read().unwrap_or_else(|err| err.into_inner());
+        if cached.key == key {
+            return cached.verdict;
+        }
+    }
+    let verdict = evaluate_source(ctx, peer);
+    *cache.write().unwrap_or_else(|err| err.into_inner()) = CachedVerdict { key, verdict };
+    verdict
+}
+
+/// 被来源闸门拒绝的包：计数、节流日志、按开关注入拒绝日志
+fn deny_packet(ctx: &UdpCtx, peer: SocketAddr, verdict: SourceVerdict) {
+    match verdict {
+        SourceVerdict::Allow => {}
+        SourceVerdict::Acl(verdict) => {
             ctx.counters.drop_inc(DropReason::Acl);
             tracing::debug!(
                 tunnel_id = ctx.tunnel_id,
@@ -132,7 +401,6 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
             );
             // 拒绝入表（15 册阶段 3）：无锁计数 + 窗口首条落库，落库语义与 TCP 一致
             if ctx.reject_log.enabled()
-                && let Some(verdict) = acl_verdict
                 && let Some(key) = RejectKey::of_acl(verdict)
                 && let Some(text) = ctx.reject_log.note_udp(key, now_ms())
             {
@@ -143,19 +411,11 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
                     text,
                 ));
             }
-            continue;
         }
-        // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库。
-        // 与 TCP 走同一个判定入口，日志、指标与拒绝记录口径也一致（含全局/隧道归属）。
-        let verdict = ctx
-            .policy
-            .country_gate(peer.ip(), &ctx.geo, ctx.security.global_geo());
-        if verdict != crate::tunnel::CountryGate::Allow {
+        SourceVerdict::Geo(gate) => {
             ctx.counters.drop_inc(DropReason::Geo);
             // 记录与控制台日志共用 `note_country_denied` 的同一道 60s 窗口
-            let note = ctx
-                .policy
-                .note_country_denied(ctx.tunnel_id, peer, &verdict);
+            let note = ctx.policy.note_country_denied(ctx.tunnel_id, peer, &gate);
             if ctx.reject_log.enabled()
                 && let Some(note) = note
             {
@@ -166,54 +426,43 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket, cancel: CancellationToken)
                     note.text(),
                 ));
             }
-            continue;
-        }
-        let payload = &buf[..len];
-
-        let Some((tx, stats, last_active)) =
-            session_of(&ctx, &sessions, &socket, &epoch, peer).await
-        else {
-            continue;
-        };
-        last_active.store(now_ms() as u64, Ordering::Relaxed);
-        if tx.try_send(payload.to_vec()).is_err() {
-            // 队列满说明该会话下游已经跟不上；丢弃并计数，不能阻塞其它会话
-            ctx.counters.drop_inc(DropReason::QueueFull);
-            tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "UDP 会话发送队列已满，丢包");
-        } else {
-            // 只结算真正进入转发队列的字节，口径与 TCP（写成功才计数）保持一致。
-            // 早先这里只写会话级 `UdpStats`，隧道级 `counters.bytes_*` 从未累加，
-            // 于是 UDP 隧道在管理面/指标里的流量恒为 0。
-            stats.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-            ctx.counters.add_in(len as u64);
         }
     }
-
-    sessions.lock().await.clear();
-    janitor.abort();
-    tracing::info!(tunnel_id = ctx.tunnel_id, "UDP 隧道监听已停止");
 }
 
-/// 取该源地址的会话发送端；不存在则新建一条流
-async fn session_of(
+/// 尚无会话时的慢路径：建流 / 建连并登记进会话表
+///
+/// 建流与连目标都在会话表锁外完成（单会话慢不再拖住整条隧道的收包与 janitor，
+/// F4 的修复点）；登记时再查一次重与容量（见 [`insert_session`]）。
+#[allow(clippy::too_many_arguments)]
+async fn create_session(
     ctx: &Arc<UdpCtx>,
-    sessions: &Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    sessions: &Arc<StdRwLock<HashMap<SocketAddr, Session>>>,
     socket: &Arc<UdpSocket>,
     epoch: &Arc<AtomicU64>,
     peer: SocketAddr,
-) -> Option<(mpsc::Sender<Vec<u8>>, Arc<UdpStats>, Arc<AtomicU64>)> {
-    // 快路径与容量预检：锁内只做同步操作，取出即释放
+    key: VerdictKey,
+    verdict: SourceVerdict,
+    first_packet: Option<Vec<u8>>,
+    cancel: &CancellationToken,
+) -> Option<SessionHandle> {
+    // 取消（隧道停用）后不再建会话：主循环已退出，此时登记的会话没人回收
+    if cancel.is_cancelled() {
+        return None;
+    }
+    // 快路径与容量预检：锁内只做同步操作，取出即释放（慢路径每新会话只取一次写锁）
     {
-        let mut map = sessions.lock().await;
+        let mut map = sessions.write().unwrap_or_else(|err| err.into_inner());
         if let Some(session) = map.get(&peer) {
-            // 发送端已关闭说明会话已死，先清掉再重建
             if !session.tx.is_closed() {
-                return Some((
-                    session.tx.clone(),
-                    Arc::clone(&session.stats),
-                    Arc::clone(&session.last_active),
-                ));
+                let handle = SessionHandle::of(session);
+                // 预检窗口内别人刚登记了会话：首包转交给它，别静默丢掉
+                if let Some(packet) = first_packet {
+                    let _ = handle.tx.try_send(packet);
+                }
+                return Some(handle);
             }
+            // 发送端已关闭说明会话已死，先清掉再重建（也避免陈旧条目占满容量）
             map.remove(&peer);
         }
         if map.len() >= ctx.max_sessions {
@@ -222,42 +471,55 @@ async fn session_of(
         }
     }
 
+    let cache = Arc::new(StdRwLock::new(CachedVerdict { key, verdict }));
+    let pool = Arc::new(VecPool::default());
+
     // 以下建流全部在锁外：单会话建流慢（客户端离目标远、目标不可达）不再拖住
     // 整条隧道的收包与 janitor —— 这是 F4 的修复点。
     if ctx.local {
-        return local_session(ctx, sessions, socket, epoch, peer).await;
+        return local_session(
+            ctx,
+            sessions,
+            socket,
+            epoch,
+            peer,
+            cache,
+            pool,
+            first_packet,
+            cancel,
+        )
+        .await;
     }
-    let Some(client_session) = ctx.registry.session_of(ctx.client_id).await else {
-        ctx.counters.drop_inc(DropReason::Offline);
-        tracing::debug!(tunnel_id = ctx.tunnel_id, "客户端不在线，UDP 包已丢弃");
-        return None;
-    };
-    // 并发流配额：UDP 会话与 TCP 连接共用同一份上限
-    let global_max = ctx.security.current().settings.max_streams_per_client;
-    let Some(stream_slot) = ctx
-        .registry
-        .try_acquire_stream(ctx.client_id, global_max)
-        .await
-    else {
-        ctx.counters.drop_inc(DropReason::Quota);
-        tracing::debug!(tunnel_id = ctx.tunnel_id, "并发流已达上限，UDP 会话未建立");
-        return None;
-    };
     let Ok(tunnel_id) = u32::try_from(ctx.tunnel_id) else {
         tracing::warn!(tunnel_id = ctx.tunnel_id, "隧道 id 超出 u32 范围");
         return None;
     };
-    let Ok(mut stream) = client_session.open_stream().await else {
-        ctx.counters.drop_inc(DropReason::OpenStream);
-        return None;
-    };
-    if stream
-        .write_all(&StreamHead::new(tunnel_id, StreamKind::Udp).encode())
-        .await
-        .is_err()
-        || stream.flush().await.is_err()
+    // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条会话重试一次（与 TCP 共用）
+    let head = StreamHead::new(tunnel_id, StreamKind::Udp).encode();
+    let (stream, stream_slot) = match open_tunnel_stream(&ctx.registry, ctx.client_id, &head).await
     {
-        ctx.counters.drop_inc(DropReason::OpenStream);
+        Ok(opened) => opened,
+        Err(OpenError::Offline) => {
+            ctx.counters.drop_inc(DropReason::Offline);
+            tracing::debug!(tunnel_id = ctx.tunnel_id, "客户端不在线，UDP 包已丢弃");
+            return None;
+        }
+        Err(OpenError::Quota) => {
+            ctx.counters.drop_inc(DropReason::Quota);
+            tracing::debug!(tunnel_id = ctx.tunnel_id, "并发流已达上限，UDP 会话未建立");
+            return None;
+        }
+        Err(OpenError::OpenStream(err)) => {
+            ctx.counters.drop_inc(DropReason::OpenStream);
+            tracing::debug!(
+                tunnel_id = ctx.tunnel_id,
+                error = %format!("{err:#}"),
+                "会话上开流/写头失败，UDP 会话未建立"
+            );
+            return None;
+        }
+    };
+    if cancel.is_cancelled() {
         return None;
     }
 
@@ -268,29 +530,47 @@ async fn session_of(
         stats,
         last_active,
         epoch: session_epoch,
-    } = match insert_session(ctx, sessions, epoch, peer, Some(stream_slot)).await {
+    } = match insert_session(
+        ctx,
+        sessions,
+        epoch,
+        peer,
+        Some(stream_slot),
+        Arc::clone(&cache),
+        Arc::clone(&pool),
+        first_packet,
+    ) {
         Some(Inserted::New(session)) => session,
         // 并发建流时别人已经插好一条：复用它，自己这条流直接丢弃（对端会看到 FIN）
-        Some(Inserted::Existing(tx, stats, last_active)) => {
+        Some(Inserted::Existing(handle)) => {
             drop(stream);
-            return Some((tx, stats, last_active));
+            return Some(handle);
         }
-        // 容量已满（已计入 dropped）：流与配额随作用域归还
+        // 容量 / 并发上限已满（已计入 dropped）：流与配额随作用域归还
         None => {
             drop(stream);
             return None;
         }
     };
+    if cancel.is_cancelled() {
+        // 刚登记就遇到取消：立即回收，不挂转发任务（主循环已退出，没人替它回收）
+        drop(stream);
+        finish_session(ctx, sessions, peer, session_epoch);
+        return None;
+    }
     tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "已建立 UDP 会话");
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     // 写：公网包 → 隧道流
+    let writer_pool = Arc::clone(&pool);
     tokio::spawn(async move {
-        // 复用一块缓冲：UDP 每个包都要成帧，逐包新建 Vec 等于给高 pps 白加一次分配
+        // 复用一块成帧缓冲；载荷缓冲编码完即回池，避免每包一次分配
         let mut frame = Vec::new();
         while let Some(payload) = rx.recv().await {
-            match encode_udp_frame_into(&mut frame, &payload) {
+            let encoded = encode_udp_frame_into(&mut frame, &payload);
+            writer_pool.put(payload);
+            match encoded {
                 Ok(()) => {
                     if writer.write_all(&frame).await.is_err() {
                         break;
@@ -335,25 +615,37 @@ async fn session_of(
                 stats.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
                 ctx.counters.add_out(len as u64);
             }
-            finish_session(&ctx, &sessions, peer, session_epoch).await;
+            finish_session(&ctx, &sessions, peer, session_epoch);
         });
     }
 
-    Some((tx, stats, last_active))
+    Some(SessionHandle {
+        tx,
+        stats,
+        last_active,
+        verdict: cache,
+        pool,
+    })
 }
 
 /// 本机归属的会话：上游换成 connected UDP socket，其余与会话表口径完全一致
 ///
 /// 与远端路径的差别只有「上游是谁」：远端从客户端会话开一条流并写 `[len][payload]`
 /// 分帧，本机直接把数据报发给目标。因此这里不占用并发流配额（那个配额按客户端
-/// 会话结算，本机归属没有会话），容量上限仍由 `max_udp_sessions_per_tunnel` 兜住。
+/// 会话结算，本机归属没有会话），容量上限仍由 `max_udp_sessions_per_tunnel` 与
+/// `max_conns` 兜住。
+#[allow(clippy::too_many_arguments)]
 async fn local_session(
     ctx: &Arc<UdpCtx>,
-    sessions: &Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    sessions: &Arc<StdRwLock<HashMap<SocketAddr, Session>>>,
     socket: &Arc<UdpSocket>,
     epoch: &Arc<AtomicU64>,
     peer: SocketAddr,
-) -> Option<(mpsc::Sender<Vec<u8>>, Arc<UdpStats>, Arc<AtomicU64>)> {
+    cache: Arc<VerdictCache>,
+    pool: Arc<VecPool>,
+    first_packet: Option<Vec<u8>>,
+    cancel: &CancellationToken,
+) -> Option<SessionHandle> {
     let target = match crate::tunnel::local::connect_udp(ctx).await {
         Ok(socket) => Arc::new(socket),
         Err(err) => {
@@ -368,18 +660,34 @@ async fn local_session(
         }
     };
 
+    if cancel.is_cancelled() {
+        return None;
+    }
     let NewSession {
         tx,
         mut rx,
         stats,
         last_active,
         epoch: session_epoch,
-    } = match insert_session(ctx, sessions, epoch, peer, None).await {
+    } = match insert_session(
+        ctx,
+        sessions,
+        epoch,
+        peer,
+        None,
+        Arc::clone(&cache),
+        Arc::clone(&pool),
+        first_packet,
+    ) {
         Some(Inserted::New(session)) => session,
         // 并发建连时别人已经插好一条：复用它，自己这条到目标的连接随作用域丢弃
-        Some(Inserted::Existing(tx, stats, last_active)) => return Some((tx, stats, last_active)),
+        Some(Inserted::Existing(handle)) => return Some(handle),
         None => return None,
     };
+    if cancel.is_cancelled() {
+        finish_session(ctx, sessions, peer, session_epoch);
+        return None;
+    }
     tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "已建立本机 UDP 会话");
 
     // 本机归属没有「流被对端关掉」这个信号：目标不回包时 `recv` 会一直挂着，
@@ -391,9 +699,12 @@ async fn local_session(
     {
         let target = Arc::clone(&target);
         let stop = stop.clone();
+        let pool = Arc::clone(&pool);
         tokio::spawn(async move {
             while let Some(payload) = rx.recv().await {
-                if target.send(&payload).await.is_err() {
+                let sent = target.send(&payload).await.is_ok();
+                pool.put(payload);
+                if !sent {
                     break;
                 }
             }
@@ -425,11 +736,17 @@ async fn local_session(
                 ctx.counters.add_out(len as u64);
             }
             stop.cancel();
-            finish_session(&ctx, &sessions, peer, session_epoch).await;
+            finish_session(&ctx, &sessions, peer, session_epoch);
         });
     }
 
-    Some((tx, stats, last_active))
+    Some(SessionHandle {
+        tx,
+        stats,
+        last_active,
+        verdict: cache,
+        pool,
+    })
 }
 
 /// 一条刚登记进会话表的新会话：通道与计数交给调用方去接上下游
@@ -444,56 +761,79 @@ struct NewSession {
 /// `insert_session` 的两种结果
 enum Inserted {
     /// 并发建流 / 建连时别人已经插好一条：复用它，调用方把自己刚建的上游丢弃
-    Existing(mpsc::Sender<Vec<u8>>, Arc<UdpStats>, Arc<AtomicU64>),
+    Existing(SessionHandle),
     New(NewSession),
 }
 
 /// 把一条新建的会话登记进会话表（远端与本机两条路径共用）
 ///
-/// 锁内只有同步操作：查重 → 查容量 → 插入。建流 / 建连都在锁外完成（单会话慢不再
-/// 拖住整条隧道的收包与 janitor，F4 的修复点），因此回到锁内时别人可能已经插好
-/// 同源地址的会话——这时复用它，本条上游作废；容量已满则放弃本条并计入 `dropped`，
-/// 并发流配额随传入的 `stream_slot` 一并归还。
-async fn insert_session(
+/// 锁内只有同步操作：查重 → 查容量 → 原子预占并发槽 → 插入。建流 / 建连都在锁外
+/// 完成（单会话慢不再拖住整条隧道的收包与 janitor，F4 的修复点），因此回到锁内时
+/// 别人可能已经插好同源地址的会话——这时复用它，本条上游作废；容量或并发上限已满
+/// 则放弃本条并计入 `dropped`，并发流配额随传入的 `stream_slot` 一并归还。
+#[allow(clippy::too_many_arguments)]
+fn insert_session(
     ctx: &Arc<UdpCtx>,
-    sessions: &Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    sessions: &StdRwLock<HashMap<SocketAddr, Session>>,
     epoch: &Arc<AtomicU64>,
     peer: SocketAddr,
     stream_slot: Option<StreamSlot>,
+    verdict: Arc<VerdictCache>,
+    pool: Arc<VecPool>,
+    first_packet: Option<Vec<u8>>,
 ) -> Option<Inserted> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(SESSION_QUEUE);
     let stats = Arc::new(UdpStats::default());
     let last_active = Arc::new(AtomicU64::new(now_ms() as u64));
     let session_epoch = epoch.fetch_add(1, Ordering::Relaxed) + 1;
-    {
-        let mut map = sessions.lock().await;
-        if let Some(existing) = map.get(&peer) {
-            if !existing.tx.is_closed() {
-                return Some(Inserted::Existing(
-                    existing.tx.clone(),
-                    Arc::clone(&existing.stats),
-                    Arc::clone(&existing.last_active),
-                ));
+    let max_conns = ctx.max_conns.load(Ordering::Relaxed);
+    let mut map = sessions.write().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = map.get(&peer) {
+        if !existing.tx.is_closed() {
+            let handle = SessionHandle::of(existing);
+            // 并发建会话时别人先登记成功：把首包转交给已有会话，避免丢掉首个包
+            if let Some(packet) = first_packet {
+                let _ = handle.tx.try_send(packet);
             }
-            map.remove(&peer);
+            return Some(Inserted::Existing(handle));
         }
-        if map.len() >= ctx.max_sessions {
-            ctx.counters.drop_inc(DropReason::TableFull);
-            return None;
-        }
-        map.insert(
-            peer,
-            Session {
-                epoch: session_epoch,
-                tx: tx.clone(),
-                last_active: Arc::clone(&last_active),
-                stats: Arc::clone(&stats),
-                started_at: now_ms(),
-                _guard: ActiveGuard::new(Arc::clone(&ctx.counters)),
-                _stream_slot: stream_slot,
-            },
-        );
+        map.remove(&peer);
     }
+    if map.len() >= ctx.max_sessions {
+        ctx.counters.drop_inc(DropReason::TableFull);
+        return None;
+    }
+    // 隧道级并发上限：按会话数原子预占（与 TCP 连接共用 `max_conns` 开关）
+    let Some(slot) = AdmitSlot::reserve(Arc::clone(&ctx.counters), max_conns) else {
+        ctx.counters.drop_inc(DropReason::TunnelLimit);
+        tracing::debug!(
+            tunnel_id = ctx.tunnel_id,
+            %peer,
+            max = max_conns,
+            "隧道并发会话已达上限，UDP 会话未建立"
+        );
+        return None;
+    };
+    // 首包先入队再登记进表：登记之后主循环立刻可能 lookup 到本会话并投递新包，
+    // 先入队保证首包排在新包之前（会话内 FIFO 顺序）
+    if let Some(packet) = first_packet {
+        let _ = tx.try_send(packet);
+    }
+    map.insert(
+        peer,
+        Session {
+            epoch: session_epoch,
+            tx: tx.clone(),
+            last_active: Arc::clone(&last_active),
+            stats: Arc::clone(&stats),
+            started_at: now_ms(),
+            verdict,
+            pool,
+            _guard: slot.into_active(),
+            _stream_slot: stream_slot,
+        },
+    );
+    drop(map);
     Some(Inserted::New(NewSession {
         tx,
         rx,
@@ -506,7 +846,8 @@ async fn insert_session(
 /// 会话回收定时器：空闲超时或发送端已关闭的条目移除
 async fn janitor_loop(
     ctx: Arc<UdpCtx>,
-    sessions: Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    sessions: Arc<StdRwLock<HashMap<SocketAddr, Session>>>,
+    pending: Arc<PendingMap>,
     cancel: CancellationToken,
 ) {
     let idle_ms = ctx.idle.as_millis() as u64;
@@ -518,8 +859,13 @@ async fn janitor_loop(
             _ = ticker.tick() => {}
         }
         let now = now_ms() as u64;
+        // 清理过期的建连占位（租约 / 失败冷却已到期），避免只发包不建会话的来源把表撑大
+        pending
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|_, until| *until > now as i64);
         let expired: Vec<(SocketAddr, u64)> = {
-            let map = sessions.lock().await;
+            let map = sessions.read().unwrap_or_else(|err| err.into_inner());
             map.iter()
                 .filter(|(_, session)| {
                     session.tx.is_closed()
@@ -529,20 +875,20 @@ async fn janitor_loop(
                 .collect()
         };
         for (peer, epoch) in expired {
-            finish_session(&ctx, &sessions, peer, epoch).await;
+            finish_session(&ctx, &sessions, peer, epoch);
         }
     }
 }
 
 /// 移除会话（校验 epoch，避免删掉同源地址的新会话）并写连接日志
-async fn finish_session(
+fn finish_session(
     ctx: &UdpCtx,
-    sessions: &Mutex<HashMap<SocketAddr, Session>>,
+    sessions: &StdRwLock<HashMap<SocketAddr, Session>>,
     peer: SocketAddr,
     epoch: u64,
 ) {
     let removed = {
-        let mut map = sessions.lock().await;
+        let mut map = sessions.write().unwrap_or_else(|err| err.into_inner());
         match map.get(&peer) {
             Some(session) if session.epoch == epoch => map.remove(&peer),
             _ => None,
@@ -561,5 +907,46 @@ async fn finish_session(
             stage: crate::store::STAGE_CONN,
         });
         tracing::debug!(tunnel_id = ctx.tunnel_id, %peer, "UDP 会话已回收");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 建连占位：同一来源只允许一个在建任务；租约到期后可重新尝试
+    #[test]
+    fn pending_claim_dedups_per_peer_until_lease_expires() {
+        let pending: PendingMap = StdRwLock::new(HashMap::new());
+        let peer: SocketAddr = "192.0.2.10:5353".parse().unwrap();
+        let other: SocketAddr = "192.0.2.11:5353".parse().unwrap();
+
+        assert!(claim_pending(&pending, peer), "首次应为该来源占位");
+        assert!(!claim_pending(&pending, peer), "占位期内同源不应重复建连");
+        assert!(claim_pending(&pending, other), "不同来源互不影响");
+
+        // 模拟租约/冷却到期：到期后允许再次尝试
+        pending
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(peer, 0);
+        assert!(claim_pending(&pending, peer), "到期后应允许重新建连");
+    }
+
+    /// 占位表上限：满载时新来源被挡下（同源覆盖不占新名额）
+    #[test]
+    fn pending_claim_respects_capacity() {
+        let pending: PendingMap = StdRwLock::new(HashMap::new());
+        {
+            let mut map = pending.write().unwrap_or_else(|err| err.into_inner());
+            for idx in 0..PENDING_MAX {
+                let addr: SocketAddr = format!("198.51.100.{}:{}", idx / 256, idx % 256 + 1)
+                    .parse()
+                    .unwrap();
+                map.insert(addr, i64::MAX);
+            }
+        }
+        let fresh: SocketAddr = "203.0.113.1:1".parse().unwrap();
+        assert!(!claim_pending(&pending, fresh), "满载时新来源应被挡下");
     }
 }

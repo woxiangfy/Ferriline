@@ -51,6 +51,8 @@ pub(crate) enum RejectKey {
     AclNotAllowed,
     /// 规则解析失败，按「拒绝一切」处理
     AclDenyAll,
+    /// 域名命中但该隧道不接受此协议（TLS / HTTP 与 protocol 不符）
+    Protocol,
     /// 规则数超出归因上限，或将来新增的闸门
     Other,
 }
@@ -74,6 +76,7 @@ impl RejectKey {
             Self::AclDeny(net) => format!("被来源规则拒绝（隧道 deny 命中 {net}）"),
             Self::AclNotAllowed => "被来源规则拒绝（来源不在 allow 列表内）".to_string(),
             Self::AclDenyAll => "被来源规则拒绝（规则无法解析，已按拒绝一切处理）".to_string(),
+            Self::Protocol => "被协议限制拒绝（该域名只接受 HTTPS / HTTP）".to_string(),
             Self::Other if overflow_noted => {
                 "被来源规则拒绝（命中规则过多，其余规则不再单独归因）".to_string()
             }
@@ -177,8 +180,12 @@ impl RejectLog {
             return None;
         }
         let mut windows = self.windows.lock().unwrap_or_else(|err| err.into_inner());
-        // 基数上限：map 满了以后新增的键统一并到 `Other`
-        let key = if windows.contains_key(&key) || windows.len() < MAX_KEYS {
+        // 基数上限：map 满了以后新增的键统一并到 `Other`；协议拒绝保留自己的文案，
+        // 否则会被归成「被来源规则拒绝」误导排障
+        let key = if matches!(key, RejectKey::Protocol)
+            || windows.contains_key(&key)
+            || windows.len() < MAX_KEYS
+        {
             key
         } else {
             RejectKey::Other
@@ -330,7 +337,8 @@ fn encode_key(key: RejectKey) -> (u16, u64, u64) {
     const ACL_DENY: u16 = 1;
     const NOT_ALLOWED: u16 = 2;
     const DENY_ALL: u16 = 3;
-    const OTHER: u16 = 4;
+    const PROTOCOL: u16 = 4;
+    const OTHER: u16 = 5;
     match key {
         RejectKey::AclDeny(net) => {
             let (bytes, prefix) = net.octets_and_prefix();
@@ -346,6 +354,7 @@ fn encode_key(key: RejectKey) -> (u16, u64, u64) {
         }
         RejectKey::AclNotAllowed => (NOT_ALLOWED << 8, 0, 0),
         RejectKey::AclDenyAll => (DENY_ALL << 8, 0, 0),
+        RejectKey::Protocol => (PROTOCOL << 8, 0, 0),
         RejectKey::Other => (OTHER << 8, 0, 0),
     }
 }

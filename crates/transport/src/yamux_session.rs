@@ -422,17 +422,28 @@ impl crate::session::Session for YamuxSession {
     }
 }
 
-/// 默认 yamux 配置：会话并发流上限 16384，连接级接收窗口上限 4 GiB
+/// 单会话并发流上限：一条公网连接 = 一条 yamux 流，按设计目标（单机万级并发）取 16384
+const MAX_NUM_STREAMS: usize = 16_384;
+
+/// yamux 单流初始接收窗口（库内 `DEFAULT_CREDIT`）
+const STREAM_CREDIT: usize = 256 * 1024;
+
+/// 默认 yamux 配置：连接级接收窗口上限留出 2× 余量
 ///
-/// 一条公网连接 = 一条 yamux 流，所以这个值直接决定「单 客户端能同时承载多少连接」。
-/// 512（库默认）在万级并发下会被拒流，表现为公网连接被立即关闭；这里按设计目标
-///（单机万级并发）放宽到 16384。
+/// 一条公网连接 = 一条 yamux 流，所以流上限直接决定「单客户端能同时承载多少连接」。
+/// 512（库默认）在万级并发下会被拒流，表现为公网连接被立即关闭；这里放宽到 16384。
+///
+/// yamux 的自动调优公式是
+/// `connection_limit = 当前窗口 + 连接上限 − 最大流数 × 256 KiB − 已分配增量`。
+/// 早先连接上限恰好等于 `最大流数 × 256 KiB`，余量为 0，单流窗口永远停在 256 KiB，
+/// 吞吐被 `256 KiB / RTT` 钉死（50ms 约 40 Mbps）。这里预留与基础窗口等量的一份
+/// 余量，让单流按 BDP 从 256 KiB 翻倍到 512 KiB，总窗口仍受这个上限约束。
 ///
 /// 注意顺序：窗口必须先放宽，否则 `set_max_num_streams` 的断言会 panic。
 pub fn default_config() -> Config {
     let mut config = Config::default();
-    config.set_max_connection_receive_window(Some(16_384 * 256 * 1024));
-    config.set_max_num_streams(16_384);
+    config.set_max_connection_receive_window(Some(MAX_NUM_STREAMS * STREAM_CREDIT * 2));
+    config.set_max_num_streams(MAX_NUM_STREAMS);
     config
 }
 

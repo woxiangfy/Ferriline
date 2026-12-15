@@ -11,6 +11,7 @@ pub(super) fn tunnel_json(tunnel: &TunnelRow, client_name: &str, local: bool) ->
         "kind": tunnel.kind,
         "public_port": tunnel.public_port,
         "sni_host": tunnel.sni_host,
+        "protocol": tunnel.protocol,
         "allow_cidrs": tunnel.allow_cidrs,
         "deny_cidrs": tunnel.deny_cidrs,
         "allow_countries": tunnel.allow_countries,
@@ -132,6 +133,9 @@ pub(super) struct CreateTunnel {
     /// PROXY protocol 注入模式：none / v1 / v2（仅 tcp、sni 有效）
     #[serde(default)]
     proxy_proto: Option<String>,
+    /// 域名隧道协议：tls / http / both（sni 缺省 both，其余固定 tls）
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 pub(super) async fn create_tunnel(
@@ -208,6 +212,7 @@ pub(super) async fn create_tunnel(
                 // 缺省「跟随全局」：显式传值才覆盖，且由 store 校验 -1..=1
                 log_denied: body.log_denied.unwrap_or(-1),
                 proxy_proto: body.proxy_proto.as_deref().unwrap_or("none").trim(),
+                protocol: body.protocol.as_deref(),
             },
         )
         .await?;
@@ -226,11 +231,12 @@ pub(super) async fn create_tunnel(
         Some(format!(
             "client={} name={name} kind={kind} port={public_port} target={target_host}:{} \
              allow_countries={allow_countries:?} deny_countries={deny_countries:?} \
-             max_conns={} log_denied={}",
+             max_conns={} log_denied={} protocol={}",
             client.name,
             body.target_port,
             body.max_conns.unwrap_or(0),
-            body.log_denied.unwrap_or(-1)
+            body.log_denied.unwrap_or(-1),
+            tunnel.protocol
         )),
     )
     .await;
@@ -304,6 +310,7 @@ pub(super) async fn update_tunnel(
     // 与 max_conns 同一个道理，比报错更难查
     let log_denied = object.get("log_denied").and_then(Value::as_i64);
     let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
+    let protocol = object.get("protocol").and_then(Value::as_str);
 
     // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
     let countries_present = allow_countries
@@ -339,6 +346,7 @@ pub(super) async fn update_tunnel(
                 max_conns,
                 log_denied,
                 proxy_proto,
+                protocol,
             },
         )
         .await;
@@ -370,7 +378,7 @@ pub(super) async fn update_tunnel(
         Some(format!(
             "name={:?} enabled={:?} target={:?}:{:?} public_port={:?} \
              allow={:?} deny={:?} allow_countries={:?} deny_countries={:?} rate_kbps={:?} \
-             max_conns={:?} log_denied={:?} proxy_proto={:?}",
+             max_conns={:?} log_denied={:?} proxy_proto={:?} protocol={:?}",
             name,
             enabled,
             target_host,
@@ -383,7 +391,8 @@ pub(super) async fn update_tunnel(
             rate_kbps,
             max_conns,
             log_denied,
-            proxy_proto
+            proxy_proto,
+            protocol
         )),
     )
     .await;

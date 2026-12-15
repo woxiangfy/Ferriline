@@ -5,8 +5,9 @@
 //! 所以两套界面的行为不会分叉。
 //!
 //! 有一处与旧页不同的取舍：**新建与编辑分开**。旧页的新建是一个六字段大表单、编辑是另一个
-//! 抽屉，两者字段并不相同（新建要选客户端与协议，编辑不能改协议与 SNI 主机名）。这里照这个
-//! 边界拆成两张表单，而不是硬塞进一张再靠 `disabledOn` 打补丁。
+//! 抽屉，两者字段并不相同（新建要选客户端与类型，编辑不能改类型与 SNI 主机名；域名隧道的
+//! `protocol` 可改，只影响路由过滤）。这里照这个边界拆成两张表单，而不是硬塞进一张再靠
+//! `disabledOn` 打补丁。
 
 use serde_json::{Value, json};
 
@@ -44,7 +45,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "width": 72,
             // 表头漏斗按去重值多选；mapping 同时给选项文案
             "filterable": true,
-            "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "SNI" },
+            "mapping": { "tcp": "TCP", "udp": "UDP", "sni": "域名" },
         },
         {
             "key": "public_addr",
@@ -182,7 +183,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 {
                     "key": "kind",
                     "label": "协议",
-                    "content": "${record.kind === 'sni' ? 'SNI' : (record.kind === 'udp' ? 'UDP' : 'TCP')}"
+                    "content": "${record.kind === 'sni' ? '域名' : (record.kind === 'udp' ? 'UDP' : 'TCP')}"
                 },
                 {
                     "key": "state",
@@ -323,7 +324,7 @@ fn create_form(ctx: &UiCtx) -> Node {
         // 内核拿不到 4xx 的响应体，把三种常见原因写进静态文案（同客户端页）
         .prop(
             "errorMessage",
-            "创建失败：客户端不允许该协议、隧道数已达上限、端口越界或 SNI 隧道没填主机名",
+            "创建失败：客户端不允许该协议、隧道数已达上限、端口越界、域名隧道没填域名或协议非法",
         )
         .body(
             [
@@ -341,7 +342,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                     kind_field(),
                 ],
                 target_fields(),
-                vec![public_port_field(), sni_host_field()],
+                vec![public_port_field(), sni_host_field(), protocol_field(true)],
                 limit_fields(),
             ]
             .concat(),
@@ -365,8 +366,8 @@ fn create_form(ctx: &UiCtx) -> Node {
 
 /// 编辑：右侧抽屉，带出原值
 ///
-/// 协议与 SNI 主机名不在表单里：`PATCH /api/tunnels/{id}` 根本不接受这两个字段
-/// （协议变了要重建监听，SNI 是分流键）。与其放一个改不动的输入框，不如不显示。
+/// 类型与 SNI 主机名不可改（`PATCH /api/tunnels/{id}` 不接受，改它们要重建隧道）；
+/// 域名隧道的 `protocol` 可改（D5-B：只影响路由条目的协议过滤，不重建监听）。
 /// 来源 IP / 国家规则与拒绝入表也不再这里改（用户要求）：它们改由「来源限制」列的
 /// 修改按钮维护，编辑抽屉只管这条隧道本身。
 fn edit_action(ctx: &UiCtx) -> Value {
@@ -407,7 +408,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
                             public_port_field(),
                         ],
                         target_fields(),
-                        vec![sni_readonly_field()],
+                        vec![sni_readonly_field(), protocol_field(false)],
                         limit_fields(),
                         vec![
                             Node::new("switch")
@@ -555,6 +556,7 @@ fn connections_table() -> Node {
 }
 
 /// 客户端下拉：只管「挂在哪台客户端下」，本地归属就是服务端自身
+/// （域名隧道线格式仍是 TCP，受客户端策略 allowed_kinds 的 tcp 约束；勾 SNI 不放行）
 fn client_field(ctx: &UiCtx) -> Node {
     Node::new("select")
         .prop("name", "client_id")
@@ -571,7 +573,7 @@ fn kind_field() -> Node {
     half(
         Node::new("select")
             .prop("name", "kind")
-            .prop("label", "协议")
+            .prop("label", "类型")
             .prop("required", true)
             .prop("defaultValue", "tcp")
             .prop(
@@ -579,10 +581,10 @@ fn kind_field() -> Node {
                 json!([
                     { "label": "TCP", "value": "tcp" },
                     { "label": "UDP", "value": "udp" },
-                    { "label": "SNI（按域名分流）", "value": "sni" },
+                    { "label": "域名（HTTP / HTTPS）", "value": "sni" },
                 ]),
             )
-            .prop("hint", "创建后不可修改，需要换协议请重建隧道"),
+            .prop("hint", "创建后不可修改，需要换类型请重建隧道"),
     )
 }
 
@@ -620,34 +622,63 @@ fn public_port_field() -> Node {
     )
 }
 
-/// SNI 主机名：只有新建时能填，编辑时只读展示
+/// 域名：只有新建时能填，编辑时只读展示
 ///
-/// 新建表单里按协议出现（`visibleOn`），编辑表单里恒显为只读——改不了的值也要让人看见，
+/// 新建表单里按类型出现（`visibleOn`），编辑表单里恒显为只读——改不了的值也要让人看见，
 /// 否则「这条隧道为什么只对某个域名生效」就无从查起。
 fn sni_host_field() -> Node {
     half(
         Node::new("input-text")
             .prop("name", "sni_host")
-            .prop("label", "SNI 主机名")
+            .prop("label", "域名")
             .prop("placeholder", "wiki.example.com")
-            .prop("hint", "按域名分流，仅 SNI 隧道使用")
-            .visible_on("${values.kind === 'sni'}")
-            // 只在 SNI 下必填：非 SNI 时这个字段是隐藏的，不能拿 required 卡住提交
+            .prop("hint", "HTTPS 取 SNI、HTTP 取 Host，仅域名隧道使用")
+            // 表单字段的 visibleOn 走**平铺数据域**（同页 ip_mode / country_mode 一致）：
+            // 写成 `values.kind` 取不到值，切到域名也不会显示出这个字段（已修）
+            .visible_on("${kind === 'sni'}")
+            // 只在域名下必填：非域名时这个字段是隐藏的，不能拿 required 卡住提交
             .prop(
                 "rules",
                 json!({
                     "validator": "${values.kind !== 'sni' || !!value}",
-                    "messages": { "validator": "SNI 隧道必须填主机名" },
+                    "messages": { "validator": "域名隧道必须填域名" },
                 }),
             ),
     )
+}
+
+/// 域名隧道协议：新建默认「两者都接受」（D2），编辑可改（D5-B）
+///
+/// `create=true` 时带 `defaultValue=both` 并在新建表单作用域用 `kind` 判显隐；
+/// `create=false` 在编辑抽屉里初值来自表单 `data`（`${record}`），按 `record.kind` 判显隐。
+fn protocol_field(create: bool) -> Node {
+    let mut select = Node::new("select")
+        .prop("name", "protocol")
+        .prop("label", "协议")
+        .prop(
+            "items",
+            json!([
+                { "label": "HTTPS（按 SNI）", "value": "tls" },
+                { "label": "HTTP（按 Host）", "value": "http" },
+                { "label": "两者都接受", "value": "both" },
+            ]),
+        )
+        .prop("hint", "HTTPS 取 SNI、HTTP 取 Host；创建后可在编辑里修改");
+    if create {
+        select = select
+            .prop("defaultValue", "both")
+            .visible_on("${kind === 'sni'}");
+    } else {
+        select = select.visible_on("${record.kind === 'sni'}");
+    }
+    half(select)
 }
 
 fn sni_readonly_field() -> Node {
     half(
         Node::new("input-text")
             .prop("name", "sni_host")
-            .prop("label", "SNI 主机名")
+            .prop("label", "域名")
             .prop("readonly", true)
             .prop("hint", "创建后不可修改，需要变更请重建隧道")
             .visible_on("${record.kind === 'sni'}"),
@@ -939,6 +970,7 @@ mod tests {
             "target_port",
             "public_port",
             "sni_host",
+            "protocol",
             "rate_kbps",
             "max_conns",
             "proxy_proto",
@@ -1078,7 +1110,46 @@ mod tests {
             sni["props"]["rules"]["validator"],
             "${values.kind !== 'sni' || !!value}"
         );
-        assert_eq!(sni["visibleOn"], "${values.kind === 'sni'}");
+        // 显隐走平铺数据域；写成 values.kind 会让字段永远不显示（回归）
+        assert_eq!(sni["visibleOn"], "${kind === 'sni'}");
+        assert_eq!(sni["props"]["label"], "域名");
+    }
+
+    /// 域名隧道协议字段：新建默认 both + 按 kind 显隐；编辑按 record.kind 显隐且可改（D5-B）
+    #[test]
+    fn protocol_field_defaults_to_both_and_is_editable() {
+        let schema = schema();
+        let form = create_form(&schema);
+        let protocol = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["props"]["name"] == "protocol")
+            .expect("create form 有 protocol");
+        assert_eq!(protocol["props"]["defaultValue"], "both");
+        assert_eq!(protocol["visibleOn"], "${kind === 'sni'}");
+        let values: Vec<&str> = protocol["props"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["tls", "http", "both"]);
+        // 列表协议列与下拉把 sni 显示为「域名」
+        let text = serde_json::to_string(&schema).unwrap();
+        assert!(text.contains("\"sni\":\"域名\""), "协议列映射应为域名");
+        assert!(text.contains("域名（HTTP / HTTPS）"), "类型下拉文案");
+        // 编辑抽屉：域名只读、协议可改
+        let edit = &chain(&manage_button(&schema, "编辑"))[0];
+        let edit_form = &edit["content"]["body"][0];
+        let edit_protocol = edit_form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["props"]["name"] == "protocol")
+            .expect("编辑表单有 protocol");
+        assert_eq!(edit_protocol["visibleOn"], "${record.kind === 'sni'}");
+        assert!(edit_protocol["props"].get("readonly").is_none());
     }
 
     /// 列表筛选全在表头弹窗里：名称列搜索面板（关键字 + 客户端）、协议 / 状态漏斗
@@ -1140,9 +1211,16 @@ mod tests {
         // `${}` 不逐项求值（会原样显示成表达式原文）
         assert_eq!(form["data"], "${record}");
         assert!(form["props"].get("initialValues").is_none());
-        // 协议与 SNI 都是创建时定死的：编辑表单里没有 kind，SNI 只读展示
+        // 协议（kind）创建时定死：编辑表单里没有 kind；域名只读展示、协议可改（D5-B）
         let names = field_names(form);
-        assert!(!names.contains(&"kind".to_string()), "编辑表单不该带协议");
+        assert!(
+            !names.contains(&"kind".to_string()),
+            "编辑表单不该带协议类型"
+        );
+        assert!(
+            names.contains(&"protocol".to_string()),
+            "编辑表单要能改域名协议"
+        );
         assert!(names.contains(&"enabled".to_string()), "编辑表单要能启停");
         // 来源 IP / 国家规则与拒绝入表改由「来源限制」列的修改按钮维护（用户要求）：
         // 编辑抽屉里不该再有它们，也没有对应的折算提交

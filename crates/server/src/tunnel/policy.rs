@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 use crate::geo::{Class, CompiledRule, GeoStore};
 use crate::security::GlobalGeo;
@@ -128,18 +128,30 @@ impl DenyLog {
     }
 }
 
+/// 来源判定的单份快照（ACL 与合成后的国家规则）
+///
+/// 早先 ACL 在独立 `Mutex` 里、国家规则在 `RwLock` 里，每次判定要取两次锁；
+/// 合成成一份只读快照后热路径只读一次 `RwLock`（克隆 `Arc`），写侧只有策略更新时
+/// 整块替换。`gate_open` 与 `effective` 必须在同一份快照里，避免「规则换了但
+/// open 还是旧值」的撕裂。
+#[derive(Clone)]
+struct PolicySnapshot {
+    acl: Option<crate::acl::Acl>,
+    effective: Arc<CompiledRule>,
+    gate_open: bool,
+}
+
 /// 隧道级运行期策略：来源过滤、国家名单与限速
 pub(crate) struct SourcePolicy {
-    acl: StdMutex<Option<crate::acl::Acl>>,
     raw: StdMutex<(String, String)>,
-    /// 隧道自身规则（`apply` 时整体替换）
+    /// 隧道自身国家规则（`apply` 时整体替换）
     own: StdRwLock<Arc<CompiledRule>>,
-    /// 「全局 ∧ 隧道」的合成结果
-    effective: StdRwLock<Arc<CompiledRule>>,
+    /// 不可变判定快照（ACL + 「全局 ∧ 隧道」合成结果）
+    snapshot: StdRwLock<Arc<PolicySnapshot>>,
     /// 合成时用的全局代际；0 = 待重算
     stamp: AtomicU64,
-    /// 合成结果是否未启用（快路径）；**必须在代际比对之后读**
-    gate_open: AtomicBool,
+    /// 来源相关策略修订号（ACL 或国家名单变化时 +1；UDP 会话判定缓存据此失效）
+    revision: AtomicU64,
     raw_countries: StdMutex<(String, String)>,
     deny_log: DenyLog,
     /// 每方向限速（字节/秒），0 = 不限
@@ -160,18 +172,32 @@ impl SourcePolicy {
     ) -> Self {
         let own = Arc::new(parse_countries_or_deny(allow_countries, deny_countries));
         let (effective, stamp) = compose(global, &own);
+        let snapshot = Arc::new(PolicySnapshot {
+            acl: Some(parse_acl_or_deny(allow, deny)),
+            gate_open: effective.is_open(),
+            effective,
+        });
         Self {
-            acl: StdMutex::new(Some(parse_acl_or_deny(allow, deny))),
             raw: StdMutex::new((allow.to_string(), deny.to_string())),
-            gate_open: AtomicBool::new(effective.is_open()),
-            effective: StdRwLock::new(effective),
             own: StdRwLock::new(own),
+            snapshot: StdRwLock::new(snapshot),
             stamp: AtomicU64::new(stamp),
+            revision: AtomicU64::new(1),
             raw_countries: StdMutex::new((allow_countries.to_string(), deny_countries.to_string())),
             deny_log: DenyLog::default(),
             rate_bps: AtomicU64::new(rate_bps_of(rate_kbps).unwrap_or(0)),
             proxy: AtomicU8::new(parse_proxy_mode(proxy_proto).as_u8()),
         }
+    }
+
+    /// 当前判定快照（热路径只克隆一次 `Arc`，不深拷贝规则）
+    fn snapshot(&self) -> Arc<PolicySnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(|err| err.into_inner()))
+    }
+
+    /// 来源策略修订号：ACL 或国家名单变化即递增（UDP 会话缓存以它为键之一）
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// 来源规则判定；`None` 表示这条隧道没有配来源规则（放行一切）
@@ -180,15 +206,15 @@ impl SourcePolicy {
     /// 不该为了文案再进一次锁、再扫一遍规则表。放行判断用
     /// `matches!(verdict, None | Some(AclVerdict::Allow))`。
     pub(crate) fn acl_verdict(&self, ip: IpAddr) -> Option<crate::acl::AclVerdict> {
-        let guard = self.acl.lock().unwrap_or_else(|err| err.into_inner());
-        guard.as_ref().map(|acl| acl.check(ip))
+        let snapshot = self.snapshot();
+        snapshot.acl.as_ref().map(|acl| acl.check(ip))
     }
 
     /// 国家判定：全局 ∧ 隧道，一次查库
     ///
-    /// 顺序是硬约束：**先比代际、再读 `gate_open`**。反过来写的话，「两级原本都空
-    /// （open = true）→ 管理员配了全局名单」之后快路径会永远先返回放行，配置看着
-    /// 生效、实际一条都不拦（v1 的原样错误）。
+    /// 顺序是硬约束：**先比代际、再读快照里的 `gate_open`**。反过来写的话，
+    /// 「两级原本都空（open = true）→ 管理员配了全局名单」之后快路径会永远先返回
+    /// 放行，配置看着生效、实际一条都不拦（v1 的原样错误）。
     pub(crate) fn country_gate(
         &self,
         ip: IpAddr,
@@ -198,16 +224,12 @@ impl SourcePolicy {
         if self.stamp.load(Ordering::Acquire) != global.generation() {
             self.rebuild(global);
         }
-        if self.gate_open.load(Ordering::Acquire) {
+        let snapshot = self.snapshot();
+        if snapshot.gate_open {
             return CountryGate::Allow;
         }
         let class = geo.classify(ip);
-        let allowed = self
-            .effective
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .decide(class);
-        if allowed {
+        if snapshot.effective.decide(class) {
             return CountryGate::Allow;
         }
         // 归属只在拒绝路径上再求一次全局规则：位测试纳秒级，拒绝洪水也不成瓶颈
@@ -238,11 +260,7 @@ impl SourcePolicy {
         if scope == DenyScope::Global {
             crate::metrics::geo_global_denied_inc();
         }
-        let cause = self
-            .effective
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .deny_cause(class);
+        let cause = self.snapshot().effective.deny_cause(class);
         let now = crate::store::now_ms();
         match self.deny_log.note(now) {
             DenyEvent::Skip => None,
@@ -283,21 +301,32 @@ impl SourcePolicy {
     /// 按全局代际重编译合成规则
     ///
     /// 读序固定「先代际、后规则」：反过来会把**旧规则钉在新代际上**，此后代际一致、
-    /// 永不纠正。写序固定 `effective → gate_open → stamp`：`stamp` 是读者判断
-    /// 「能不能用这份合成结果」的唯一依据，必须最后落；`gate_open` 若晚于 `stamp`
-    /// 写入，读者可能拿新代际配上旧的 `open = true`，直接放行一切。
+    /// 永不纠正。写序固定「先换快照、最后写 `stamp`」：`stamp` 是读者判断
+    /// 「能不能用这份快照」的唯一依据，读者先看到新代际前必须已经能读到新快照。
+    ///
+    /// 整个「重算 + 替换」在 `snapshot` 写锁内完成，避免并发 `rebuild` / `apply`
+    /// 互相用旧值覆盖新值；写锁内只短暂读 `own`（`apply` 不会持有 `own` 锁再去拿
+    /// `snapshot` 锁，锁序不会成环）。
     fn rebuild(&self, global: &GlobalGeo) {
         let generation = global.generation();
+        let mut snapshot = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
+        // 拿到写锁后复核：别的线程可能已经重算到同一代际，避免重复工作覆盖
+        if self.stamp.load(Ordering::Acquire) == generation {
+            return;
+        }
         let global_rule = global.rule();
-        let next = {
+        let effective = {
             let own = self.own.read().unwrap_or_else(|err| err.into_inner());
             Arc::new(CompiledRule::compose(&global_rule, &own))
         };
-        *self
-            .effective
-            .write()
-            .unwrap_or_else(|err| err.into_inner()) = Arc::clone(&next);
-        self.gate_open.store(next.is_open(), Ordering::Release);
+        *snapshot = Arc::new(PolicySnapshot {
+            acl: snapshot.acl.clone(),
+            gate_open: effective.is_open(),
+            effective,
+        });
+        // `stamp` 必须在仍持有 `snapshot` 写锁时落：若先放锁再写，并发 `apply`
+        // 可能在这中间写下 `stamp = 0`，随后被这里覆盖成新代际，于是旧快照被
+        // 钉死在新代际上，新国家名单永不生效。
         self.stamp.store(generation, Ordering::Release);
     }
 
@@ -333,17 +362,25 @@ impl SourcePolicy {
         let new_proxy = parse_proxy_mode(proxy_proto).as_u8();
         let proxy_changed = self.proxy.swap(new_proxy, Ordering::Relaxed) != new_proxy;
 
-        let acl_changed = {
+        let new_acl = {
             let mut raw = self.raw.lock().unwrap_or_else(|err| err.into_inner());
             if raw.0 == allow && raw.1 == deny {
-                false
+                None
             } else {
-                *self.acl.lock().unwrap_or_else(|err| err.into_inner()) =
-                    Some(parse_acl_or_deny(allow, deny));
                 *raw = (allow.to_string(), deny.to_string());
-                true
+                Some(parse_acl_or_deny(allow, deny))
             }
         };
+        let acl_changed = new_acl.is_some();
+        if let Some(acl) = new_acl {
+            let mut snapshot = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
+            *snapshot = Arc::new(PolicySnapshot {
+                acl: Some(acl),
+                gate_open: snapshot.gate_open,
+                effective: Arc::clone(&snapshot.effective),
+            });
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
 
         let geo_changed = {
             let mut raw = self
@@ -353,11 +390,20 @@ impl SourcePolicy {
             if raw.0 == allow_countries && raw.1 == deny_countries {
                 false
             } else {
-                *self.own.write().unwrap_or_else(|err| err.into_inner()) =
-                    Arc::new(parse_countries_or_deny(allow_countries, deny_countries));
                 *raw = (allow_countries.to_string(), deny_countries.to_string());
-                // 自身规则变了：把代际标记成「待重算」，下一次判定时合成
-                self.stamp.store(0, Ordering::Release);
+                // 先放 raw 锁再改 own：避免与 rebuild 的锁序成环
+                drop(raw);
+                let own = Arc::new(parse_countries_or_deny(allow_countries, deny_countries));
+                *self.own.write().unwrap_or_else(|err| err.into_inner()) = own;
+                // 自身规则变了：把代际标记成「待重算」，下一次判定时合成。
+                // 必须与 rebuild 用同一把 `snapshot` 写锁串行：否则可能落在
+                // rebuild 刚算完旧规则之后，`stamp = 0` 被对方覆盖成当前代际，
+                // 旧合成结果永久生效。
+                {
+                    let _snapshot = self.snapshot.write().unwrap_or_else(|err| err.into_inner());
+                    self.stamp.store(0, Ordering::Release);
+                }
+                self.revision.fetch_add(1, Ordering::AcqRel);
                 true
             }
         };
@@ -506,6 +552,31 @@ mod tests {
             CountryGate::Allow
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 修订号只随来源判定相关配置（ACL / 国家名单）变化：限速或 PROXY 模式变化
+    /// 不应让 UDP 会话的来源判定缓存失效
+    #[test]
+    fn revision_tracks_source_policy_changes_only() {
+        let global = GlobalGeo::configured("", "");
+        let policy = SourcePolicy::new(&global, "", "", "", "", 0, "none");
+        let start = policy.revision();
+
+        assert!(
+            policy.apply("", "", "", "", 128, "none"),
+            "只改限速也要上报"
+        );
+        assert_eq!(policy.revision(), start, "限速不影响来源判定缓存");
+
+        assert!(policy.apply("10.0.0.0/8", "", "", "", 128, "none"));
+        assert_eq!(policy.revision(), start + 1, "ACL 变化必须让缓存失效");
+
+        assert!(policy.apply("10.0.0.0/8", "", "", "XK", 128, "none"));
+        assert_eq!(policy.revision(), start + 2, "国家名单变化必须让缓存失效");
+
+        // 同值重复 apply 不改修订号
+        assert!(!policy.apply("10.0.0.0/8", "", "", "XK", 128, "none"));
+        assert_eq!(policy.revision(), start + 2);
     }
 
     /// 日志节流：首条 warn，其后按窗口汇总，窗口内不重复刷
