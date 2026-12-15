@@ -33,7 +33,7 @@ use ctx::UiCtx;
 use node::Node;
 
 /// Budding 版本（目录名与 `/healthz` 的 `ui_vendor` 同源）
-pub const VENDOR_VERSION: &str = "1.9.4";
+pub const VENDOR_VERSION: &str = "1.9.5";
 
 /// 会话鉴权下的 Schema 端点（挂进 `guarded`）
 pub(super) fn api_router() -> Router<AdminState> {
@@ -218,27 +218,27 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: "budding.js",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.4/budding.js"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding.js"),
     },
     Asset {
         path: "budding.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.4/budding.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding.css"),
     },
     Asset {
         path: "budding-icons.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.4/budding-icons.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding-icons.css"),
     },
     Asset {
         path: "budding-icons.woff2",
         mime: "font/woff2",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.4/budding-icons.woff2"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding-icons.woff2"),
     },
     Asset {
         path: "packs/echarts.mjs",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.4/packs/echarts.mjs"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/packs/echarts.mjs"),
     },
 ];
 

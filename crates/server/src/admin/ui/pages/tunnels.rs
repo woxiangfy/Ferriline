@@ -36,8 +36,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "body": stack_w(vec![
                 clip("${record.name}", 160),
                 clip_muted("${tunnelSub(record)}", 160),
-                // 定时摘要并进名称列：单开一列会把「流量 / 连接」挤成竖排（16 册 §19.1）
-                clip_muted_if("${'定时 ' + scheduleSummary(record)}", 160, "${record.schedule_count > 0}"),
             ], 160),
         },
         {
@@ -92,14 +90,32 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "policy",
             "label": "来源限制",
-            "width": 150,
-            // 规则摘要常常比列宽长：截断 + 悬停看全文
-            "body": Node::new("tooltip")
-                .prop("text", "${tunnelPolicy(record) || '不限'}")
-                .prop("maxWidth", 360)
-                .content("body", [Node::from(clip_mono("${tunnelPolicy(record) || '不限'}", 134))])
-                .build(),
-        }
+            "width": 210,
+            // 摘要（几条规则）贴左、修改按钮贴右；单元格只收一个节点，用横向 flex 排
+            "body": cell_with_edit(
+                // 规则摘要常常比列宽长：截断 + 悬停看全文
+                Node::new("tooltip")
+                    .prop("text", "${tunnelPolicyBrief(record) || '不限'}")
+                    .prop("maxWidth", 360)
+                    .content(
+                        "body",
+                        [Node::from(clip("${tunnelPolicyBrief(record) || '不限'}", 120))],
+                    )
+                    .build(),
+                policy_action(ctx),
+                "tunnels-policy-edit",
+            ),
+        },
+        {
+            "key": "schedule",
+            "label": "定时",
+            "width": 210,
+            "body": cell_with_edit(
+                clip_muted("${scheduleSummary(record)}", 120),
+                super::tunnel_schedules::drawer_action(ctx),
+                "tunnels-schedule-edit",
+            ),
+        },
     ]);
 
     Node::new("page")
@@ -123,16 +139,32 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .build()
 }
 
-/// 行操作：连接记录 / 定时规则 / 管理
+/// 行操作：连接记录 / 管理
 ///
-/// 定时规则从「管理」抽屉里提出来做成独立入口（用户要求）：它是最常用的附属操作，
-/// 藏在管理抽屉里要多点一次。三个按钮仍然远少于上一版的七个。
+/// 「定时」与「来源限制」的修改入口提到了各自的列里（用户要求：摘要旁边就是修改按钮），
+/// 行内按钮回到两个。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
         row_button("连接", json!([connections_action(ctx)])),
-        row_button("定时", json!([super::tunnel_schedules::drawer_action(ctx)])),
         row_button("管理", json!([manage_action(ctx)])),
     ])
+}
+
+/// 单元格右侧的「修改」小按钮（用户要求：摘要旁边直接给入口）
+///
+/// 表格列的 `body` 只收一个节点，摘要 + 按钮用横向 flex 排；
+/// `action` 是动作对象（抽屉），按钮的动作链里只有它一步。
+fn cell_with_edit(body: Value, action: Value, test_id: &str) -> Value {
+    Node::new("flex")
+        .prop("gap", 4)
+        .prop("align", "center")
+        // 摘要超宽时截断（clip 的 maxWidth），按钮保持在同一行（rowActions 同款）
+        .prop("wrap", false)
+        .body([
+            Node::from(body),
+            row_button("修改", json!([action])).test_id(test_id),
+        ])
+        .build()
 }
 
 /// 「管理」抽屉：键值表（这条隧道是什么）+ 一排操作按钮（能对它做什么）
@@ -168,7 +200,8 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 { "key": "traffic", "label": "流量", "content": "${trafficPair(record)}" },
                 { "key": "conns", "label": "连接", "content": "${connSummary(record)}" },
                 { "key": "drops", "label": "丢弃", "content": "${dropSummary(record) || '-'}", "span": 2 },
-                { "key": "policy", "label": "来源限制", "content": "${tunnelPolicy(record) || '不限'}", "span": 2 },
+                { "key": "policy", "label": "来源限制", "content": "${tunnelPolicyBrief(record) || '不限'}", "span": 2 },
+                { "key": "limits", "label": "限额", "content": "${tunnelLimits(record) || '-'}", "span": 2 },
                 { "key": "schedule", "label": "定时", "content": "${scheduleSummary(record)}", "span": 2 },
                 { "key": "error", "label": "最近错误", "content": "${record.last_error || '-'}", "span": 2 },
             ])),
@@ -273,15 +306,15 @@ fn create_dialog(ctx: &UiCtx) -> Value {
     dialog_w("新建隧道", 720, json!({}), vec![create_form(ctx)], vec![])
 }
 
-/// 新建表单：公网端口留空自动分配；SNI / 来源限制 / 限速都在同一张表单里
+/// 新建表单：公网端口留空自动分配；SNI / 限速在同一张表单里
+///
+/// 来源 IP / 国家限制与拒绝入表不再出现在新建表单里（用户要求）：新建一律默认
+/// 「不启用」与「跟随全局」（后端缺省值），要配置时用「来源限制」列的修改按钮。
 fn create_form(ctx: &UiCtx) -> Node {
     Node::new("form")
         .prop("layout", "grid")
         .prop("columns", 2)
         .prop("actionsAlign", "end")
-        // 三态规则编辑的初值（新建没有旧记录）与提交映射
-        .data(rule_initial_data())
-        .prop("submitData", rule_submit_data())
         .prop(
             "api",
             json!({ "method": "POST", "url": ctx.url("/api/tunnels") }),
@@ -310,8 +343,6 @@ fn create_form(ctx: &UiCtx) -> Node {
                 target_fields(),
                 vec![public_port_field(), sni_host_field()],
                 limit_fields(),
-                rule_fields(),
-                denied_fields(),
             ]
             .concat(),
         )
@@ -336,6 +367,8 @@ fn create_form(ctx: &UiCtx) -> Node {
 ///
 /// 协议与 SNI 主机名不在表单里：`PATCH /api/tunnels/{id}` 根本不接受这两个字段
 /// （协议变了要重建监听，SNI 是分流键）。与其放一个改不动的输入框，不如不显示。
+/// 来源 IP / 国家规则与拒绝入表也不再这里改（用户要求）：它们改由「来源限制」列的
+/// 修改按钮维护，编辑抽屉只管这条隧道本身。
 fn edit_action(ctx: &UiCtx) -> Value {
     drawer_w(
         "编辑隧道",
@@ -346,11 +379,8 @@ fn edit_action(ctx: &UiCtx) -> Value {
                 .prop("layout", "grid")
                 .prop("columns", 2)
                 // 行作用域里的 record 当初始值：`data` 写成**字符串表达式**（内核 Form
-                // 只对 `data` 整体求值一次，对象里的 `${}` 不会逐项求值）；三态规则的
-                // 派生键走 `dataExp`，字段按「数据域同名标识符」回退拿到初值。
+                // 只对 `data` 整体求值一次，对象里的 `${}` 不会逐项求值）
                 .data(json!("${record}"))
-                .data_exp(rule_initial_rules())
-                .prop("submitData", rule_submit_data())
                 .prop(
                     "api",
                     json!({
@@ -386,8 +416,6 @@ fn edit_action(ctx: &UiCtx) -> Value {
                                 .prop("color", "primary")
                                 .prop("hideDetails", "auto"),
                         ],
-                        rule_fields(),
-                        denied_fields(),
                     ]
                     .concat(),
                 )
@@ -411,26 +439,73 @@ fn edit_action(ctx: &UiCtx) -> Value {
     )
 }
 
+/// 「来源限制」列的修改抽屉：来源 IP 三态 + 国家三态 + 拒绝入表
+///
+/// 与编辑抽屉同用一张 `PATCH /api/tunnels/{id}`（`submitData` 只覆盖四列折算 + 常规
+/// 字段照常提交），行为与旧表单完全一致，只是入口从「管理 → 编辑」挪到列表列里。
+/// 初值三件套沿用 18 册 §9 的结论：`data` 整块 `${record}` + `dataExp` 派生三态键。
+fn policy_action(ctx: &UiCtx) -> Value {
+    drawer_w(
+        "来源限制",
+        600,
+        json!({ "record": "${record}" }),
+        vec![
+            Node::new("form")
+                .prop("layout", "grid")
+                .prop("columns", 2)
+                .data(json!("${record}"))
+                .data_exp(rule_initial_rules())
+                .prop("submitData", rule_submit_data())
+                .prop(
+                    "api",
+                    json!({
+                        "method": "PATCH",
+                        "url": ctx.url("/api/tunnels/${record.id}"),
+                    }),
+                )
+                .prop("successMessage", "已保存")
+                .prop("errorMessage", "保存失败：来源规则格式不对或国家码非法")
+                .prop("actionsAlign", "end")
+                .body([rule_fields(), denied_fields()].concat())
+                .content(
+                    "actions",
+                    [
+                        Node::new("button")
+                            .prop("text", "取消")
+                            .prop("variant", "outlined")
+                            .action(close()),
+                        Node::new("button")
+                            .prop("text", "保存")
+                            .prop("color", "primary")
+                            .action(json!({ "type": "submit" })),
+                    ],
+                )
+                // 独立抽屉（不叠层）：关一层 + 刷新
+                .prop("onSuccess", json!([dismiss()])),
+        ],
+        vec![],
+    )
+}
+
 /// 最近连接：单隧道视图的抽屉（15 册 §5.3）
 ///
 /// 请求带 `tunnel_id`（服务端下推给 SQL）、**不带 `stage`**——单隧道视图要同时看到
 /// 正常与拒绝，拒绝行由 `result` 三档标签区分，完整原因在结果的副行里。
+/// 表格不套 card（多一圈边框）：`query-table` 直接做抽屉正文，`fillHeight` 内核默认
+/// 开着，表头表尾固定、只滚中间。
 fn connections_action(ctx: &UiCtx) -> Value {
     drawer_w(
         "最近连接",
         720,
         json!({ "record": "${record}" }),
         vec![
-            Node::new("card")
-                .prop("title", "最近连接")
-                .prop("subtitle", "${record.name} · 入=用户→目标，出=目标→用户")
+            connections_table()
                 // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
-                // 抽屉卡片自己的 source（浏览器实测：新建的行在刷新后仍不出现）
+                // 抽屉自己的 source（浏览器实测：新建的行在刷新后仍不出现）
                 .source_with(json!({
                     "url": ctx.url("/api/logs/connections?tunnel_id=${record.id}&limit=200"),
                     "autoRefresh": CONNECTIONS_REFRESH_MS,
-                }))
-                .body([connections_table()]),
+                })),
         ],
         vec![],
     )
@@ -474,9 +549,9 @@ fn connections_table() -> Node {
             ]),
         },
     ]);
-    query_table(columns, Some("还没有连接记录"), vec![])
-        .prop("items", "${items}")
-        .prop("density", "compact")
+    // source 在「连接」抽屉里挂到本表格节点上；同节点不写 `items`——
+    // 1.9.5 契约：source 存在时 items 被忽略（SOURCE_ITEMS_IGNORED）
+    query_table(columns, Some("还没有连接记录"), vec![]).prop("density", "compact")
 }
 
 /// 客户端下拉：只管「挂在哪台客户端下」，本地归属就是服务端自身
@@ -705,17 +780,7 @@ fn rule_submit_data() -> Value {
     })
 }
 
-/// 新建表单的三态初值（没有旧记录，统一从不启用开始）
-fn rule_initial_data() -> Value {
-    json!({
-        "ip_mode": "none",
-        "ip_text": "",
-        "country_mode": "none",
-        "country_list": [],
-    })
-}
-
-/// 编辑表单的三态派生键：按已有 allow / deny 反推模式与名单
+/// 编辑用的三态派生键：按已有 allow / deny 反推模式与名单
 ///
 /// 放在节点级 `dataExp`（按值求值、响应式并入作用域）：表单的 `data` 已经把
 /// `record` 整块种子化，这里只补 `ip_mode` / `ip_text` / `country_mode` /
@@ -804,8 +869,8 @@ mod tests {
 
     /// 「管理」抽屉里的操作按钮（按文案找）
     fn manage_button(schema: &Value, label: &str) -> Value {
-        // 行内按钮顺序：连接 / 定时 / 管理
-        let manage = &chain(&row_buttons(schema)[2])[0];
+        // 行内按钮顺序：连接 / 管理
+        let manage = &chain(&row_buttons(schema)[1])[0];
         assert_eq!(manage["type"], "drawer");
         manage["content"]["body"]
             .as_array()
@@ -815,6 +880,28 @@ mod tests {
             .find(|button| button["props"]["text"] == label)
             .unwrap_or_else(|| panic!("管理抽屉里没有「{label}」按钮"))
             .clone()
+    }
+
+    /// 列单元格里的「修改」按钮打开的图层（列 body = flex 节点，`body[1]` 是按钮）
+    fn cell_edit_layer(schema: &Value, key: &str) -> Value {
+        let columns = table_node(schema)["props"]["columns"].as_array().unwrap();
+        let cell = &columns
+            .iter()
+            .find(|c| c["key"] == key)
+            .unwrap_or_else(|| panic!("缺列 {key}"))["body"];
+        let edit = &chain(&cell["body"][1])[0];
+        assert_eq!(edit["type"], "drawer", "{key} 列的修改按钮要开抽屉");
+        edit.clone()
+    }
+
+    /// 「来源限制」列修改按钮打开的抽屉（body[0] 是三态表单）
+    fn policy_drawer(schema: &Value) -> Value {
+        cell_edit_layer(schema, "policy")
+    }
+
+    /// 「定时」列修改按钮打开的抽屉
+    fn schedule_drawer(schema: &Value) -> Value {
+        cell_edit_layer(schema, "schedule")
     }
 
     /// 表单字段名清单（两层 grid 都拍平）
@@ -855,6 +942,15 @@ mod tests {
             "rate_kbps",
             "max_conns",
             "proxy_proto",
+        ] {
+            assert!(
+                names.contains(&required.to_string()),
+                "缺字段 {required}：{names:?}"
+            );
+        }
+        // 来源 IP / 国家规则与拒绝入表已从新建表单移除（用户要求）：新建默认
+        // 「不启用 / 跟随全局」（后端缺省），要配置走「来源限制」列的修改按钮
+        for removed in [
             "ip_mode",
             "ip_text",
             "country_mode",
@@ -862,28 +958,27 @@ mod tests {
             "log_denied",
         ] {
             assert!(
-                names.contains(&required.to_string()),
-                "缺字段 {required}：{names:?}"
+                !names.contains(&removed.to_string()),
+                "新建表单不该有 {removed}"
             );
         }
-        // 三态规则：新建从不启用开始；提交映射只写选中的一列、另一列显式清空
-        assert_eq!(form["data"]["ip_mode"], "none");
-        assert_eq!(form["data"]["country_mode"], "none");
-        let submit = &form["props"]["submitData"];
-        assert!(submit["allow_cidrs"].as_str().unwrap().contains("ip_mode"));
         assert!(
-            submit["deny_countries"]
-                .as_str()
-                .unwrap()
-                .contains("country_mode")
+            form["props"].get("submitData").is_none(),
+            "没有折算列要覆盖"
         );
+        assert!(form.get("data").is_none(), "没有派生初值要种子化");
     }
 
-    /// 来源 IP / 国家是三态编辑器（不启用 / 白名单 / 黑名单），国家是单个多选输入
+    /// 「来源限制」列修改按钮打开的三态编辑抽屉：IP / 国家是三态 + 单个国家多选输入
     #[test]
     fn rule_editor_is_three_state_with_one_country_input() {
         let schema = schema();
-        let form = create_form(&schema);
+        let drawer = policy_drawer(&schema);
+        assert_eq!(drawer["props"]["width"], 600);
+        let form = &drawer["content"]["body"][0];
+        assert_eq!(form["type"], "form");
+        assert_eq!(form["props"]["api"]["method"], "PATCH");
+        assert_eq!(form["props"]["api"]["url"], "/api/tunnels/${record.id}");
         let field = |name: &str| {
             form["body"]
                 .as_array()
@@ -914,23 +1009,38 @@ mod tests {
         let items = countries["props"]["items"].as_array().unwrap();
         assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
         assert_eq!(items[0]["title"], items[0]["value"]);
+        // 初值走 dataExp（18 册 §9）：抽屉打开时 record 已就位，派生键按值求值
+        assert_eq!(form["data"], "${record}");
+        assert_eq!(
+            form["dataExp"]["country_mode"],
+            "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}"
+        );
+        // 提交映射只写选中的一列、另一列显式清空（「不启用」必须能清空旧名单）
+        let submit = &form["props"]["submitData"];
+        assert!(submit["allow_cidrs"].as_str().unwrap().contains("ip_mode"));
+        assert!(
+            submit["deny_countries"]
+                .as_str()
+                .unwrap()
+                .contains("country_mode")
+        );
         // 上一版的两个输入必须彻底消失（同一个值不要两个入口）
         let text = serde_json::to_string(&form).unwrap();
         assert!(!text.contains("country_picks"), "{text}");
         assert!(!text.contains("country_text"), "{text}");
     }
 
-    /// 拒绝入表下拉：三态、缺省跟随全局（15 册 §5.3）
+    /// 拒绝入表下拉：三态、缺省跟随全局（15 册 §5.3）——在「来源限制」修改抽屉里
     #[test]
     fn log_denied_select_is_three_state() {
         let schema = schema();
-        let form = create_form(&schema);
+        let form = &policy_drawer(&schema)["content"]["body"][0];
         let select = form["body"]
             .as_array()
             .unwrap()
             .iter()
             .find(|node| node["props"]["name"] == "log_denied")
-            .expect("create form 有 log_denied");
+            .expect("policy drawer 有 log_denied");
         assert_eq!(select["props"]["defaultValue"], -1);
         let items = select["props"]["items"].as_array().unwrap();
         let values: Vec<i64> = items
@@ -1027,22 +1137,29 @@ mod tests {
         assert_eq!(form["props"]["api"]["method"], "PATCH");
         assert_eq!(form["props"]["api"]["url"], "/api/tunnels/${record.id}");
         // 初值必须是**字符串表达式**：内核 Form 只对 `data` 整体求值一次，对象里的
-        // `${}` 不逐项求值（会原样显示成表达式原文）；三态派生键走 dataExp
+        // `${}` 不逐项求值（会原样显示成表达式原文）
         assert_eq!(form["data"], "${record}");
-        assert_eq!(
-            form["dataExp"]["country_mode"],
-            "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}"
-        );
-        assert!(form["dataExp"]["country_list"].is_string());
         assert!(form["props"].get("initialValues").is_none());
         // 协议与 SNI 都是创建时定死的：编辑表单里没有 kind，SNI 只读展示
         let names = field_names(form);
         assert!(!names.contains(&"kind".to_string()), "编辑表单不该带协议");
         assert!(names.contains(&"enabled".to_string()), "编辑表单要能启停");
-        assert!(
-            names.contains(&"log_denied".to_string()),
-            "编辑表单要能改拒绝入表"
-        );
+        // 来源 IP / 国家规则与拒绝入表改由「来源限制」列的修改按钮维护（用户要求）：
+        // 编辑抽屉里不该再有它们，也没有对应的折算提交
+        for moved in [
+            "ip_mode",
+            "ip_text",
+            "country_mode",
+            "country_list",
+            "log_denied",
+        ] {
+            assert!(
+                !names.contains(&moved.to_string()),
+                "编辑表单不该有 {moved}"
+            );
+        }
+        assert!(form["props"].get("submitData").is_none());
+        assert!(form.get("dataExp").is_none());
         // 它叠在「管理」抽屉上面：收尾并发关两层 + 刷新
         let closing = form["props"]["onSuccess"][0]["props"]["actions"]
             .as_array()
@@ -1052,15 +1169,19 @@ mod tests {
         assert_eq!(closing[2]["type"], "refreshPage");
     }
 
-    /// 「连接」抽屉：source 带 tunnel_id、不带 stage（15 册 §5.3）
+    /// 「连接」抽屉：source 带 tunnel_id、不带 stage（15 册 §5.3）；表格不套 card
     #[test]
     fn connections_drawer_filters_by_tunnel_only() {
         let schema = schema();
         let connections = &chain(&row_buttons(&schema)[0])[0];
         assert_eq!(connections["type"], "drawer");
         assert_eq!(connections["props"]["data"]["record"], "${record}");
-        let card = &connections["content"]["body"][0];
-        let source = &card["source"];
+        // body[0] 直接是 query-table（不再包 card，避免多一圈边框；表头表尾固定）
+        let table = &connections["content"]["body"][0];
+        assert_eq!(table["type"], "query-table");
+        // source 与 items 不能同节点（1.9.5 契约 SOURCE_ITEMS_IGNORED）
+        assert!(table["props"].get("items").is_none(), "同节点 source+items");
+        let source = &table["source"];
         let url = source["url"].as_str().unwrap();
         assert!(
             url.contains("/api/logs/connections?tunnel_id=${record.id}"),
@@ -1076,7 +1197,6 @@ mod tests {
             "抽屉列表要自刷新"
         );
         // 结果列：chip + 完整原因副行（拒绝/失败都能看到为什么）
-        let table = &card["body"][0];
         let columns = table["props"]["columns"].as_array().unwrap();
         let result = columns
             .iter()
@@ -1086,6 +1206,7 @@ mod tests {
         assert!(stack.len() >= 2, "结果列要有原因副行");
     }
 
+    /// 行操作只剩「连接 / 管理」；来源限制与定时改由各自列里的修改按钮维护
     #[test]
     fn row_actions_are_two_buttons_and_the_rest_live_in_the_manage_drawer() {
         let schema = schema();
@@ -1094,7 +1215,7 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["连接", "定时", "管理"]);
+        assert_eq!(labels, vec!["连接", "管理"]);
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(button["props"].get("action").is_none(), "action 不进 props");
@@ -1103,15 +1224,6 @@ mod tests {
         let copy = chain(&manage_button(&schema, "复制地址"));
         assert_eq!(copy[0]["type"], "copy");
         assert_eq!(copy[0]["props"]["text"], "${record.public_addr}");
-        // 定时规则已提为行内「定时」按钮：打开 80% 宽的抽屉，管理抽屉里不再有它
-        let schedule = &chain(&buttons[1])[0];
-        assert_eq!(schedule["type"], "drawer");
-        assert_eq!(schedule["props"]["width"], "80%");
-        let manage_text = chain(&buttons[2])[0].to_string();
-        assert!(
-            !manage_text.contains("定时规则"),
-            "管理抽屉里不该再有定时规则"
-        );
         // 停用与启用互斥，且停用前要确认；收尾关「管理」抽屉并刷新
         let disable = manage_button(&schema, "停用");
         assert_eq!(disable["visibleOn"], "${record.enabled}");
@@ -1133,5 +1245,27 @@ mod tests {
             "/api/tunnels/${record.id}"
         );
         assert_eq!(delete[2]["type"], "parallel");
+    }
+
+    /// 来源限制 / 定时两列：摘要在左、「修改」按钮在右；名称列不再有定时摘要副行
+    #[test]
+    fn policy_and_schedule_columns_have_inline_edit_buttons() {
+        let schema = schema();
+        let columns = table_node(&schema)["props"]["columns"].as_array().unwrap();
+        let name =
+            serde_json::to_string(&columns.iter().find(|c| c["key"] == "name").unwrap()).unwrap();
+        assert!(!name.contains("定时"), "名称列不再有定时摘要副行：{name}");
+        // 来源限制列摘要换成「几条规则」的简单口径（tunnelPolicyBrief，不再混限额）
+        let policy =
+            serde_json::to_string(&columns.iter().find(|c| c["key"] == "policy").unwrap()).unwrap();
+        assert!(policy.contains("tunnelPolicyBrief"), "{policy}");
+        assert!(!policy.contains("tunnelPolicy(record)"), "{policy}");
+        // 定时列：摘要 + 修改按钮打开 80% 宽的规则抽屉
+        let drawer = schedule_drawer(&schema);
+        assert_eq!(drawer["props"]["width"], "80%");
+        assert_eq!(
+            drawer["content"]["body"][0]["source"]["url"],
+            "/api/tunnels/${record.id}/schedules"
+        );
     }
 }

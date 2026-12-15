@@ -22,7 +22,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer, drawer_w, half, mono, muted, muted_if, property,
+    dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if, property,
     query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
     status, tile_actions, tile_button,
 };
@@ -45,7 +45,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 search_field("remark", "备注包含"),
             ]),
             "body": stack_w(vec![
-                clip("${record.local ? '服务端自身' : record.name}", 154),
+                // 名称即编辑入口（用户要求）：点击弹出改名与备注的弹窗；
+                // 内置归属不能改名，只显示纯文本
+                name_cell(ctx),
+                text("服务端自身").visible_on("${record.local}").build(),
                 // 内置归属不显示备注：名称 + 「服务端直连目标」已说清楚（与经典界面同口径）。
                 // 这一条是用户明确要求过的，别「顺手」加回来。
                 clip_muted_if("${record.remark}", 154, "${!record.local && record.remark}"),
@@ -68,10 +71,21 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "tunnels",
             "label": "隧道",
-            // 表头两个字也要放得下：窄列的表头会被折成两行（实测 58px 折行）
-            "width": 72,
+            "width": 96,
             "align": "end",
-            "body": text("${fmtNum(record.tunnels)}").build(),
+            // 数量即入口（用户要求）：点数量弹出这台客户端名下的全部隧道；
+            // 操作列的「隧道」按钮随之取消
+            "body": Node::new("button")
+                .prop("text", "${fmtNum(record.tunnels)} 条")
+                .prop("variant", "text")
+                .prop("size", "small")
+                .prop("density", "compact")
+                .prop("color", "primary")
+                // 动作必须走 `onEvent` 链：节点级 `action` 打开的图层不在内核的
+                // 可关闭 overlay 栈里（Esc 关不掉，浏览器实测）
+                .on("click", json!({ "actions": [detail_action(ctx)] }))
+                .test_id("clients-tunnels")
+                .build(),
         },
         {
             "key": "carriers",
@@ -219,21 +233,35 @@ fn create_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 行操作只有两个：「隧道」与「管理」
+/// 行操作只剩「管理」
 ///
 /// 上一版把七个动作平铺在行内，「操作」列吃掉近 500px，数据列被挤成竖排（16 册 §19.1）。
-/// 现在与经典页 `openClientActions` 同构：详情进抽屉，其余动作收进「管理」抽屉。
-/// 「隧道」对内置归属也有意义（看它名下的隧道），是唯一不设 `visibleOn` 的按钮。
+/// 现在「隧道」入口在数量列（点数量看名下隧道）、「改名」入口在名称列（点名称改名称与
+/// 备注），行内只剩「管理」一个按钮。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
-    row_actions(vec![
-        row_button("隧道", json!([detail_action(ctx)])),
-        row_button("管理", json!([manage_action(ctx)])),
-    ])
+    row_actions(vec![row_button("管理", json!([manage_action(ctx)]))])
+}
+
+/// 名称单元格：普通客户端是可点击的名称（弹窗改名称与备注），内置归属是纯文本
+fn name_cell(ctx: &UiCtx) -> Value {
+    Node::new("button")
+        .prop("text", "${record.name}")
+        .prop("variant", "text")
+        .prop("size", "small")
+        .prop("density", "compact")
+        // 长名截断：与列宽同限，换行会把行高顶起来
+        .style(json!({ "maxWidth": "154px", "overflow": "hidden" }))
+        .visible_on("${!record.local}")
+        // 同「隧道」列：动作走 onEvent 链，图层才能被 Esc 关掉（节点级 action 不入栈）
+        .on("click", json!({ "actions": [edit_action(ctx)] }))
+        .test_id("clients-name-edit")
+        .build()
 }
 
 /// 「管理」抽屉：键值表（这是什么）+ 一排操作按钮（能对它做什么）
 ///
-/// 动作按钮的收尾一律是 [`dismiss`]（关掉本抽屉并刷新）；会再叠一层的动作（编辑 / 策略 /
+/// 改名称与备注已提到名称列（点名称弹窗修改，用户要求），这里不再有「编辑」；
+/// 动作按钮的收尾一律是 [`dismiss`]（关掉本抽屉并刷新）；会再叠一层的动作（策略 /
 /// 重新签发）在**那一层**收尾时关两层（[`dismiss_layers`]）——图层栈空了多关一层是无害的。
 fn manage_action(ctx: &UiCtx) -> Value {
     drawer_w(
@@ -282,7 +310,6 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 .prop("size", "small")
                 .prop("color", "secondary"),
             tile_actions(vec![
-                tile_button("编辑", json!([edit_action(ctx)])),
                 tile_button("策略", json!([policy_action(ctx)])),
                 tile_button("重新签发", reenroll_chain(ctx)),
                 tile_button("踢下线", kick_chain(ctx)).visible_on("${record.online}"),
@@ -408,10 +435,15 @@ fn delete_chain(ctx: &UiCtx) -> Value {
     ])
 }
 
-/// 编辑：只改名称与备注，启停走行上的按钮（两件事分开，误点成本不同）
+/// 改名称与备注：名称列点击名称打开的弹窗（用户要求），只改这两个字段
+///
+/// 启停走「管理」抽屉里的按钮（两件事分开，误点成本不同）。弹窗从表格单元格里打开、
+/// 不叠层，所以成功后 [`dismiss`] 关一层即可；判重清单（`taken`）与原名（`original`）
+/// 随弹窗作用域带进表单字段规则。
 fn edit_action(ctx: &UiCtx) -> Value {
-    drawer(
+    dialog_w(
         "编辑客户端",
+        480,
         json!({ "record": "${record}", "taken": "${names}", "original": "${record.name}" }),
         vec![
             Node::new("form")
@@ -447,8 +479,8 @@ fn edit_action(ctx: &UiCtx) -> Value {
                             .action(json!({ "type": "submit" })),
                     ],
                 )
-                // 本抽屉叠在「管理」抽屉上面：保存后两层一起关（多关一层无害）
-                .prop("onSuccess", json!([dismiss_layers(2)])),
+                // 从名称列直接打开：只这一层，关掉并刷新
+                .prop("onSuccess", json!([dismiss()])),
         ],
         vec![],
     )
@@ -591,7 +623,7 @@ fn policy_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 该客户端的隧道：抽屉里的表头筛选表
+/// 该客户端的隧道：名称列的修改入口（用户要求），由「隧道」列的数量点击打开
 ///
 /// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，用表格的
 /// 初始筛选（`props.data`）把「客户端」预填成这台机器——与表头筛选是同一个内核能力，
@@ -602,21 +634,12 @@ fn detail_action(ctx: &UiCtx) -> Value {
             "key": "name",
             "label": "隧道",
             "width": 170,
-            // 表头放大镜：隧道名 + 客户端名（两个条件同向叠加）
-            "searchable": search_panel(vec![
-                search_field("name", "隧道名包含"),
-                search_field("client_name", "客户端包含"),
-            ]),
+            // 表头放大镜：隧道名包含（1.9.5 修复了抽屉内带筛选列 Esc 失效的问题）
+            "searchable": search_panel(vec![search_field("name", "隧道名包含")]),
             "body": stack_w(vec![
                 clip("${record.name}", 154),
                 clip_muted_if("${record.target}", 154, "${record.target}"),
             ], 154),
-        },
-        {
-            "key": "client_name",
-            "label": "客户端",
-            "width": 120,
-            "body": clip("${record.client_name}", 104),
         },
         {
             "key": "kind",
@@ -655,7 +678,6 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     "title",
                     "${record.local ? '服务端自身' : record.name} 的隧道",
                 )
-                .prop("subtitle", "默认只显示这台机器；清空「客户端」可看全部")
                 // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
                 // 抽屉卡片自己的 source（浏览器实测：新建的行在刷新后仍不出现）
                 .source_with(json!({
@@ -663,10 +685,13 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     "autoRefresh": 10_000,
                 }))
                 .body([query_table(columns, Some("还没有任何隧道"), vec![])
-                    .prop("items", "${items}")
+                    // 只看这台机器名下的隧道：helper 本地过滤（`/api/tunnels` 没有
+                    // client_id 查询参数，拍板不加）。source 与 items **不能**写在同一个
+                    // 表格节点上（1.9.5 契约 `SOURCE_ITEMS_IGNORED`：source 优先、items
+                    // 被忽略），source 挂 card、items 挂表格正是框架推荐结构。
+                    .prop("items", "${clientTunnels(items, record)}")
                     .prop("rowKey", "id")
-                    // 初始筛选：只显示这台机器（`client_name` 与 `/api/clients` 的 `name` 同值）
-                    .prop("data", json!({ "client_name": "${record.name}" }))
+                    .prop("density", "compact")
                     .test_id("clients-detail-tunnels")]),
         ],
         vec![],
@@ -807,7 +832,8 @@ mod tests {
 
     /// 「管理」抽屉里的操作按钮（按文案找）
     fn manage_button(schema: &Value, label: &str) -> Value {
-        let manage = &chain(&row_buttons(schema)[1])[0];
+        // 行内只剩「管理」一个按钮
+        let manage = &chain(&row_buttons(schema)[0])[0];
         assert_eq!(manage["type"], "drawer");
         manage["content"]["body"]
             .as_array()
@@ -817,6 +843,16 @@ mod tests {
             .find(|button| button["props"]["text"] == label)
             .unwrap_or_else(|| panic!("管理抽屉里没有「{label}」按钮"))
             .clone()
+    }
+
+    /// 列定义（按 key 找）
+    fn column<'a>(schema: &'a Value, key: &str) -> &'a Value {
+        table_node(schema)["props"]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"] == key)
+            .unwrap_or_else(|| panic!("缺列 {key}"))
     }
 
     #[test]
@@ -940,7 +976,7 @@ mod tests {
         );
     }
 
-    /// 行内只有两个按钮；其余动作在「管理」抽屉里，内置归属看不到它们
+    /// 行内只剩「管理」；「隧道」与「改名」入口在列里，其余动作在「管理」抽屉里
     #[test]
     fn row_actions_are_two_buttons_and_the_rest_live_in_the_manage_drawer() {
         let schema = schema();
@@ -949,7 +985,7 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["隧道", "管理"]);
+        assert_eq!(labels, vec!["管理"]);
         for button in &buttons {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(
@@ -963,19 +999,18 @@ mod tests {
                 button["props"]["text"]
             );
         }
-        // 「隧道」对内置归属也有意义，是唯一没有 visibleOn 的按钮
-        assert!(buttons[0].get("visibleOn").is_none());
 
-        let manage = &chain(&buttons[1])[0];
+        let manage = &chain(&buttons[0])[0];
         assert_eq!(manage["type"], "drawer");
         let text = serde_json::to_string(manage).unwrap();
-        for label in ["编辑", "策略", "重新签发", "踢下线", "停用", "启用", "删除"]
-        {
+        // 「编辑」已提到名称列（用户要求），管理抽屉里不再有它
+        for label in ["策略", "重新签发", "踢下线", "停用", "启用", "删除"] {
             assert!(
                 text.contains(&format!("\"text\":\"{label}\"")),
                 "管理抽屉缺「{label}」"
             );
         }
+        assert!(!text.contains("\"text\":\"编辑\""), "编辑不该在管理抽屉里");
         // 操作区对内置归属整体隐藏，并给出原因
         let actions_row = manage["content"]["body"]
             .as_array()
@@ -997,6 +1032,86 @@ mod tests {
             manage_button(&schema, "启用")["visibleOn"],
             "${!record.enabled}"
         );
+    }
+
+    /// 列单元格动作链（onEvent.click.actions[index]）
+    ///
+    /// 「隧道」列的 body 就是按钮；「名称」列的按钮在 stack_w 的第一个子节点里。
+    fn cell_action<'a>(schema: &'a Value, key: &str, index: usize) -> &'a Value {
+        let col = column(schema, key);
+        let node = if col["body"]["type"] == "button" {
+            &col["body"]
+        } else {
+            &col["body"]["body"][0]
+        };
+        &node["onEvent"]["click"]["actions"][index]
+    }
+
+    /// 「隧道」列：数量即入口，点击弹出该客户端名下的隧道（操作列的「隧道」按钮已取消）
+    #[test]
+    fn tunnels_count_opens_the_clients_tunnel_drawer() {
+        let schema = schema();
+        let body = &column(&schema, "tunnels")["body"];
+        assert_eq!(body["type"], "button");
+        assert_eq!(body["testId"], "clients-tunnels");
+        assert!(
+            body["props"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("fmtNum(record.tunnels)"),
+            "按钮文案是隧道数量：{}",
+            body["props"]["text"]
+        );
+        // 动作必须走 onEvent 链（节点级 action 打开的图层 Esc 关不掉，浏览器实测）
+        assert!(
+            body.get("action").is_none(),
+            "节点级 action 不入 overlay 栈"
+        );
+        let drawer = cell_action(&schema, "tunnels", 0);
+        assert_eq!(drawer["type"], "drawer");
+        let card = &drawer["content"]["body"][0];
+        assert_eq!(card["source"]["url"], "/api/tunnels");
+    }
+
+    /// 名称列：普通客户端点击名称弹出改名弹窗（单层收尾）；内置归属是纯文本
+    #[test]
+    fn name_cell_opens_the_edit_dialog_for_non_local_clients() {
+        let schema = schema();
+        let items = column(&schema, "name")["body"]["body"]
+            .as_array()
+            .expect("名称列是上下两行");
+        let button = &items[0];
+        assert_eq!(button["type"], "button");
+        assert_eq!(button["testId"], "clients-name-edit");
+        assert_eq!(button["visibleOn"], "${!record.local}");
+        assert_eq!(button["props"]["text"], "${record.name}");
+        // 内置归属：纯文本，不可点
+        let plain = &items[1];
+        assert_eq!(plain["type"], "text");
+        assert_eq!(plain["props"]["text"], "服务端自身");
+        assert_eq!(plain["visibleOn"], "${record.local}");
+
+        let dialog = cell_action(&schema, "name", 0);
+        assert_eq!(dialog["type"], "dialog");
+        assert_eq!(dialog["props"]["data"]["original"], "${record.name}");
+        let form = &dialog["content"]["body"][0];
+        assert_eq!(form["props"]["api"]["method"], "PATCH");
+        assert_eq!(form["props"]["api"]["url"], "/api/clients/${record.id}");
+        assert_eq!(form["data"], "${record}");
+        let names: Vec<&str> = form["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["props"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["name", "remark"], "只改名称与备注");
+        // 从名称列直接打开：单层收尾（close + refreshPage）
+        let closing = form["props"]["onSuccess"][0]["props"]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(closing.len(), 2);
+        assert_eq!(closing[0]["type"], "close");
+        assert_eq!(closing[1]["type"], "refreshPage");
     }
 
     /// 问题 2 的回归锚：重新签发必须先确认，不能点了就换码
@@ -1051,18 +1166,6 @@ mod tests {
         let disable = chain(&manage_button(&schema, "停用"));
         assert_eq!(disable[0]["type"], "confirm");
         assert_eq!(disable[1]["props"]["api"]["data"]["enabled"], false);
-        // 编辑走抽屉表单，初值走节点级 data（initialValues 不接受字符串表达式）；
-        // 它叠在「管理」抽屉上面，所以成功后关两层
-        let edit = &chain(&manage_button(&schema, "编辑"))[0];
-        assert_eq!(edit["type"], "drawer");
-        let form = &edit["content"]["body"][0];
-        assert_eq!(form["props"]["api"]["method"], "PATCH");
-        assert_eq!(form["data"], "${record}");
-        assert!(form["props"].get("initialValues").is_none());
-        let closing = form["props"]["onSuccess"][0]["props"]["actions"]
-            .as_array()
-            .unwrap();
-        assert_eq!(closing.len(), 3, "2 层关闭 + 刷新");
     }
 
     /// 单机策略：全量上送（PUT 是整体替换语义，只发 dirty 会静默清空名单）
@@ -1143,28 +1246,31 @@ mod tests {
     /// 隧道抽屉：全量隧道表 + 预填「客户端」筛选（本轮拍板：不加 client_id 查询参数）
     #[test]
     fn detail_drawer_prefills_the_client_filter_instead_of_a_query_param() {
-        let action = &chain(&row_buttons(&schema())[0])[0];
+        // 入口在「隧道」列的数量上（用户要求），不再占用操作列
+        let schema = schema();
+        let action = cell_action(&schema, "tunnels", 0);
         assert_eq!(action["type"], "drawer");
         let card = &action["content"]["body"][0];
-        let url = card["source"]["url"].as_str().unwrap();
-        assert_eq!(url, "/api/tunnels");
+        assert_eq!(card["source"]["url"], "/api/tunnels");
         assert!(
             card["source"]["autoRefresh"].as_u64().unwrap() > 0,
             "抽屉列表要自刷新（refreshPage 不会重拉抽屉 source）"
         );
         let table = &card["body"][0];
         assert_eq!(table["type"], "query-table");
-        assert_eq!(table["props"]["data"]["client_name"], "${record.name}");
-        // 表头筛选：名称列的搜索面板里带「客户端包含」，初值由上面的 data 预填
-        let panel = serde_json::to_string(&table["props"]["columns"][0]["searchable"]).unwrap();
-        assert!(
-            panel.contains("client_name"),
-            "表头搜索面板缺「客户端」字段"
-        );
-        assert!(
-            table["content"].get("filter").is_none(),
-            "抽屉里也不再有筛选条"
-        );
+        // 本地过滤走壳子 helper（`/api/tunnels` 没有 client_id 查询参数，拍板不加）
+        assert_eq!(table["props"]["items"], "${clientTunnels(items, record)}");
+        // 表头筛选在 1.9.5 修复（抽屉内带筛选列 Esc 失效）后加回：协议 / 状态漏斗 +
+        // 隧道名放大镜
+        let cols = table["props"]["columns"].as_array().unwrap();
+        let by_key = |k: &str| {
+            cols.iter()
+                .find(|c| c["key"] == k)
+                .unwrap_or_else(|| panic!("缺列 {k}"))
+        };
+        assert_eq!(by_key("kind")["filterable"], true);
+        assert_eq!(by_key("state")["filterable"], true);
+        assert!(by_key("name")["searchable"].is_object(), "隧道名可搜索");
     }
 
     #[test]

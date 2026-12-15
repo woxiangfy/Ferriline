@@ -232,8 +232,8 @@ pub struct UiCtx {
 ### 5.1 版本锁定与目录（已落地）
 
 ```
-assets/ui-vendor/1.9.4/
-├── budding.js             1 119 997 B（gzip ≈ 400 KB）
+assets/ui-vendor/1.9.5/
+├── budding.js             1 120 823 B（gzip ≈ 400 KB）
 ├── budding.css              592 995 B（gzip ≈ 79 KB）
 ├── budding-icons.css          4 747 B
 ├── budding-icons.woff2        4 048 B
@@ -244,7 +244,7 @@ assets/ui-vendor/1.9.4/
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.4.zip`（4 380 526 B，解压即用）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.5.zip`（4 381 352 B，解压即用）。**只解出用得到的 8 个文件**，
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
@@ -313,7 +313,7 @@ P0–P2 期间**双轨并存**：旧页保留在 `/legacy`（或按页灰度）�
 | 2 | 图表 Pack | **上 `chart`**（ECharts），但**本地下发**：`packs/echarts.mjs` 一并嵌进 vendor（+842 KB），不引运行期外网依赖 | `/ui/vendor/packs/echarts.mjs`；总览页 `chart` 节点 |
 | 3 | 双轨期 | **保留旧页可回退**，P0–P2 期间两个界面并存 | `[admin] ui = classic\|sdui` + 固定入口 `/sdui`、`/legacy` |
 | 4 | 旧 `ui/index.html` | **等新界面确定无误后一次性删除**（P3），不逐页删 | P3 收尾；期间旧页是回退手段 |
-| 5 | vendor 入 git | **入 git**（含 `SHA256SUMS`），离线构建与可审计优先于 4.2 MB 仓库体积 | `assets/ui-vendor/1.9.4/` |
+| 5 | vendor 入 git | **入 git**（含 `SHA256SUMS`），离线构建与可审计优先于 4.2 MB 仓库体积 | `assets/ui-vendor/1.9.5/` |
 
 补充决定（实现时定的，同样有约束力）：
 
@@ -354,7 +354,7 @@ P0–P2 期间**双轨并存**：旧页保留在 `/legacy`（或按页灰度）�
 | `crates/server/src/admin/ui/routes.rs` | 页面清单 + 路由表（菜单唯一来源） |
 | `crates/server/src/admin/ui/pages/overview.rs` | 总览页 Schema（指标卡 / 流量图 / 接入点 / 最近操作） |
 | `crates/server/src/admin/ui/pages/placeholder.rs` | 未迁移页占位（一键跳经典界面） |
-| `assets/ui-vendor/1.9.4/` | 产物入 git（8 个文件 + `SHA256SUMS`） |
+| `assets/ui-vendor/1.9.5/` | 产物入 git（8 个文件 + `SHA256SUMS`） |
 | `crates/server/src/admin.rs` | `entry_page` / `sdui_page` / `legacy_page`；CSRF 双提交回退 |
 | `crates/server/src/admin/login.rs` | 登录下发 `frl_csrf`，登出清两个 Cookie |
 | `crates/server/src/config.rs`、`frl.toml.example` | `[admin] ui = "classic" \| "sdui"` |
@@ -560,9 +560,9 @@ P2 后半程把剩下的写操作页全部迁完，双轨期自此 SDUI 十页�
 
 | 页面 | 形态 | 关键点 |
 | --- | --- | --- |
-| 隧道（`pages/tunnels.rs`） | 新建弹窗 + 编辑抽屉 | 客户端下拉走 `/api/clients` 远程选项；「协议」只在创建时可选，编辑表单里没有这个字段（创建时定死也要让人看见——显示在列表）；启停按 `record.enabled` 互斥呈现；来源 IP / 国家限制是三态 radio + 输入框（国家带快捷多选），行内另有「定时」入口（80% 宽抽屉） |
+| 隧道（`pages/tunnels.rs`） | 新建弹窗 + 编辑抽屉 + 列内修改抽屉 | 客户端下拉走 `/api/clients` 远程选项；「协议」只在创建时可选，编辑表单里没有这个字段（创建时定死也要让人看见——显示在列表）；启停按 `record.enabled` 互斥呈现；来源 IP / 国家限制与拒绝入表由「来源限制」列的修改按钮维护（三态 radio + 输入框，见 18 册 §11），定时由「定时」列的修改按钮维护（80% 宽抽屉）；新建弹窗不含来源规则（默认不启用 / 跟随全局） |
 | 接入点（`pages/endpoints.rs`） | 新建折叠卡 + 编辑抽屉 + 「重载监听」 | 写接口返回「重载报告」，但 UI 一律以状态列（生效中/已停用）为准；方式多选跨两列 |
-| 设置（`pages/settings.rs`） | 五张卡各一张表单 | 数值用 `input-text type=number` 字符串进出（`number` 组件会把空初值变 0）；`PATCH /api/settings` 只收该卡字段，不会「改口令顺带提交端口区间」 |
+| 设置（`pages/settings.rs`） | 竖向标签页（六段）各挂一张卡表单 | 分组照旧页导航（公网与端口 / 日志与 UDP / 数据面 / 定时任务 / 管理面 / 修改口令），`tabs` 的 `direction: vertical`（18 册 §12）；数值用 `input-text type=number` 字符串进出（`number` 组件会把空初值变 0）；`PATCH /api/settings` 只收该卡字段，不会「改口令顺带提交端口区间」 |
 | 安全策略（`pages/security.rs`） | 竖向标签页（五个控制段）+ 页头预设弹窗 | 继承语义由服务端归一化承担（16.3）；预设切换走弹窗（radio + 「同时清除覆盖」勾选），成功后关弹窗并刷新页面 |
 
 三页写表单统一两列栅格：`form.layout = "grid"` + `columns: 2`，字段用 `parts::half()`

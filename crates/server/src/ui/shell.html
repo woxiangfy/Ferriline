@@ -276,11 +276,15 @@
   function joinCountries(picks) {
     return splitCodes((Array.isArray(picks) ? picks : []).join(",")).join(",");
   }
-  function briefList(value) {
-    var parts = splitList(value);
-    return parts.length > 6 ? parts.slice(0, 6).join(",") + " 等 " + parts.length + " 个" : parts.join(",");
+  /**
+   * 客户端「隧道」抽屉：只看某一台客户端名下的隧道（本地过滤）。
+   * `/api/tunnels` 没有 client_id 查询参数（拍板不加）；这里也不能用 query-table 的
+   * 表头筛选做预填——抽屉里带 filterable / searchable 列会让图层的 Esc 关闭失效
+   * （浏览器实测，1.9.4 内核行为），所以用 helper 过滤。
+   */
+  function clientTunnels(items, record) {
+    return (items || []).filter(function (t) { return t.client_id === record.id; });
   }
-
   function tunnelSub(t) {
     var owner = t.client_kind === "local" ? "服务端自身" : (t.client_name || "-");
     return t.sni_host ? owner + " · SNI " + t.sni_host : owner;
@@ -289,8 +293,11 @@
   function tunnelHint(t) {
     var parts = [];
     if (!t.enabled) parts.push("已禁用");
+    // 健康只有 up / down 两态值得展示：unknown 是默认态（客户端零流量时判定不了），
+    // 每个「没流量」的隧道都顶着一行「目标 未知」只有噪音（用户反馈）
     var health = t.stats && t.stats.health;
-    if (health) parts.push("目标 " + ({ up: "可达", down: "不可达", unknown: "未知" }[health] || "未知"));
+    if (health === "up") parts.push("目标 可达");
+    if (health === "down") parts.push("目标 不可达");
     if (t.last_error) parts.push(t.last_error);
     return parts.join(" · ");
   }
@@ -315,14 +322,26 @@
       return (names[k] || k) + " " + drops[k];
     }).join(" · ");
   }
-  function tunnelPolicy(t) {
+  /**
+   * 来源限制列的摘要：只数 IP 与国家两类规则（条数口径，用户要求「简单的话」）。
+   * 空串表示没配规则，表格列显示「不限」；限速 / 并发 / PROXY 在 tunnelLimits 里，
+   * 只进「管理」抽屉，不占列表列。
+   */
+  function tunnelPolicyBrief(t) {
     var parts = [];
-    var allow = splitList(t.allow_cidrs);
-    var deny = splitList(t.deny_cidrs);
-    if (allow.length) parts.push("限 " + allow.length + " 个来源网段");
-    if (deny.length) parts.push("排除 " + deny.length + " 个网段");
-    if (splitList(t.allow_countries).length) parts.push("允许 " + briefList(t.allow_countries));
-    if (splitList(t.deny_countries).length) parts.push("拒绝 " + briefList(t.deny_countries));
+    var allowIp = splitList(t.allow_cidrs).length;
+    var denyIp = splitList(t.deny_cidrs).length;
+    if (allowIp) parts.push("IP白名单 " + allowIp + " 条");
+    if (denyIp) parts.push("IP黑名单 " + denyIp + " 条");
+    var allowCountry = splitList(t.allow_countries).length;
+    var denyCountry = splitList(t.deny_countries).length;
+    if (allowCountry) parts.push("国家白名单 " + allowCountry + " 条");
+    if (denyCountry) parts.push("国家黑名单 " + denyCountry + " 条");
+    return parts.join(" · ");
+  }
+  /** 「管理」抽屉里的限额摘要：限速 / 并发 / PROXY（0 或 none 不显示） */
+  function tunnelLimits(t) {
+    var parts = [];
     if (t.rate_kbps) parts.push("限速 " + t.rate_kbps + " KB/s");
     if (t.max_conns) parts.push("并发上限 " + t.max_conns);
     if (t.proxy_proto && t.proxy_proto !== "none") parts.push("PROXY " + t.proxy_proto);
@@ -438,7 +457,9 @@
     trafficPair: trafficPair,
     connSummary: connSummary,
     dropSummary: dropSummary,
-    tunnelPolicy: tunnelPolicy,
+    tunnelPolicyBrief: tunnelPolicyBrief,
+    tunnelLimits: tunnelLimits,
+    clientTunnels: clientTunnels,
     scheduleActionLabel: scheduleActionLabel,
     scheduleSummary: scheduleSummary,
     nextRunsText: nextRunsText,

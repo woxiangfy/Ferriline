@@ -10,7 +10,7 @@
   新界面只要在某个动作上比它多一次点击、少一条信息、或让人看不懂，就按退步处理。
 - **判断依据是截图**，不是 Schema 形状：临时实例（仓库外临时目录、管理面 `127.0.0.1:18099`、造 5 台客户端 / 6 条隧道 / 2 个接入点 / 42 条审计），
   用 Playwright 对同一份数据各拍一张新版与旧版，逐页比对；改完再拍一轮，直到表格不横向滚动、表头单行、说明文字看得见。
-- **契约以源码为准**：拿不准的行为一律去 `assets/ui-vendor/1.9.4/budding.js` 里反查（catalog/guide 只写「有什么」，不写「默认值是什么」）。
+- **契约以源码为准**：拿不准的行为一律去 `assets/ui-vendor/1.9.5/budding.js` 里反查（catalog/guide 只写「有什么」，不写「默认值是什么」）。
 - **不改结构**：本轮不做页面重构、不动 REST 语义（唯一新增接口是只读的快照差异，见 §4），只修「读起来费劲 / 多点一次 / 少一条信息」。
 
 ## 1. 全局改动（九页共用）
@@ -277,3 +277,116 @@
   标题 / 摘要 / 刷新 / 新建在同一行，页头无多余动作。
 - `cargo test --all`：**418 passed / 6 ignored**（页面 Schema 单测 49 passed）；
   `npx playwright test`：**14 passed**。
+
+## 11. 第七轮：隧道页列内修改入口（2026-12-15）
+
+用户逐条反馈的六处，全部落在 Schema 层与壳子 helper，没有动 REST 语义
+（`PATCH /api/tunnels/{id}` 的部分更新语义天然支持「字段分入口维护」）。
+
+| # | 要求 | 落地 |
+| --- | --- | --- |
+| 1 | 「来源限制」列用简单的话描述规则，旁边给修改按钮；编辑隧道不再设置这类信息 | 列摘要换成 `tunnelPolicyBrief`（`IP白名单 2 条 · 国家黑名单 2 条` 的条数口径，悬停看全文），旁边「修改」按钮打开 600 宽抽屉：IP 三态 + 国家三态 + 拒绝入表（原编辑表单的三态字段整体迁过来，`dataExp` 初值与 `submitData` 折算不变）；「管理 → 编辑」抽屉只剩名称 / 端口 / 目标 / SNI 只读 / 限额 / 启停 |
+| 2 | 新增「定时」列，摘要 + 修改按钮；操作列的「定时」按钮取消 | 新列在「来源限制」之后：`scheduleSummary` 摘要（`1 条 · 下次 …`）+「修改」按钮打开原 80% 抽屉；名称列里的定时摘要副行同步删除（一处信息只放一处）；行操作回到「连接 / 管理」两个 |
+| 3 | 「连接」弹窗里的表格不套 card，用 query-table 固定头尾 | 「最近连接」抽屉正文直接是 `query-table`（`fillHeight` 内核默认开），卡片壳去掉；`autoRefresh` 保留在表格节点的 `source` 上（`refreshPage` 不重拉抽屉 source，见 §8.1） |
+| 4 | 状态列的「目标 未知」是什么，全是这条 | `unknown` 是健康判定的默认态（客户端零流量时判定不了目标），展示出来只有噪音——`tunnelHint` 改为只在 `up` / `down` 时显示「目标 可达 / 不可达」，未知不占行 |
+| 5 | 整个表格用 query-table，底部「定时 1 条 · 启用 0」这类文字不要 | 定时摘要从名称列副行移除（并入第 2 条的专用列）；「定时规则」抽屉里的规则表也去掉 card，改 `query-table`，新增规则进表格工具栏 |
+| 6 | 新建弹窗去掉来源 IP / 国家 / 拒绝入表 | 三组字段从新建表单删除；后端缺省即「不启用」与「跟随全局」（`POST /api/tunnels` 的 `unwrap_or("")` / `unwrap_or(-1)`），要配置时用「来源限制」列的修改按钮 |
+
+### 11.1 实现要点
+
+- **列单元格里的按钮**：`columns[].body` 只收一个节点，摘要 + 按钮用横向 `flex`
+  （`gap: 4` + `align: center` + **`wrap: false`**）排；不关 wrap 的话摘要截断后
+  「修改」会折到第二行（浏览器截图实测）。两个按钮给 `testId`
+  （`tunnels-policy-edit` / `tunnels-schedule-edit`），Playwright 按行 scope 定位，
+  不依赖「修改」这个重名文案。
+- **三态编辑抽屉**是原编辑表单字段的整体搬迁：`data: "${record}"` + `dataExp`
+  派生四键 + `submitData` 折算四列 + `dismiss()` 收尾（独立抽屉不叠层，只关一层），
+  18 册 §9 的初值结论原样适用——抽屉打开时 `record` 已就位，`data` 字符串表达式可深层求值。
+- **限额信息没有丢**：`tunnelPolicy` 原来把限速 / 并发 / PROXY 混在来源限制摘要里，
+  拆成 `tunnelPolicyBrief`（列 + 管理抽屉）与 `tunnelLimits`（管理抽屉「限额」行）；
+  `tunnelPolicy` 与 `briefList` 在壳子里已无人引用，直接删除（经典页 `index.html`
+  有自己的副本，不受影响）。
+- **临时库验证辅助**：手动截图脚本放 `%TEMP%`（零污染原则），数据用 REST 造
+  （建客户端 → 建隧道带名单 → 加定时规则）。
+
+### 11.2 验证
+
+- **门禁**：`cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` 全绿；
+  `cargo test --all` = **419 passed / 6 ignored**（server 278，新增
+  `policy_and_schedule_columns_have_inline_edit_buttons` 一条：锚定两列的修改按钮与
+  名称列不再有定时副行；`rule_editor_is_three_state_with_one_country_input` /
+  `log_denied_select_is_three_state` 改锚「来源限制」修改抽屉）。
+- **Playwright**（`tests/ui/sdui.spec.ts`）：14 passed——隧道写操作用例改为
+  「新建（无来源字段）→ 编辑（改名 + 断言没有来源字段）→ 来源限制列修改抽屉三态落库 +
+  回显 + 不改保存不清空 → 定时列修改抽屉 80% 宽 + 工具栏新增规则弹窗」。
+- **浏览器截图**（临时实例 18098，两条隧道 + 一条定时规则）：主表两列摘要 +
+  修改按钮同行；状态列无「目标 未知」；「最近连接」「定时规则」抽屉均无 card 边框、
+  新增规则按钮在工具栏右上。
+
+## 12. 第八轮：客户端页列内入口 + 设置页竖向标签（2026-12-15）
+
+| # | 要求 | 落地 |
+| --- | --- | --- |
+| 1 | 「隧道」列显示数量，点击弹出该客户端所有隧道；操作列的「隧道」按钮取消 | 数量按钮（`variant: text`）即入口，打开原 760 宽抽屉；抽屉里用壳子 helper `clientTunnels(items, record)` 本地过滤（`/api/tunnels` 没有 client_id 查询参数，拍板不加），客户端列随之省去 |
+| 2 | 点名称弹窗改名称与备注；「管理」抽屉去掉「编辑」 | 名称列对普通客户端渲染成可点击名称（内置归属仍是纯文本），打开 480 宽 `dialog`（原编辑抽屉整体改弹窗，`data: "${record}"` 初值与 `taken` / `original` 判重字段照旧）；管理抽屉操作区只剩策略 / 重新签发 / 踢下线 / 停用 / 启用 / 删除 |
+| 3 | 设置页改竖向标签（同安全策略页） | 六段 `tabs`（`direction: vertical`，条目是节点级 `items: {key,label,body}`）：公网与端口 / 日志与 UDP / 数据面 / 定时任务 / 管理面 / 修改口令，卡片 `testId` 不变（Playwright 按标签切页后定位） |
+| 4 | 左侧菜单加图标 | 路由表条目本来就有 `icon` 字段（即上游的配置属性），1.9.4 内核菜单渲染端到端支持——实测已在显示；若旧实例看不到，升级二进制即可 |
+
+### 12.1 实现要点与内核坑（本轮实测）
+
+- **抽屉里带表头筛选（`filterable` / `searchable` 列）会让图层的 Esc 关闭失效**——
+  主内容 inert、对话框正常渲染，但按 Esc 毫无反应，只能点右上 ×。用路由拦截逐因素
+  隔离实测（任意组合去掉 filterable / searchable / data / card）确认：只要
+  `filterable` 或 `searchable` 任一存在即复现，两者都无则 Esc 正常；`props.data`
+  预填与 card 壳都不是诱因。受影响的「客户端隧道」抽屉当时临时改为 helper 本地过滤，
+  不再带筛选列；其余抽屉（最近连接、定时规则、编辑弹窗）本就无筛选列，不受影响。
+  （**1.9.5 已修复**，筛选列已加回，见 §13。）
+- **表格节点自带 `source` 时，`items` 表达式会被 source 数据覆盖**——「父节点
+  （page / card）挂 source、子表格用 `items: 表达式`」才走得通（页面本来就是这
+  个结构）。想对 source 数据做本地过滤时，把 source 挂在 card 上、过滤写在表格
+  的 `items` 表达式里。（1.9.5 把该语义固化为诊断 `SOURCE_ITEMS_IGNORED`，同节点
+  写法会被 lint 拦截。）
+- **单元格按钮的动作必须走 `onEvent` 链**：节点级 `action` 也能打开图层（渲染无差
+  异）。当时误判「节点级 action 打开的图层 Esc 关不掉」，1.9.5 复测定案为误报
+  （两条路径同一动作引擎，见 §13）；当时失败的真正原因就是本条第一个坑（抽屉里
+  带筛选列）。列内按钮仍统一 `row_button` 或 `.on("click", {"actions": [...]})`，
+  与行操作按钮保持一致。
+- 标签页条目是 `items`（节点级），不在 `body` 里——整树遍历（`find_by_id` 式）
+  才能找到里面的卡片；`collect_test_ids` 不遍历 `items`，标签页内 testId 不参与
+  页级唯一性校验。
+
+### 12.2 验证
+
+- **门禁**：fmt / clippy 全绿；`cargo test --all` = **421 passed / 6 ignored**
+  （server 280，客户端页新增「隧道数量即入口」「名称列即编辑入口」两条，设置页
+  `form_order_matches_the_settings_nav` 改断言标签页顺序）。
+- **Playwright**：14 passed——客户端写操作改为「点名称弹窗改名 → 隧道数量抽屉
+  （Esc 可关）」，设置页写操作先切「日志与 UDP」「修改口令」标签再操作卡片。
+- **浏览器实测**（临时实例 18097，两台客户端 + 一条隧道）：数量抽屉按行过滤正确
+  （probe-client 空态「还没有任何隧道」、服务端自身 1 条）、Esc 全部可关；编辑
+  弹窗 Esc 可关；设置页六段竖向标签渲染正常。
+
+## 13. 上游 1.9.5 升级：图层问题定案（2026-12-15）
+
+上游对 §12.1 反馈的三个图层问题的结论随 1.9.5 发布，本仓库完成升级与回归。
+
+| # | 上游结论 | 本仓库动作 | 1.9.5 实测 |
+| --- | --- | --- | --- |
+| 1 | 抽屉内筛选列 Esc 失效：表头筛选键盘事件隔离误用全量拦截（`keydown.stop`），图层 Esc 监听挂在 window 冒泡阶段，初始焦点落在表头按钮时 Esc 被吞——已修复 | 「客户端隧道」抽屉把协议 / 状态 `filterable` 与隧道名 `searchable` 加回（§12 临时去掉的），Schema 其余不动 | 带筛选列 + helper 过滤的抽屉 Esc 可关 ✅ |
+| 2 | 同节点 `source` + `items` 是既定合流语义（setData > source > items），1.9.5 加 error 级诊断 `SOURCE_ITEMS_IGNORED` | 「定时规则」「最近连接」两个表格把冗余的 `items: "${items}"` 去掉（source 同节点时本就被忽略）；「客户端隧道」抽屉维持推荐结构（source 挂 card、items 挂表格） | 单测锚定三处：同节点不再带 items ✅ |
+| 3 | 静态分析两条触发路径（节点级 `action` 与 `onEvent` 链）走同一动作引擎，要求提供复现 + `inspectLayers()` | **定案为误报**：1.9.5 上「节点级 `action` + 纯文本抽屉」Esc 正常关闭（opened=1 / afterEsc=0），与上游分析一致——当时的「复现」其实是一次改动里同时碰了两个因素（节点级 action **和** 抽屉里的筛选列），问题 3 场景从未独立成立过 | `inspectLayers()`（挂载元素 `__vue_app__._context.config.globalProperties.$budding`）在图层打开时报告栈里恰好一层（`layer-1, kind: drawer`）✅ |
+
+### 13.1 升级内容
+
+- `assets/ui-vendor/1.9.4/` → `1.9.5/`（8 文件 + `SHA256SUMS`，取包
+  `/download/budding-web-1.9.5.zip`，4 381 352 B；`budding.js` 1 119 997 → 1 120 823 B，
+  图标子集 json 有更新）；`admin::ui::VENDOR_VERSION` 同步；echarts Pack 与 1.9.4 逐字节相同。
+- 问题 3 的 `inspectLayers` 挂载点备忘：实例不在 `window.BuddingSDK` 上，在
+  `document.getElementById("root").__vue_app__._context.config.globalProperties.$budding`。
+
+### 13.2 验证
+
+- 门禁全绿：fmt / clippy / `cargo test --all` **421 passed / 6 ignored**；
+  `npx playwright test` **14 passed**。
+- 浏览器实测（临时实例 18097，1.9.5）：带筛选列的隧道抽屉 / 节点级 action 纯文本
+  抽屉 / 名称编辑弹窗三个场景 Esc 全部可关；图层打开时 `inspectLayers()` 报告单层。

@@ -1,9 +1,10 @@
 //! 设置页：公网主机、端口区间、日志保留、数据面选路、管理员用户名与口令。
 //!
-//! 分组的边界照旧页的左侧导航（公网与端口 / 日志与 UDP / 数据面 / 管理面 / 修改口令），
-//! 但这里每张卡片是一张独立表单：一张卡一个保存按钮，`PATCH /api/settings` 只带上这张卡里
-//! 改动过的键（实测内核 Form 的 api 模式只发 dirty 值，空表单提交体是 `{}`），就不会出现
-//! 「改了口令却把端口区间一起提交」这种事。
+//! 分组照旧页的左侧导航（公网与端口 / 日志与 UDP / 数据面 / 定时任务 / 管理面 / 修改口令），
+//! 按用户要求收进**竖向标签页**（与安全策略页同款，内核 `tabs` 的 `direction: vertical`，
+//! 条目是节点级 `items`：`{ key, label, body }`）。每张卡片仍是一张独立表单：一张卡一个
+//! 保存按钮，`PATCH /api/settings` 只带上这张卡里改动过的键（实测内核 Form 的 api 模式只发
+//! dirty 值，空表单提交体是 `{}`），就不会出现「改了口令却把端口区间一起提交」这种事。
 //!
 //! 数值项用 `input-text type=number` 而不是 `number` 组件：`/api/settings` 返回的值本来就是
 //! 字符串（库里存的就是文本），`number` 组件会把初值按数字解析，遇到未设置的项会先变成 `0`
@@ -19,92 +20,147 @@ use super::super::parts::half;
 const REFRESH_MS: u64 = 30_000;
 
 pub fn schema(ctx: &UiCtx) -> Value {
-    let body = vec![
-        Node::new("alert")
-            .prop("type", "info")
-            .prop("variant", "tonal")
-            .prop("density", "compact")
-            .prop(
-                "text",
-                "输入框里是已保存的值（端口区间两栏是当前生效值）；留空表示用默认值，清空后保存即恢复默认。\
-                 每张卡片单独保存，只提交改动过的项，端口区间与日志保留有取值范围校验。",
-            )
-            .test_id("settings-note"),
-        card_with(
-            ctx,
-            "公网与端口",
-            "接入码里的地址提示与自动分配的端口区间",
-            vec![
-                Node::new("input-text")
-                    .prop("name", "public_host")
-                    .prop("label", "公网主机名")
-                    .prop("placeholder", "tunnel.example.com")
-                    .prop("hint", "生成客户端启动命令时的地址提示；接入码本身不含地址"),
-                Node::new("input-text")
-                    .prop("name", "port_range_reserved")
-                    .prop("label", "保留端口")
-                    .prop("placeholder", "10022, 10443")
-                    .prop("hint", "逗号分隔，自动分配时会跳过这些端口"),
-                number_field("port_range_start", "端口区间起点", "默认 10000").prop(
+    Node::new("page")
+        .source_with(json!({
+            "url": ctx.url("/api/settings"),
+            "autoRefresh": REFRESH_MS,
+        }))
+        .body([
+            Node::new("alert")
+                .prop("type", "info")
+                .prop("variant", "tonal")
+                .prop("density", "compact")
+                .prop(
+                    "text",
+                    "输入框里是已保存的值（端口区间两栏是当前生效值）；留空表示用默认值，清空后保存即恢复默认。\
+                     每张卡片单独保存，只提交改动过的项，端口区间与日志保留有取值范围校验。",
+                )
+                .test_id("settings-note"),
+            Node::new("tabs")
+                .prop("direction", "vertical")
+                .items(json!([
+                    {
+                        "key": "net",
+                        "label": "公网与端口",
+                        "body": [net_card(ctx).build()],
+                    },
+                    {
+                        "key": "logs",
+                        "label": "日志与 UDP",
+                        "body": [logs_card(ctx).build()],
+                    },
+                    {
+                        "key": "plane",
+                        "label": "数据面",
+                        "body": [plane_card(ctx).build()],
+                    },
+                    {
+                        "key": "schedule",
+                        "label": "定时任务",
+                        "body": [schedule_card(ctx).build()],
+                    },
+                    {
+                        "key": "admin",
+                        "label": "管理面",
+                        "body": [admin_card(ctx).build()],
+                    },
+                    {
+                        "key": "password",
+                        "label": "修改口令",
+                        "body": [password_card(ctx).build()],
+                    },
+                ]))
+                .test_id("settings-tabs"),
+        ])
+        .build()
+}
+
+/// 公网与端口：接入码里的地址提示与自动分配的端口区间
+fn net_card(ctx: &UiCtx) -> Node {
+    card_with(
+        ctx,
+        "公网与端口",
+        "接入码里的地址提示与自动分配的端口区间",
+        vec![
+            Node::new("input-text")
+                .prop("name", "public_host")
+                .prop("label", "公网主机名")
+                .prop("placeholder", "tunnel.example.com")
+                .prop("hint", "生成客户端启动命令时的地址提示；接入码本身不含地址"),
+            Node::new("input-text")
+                .prop("name", "port_range_reserved")
+                .prop("label", "保留端口")
+                .prop("placeholder", "10022, 10443")
+                .prop("hint", "逗号分隔，自动分配时会跳过这些端口"),
+            number_field("port_range_start", "端口区间起点", "默认 10000").prop(
+                "hint",
+                "当前生效值，默认 10000；不能留空，改动只影响之后自动分配的隧道",
+            ),
+            number_field("port_range_end", "端口区间终点", "默认 20000")
+                .prop("hint", "当前生效值，默认 20000；不能留空"),
+        ],
+        // 端口区间两栏显示**当前生效值**（经典页同口径）：`items` 里只有显式设过的项，
+        // 没设过就为空，看不出区间实际是多少。`&` 是内核的展开键：把 items 整块并进
+        // 节点作用域后，再用两行把生效值覆盖上去。
+        json!({
+            "&": "${items}",
+            "port_range_start": "${items.port_range_start || (port_range ? port_range.start : '')}",
+            "port_range_end": "${items.port_range_end || (port_range ? port_range.end : '')}",
+        }),
+    )
+    .test_id("settings-net")
+}
+
+/// 日志与 UDP：连接记录的存储边界与 UDP 会话回收
+fn logs_card(ctx: &UiCtx) -> Node {
+    card(
+        ctx,
+        "日志与 UDP",
+        "连接记录的存储边界与 UDP 会话回收",
+        vec![
+            number_field("log_retention_days", "连接日志保留（天）", "默认 3")
+                .prop("hint", "默认 3；体积由连接速率决定，高频部署建议 1–3 天"),
+            number_field("log_max_rows", "连接日志行数上限", "默认 2000000")
+                .prop("hint", "默认 2000000；0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
+            number_field("traffic_minute_days", "分钟级流量保留（天）", "默认 3")
+                .prop("hint", "默认 3；每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
+            number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60")
+                .prop("hint", "默认 60"),
+            number_field("traffic_day_days", "天级流量保留（天）", "默认 400")
+                .prop("hint", "默认 400；天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
+            number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60")
+                .prop("hint", "默认 60"),
+            number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192")
+                .prop("hint", "默认 8192"),
+            // 15 册 §5.3：全局开关，值是字符串（库里存文本，validate 只认 0/1）
+            Node::new("select")
+                .prop("name", "log_denied_connections")
+                .prop("label", "拒绝连接入表")
+                .prop("defaultValue", "0")
+                .prop(
+                    "items",
+                    json!([
+                        { "label": "关闭（默认）", "value": "0" },
+                        { "label": "开启", "value": "1" },
+                    ]),
+                )
+                .prop(
                     "hint",
-                    "当前生效值，默认 10000；不能留空，改动只影响之后自动分配的隧道",
+                    "开启后把被规则拒绝的连接写入连接日志：首条立即记录，其后同一条规则每分钟最多一行，行内次数为上一窗口合并数",
                 ),
-                number_field("port_range_end", "端口区间终点", "默认 20000")
-                    .prop("hint", "当前生效值，默认 20000；不能留空"),
-            ],
-            // 端口区间两栏显示**当前生效值**（经典页同口径）：`items` 里只有显式设过的项，
-            // 没设过就为空，看不出区间实际是多少。`&` 是内核的展开键：把 items 整块并进
-            // 节点作用域后，再用两行把生效值覆盖上去。
-            json!({
-                "&": "${items}",
-                "port_range_start": "${items.port_range_start || (port_range ? port_range.start : '')}",
-                "port_range_end": "${items.port_range_end || (port_range ? port_range.end : '')}",
-            }),
-        )
-        .test_id("settings-net"),
-        card(
-            ctx,
-            "日志与 UDP",
-            "连接记录的存储边界与 UDP 会话回收",
-            vec![
-                number_field("log_retention_days", "连接日志保留（天）", "默认 3")
-                    .prop("hint", "默认 3；体积由连接速率决定，高频部署建议 1–3 天"),
-                number_field("log_max_rows", "连接日志行数上限", "默认 2000000")
-                    .prop("hint", "默认 2000000；0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
-                number_field("traffic_minute_days", "分钟级流量保留（天）", "默认 3")
-                    .prop("hint", "默认 3；每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
-                number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60")
-                    .prop("hint", "默认 60"),
-                number_field("traffic_day_days", "天级流量保留（天）", "默认 400")
-                    .prop("hint", "默认 400；天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
-                number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60")
-                    .prop("hint", "默认 60"),
-                number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192")
-                    .prop("hint", "默认 8192"),
-                // 15 册 §5.3：全局开关，值是字符串（库里存文本，validate 只认 0/1）
-                Node::new("select")
-                    .prop("name", "log_denied_connections")
-                    .prop("label", "拒绝连接入表")
-                    .prop("defaultValue", "0")
-                    .prop(
-                        "items",
-                        json!([
-                            { "label": "关闭（默认）", "value": "0" },
-                            { "label": "开启", "value": "1" },
-                        ]),
-                    )
-                    .prop(
-                        "hint",
-                        "开启后把被规则拒绝的连接写入连接日志：首条立即记录，其后同一条规则每分钟最多一行，行内次数为上一窗口合并数",
-                    ),
-            ],
-        )
-        .test_id("settings-logs"),
-        card(
-            ctx,
-            "数据面",
-            "同一客户端有多个接入点时，数据流走哪一条会话",
-            vec![Node::new("select")
+        ],
+    )
+    .test_id("settings-logs")
+}
+
+/// 数据面：同一客户端有多个接入点时，数据流走哪一条会话
+fn plane_card(ctx: &UiCtx) -> Node {
+    card(
+        ctx,
+        "数据面",
+        "同一客户端有多个接入点时，数据流走哪一条会话",
+        vec![
+            Node::new("select")
                 .prop("name", "data_plane")
                 .prop("label", "选路策略")
                 .prop("defaultValue", "primary_backup")
@@ -118,14 +174,20 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 .prop(
                     "hint",
                     "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条",
-                )],
-        )
-        .test_id("settings-plane"),
-        card(
-            ctx,
-            "定时任务",
-            "隧道定时开关的全局暂停（规则在各隧道的「定时」里配置）",
-            vec![Node::new("select")
+                ),
+        ],
+    )
+    .test_id("settings-plane")
+}
+
+/// 定时任务：隧道定时开关的全局暂停（规则在各隧道的「定时」里配置）
+fn schedule_card(ctx: &UiCtx) -> Node {
+    card(
+        ctx,
+        "定时任务",
+        "隧道定时开关的全局暂停（规则在各隧道的「定时」里配置）",
+        vec![
+            Node::new("select")
                 .prop("name", "tunnel_schedule_enabled")
                 .prop("label", "定时调度")
                 .prop("defaultValue", "0")
@@ -139,30 +201,27 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 .prop(
                     "hint",
                     "暂停期间到点的规则不执行、恢复后也不补执行；规则不会改动隧道，只写启用状态",
-                )],
-        )
-        .test_id("settings-schedule"),
-        card(
-            ctx,
-            "管理面",
-            "登录名与口令",
-            vec![Node::new("input-text")
+                ),
+        ],
+    )
+    .test_id("settings-schedule")
+}
+
+/// 管理面：登录名与口令
+fn admin_card(ctx: &UiCtx) -> Node {
+    card(
+        ctx,
+        "管理面",
+        "登录名与口令",
+        vec![
+            Node::new("input-text")
                 .prop("name", "admin_username")
                 .prop("label", "管理员用户名")
                 .prop("placeholder", "admin")
-                .prop("hint", "改完请用新用户名重新登录；当前已登录的会话仍然有效")],
-        )
-        .test_id("settings-admin"),
-        password_card(ctx),
-    ];
-
-    Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/settings"),
-            "autoRefresh": REFRESH_MS,
-        }))
-        .body(body)
-        .build()
+                .prop("hint", "改完请用新用户名重新登录；当前已登录的会话仍然有效"),
+        ],
+    )
+    .test_id("settings-admin")
 }
 
 /// 一张设置卡片：表单的初值就是 `/api/settings` 的 `items`（库里显式设过的项）
@@ -308,13 +367,20 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
+    /// 在整棵 Schema 里按 testId 找节点（卡片现在在 tabs.items[].body 里）
+    fn find_by_id<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+        if node.get("testId").and_then(Value::as_str) == Some(id) {
+            return Some(node);
+        }
+        match node {
+            Value::Object(map) => map.values().find_map(|child| find_by_id(child, id)),
+            Value::Array(items) => items.iter().find_map(|child| find_by_id(child, id)),
+            _ => None,
+        }
+    }
+
     fn form_of<'a>(schema: &'a Value, key: &str) -> &'a Value {
-        let card = schema["body"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| node["testId"] == key)
-            .unwrap_or_else(|| panic!("找不到卡片 {key}"));
+        let card = find_by_id(schema, key).unwrap_or_else(|| panic!("找不到卡片 {key}"));
         &card["body"][0]
     }
 
@@ -413,27 +479,34 @@ mod tests {
         assert_eq!(form["props"]["resetOnSuccess"], true);
     }
 
+    /// 标签页顺序与旧页的设置导航一致（六段竖向标签页）
     #[test]
     fn form_order_matches_the_settings_nav() {
         let schema = schema();
-        let ids: Vec<&str> = schema["body"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|node| node["testId"].as_str())
-            .collect();
+        let tabs = find_by_id(&schema, "settings-tabs").expect("设置页是竖向标签页");
+        assert_eq!(tabs["type"], "tabs");
+        assert_eq!(tabs["props"]["direction"], "vertical");
+        let items = tabs["items"].as_array().unwrap();
+        let keys: Vec<&str> = items.iter().filter_map(|t| t["key"].as_str()).collect();
         assert_eq!(
-            ids,
-            vec![
-                "settings-note",
-                "settings-net",
-                "settings-logs",
-                "settings-plane",
-                "settings-schedule",
-                "settings-admin",
-                "settings-password"
-            ]
+            keys,
+            vec!["net", "logs", "plane", "schedule", "admin", "password"]
         );
+        // 每个标签页的正文里都有那张卡（testId 保持不变，Playwright 按它定位）
+        for (key, id) in items.iter().zip([
+            "settings-net",
+            "settings-logs",
+            "settings-plane",
+            "settings-schedule",
+            "settings-admin",
+            "settings-password",
+        ]) {
+            assert!(
+                serde_json::to_string(&key["body"]).unwrap().contains(id),
+                "标签页 {} 缺卡片 {id}",
+                key["key"]
+            );
+        }
     }
 
     /// 定时任务卡片：下拉只认 0/1，默认暂停（17 册拍板 D6）

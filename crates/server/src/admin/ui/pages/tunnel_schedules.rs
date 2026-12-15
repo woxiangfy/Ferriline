@@ -1,8 +1,9 @@
 //! 隧道页「定时」抽屉（17 册 §8）：规则列表 + 新增规则 + 编辑 / 执行 / 启停 / 删除。
 //!
-//! 不新增菜单页——规则是隧道的附属信息。抽屉内容的数据来自卡片自己的 `source`
-//! （`/api/tunnels/${record.id}/schedules`，URL 表达式是 16 册 §2.3 记录过的正规用法），
-//! `autoRefresh` 让抽屉里的列表在写操作后 4s 内自动更新，不依赖未经验证的刷新动作。
+//! 不新增菜单页——规则是隧道的附属信息，入口在隧道列表的「定时」列。抽屉内容的数据来自
+//! 表格自己的 `source`（`/api/tunnels/${record.id}/schedules`，URL 表达式是 16 册 §2.3
+//! 记录过的正规用法），`autoRefresh` 让抽屉里的列表在写操作后 4s 内自动更新，不依赖未
+//! 经验证的刷新动作。
 //!
 //! 嵌套图层只用一层：编辑规则用 `dialog` 从抽屉里的行按钮打开（15.4 的教训是
 //! 「抽屉表单的 onSuccess 链里再开图层」会撞 15.2-2/3，行按钮开图层没有这条链）。
@@ -12,43 +13,30 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    confirm, dialog, dismiss, drawer_pct, mono, muted, muted_if, row_actions, row_button, stack,
-    table,
+    confirm, dialog, dismiss, drawer_pct, mono, muted, muted_if, query_table, row_actions,
+    row_button, stack,
 };
 
 /// 抽屉里规则列表的自刷新周期：写操作后最迟这个时间看到新列表
 const DRAWER_REFRESH_MS: u64 = 4_000;
 
-/// 「定时」行按钮的动作链（隧道表格 rowActions 里用）
+/// 「定时」列的修改按钮打开的抽屉（17 册 §8）
 ///
 /// 抽屉占 80% 视口宽：规则表有五列 + 行操作，460px 会把「表达式 / 接下来」挤成竖排。
-/// 新增规则走弹窗（抽屉页脚的「新增规则」），不再把表单塞在列表下面。
+/// 规则表不套 card（多一圈边框）：`query-table` 直接做抽屉正文，`autoRefresh` 让列表
+/// 在写操作后 4s 内自动更新（`refreshPage` 不会重拉抽屉自己的 source）；新增规则走
+/// 表格工具栏的按钮打开弹窗。
 pub(super) fn drawer_action(ctx: &UiCtx) -> Value {
     drawer_pct(
         "定时规则",
         80,
         // 把隧道行带进抽屉作用域：卡片 source 与新增弹窗的 URL 都要用 record.id
         json!({ "record": "${record}" }),
-        vec![
-            Node::new("card")
-                .prop("title", "定时规则")
-                .prop(
-                    "subtitle",
-                    "到点自动开关隧道；全局暂停在「设置 · 定时任务」",
-                )
-                .source_with(json!({
-                    "url": ctx.url("/api/tunnels/${record.id}/schedules"),
-                    "autoRefresh": DRAWER_REFRESH_MS,
-                }))
-                .body([rules_table(ctx)]),
-        ],
-        vec![
-            Node::new("button")
-                .prop("text", "新增规则")
-                .prop("prependIcon", "mdi-plus")
-                .prop("color", "primary")
-                .on("click", json!([add_dialog(ctx)])),
-        ],
+        vec![rules_table(ctx).source_with(json!({
+            "url": ctx.url("/api/tunnels/${record.id}/schedules"),
+            "autoRefresh": DRAWER_REFRESH_MS,
+        }))],
+        vec![],
     )
 }
 
@@ -88,97 +76,109 @@ fn rules_table(ctx: &UiCtx) -> Node {
         },
     ]);
 
-    table(columns, Some("还没有定时规则"))
-        .prop("items", "${items}")
-        .prop("rowKey", "id")
-        .prop("density", "compact")
-        .content(
-            "rowActions",
-            [row_actions(vec![
-                row_button("编辑", json!([edit_dialog(ctx)])),
-                row_button(
-                    "执行一次",
-                    json!([
-                        confirm(
-                            "立即执行这条规则？",
-                            "按动作开关一次隧道，用于验证；不影响下次执行时间。",
-                            "执行",
-                            "primary",
-                        ),
-                        {
-                            "type": "request",
-                            "props": {
-                                "api": {
-                                    "method": "POST",
-                                    "url": ctx.url("/api/schedules/${record.id}/run"),
-                                },
-                                "messages": { "success": "已执行" },
+    query_table(
+        columns,
+        Some("还没有定时规则"),
+        vec![
+            Node::new("button")
+                .prop("text", "新增规则")
+                .prop("prependIcon", "mdi-plus")
+                .prop("color", "primary")
+                .prop("size", "small")
+                .on("click", json!([add_dialog(ctx)])),
+        ],
+    )
+    // source 直接挂表格（抽屉正文没有 card 可挂）；同节点不再写 `items`——
+    // 1.9.5 契约：source 存在时 items 被忽略（SOURCE_ITEMS_IGNORED）
+    .prop("rowKey", "id")
+    .prop("density", "compact")
+    .content(
+        "rowActions",
+        [row_actions(vec![
+            row_button("编辑", json!([edit_dialog(ctx)])),
+            row_button(
+                "执行一次",
+                json!([
+                    confirm(
+                        "立即执行这条规则？",
+                        "按动作开关一次隧道，用于验证；不影响下次执行时间。",
+                        "执行",
+                        "primary",
+                    ),
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "POST",
+                                "url": ctx.url("/api/schedules/${record.id}/run"),
                             },
+                            "messages": { "success": "已执行" },
                         },
-                        { "type": "refreshPage" },
-                    ]),
-                ),
-                row_button(
-                    "停用",
-                    json!([
-                        {
-                            "type": "request",
-                            "props": {
-                                "api": {
-                                    "method": "PATCH",
-                                    "url": ctx.url("/api/schedules/${record.id}"),
-                                    "data": { "enabled": false },
-                                },
-                                "messages": { "success": "已停用（规则保留，不再执行）" },
+                    },
+                    { "type": "refreshPage" },
+                ]),
+            ),
+            row_button(
+                "停用",
+                json!([
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "PATCH",
+                                "url": ctx.url("/api/schedules/${record.id}"),
+                                "data": { "enabled": false },
                             },
+                            "messages": { "success": "已停用（规则保留，不再执行）" },
                         },
-                        { "type": "refreshPage" },
-                    ]),
-                )
-                .visible_on("${record.enabled}"),
-                row_button(
-                    "启用",
-                    json!([
-                        {
-                            "type": "request",
-                            "props": {
-                                "api": {
-                                    "method": "PATCH",
-                                    "url": ctx.url("/api/schedules/${record.id}"),
-                                    "data": { "enabled": true },
-                                },
-                                "messages": { "success": "已启用" },
+                    },
+                    { "type": "refreshPage" },
+                ]),
+            )
+            .visible_on("${record.enabled}"),
+            row_button(
+                "启用",
+                json!([
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "PATCH",
+                                "url": ctx.url("/api/schedules/${record.id}"),
+                                "data": { "enabled": true },
                             },
+                            "messages": { "success": "已启用" },
                         },
-                        { "type": "refreshPage" },
-                    ]),
-                )
-                .visible_on("${!record.enabled}"),
-                row_button(
-                    "删除",
-                    json!([
-                        confirm(
-                            "删除这条定时规则？",
-                            "只删规则，不改变隧道当前的启用状态；此操作不可撤销。",
-                            "删除",
-                            "error",
-                        ),
-                        {
-                            "type": "request",
-                            "props": {
-                                "api": {
-                                    "method": "DELETE",
-                                    "url": ctx.url("/api/schedules/${record.id}"),
-                                },
-                                "messages": { "success": "已删除" },
+                    },
+                    { "type": "refreshPage" },
+                ]),
+            )
+            .visible_on("${!record.enabled}"),
+            row_button(
+                "删除",
+                json!([
+                    confirm(
+                        "删除这条定时规则？",
+                        "只删规则，不改变隧道当前的启用状态；此操作不可撤销。",
+                        "删除",
+                        "error",
+                    ),
+                    {
+                        "type": "request",
+                        "props": {
+                            "api": {
+                                "method": "DELETE",
+                                "url": ctx.url("/api/schedules/${record.id}"),
                             },
+                            "messages": { "success": "已删除" },
                         },
-                        { "type": "refreshPage" },
-                    ]),
-                )
-                .prop("color", "error"),
-            ])],
-        )
+                    },
+                    { "type": "refreshPage" },
+                ]),
+            )
+            .prop("color", "error"),
+        ])],
+    )
 }
 
 /// 「上次」一列的主行：执行结果 + 相对时间；从未执行显示占位
@@ -333,18 +333,14 @@ mod tests {
         drawer_action(&UiCtx::new(""))
     }
 
-    /// 抽屉 body[0] 是带 source 的卡片
-    fn card(schema: &Value) -> &Value {
+    /// 抽屉 body[0] 是带 source 的 query-table（不再套 card）
+    fn table_node(schema: &Value) -> &Value {
         &schema["content"]["body"][0]
     }
 
-    fn table_node(schema: &Value) -> &Value {
-        &card(schema)["body"][0]
-    }
-
-    /// 抽屉页脚的「新增规则」按钮打开的新增弹窗
+    /// 表格工具栏的「新增规则」按钮打开的新增弹窗
     fn add_dialog(schema: &Value) -> &Value {
-        &schema["content"]["footer"][0]["onEvent"]["click"][0]
+        &table_node(schema)["content"]["toolbar"][0]["onEvent"]["click"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -376,21 +372,26 @@ mod tests {
         assert_eq!(schema["type"], "drawer");
         // 80% 视口宽
         assert_eq!(schema["props"]["width"], "80%");
-        // 隧道行作用域传进来：卡片 source 与新增表单都靠 record.id
+        // 隧道行作用域传进来：表格 source 与新增表单都靠 record.id
         assert_eq!(schema["props"]["data"]["record"], "${record}");
-        let source = card(&schema)["source"].clone();
-        assert_eq!(source["url"], "/api/tunnels/${record.id}/schedules");
-        assert!(source["autoRefresh"].as_u64().unwrap() > 0, "列表要自刷新");
-        // 新增规则是抽屉页脚按钮 → 弹窗（不是列表下面的折叠表单）
+        let table = table_node(&schema);
+        assert_eq!(table["type"], "query-table");
+        // source 与 items 不能同节点（1.9.5 契约 SOURCE_ITEMS_IGNORED）
+        assert!(table["props"].get("items").is_none(), "同节点 source+items");
+        assert_eq!(
+            table["source"]["url"],
+            "/api/tunnels/${record.id}/schedules"
+        );
+        assert!(
+            table["source"]["autoRefresh"].as_u64().unwrap() > 0,
+            "列表要自刷新"
+        );
+        // 新增规则是工具栏按钮 → 弹窗（不是列表下面的折叠表单）
         let open = add_dialog(&schema);
         assert_eq!(open["type"], "dialog");
         assert_eq!(open["content"]["body"][0]["type"], "form");
         assert!(
-            card(&schema)["body"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|node| node["type"] != "collapse"),
+            !serde_json::to_string(table).unwrap().contains("collapse"),
             "抽屉里不再有折叠表单"
         );
     }

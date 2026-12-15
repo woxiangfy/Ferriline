@@ -402,7 +402,7 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   await expect(table).toContainText("e2e-write");
 
   // 2.5) 重新签发必须先确认（接入码取码即轮换，直接点就换码曾是线上事故）：
-  //      行内只有「隧道 / 管理」两个按钮，动作在「管理」抽屉里
+  //      行内只剩「管理」一个按钮，其余动作在「管理」抽屉里
   //      确认框出现 → 取消 → 不发任何 /enroll 请求
   const row = () => table.locator("tbody tr", { hasText: "e2e-write" });
   const manage = async () => {
@@ -436,14 +436,26 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   await expect(row()).toContainText("已停用");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  // 4) 改名：编辑抽屉叠在「管理」抽屉上面，带出原值，保存后两层一起关、列表跟着变
-  drawer = await manage();
-  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
+  // 4) 改名：名称即编辑入口——点名称弹窗（带出原值，单层收尾、列表跟着变）
+  await row().getByTestId("clients-name-edit").click();
   const edit = page.getByRole("dialog").last();
+  await expect(edit).toContainText("编辑客户端");
   await expect(edit.getByLabel("名称")).toHaveValue("e2e-write");
   await edit.getByLabel("名称").fill("e2e-write-2");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(table).toContainText("e2e-write-2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 4.2) 「隧道」列数量即入口：点击弹出该客户端名下的隧道（预填客户端筛选）
+  await row().getByTestId("clients-tunnels").click();
+  const tunnelsDrawer = page.getByRole("dialog").last();
+  await expect(tunnelsDrawer).toContainText("还没有任何隧道");
+  // Esc 关抽屉偶发落在开层动画期间被吞（内核 overlay 注册 keydown 前），重试按键
+  for (let i = 0; i < 3; i++) {
+    if ((await page.getByRole("dialog").count()) === 0) break;
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(400);
+  }
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
   // 4.5) 策略抽屉回显：`/api/clients` 随行下发 policy；只点保存不能把名单清空
@@ -525,8 +537,8 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await expect(row()).toContainText("127.0.0.1:22");
   await expect(row()).toContainText("运行中");
 
-  // 行内「定时」→ 80% 宽抽屉；新增规则是弹窗（不再把表单塞在列表下面）
-  await row().getByRole("button", { name: "定时", exact: true }).click();
+  // 「定时」列的修改按钮 → 80% 宽抽屉；新增规则是表格工具栏按钮 → 弹窗
+  await row().getByTestId("tunnels-schedule-edit").click();
   const scheduleDrawer = page.getByRole("dialog").last();
   await expect(scheduleDrawer).toContainText("定时规则");
   const box = await scheduleDrawer.boundingBox();
@@ -540,7 +552,7 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  // 行内有「连接 / 定时 / 管理」三个按钮，其余动作在「管理」抽屉里
+  // 行内有「连接 / 管理」两个按钮；来源限制与定时改由各自列的修改按钮维护
   const manage = async () => {
     await row().getByRole("button", { name: "管理", exact: true }).click();
     const drawer = page.getByRole("dialog").last();
@@ -548,19 +560,27 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
     return drawer;
   };
 
-  // 2) 编辑：抽屉叠在「管理」抽屉上面，带出原值；只改名称，保存后两层一起关、列表刷新
+  // 2) 编辑：抽屉叠在「管理」抽屉上面，带出原值；只改名称，保存后两层一起关、列表刷新。
+  //    来源规则已从编辑表单移除（改由「来源限制」列的修改按钮维护）
   let drawer = await manage();
   await drawer.getByRole("button", { name: "编辑", exact: true }).click();
   const edit = page.getByRole("dialog").last();
   await expect(edit.getByLabel("名称")).toHaveValue("e2e-ssh");
   // 协议是创建时定死的：编辑表单里没有「协议」字段
   await expect(edit.getByText("协议", { exact: true })).toHaveCount(0);
+  await expect(edit.getByLabel("允许来源 CIDR")).toHaveCount(0);
   await edit.getByLabel("名称").fill("e2e-ssh-2");
-  // 来源 IP 三态：选「白名单」→ 输入框出现 → 填 CIDR（提交时折算成 allow_cidrs，deny 显式清空）
-  await edit.getByRole("radio", { name: "白名单", exact: true }).first().check();
-  await edit.getByLabel("允许来源 CIDR").fill("10.0.0.0/8");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
   await expect(table).toContainText("e2e-ssh-2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // 2.5) 来源限制列的修改按钮 → 三态抽屉：选「白名单」→ 填 CIDR（提交时折算成
+  //      allow_cidrs，deny 显式清空）
+  await row().getByTestId("tunnels-policy-edit").click();
+  const policy = page.getByRole("dialog").last();
+  await policy.getByRole("radio", { name: "白名单", exact: true }).first().check();
+  await policy.getByLabel("允许来源 CIDR").fill("10.0.0.0/8");
+  await policy.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   // 三态映射落库：只写 allow_cidrs，deny_cidrs 为空
   const tunnelList = await (
@@ -570,18 +590,17 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   expect(saved.allow_cidrs).toBe("10.0.0.0/8");
   expect(saved.deny_cidrs).toBe("");
 
-  // 2.5) 重开编辑：IP 三态必须回显；国家三态加一条名单保存后再回显，且不改直接保存
+  // 2.6) 重开修改抽屉：IP 三态必须回显；国家三态加一条名单保存后再回显，且不改直接保存
   //      不会清空规则（初值走 dataExp + 提交回退，别退回「对象里塞表达式」）
-  drawer = await manage();
-  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
-  const edit2 = page.getByRole("dialog").last();
-  await expect(edit2.getByRole("radio", { name: "白名单", exact: true }).first()).toBeChecked();
-  await expect(edit2.getByLabel("允许来源 CIDR")).toHaveValue("10.0.0.0/8");
-  await edit2.getByRole("radio", { name: "白名单", exact: true }).nth(1).check();
-  const country = edit2.getByRole("combobox", { name: "允许国家 / 地区" });
+  await row().getByTestId("tunnels-policy-edit").click();
+  const policy2 = page.getByRole("dialog").last();
+  await expect(policy2.getByRole("radio", { name: "白名单", exact: true }).first()).toBeChecked();
+  await expect(policy2.getByLabel("允许来源 CIDR")).toHaveValue("10.0.0.0/8");
+  await policy2.getByRole("radio", { name: "白名单", exact: true }).nth(1).check();
+  const country = policy2.getByRole("combobox", { name: "允许国家 / 地区" });
   await country.fill("US");
   await page.getByRole("option", { name: "US", exact: true }).click();
-  await edit2.getByRole("button", { name: "保存", exact: true }).click();
+  await policy2.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   const listUrl = `http://127.0.0.1:${PORT}/api/tunnels`;
   let savedRules = (await (await page.request.get(listUrl)).json()).items.find(
@@ -590,12 +609,11 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   expect(savedRules.allow_countries).toBe("US");
   expect(savedRules.allow_cidrs).toBe("10.0.0.0/8");
 
-  drawer = await manage();
-  await drawer.getByRole("button", { name: "编辑", exact: true }).click();
-  const edit3 = page.getByRole("dialog").last();
-  await expect(edit3.getByRole("radio", { name: "白名单", exact: true }).nth(1)).toBeChecked();
-  await expect(edit3.locator(".v-chip")).toHaveText(["US"]);
-  await edit3.getByRole("button", { name: "保存", exact: true }).click();
+  await row().getByTestId("tunnels-policy-edit").click();
+  const policy3 = page.getByRole("dialog").last();
+  await expect(policy3.getByRole("radio", { name: "白名单", exact: true }).nth(1)).toBeChecked();
+  await expect(policy3.locator(".v-chip")).toHaveText(["US"]);
+  await policy3.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   savedRules = (await (await page.request.get(listUrl)).json()).items.find(
     (item: { name: string }) => item.name === "e2e-ssh-2",
@@ -692,6 +710,8 @@ test("设置页写操作：改日志保留生效；口令两次不一致被本�
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/settings`);
+  // 竖向标签页（与安全策略页同款）：切到「日志与 UDP」再操作卡片
+  await page.getByRole("tab", { name: "日志与 UDP", exact: true }).click();
   const logs = page.getByTestId("settings-logs");
   await expect(logs).toBeVisible();
 
@@ -709,6 +729,7 @@ test("设置页写操作：改日志保留生效；口令两次不一致被本�
   page.on("request", (r) => {
     if (r.method() === "POST") posts.push(r.url());
   });
+  await page.getByRole("tab", { name: "修改口令", exact: true }).click();
   const pw = page.getByTestId("settings-password");
   await pw.getByLabel("当前口令").fill(PASSWORD);
   await pw.getByLabel("新口令", { exact: true }).fill("new-Passw0rd");
