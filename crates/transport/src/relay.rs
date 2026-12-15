@@ -17,6 +17,11 @@
 //!    会话中断、目标拒绝这些错误连接往往已经搬运了大量数据；失败即归零会让流量
 //!    统计与连接日志系统性偏低。`Err` 因此是 [`RelayError`]（内含失败前的
 //!    [`RelayReport`]），调用方照常结算即可。
+//! 4. **可被外部取消**。隧道被停用 / 删除时，在途连接必须立刻收尾，否则它会一直跑到
+//!    对端关闭（用户看到「隧道已经关了，老连接还在传」）。[`relay_limited_with_cancel`]
+//!    接收取消令牌，命中后按 `Ok(RelayReport { cancelled: true, .. })` 返回，并照常
+//!    带回已传字节——取消走的是「中止另一侧 → [`Progress`] 写回共享计数」这条既有
+//!    路径，不会像直接丢弃 future 那样把整段流量记成 0。
 
 use std::io;
 use std::sync::Arc;
@@ -26,6 +31,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 /// 一侧半关闭后，另一侧允许的静默时长
 ///
@@ -93,6 +99,8 @@ pub struct RelayReport {
     pub b_to_a: u64,
     /// 是否因半关闭后静默超时被强制收尾（`true` 表示这次转发是「救回来的」）
     pub stalled: bool,
+    /// 是否被取消令牌中止（隧道停用 / 删除时强制收尾；字节数仍然有效）
+    pub cancelled: bool,
 }
 
 /// 失败发生在哪条泵上
@@ -205,6 +213,40 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_with_cancel(a, b, idle, rate_bps, None).await
+}
+
+/// 带限速与取消的双向转发：隧道停用 / 删除时用它强制收尾在途连接
+///
+/// 取消命中后返回 `Ok(RelayReport { cancelled: true, .. })`，且 `a_to_b` / `b_to_a`
+/// 是两条泵被中止前已搬运的真实字节数（不是 0）——调用方据此写一条带原因的连接日志，
+/// 流量统计不会因为「关隧道」而凭空少一段。
+pub async fn relay_limited_with_cancel<A, B>(
+    a: A,
+    b: B,
+    idle: Duration,
+    rate_bps: Option<u64>,
+    cancel: CancellationToken,
+) -> Result<RelayReport, RelayError>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_with_cancel(a, b, idle, rate_bps, Some(cancel)).await
+}
+
+/// 两个公开入口的共同实现；`cancel` 为 `None` 时泵内不挂任何取消分支
+async fn relay_with_cancel<A, B>(
+    a: A,
+    b: B,
+    idle: Duration,
+    rate_bps: Option<u64>,
+    cancel: Option<CancellationToken>,
+) -> Result<RelayReport, RelayError>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
 
@@ -219,6 +261,8 @@ where
     // 事后再读共享计数就必须保留外面这份
     let up_progress = Arc::clone(&a_to_b_progress);
     let down_progress = Arc::clone(&b_to_a_progress);
+    let up_cancel = cancel.clone();
+    let down_cancel = cancel;
     let up = async move {
         pump(
             ar,
@@ -228,6 +272,7 @@ where
             idle,
             rate_bps.map(Bucket::new),
             Progress::new(up_progress),
+            up_cancel,
         )
         .await
         .map_err(|err| (Direction::AtoB, err))
@@ -241,6 +286,7 @@ where
             idle,
             rate_bps.map(Bucket::new),
             Progress::new(down_progress),
+            down_cancel,
         )
         .await
         .map_err(|err| (Direction::BtoA, err))
@@ -254,17 +300,26 @@ where
             a_to_b,
             b_to_a,
             stalled: stalled_up || stalled_down,
+            cancelled: false,
         }),
-        Err((direction, failure)) => Err(RelayError {
+        // 取消不是 IO 错误：由调用方主动发起（隧道停用 / 删除），字节照常结算
+        Err((_direction, PumpError::Cancelled)) => Ok(RelayReport {
+            a_to_b: a_to_b_progress.load(Ordering::Relaxed),
+            b_to_a: b_to_a_progress.load(Ordering::Relaxed),
+            stalled: false,
+            cancelled: true,
+        }),
+        Err((direction, PumpError::Io { op, source })) => Err(RelayError {
             report: RelayReport {
                 a_to_b: a_to_b_progress.load(Ordering::Relaxed),
                 b_to_a: b_to_a_progress.load(Ordering::Relaxed),
                 // 静默兜底是正常收尾（返回 `Ok`），不会走到错误分支
                 stalled: false,
+                cancelled: false,
             },
             direction,
-            op: failure.op,
-            source: failure.source,
+            op,
+            source,
         }),
     }
 }
@@ -323,13 +378,26 @@ impl Drop for DoneGuard {
     }
 }
 
-/// 泵内错误：带上「读/写」，否则上层只知道某条泵断了，不知道是读端还是写端先没的
-struct PumpError {
-    op: Op,
-    source: io::Error,
+/// 泵内失败：带上「读/写」，否则上层只知道某条泵断了，不知道是读端还是写端先没的
+///
+/// 取消单独成一个分支而不是伪装成 `io::Error`：它不是失败，调用方要按「主动收尾」
+/// 结算（照常记字节、写一条带原因的日志），不能混进错误率统计。
+enum PumpError {
+    Io { op: Op, source: io::Error },
+    Cancelled,
+}
+
+/// 等待取消令牌；没有令牌时永远悬挂——这样泵里可以无条件挂同一条 `select!` 分支，
+/// 不需要为「可取消 / 不可取消」写两套循环
+async fn cancelled(cancel: &Option<CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// 单向泵：读 `reader` 写 `writer`，读到 EOF 后把 FIN 转给对方（半关闭）
+#[allow(clippy::too_many_arguments)]
 async fn pump<R, W>(
     mut reader: R,
     mut writer: W,
@@ -338,6 +406,7 @@ async fn pump<R, W>(
     idle: Duration,
     mut bucket: Option<Bucket>,
     mut progress: Progress,
+    cancel: Option<CancellationToken>,
 ) -> Result<(u64, bool), PumpError>
 where
     R: AsyncRead + Unpin,
@@ -364,37 +433,42 @@ where
         }
         // 三种等待形态，只有真的需要时才挂定时器：
         // ① 半关闭兜底（可能叠加自唤醒）② 仅自唤醒 ③ 纯读，零定时器
+        // 三种形态都挂同一条取消分支：隧道停用时不能等下一次读就绪才收尾
         let read: io::Result<usize> = match (deadline, self_wake) {
             (Some(stall), wake) => {
                 let at = wake.map_or(stall, |wake| wake.min(stall));
-                match timeout_at(at, reader.read(&mut buf)).await {
-                    Ok(result) => result,
-                    Err(_) if at == stall => {
-                        STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            idle_secs = idle.as_secs(),
-                            bytes = progress.bytes,
-                            "半关闭后对端静默超时，强制收尾"
-                        );
-                        // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
-                        // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
-                        // 对端至少拿到干净的 EOF（复审 R7）。
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(5), writer.shutdown()).await;
-                        return Ok((progress.bytes, true));
-                    }
-                    Err(_) => {
-                        // 自唤醒到点：按退避节奏安排下一次，再重试本轮读
-                        #[cfg(windows)]
-                        {
-                            wake_gap = (wake_gap * 2).min(SELF_WAKE_MAX);
-                            self_wake = Some(Instant::now() + wake_gap);
+                tokio::select! {
+                    _ = cancelled(&cancel) => return Err(PumpError::Cancelled),
+                    result = timeout_at(at, reader.read(&mut buf)) => match result {
+                        Ok(result) => result,
+                        Err(_) if at == stall => {
+                            STALLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                idle_secs = idle.as_secs(),
+                                bytes = progress.bytes,
+                                "半关闭后对端静默超时，强制收尾"
+                            );
+                            // 兜底的目的是「让用户拿到 EOF」，不是「把连接 reset 掉」：
+                            // 直接 drop 会在内核缓冲仍有未读数据时发 RST。先把本方向半关闭，
+                            // 对端至少拿到干净的 EOF（复审 R7）。
+                            let _ = tokio::time::timeout(Duration::from_secs(5), writer.shutdown())
+                                .await;
+                            return Ok((progress.bytes, true));
                         }
-                        continue;
-                    }
+                        Err(_) => {
+                            // 自唤醒到点：按退避节奏安排下一次，再重试本轮读
+                            #[cfg(windows)]
+                            {
+                                wake_gap = (wake_gap * 2).min(SELF_WAKE_MAX);
+                                self_wake = Some(Instant::now() + wake_gap);
+                            }
+                            continue;
+                        }
+                    },
                 }
             }
             (None, Some(wake)) => tokio::select! {
+                _ = cancelled(&cancel) => return Err(PumpError::Cancelled),
                 result = timeout_at(wake, reader.read(&mut buf)) => match result {
                     Ok(result) => result,
                     Err(_) => {
@@ -417,6 +491,7 @@ where
                 }
             },
             (None, None) => tokio::select! {
+                _ = cancelled(&cancel) => return Err(PumpError::Cancelled),
                 result = reader.read(&mut buf) => result,
                 changed = peer_done.changed() => {
                     if changed.is_err() && !*peer_done.borrow() {
@@ -426,7 +501,7 @@ where
                 }
             },
         };
-        let n = read.map_err(|source| PumpError {
+        let n = read.map_err(|source| PumpError::Io {
             op: Op::Read,
             source,
         })?;
@@ -444,11 +519,16 @@ where
         }
         // 逐次结算而不是 `write_all`：部分写成功后紧接着失败（对端 RST）时，
         // 已经写出去的字节必须计入，否则失败连接的流量会被系统性低估。
+        // 单次写同样挂取消分支：对端不读时 write 会一直挂住，不能等它腾出缓冲才收尾。
         let mut written = 0usize;
         while written < n {
-            match writer.write(&buf[written..n]).await {
+            let result = tokio::select! {
+                _ = cancelled(&cancel) => return Err(PumpError::Cancelled),
+                result = writer.write(&buf[written..n]) => result,
+            };
+            match result {
                 Ok(0) => {
-                    return Err(PumpError {
+                    return Err(PumpError::Io {
                         op: Op::Write,
                         source: io::Error::new(io::ErrorKind::WriteZero, "写入返回 0 字节"),
                     });
@@ -458,7 +538,7 @@ where
                     progress.add(n as u64);
                 }
                 Err(source) => {
-                    return Err(PumpError {
+                    return Err(PumpError::Io {
                         op: Op::Write,
                         source,
                     });
@@ -472,7 +552,11 @@ where
 
     // 读到 EOF：把 FIN 转给对方，并等对端确认。Windows 下这次 shutdown 可能没
     // 真发出 FIN，对端就永远收不到 EOF——确认不到就重试几次补回来。
-    confirm_shutdown(&mut writer, &done_tx, &mut peer_done).await;
+    // 隧道停用 / 删除时不再等这份确认（那几秒的重试没有意义，连接本来就该断）。
+    tokio::select! {
+        _ = cancelled(&cancel) => return Err(PumpError::Cancelled),
+        _ = confirm_shutdown(&mut writer, &done_tx, &mut peer_done) => {}
+    }
     Ok((progress.bytes, false))
 }
 
@@ -611,6 +695,38 @@ mod tests {
         writer.await.unwrap();
         let report = relay_task.await.unwrap().unwrap();
         assert_eq!(report.a_to_b, PAYLOAD as u64);
+    }
+
+    /// 取消必须立刻收尾，并且**照常带回已传字节**（隧道停用不能把整段流量记成 0）
+    #[tokio::test]
+    async fn cancel_stops_relay_and_keeps_byte_accounting() {
+        let (mut a_client, a_server) = tokio::io::duplex(64 * 1024);
+        let (mut b_client, b_server) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let relay_task = tokio::spawn(relay_limited_with_cancel(
+            a_server,
+            b_server,
+            HALF_CLOSE_IDLE,
+            None,
+            cancel.clone(),
+        ));
+
+        // 先真正搬一段数据：取消后的计数必须是「已传字节」，而不是 0
+        a_client.write_all(&[3u8; 2048]).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        b_client.read_exact(&mut buf).await.unwrap();
+
+        // 两侧都不主动关闭：只有取消能把这条连接收掉
+        cancel.cancel();
+        let report = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("取消后转发本应立即收尾")
+            .unwrap()
+            .unwrap();
+        assert!(report.cancelled, "应标记为取消收尾");
+        assert!(!report.stalled, "取消不是半关闭静默兜底");
+        assert_eq!(report.a_to_b, 2048, "取消前已搬运的字节必须结算");
+        assert_eq!(report.b_to_a, 0);
     }
 
     /// 写端在指定字节数之后失败：模拟对端 RST / 会话中断

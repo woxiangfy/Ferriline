@@ -172,6 +172,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - 接入点：**监听由接入点（`bridge_endpoints`）决定，热重建**。`bridge::Bridge` 持有会话上下文与运行中的监听集合，`reload()` 按 DB 差量启停：改端口/启停/增删接入点、改方式集合（signature = `listen|methods`）都立即生效，写操作返回 `applied` 与 `started/stopped/failed`，**不再返回 `restart_required`**；握手路径是服务器级设置（ADR-016），变化时只更新协商计划、不重绑监听。方式集合只替换协商集合，新连接按新集合协商、在线会话不受影响；停掉或改端口的接入点会断开其上的会话（客户端自动重连到其余接入点）。`POST /api/endpoints/reload` 供 CLI 改库后手动重载。证书首次启动生成后固定使用（换证书仍需重启，ADR-013）。
 - 隧道：写库 → 广播 `ConfigChanged{revision}` → diff：
   - 新增 → bind + spawn；删除 → cancel；目标变化 → 只更新内存路由（不重建监听）；端口变化 → 删除 + 新增。
+  - **停止监听 = 停服务**：取消令牌同时下发给该隧道的每条在途连接（`TunnelCtx.cancel`），禁用 / 删除 / 改端口时在途连接被强制收尾，不会出现「隧道已经关了，老连接还能继续用」（只有新连接被拒）。
 - 全量 `ConfigSync` 推给在线 客户端 ，收到 `ConfigAck` 后更新 `state`。
 - 单隧道崩溃只影响自身：`bind` 失败记 `last_error` 并等下一轮对齐；**accept 任务本身被外层监管**（`tcp::spawn_accept`），任务 panic 或非取消退出后按 200ms → 30s 指数退避重建监听（端口被抢时同样退避重试），重建次数进 `frl_tunnel_restarts_total`——这条计数是「DB 还写着 running、端口其实死过」的唯一外部证据。
 
@@ -182,7 +183,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
-- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
+- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。隧道停用 / 删除走 `relay_limited_with_cancel`：取消命中返回 `Ok(RelayReport { cancelled: true, .. })`，字节照常结算，`forward` 记一条「隧道已停用或删除，连接被强制关闭」的连接日志。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
 
 ### 6.5.1 多会话注册表口径（ADR-014）
 

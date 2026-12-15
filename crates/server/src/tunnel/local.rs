@@ -139,11 +139,13 @@ pub(super) async fn forward(
     let _active = ActiveGuard::new(Arc::clone(&ctx.counters));
 
     // a = 公网连接，b = 目标：`a_to_b` 是用户上传，`b_to_a` 是回给用户的字节
-    let copied = frl_transport::relay_limited(
+    // 取消令牌与远端路径同一语义：隧道停用 / 删除时立刻收尾在途连接
+    let copied = frl_transport::relay_limited_with_cancel(
         public,
         upstream,
         frl_transport::HALF_CLOSE_IDLE,
         ctx.policy.rate_bps(),
+        ctx.cancel.clone(),
     )
     .await;
     let (bytes_in, bytes_out) = match &copied {
@@ -162,6 +164,7 @@ pub(super) async fn forward(
         );
     }
     let result = match copied {
+        Ok(report) if report.cancelled => Err(anyhow!("隧道已停用或删除，连接被强制关闭")),
         Ok(_) => Ok(()),
         // 失败也要结算已传字节：RST / 中断前搬运的数据真实发生过。
         // a = 公网连接、b = 目标，所以主语与远端路径正好相反，不能共用同一组标签。

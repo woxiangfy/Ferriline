@@ -89,6 +89,139 @@ async fn sni_tunnel_change_bumps_config_revision() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 回归：停用隧道必须强制关闭**在途**连接
+///
+/// 监听停止只回答「不再接新连接」；转发任务是 accept 之后单独 spawn 的，早先不持有
+/// 隧道取消令牌，于是老连接会一直传到对端关闭为止——用户看到的是「定时把隧道关了，
+/// 已有连接还能继续用，只有新连接连不上」。这里用本机归属隧道（不依赖客户端会话）
+/// 把「停用 → 在途连接被掐断 + 新连接被拒」两条口径一起钉死。
+#[tokio::test]
+async fn disabling_tunnel_closes_inflight_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("frl-disable-close-{}-{}", std::process::id(), seq));
+    let store = crate::store::Store::open(&dir).await.expect("打开测试库");
+    let security = std::sync::Arc::new(
+        crate::security::Security::load(&store, false, false)
+            .await
+            .expect("加载安全策略"),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let supervisor = crate::tunnel::Supervisor::new(
+        store.clone(),
+        crate::registry::Registry::new(),
+        crate::connlog::ConnLogger::start(store.clone(), cancel.clone()),
+        security,
+        std::sync::Arc::new(crate::geo::GeoStore::new(dir.join("geoip"))),
+        cancel.clone(),
+    );
+
+    // 目标：收到字节原样回显，且**不主动关闭**——模拟一条长期连接
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定目标");
+    let target_port = target.local_addr().expect("目标地址").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = target.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let local = store.ensure_local_client().await.expect("补齐内置客户端");
+    // 与同文件其它用例错开基址，避免并行跑测试时抢同一个端口
+    let port = 18_500 + (seq % 90) as u16;
+    store
+        .add_tunnel_full(crate::store::TunnelSpec {
+            client_id: local,
+            name: "disable-close",
+            kind: "tcp",
+            public_port: port,
+            sni_host: "",
+            target_host: "127.0.0.1",
+            target_port,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+            proxy_proto: "none",
+            max_conns: 0,
+            log_denied: -1,
+        })
+        .await
+        .expect("新增本机隧道");
+    supervisor.reconcile().await.expect("首轮对齐");
+
+    // 建立连接并走一次回显，确认数据面真的在转发（而不是只绑了端口）
+    let mut visitor = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("连接隧道");
+    visitor.write_all(b"ping").await.expect("写入");
+    let mut echo = [0u8; 4];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        visitor.read_exact(&mut echo),
+    )
+    .await
+    .expect("回显超时")
+    .expect("读回显");
+    assert_eq!(&echo, b"ping");
+
+    // 停用 + 对齐：监听停止，在途连接也必须被强制收尾
+    assert!(
+        store
+            .set_tunnel_enabled(local, "disable-close", false)
+            .await
+            .expect("停用隧道")
+    );
+    supervisor.reconcile().await.expect("停用后对齐");
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut buf = [0u8; 8];
+        matches!(visitor.read(&mut buf).await, Ok(0) | Err(_))
+    })
+    .await;
+    assert!(
+        matches!(closed, Ok(true)),
+        "停用后已有连接仍然可以继续收发（在途连接没有被强制关闭）"
+    );
+
+    // 监听停止是异步的（accept 循环在取消后自行退出），所以这里轮询一会儿：
+    // 窗口内可能还有连接挤进内核 backlog，但不会有人 accept，很快就会被重置
+    let mut refused = false;
+    for _ in 0..40 {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(socket) => {
+                drop(socket);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(_) => {
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(refused, "停用后新连接应被拒绝（端口不再监听）");
+
+    cancel.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 「服务端自身」是启动时补齐的内置归属：幂等、只有一行、能直接挂隧道
 ///
 /// 本机隧道把 `client_id` 指向这条记录（`kind='local'`），数据面就不再找会话，

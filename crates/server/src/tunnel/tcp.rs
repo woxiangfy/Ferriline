@@ -39,6 +39,11 @@ pub(super) struct TunnelCtx {
     /// 本机归属的在途连接计数：远端按客户端会话结算配额，本机没有会话，
     /// 只能按隧道计（见 `tunnel/local.rs` 的 `Inflight`）。远端隧道恒为 0。
     pub(super) local_inflight: Arc<std::sync::atomic::AtomicU64>,
+    /// 隧道级取消令牌：停用 / 删除 / 改端口时取消，**在途连接随之强制收尾**
+    ///
+    /// 监听停止只是「不再接新连接」，已建立的数据流不在 accept 循环里；不把令牌带到
+    /// 转发任务，被关掉的隧道会继续传到对端关闭为止。
+    pub(super) cancel: CancellationToken,
 }
 
 /// 在途连接计数：随转发任务结束自动减一
@@ -497,11 +502,14 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
         // 否则连接会永久占着 active_streams（F6 现场）。
         // 限速在 relay 内部按方向生效：把「读到的」和「写出去的」各限一次会让
         // 实际吞吐只剩一半，所以只作用于搬运字节的那一侧。
-        let copied = frl_transport::relay_limited(
+        // 取消令牌负责「隧道停用 / 删除时立刻收尾在途连接」：只停监听的话，这条
+        // 连接会一直传到对端关闭（用户看到「隧道已经关了，老连接还在传」）。
+        let copied = frl_transport::relay_limited_with_cancel(
             tunnel,
             public,
             frl_transport::HALF_CLOSE_IDLE,
             ctx.policy.rate_bps(),
+            ctx.cancel.clone(),
         )
         .await;
         // 失败也要结算：`RelayError` 里带着出错前已搬运的字节。RST / 会话中断
@@ -510,6 +518,9 @@ pub(super) async fn forward(ctx: &TunnelCtx, public: TcpStream, peer: SocketAddr
             Ok(report) => {
                 bytes_in = report.b_to_a;
                 bytes_out = report.a_to_b;
+                if report.cancelled {
+                    return Err(anyhow!("隧道已停用或删除，连接被强制关闭"));
+                }
                 if report.stalled {
                     tracing::warn!(
                         tunnel_id = ctx.tunnel_id,

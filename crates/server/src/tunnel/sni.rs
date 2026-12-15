@@ -172,6 +172,7 @@ impl Supervisor {
                                 row.log_denied,
                                 denied_global,
                             )),
+                            cancel: cancel.clone(),
                         }));
                         structural = true;
                         current.entry(row.id).or_insert(SniRuntime {

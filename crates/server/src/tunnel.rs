@@ -94,6 +94,8 @@ struct CtxParts<'a> {
     limit: Arc<std::sync::atomic::AtomicUsize>,
     /// 拒绝连接入表（普通监听与 SNI 路由条目都必须带上，漏了 SNI 侧就永远不记）
     reject_log: Arc<reject::RejectLog>,
+    /// 隧道级取消令牌：监听停止时在途连接也随之收尾
+    cancel: CancellationToken,
 }
 
 /// 隧道监听 supervisor
@@ -548,6 +550,7 @@ impl Supervisor {
                             target: Arc::clone(&target),
                             limit: Arc::clone(&limit),
                             reject_log: Arc::clone(&reject_log),
+                            cancel: cancel.clone(),
                         }));
                         // 崩溃能自愈：panic 后按退避重建监听，并计入 frl_tunnel_restarts_total
                         let _task = spawn_accept(ctx, listener, cancel.clone());
@@ -628,6 +631,7 @@ impl Supervisor {
             local: parts.local,
             target: parts.target,
             local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cancel: parts.cancel,
         }
     }
 }

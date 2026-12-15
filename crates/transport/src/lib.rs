@@ -20,7 +20,7 @@ use std::io;
 
 pub use relay::{
     Direction, HALF_CLOSE_IDLE, Op, RelayError, RelayReport, kbps_to_bps, relay, relay_limited,
-    stalled_total,
+    relay_limited_with_cancel, stalled_total,
 };
 pub use session::{AsyncStream, BoxStream, Session};
 pub use tokio_rustls::TlsAcceptor;
