@@ -56,11 +56,17 @@
    所以必须 `visibleOn` 门控到数据到达。`dataExp` 的键 **`&`** 是展开键：把求值得到的对象整块并入合成层。
 5. **api 模式只提交 dirty 值**（浏览器实测：设置页只改两栏时请求体是 `{"public_host":"…","port_range_start":"12000"}`，空表单是 `{}`）。
    所以「一张卡一个保存按钮」不会误提交别的卡；但 `PUT` 这类**整体替换**语义的接口（客户端策略）必须走事件模式全量上送（16 册 §18.3）。
+   同理，**接口必填而仅靠 `defaultValue` 兜底的字段**（下拉 / 开关没动过时不在 `values` 里）必须在表单节点 `data` 里给初值，
+   否则请求体缺字段被后端 422 拒绝，界面只显示静态 `errorMessage`（定时规则新建的 `action` 即此坑）。
 6. **`hint` 默认只在聚焦时显示**（Vuetify `persistentHint`）：`budding.js` 里 `w = errorMessages.length || (!isDirty && messages.length) ? messages : (hint && (persistentHint || focused) ? hint : messages)`。
    出口统一打开（`parts::show_hints`）比在三十多个字段上各写一遍可靠；只认带 `type` 的节点。
 7. **图标名要带 `mdi-` 前缀**且必须在字形子集内，否则空白不报错。
 8. **表达式里 `Number()` 未注册**（`function Number is not registered`）：比较用 `record.revision === current`。
 9. **`dismiss_layers(n)`**（`close × n` + `refreshPage` 并发）能一次关多层；串行写法会被第一层关闭截断（16 册 §18.2）。
+10. **`flex` 布局根节点自带 `mb-4`（`margin-bottom:16px`）**：放进表格单元格会把内容往上顶 8px、
+    行高虚增 16px，与同行的普通文本列（td 默认垂直居中）错位——看起来就是「内容偏上、下方空白多」。
+    单元格里的 flex（`stack` / `stack_w` / `row_actions` / `cell_with_edit`）必须用节点级
+    `style: { marginBottom: 0 }` 清掉。
 
 ## 4. 服务端新增接口（只读，additive）
 

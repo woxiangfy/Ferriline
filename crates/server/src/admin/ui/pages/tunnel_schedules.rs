@@ -200,6 +200,9 @@ fn add_dialog(ctx: &UiCtx) -> Value {
             .prop("layout", "grid")
             .prop("columns", 2)
             .prop("actionsAlign", "end")
+            // 内核 api 模式只提交 dirty 字段：没动过的下拉 / 开关不会进请求体。
+            // 后端 `action` 是必填字段，所以把界面默认值显式写进表单初值。
+            .data(json!({ "action": "off", "enabled": true }))
             .prop(
                 "api",
                 json!({ "method": "POST", "url": ctx.url("/api/tunnels/${record.id}/schedules") }),
@@ -420,6 +423,10 @@ mod tests {
             .find(|node| node["props"]["name"] == "enabled")
             .unwrap();
         assert_eq!(switch["props"]["defaultValue"], true);
+        // api 模式只提交 dirty 字段：默认值必须写进表单初值，否则用户不改下拉时
+        // 请求体缺 `action`，后端 422、界面只显示笼统的失败提示
+        assert_eq!(form["data"]["action"], "off");
+        assert_eq!(form["data"]["enabled"], true);
         // 成功后关弹窗 + 刷新页面（parallel 避免 close 截断动作链）
         assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
     }
