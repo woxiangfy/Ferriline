@@ -28,6 +28,8 @@ jobs:
       - name: 构建（release，性能基线不用 debug）
         run: cargo build --release --all --locked
       - name: 运行性能基线
+        env:
+          SCALE_CLIENTS: "2 4"
         run: bash tests/perf/perf-ci.sh
       - name: 结果写进 Job Summary
         if: always()

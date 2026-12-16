@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 性能回归基线（供 .github/workflows/perf.yml 调用，也可本机手动跑）。
 #
-# 固定口径：release 构建、wss 承载、单客户端、TCP 大流 / TCP 短连接 / UDP 回显 三个场景，
-# 每场景 3 轮取中位。结果写到 tests/perf/out/：
+# 固定口径：release 构建、wss 承载、单客户端基线（TCP 大流 / TCP 短连接 / UDP 回显），
+# 每场景 3 轮取中位；可选 SCALE_CLIENTS="2 4" 追加「多客户端扩展性」场景（每客户端 TCP 大流）。
+# 结果写到 tests/perf/out/：
 #   result.json  机器可读明细
 #   summary.md   Markdown 表格（workflow 追加到 Job Summary）
 #   run-<pid>/   每轮原始日志与临时库（out/ 已 gitignore）
@@ -10,6 +11,7 @@
 # 用法：
 #   cargo build --release --all
 #   bash tests/perf/perf-ci.sh
+#   SCALE_CLIENTS="2 4" bash tests/perf/perf-ci.sh   # 含多客户端扩展性场景
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,6 +34,9 @@ SC_CONNS=2000
 UDP_COUNT=5000       # UDP 回显：每会话包数（udp-bench 耗时两位小数，需拉长到 ~1s 才有分辨率）
 UDP_SIZE=512         # 单包字节（含 8 字节序号）
 UDP_SESSIONS=4
+# 可选多客户端扩展性场景：空格分隔的客户端数档位（如 "2 4"）；空则跳过
+SCALE_CLIENTS=${SCALE_CLIENTS:-}
+PORT_SCALE_BASE=${PORT_SCALE_BASE:-10120}
 
 BIN="$ROOT/target/release"
 if [ -x "$BIN/frl" ]; then
@@ -211,6 +216,91 @@ for i in $(seq 1 "$ROUNDS"); do
   echo "  第 $i 轮：$line（${pps} 包/秒）"
 done
 
+# ── 场景 4（可选）：多客户端扩展性 ─────────────────────────────────
+SCALE_ROWS=""
+SCALE_JSON="[]"
+if [ -n "$SCALE_CLIENTS" ]; then
+  max_n=0
+  for n in $SCALE_CLIENTS; do
+    case "$n" in ''|*[!0-9]*|0) die "SCALE_CLIENTS 含非法档位：$n（应为正整数，如 \"2 4\"）" ;; esac
+    if [ "$n" -gt "$max_n" ]; then max_n=$n; fi
+  done
+  step "多客户端扩展性：档位 [${SCALE_CLIENTS}]，每客户端 ${TP_BYTES}B × ${TP_CONNS} 连接 × ${ROUNDS} 轮"
+  declare -a scale_ports scale_pids scale_invites
+  for i in $(seq 1 "$max_n"); do
+    scale_invites[i]=$(create_client "perf-s$i") || die "建扩展性客户端 perf-s$i 失败"
+    tmp_port=$((PORT_SCALE_BASE + i - 1))
+    create_tunnel "perf-s$i" "scale-$i" tcp "127.0.0.1:$PORT_ECHO" "$tmp_port" | grep -q '"id"' \
+      || die "创建扩展性隧道 scale-$i 失败"
+    scale_ports[i]=$tmp_port
+  done
+  for i in $(seq 1 "$max_n"); do
+    "$FRLC" --token "${scale_invites[$i]}" --server "127.0.0.1:$PORT_CARRIER" \
+      >"$LOGS/scale-client-$i.log" 2>&1 &
+    scale_pids[i]=$!
+    PIDS+=("${scale_pids[i]}")
+  done
+  scale_online=$((1 + max_n))
+  deadline=$((SECONDS + WAIT_SECS))
+  until [ "$(metric frl_clients_online)" = "$scale_online" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || die "扩展性客户端未在 ${WAIT_SECS}s 内全部上线（期望 ${scale_online}）"
+    sleep 0.3
+  done
+  for i in $(seq 1 "$max_n"); do
+    wait_client_tunnels "$LOGS/scale-client-$i.log" 1 || die "扩展性客户端 perf-s$i 未应用隧道表"
+  done
+
+  SCALE_JSON=""
+  for n in $SCALE_CLIENTS; do
+    agg=(); sec=(); scpu=(); ccpu=()
+    for r in $(seq 1 "$ROUNDS"); do
+      s0=$(proc_ticks "$SERVER_PID")
+      c0=0
+      for i in $(seq 1 "$n"); do
+        t=$(proc_ticks "${scale_pids[$i]}"); [ -n "$t" ] || t=0
+        c0=$((c0 + t))
+      done
+      t0=$(date +%s.%N)
+      bpid=()
+      for i in $(seq 1 "$n"); do
+        "$FRL" --config frl.toml bench --addr "127.0.0.1:${scale_ports[$i]}" \
+          --bytes "$TP_BYTES" --conns "$TP_CONNS" >"$LOGS/scale-$n-$r-c$i.log" 2>&1 &
+        bpid[i]=$!
+      done
+      ok=1
+      for i in $(seq 1 "$n"); do
+        if ! wait "${bpid[$i]}"; then
+          cat "$LOGS/scale-$n-$r-c$i.log" >&2; ok=0
+        elif ! grep -q '校验一致' "$LOGS/scale-$n-$r-c$i.log"; then
+          cat "$LOGS/scale-$n-$r-c$i.log" >&2; ok=0
+        fi
+      done
+      t1=$(date +%s.%N)
+      [ "$ok" -eq 1 ] || die "多客户端扩展性（${n} 客户端）第 $r 轮失败"
+      secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
+      mib=$(awk -v n="$n" -v bytes="$TP_BYTES" -v s="$secs" 'BEGIN { printf "%.1f", (n * bytes / 1048576) / s }')
+      s1=$(proc_ticks "$SERVER_PID")
+      c1=0
+      for i in $(seq 1 "$n"); do
+        t=$(proc_ticks "${scale_pids[$i]}"); [ -n "$t" ] || t=0
+        c1=$((c1 + t))
+      done
+      agg+=("$mib"); sec+=("$secs")
+      scpu+=("$(cpu_secs "$s0" "$s1")")
+      ccpu+=("$(cpu_secs "$c0" "$c1")")
+      echo "  ${n} 客户端 第 $r 轮：合计 ${mib} MiB/s（${secs}s）"
+    done
+    amed=$(median "${agg[@]}")
+    spmed=$(median "${scpu[@]}")
+    cpmed=$(median "${ccpu[@]}")
+    ratio_num=$(awk -v a="$amed" -v b="$TP_MED" 'BEGIN { if (b > 0) printf "%.2f", a / b; else print "0.00" }')
+    SCALE_ROWS+="| ${n} | ${amed} MiB/s | ${ratio_num}x | ${sec[*]} | ${spmed} | ${cpmed} | ${agg[*]} MiB/s |"$'\n'
+    [ -z "$SCALE_JSON" ] || SCALE_JSON+=","$'\n'
+    SCALE_JSON+="    {\"clients\": ${n}, \"bytes_per_client\": ${TP_BYTES}, \"conns_per_client\": ${TP_CONNS}, \"mib_per_s_samples\": [$(printf '"%s",' "${agg[@]}" | sed 's/,$//')], \"seconds_samples\": [$(printf '%s,' "${sec[@]}" | sed 's/,$//')], \"aggregate_mib_per_s_median\": ${amed}, \"ratio_to_single_client\": ${ratio_num}, \"server_cpu_secs_median\": ${spmed}, \"clients_cpu_secs_median\": ${cpmed}}"
+  done
+  SCALE_JSON="["$'\n'"${SCALE_JSON}"$'\n'"  ]"
+fi
+
 # ── 汇总 ─────────────────────────────────────────────────────────
 TP_MED=$(median "${TP_MIB[@]}")
 SC_MED=$(median "${SC_MIB[@]}")
@@ -249,6 +339,18 @@ cat > "$OUT/summary.md" <<EOF
 - 结果仅作趋势参考：共享 runner 抖动大，不做阈值门禁。
 EOF
 
+if [ -n "$SCALE_ROWS" ]; then
+  cat >> "$OUT/summary.md" <<EOF
+
+### 多客户端扩展性（可选场景：每客户端 TCP 大流 ${TP_BYTES}B × ${TP_CONNS} 连接，${ROUNDS} 轮取中位）
+
+| 客户端数 | 合计吞吐（中位） | 相对单客户端 | 耗时样本 (s) | 服务端 CPU (s) | 客户端合计 CPU (s) | 原始样本 |
+| --- | --- | --- | --- | --- | --- | --- |
+${SCALE_ROWS}- 相对单客户端 = 该档合计吞吐中位 ÷ 同次运行的单客户端 TCP 大流中位（${TP_MED} MiB/s）。
+- 服务端与全部客户端进程同机运行、共享 4 vCPU，超过 CPU 总量后合计吞吐不再线性增长。
+EOF
+fi
+
 cat > "$OUT/result.json" <<EOF
 {
   "time_utc": "${NOW}",
@@ -285,7 +387,8 @@ cat > "$OUT/result.json" <<EOF
     }
   },
   "server_rss_kib": "${SERVER_RSS}",
-  "client_rss_kib": "${CLIENT_RSS}"
+  "client_rss_kib": "${CLIENT_RSS}",
+  "scalability": ${SCALE_JSON}
 }
 EOF
 

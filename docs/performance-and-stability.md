@@ -30,7 +30,8 @@
 ## 2. 已落地：性能回归 CI 基线（原 S9）
 
 - **工作流**：`.github/workflows/perf.yml`，每周一北京时间 02:30（UTC 周日 18:30）定时跑，
-  也可 `workflow_dispatch` 手动触发。
+  也可 `workflow_dispatch` 手动触发；工作流设置 `SCALE_CLIENTS="2 4"`，基线三场景后追加
+  多客户端扩展性场景（本地不设该变量则跳过）。
 - **脚本**：`tests/perf/perf-ci.sh`。使用 **release 构建**、**wss 承载**、**单客户端**，
   经管理面建两条隧道（TCP + UDP）；开跑前按 `stress-test-m8.txt` 同口径临时放开保护性默认值
   （`accept_rate_per_tunnel=0`、`max_streams_per_client=65535`、`max_conns_per_ip/global=65535`，
@@ -41,6 +42,7 @@
   | TCP 大流 | 128 MiB × 8 连接 × 3 轮 | 平均吞吐（MiB/s）、耗时、CPU 秒（服务端/客户端）、字节校验一致 |
   | TCP 短连接 | 1 KiB × 2000 连接 × 3 轮 | 同上 |
   | UDP 回显 | 512 B × 5000 包 × 4 会话 × 3 轮 | 包/秒（pps）、耗时、CPU 秒、零丢包 |
+  | 多客户端扩展性（可选，`SCALE_CLIENTS`） | 2 / 4 个独立客户端，每客户端 TCP 大流 128 MiB × 8 连接 × 3 轮 | 合计吞吐、相对单客户端倍数、耗时、服务端 CPU、客户端合计 CPU、各自字节校验一致 |
 
 - **记录方式**：
   - 每轮结果写入 `tests/perf/out/summary.md`（workflow 追加到 Job Summary，可在 Actions 运行页直接看）；
@@ -48,9 +50,10 @@
   - 整个 `tests/perf/out/` 作为 artifact `perf-<run_id>` 上传，保留 90 天（含失败日志）。
 - **不做阈值门禁**：共享 GitHub runner 抖动大，结果只用于看趋势；若中位吞吐相对近期运行
   下跌超过约 15%，由人工在对应提交上复查确认。
-- **本地运行**：`cargo build --release --all && bash tests/perf/perf-ci.sh`。
-  脚本只依赖 release 二进制、`curl` 与常见 shell 工具；端口使用 `18124/18180/10112/10113/19112/19113`，
-  可用 `PORT_*` 覆盖。
+- **本地运行**：`cargo build --release --all && bash tests/perf/perf-ci.sh`；
+  加 `SCALE_CLIENTS="2 4"` 可同时跑扩展性场景。
+  脚本只依赖 release 二进制、`curl` 与常见 shell 工具；端口使用
+  `18124/18180/10112/10113/19112/19113`（扩展性隧道 `10120–10123`），可用 `PORT_*` 与 `PORT_SCALE_BASE` 覆盖。
 - **口径变更**：任何场景参数、轮数、承载或构建类型改动，必须同步修改本节与 `perf-ci.sh`。
 
 ### 2.1 基线记录（便于横向对比）
