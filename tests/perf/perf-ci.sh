@@ -29,7 +29,7 @@ TP_BYTES=134217728   # TCP 大流：128 MiB / 连接
 TP_CONNS=8
 SC_BYTES=1024        # TCP 短连接：1 KiB / 连接
 SC_CONNS=2000
-UDP_COUNT=500        # UDP 回显：每会话包数
+UDP_COUNT=5000       # UDP 回显：每会话包数（udp-bench 耗时两位小数，需拉长到 ~1s 才有分辨率）
 UDP_SIZE=512         # 单包字节（含 8 字节序号）
 UDP_SESSIONS=4
 
