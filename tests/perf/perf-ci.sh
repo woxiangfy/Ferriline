@@ -216,6 +216,9 @@ for i in $(seq 1 "$ROUNDS"); do
   echo "  第 $i 轮：$line（${pps} 包/秒）"
 done
 
+# ── 先算单客户端 TCP 大流中位（扩展性场景的倍数基准）──────────────
+TP_MED=$(median "${TP_MIB[@]}")
+
 # ── 场景 4（可选）：多客户端扩展性 ─────────────────────────────────
 SCALE_ROWS=""
 SCALE_JSON="[]"
@@ -278,7 +281,7 @@ if [ -n "$SCALE_CLIENTS" ]; then
       t1=$(date +%s.%N)
       [ "$ok" -eq 1 ] || die "多客户端扩展性（${n} 客户端）第 $r 轮失败"
       secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
-      mib=$(awk -v n="$n" -v bytes="$TP_BYTES" -v s="$secs" 'BEGIN { printf "%.1f", (n * bytes / 1048576) / s }')
+      mib=$(awk -v n="$n" -v bytes="$TP_BYTES" -v conns="$TP_CONNS" -v s="$secs" 'BEGIN { printf "%.1f", (n * conns * bytes / 1048576) / s }')
       s1=$(proc_ticks "$SERVER_PID")
       c1=0
       for i in $(seq 1 "$n"); do
@@ -302,7 +305,7 @@ if [ -n "$SCALE_CLIENTS" ]; then
 fi
 
 # ── 汇总 ─────────────────────────────────────────────────────────
-TP_MED=$(median "${TP_MIB[@]}")
+# （TP_MED 已在扩展性场景前算出）
 SC_MED=$(median "${SC_MIB[@]}")
 UDP_MED=$(median "${UDP_PPS[@]}")
 # 数组为空时 median 收到单个 0，不会触发 set -u
@@ -347,7 +350,8 @@ if [ -n "$SCALE_ROWS" ]; then
 | 客户端数 | 合计吞吐（中位） | 相对单客户端 | 耗时样本 (s) | 服务端 CPU (s) | 客户端合计 CPU (s) | 原始样本 |
 | --- | --- | --- | --- | --- | --- | --- |
 ${SCALE_ROWS}- 相对单客户端 = 该档合计吞吐中位 ÷ 同次运行的单客户端 TCP 大流中位（${TP_MED} MiB/s）。
-- 服务端与全部客户端进程同机运行、共享 4 vCPU，超过 CPU 总量后合计吞吐不再线性增长。
+- 服务端、frlc 客户端与 bench 压测进程同机运行、共享 4 vCPU，超过 CPU 总量后合计吞吐不再线性增长。
+- 合计吞吐 = 各客户端 bench 字节总数 ÷ 并发墙钟；客户端合计 CPU 只统计 frlc 进程，不含 bench 进程。
 EOF
 fi
 
