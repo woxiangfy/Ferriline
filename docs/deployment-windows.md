@@ -116,7 +116,7 @@ tls_dir = C:\frl\data\tls
 
 以服务身份运行时 stdout 没有控制台可写：进程照样跑，但日志全丢，出问题零线索。所以**服务模式下 tracing 直接写文件**：`<exe 目录>\logs\frl.log`（客户端是 `frlc.log`），与前台运行同样的格式、自动追加；启动早期就失败的情况也会往同一文件追加一行 `[service] …`。
 
-进程自己不做切割：需要轮转就用外部工具（或定期归档），NSSM 兜底方案里由 NSSM 按 10 MB 轮转。
+进程自己按大小轮转：单文件 32 MiB、保留 5 份历史（`frl.log.1` … `frl.log.5`，`.1` 最新），最坏约 192 MiB，不需要外部切割。进程内线程/任务 panic 也会写进同一文件：一行 `线程 panic: …` 的 ERROR 日志，带线程名与源码位置（`RUST_BACKTRACE=1` 时附堆栈），排查「功能静默失效」先搜它。NSSM 兜底方案走 stdout 重定向，日志切割仍由 NSSM 按 10 MB 轮转。
 
 ### 2.3 防火墙不会弹窗
 
@@ -323,6 +323,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 | `Start-Service` 报 1053 | 服务命令行里没有 `--run-as-service`（多半是手工 `sc.exe create`）。用 `frl service install` 重新注册。`Get-WinEvent -LogName System -MaxEvents 20` 里能看到 SCM 的 7000/7009 |
 | 服务起来了但日志文件是空的 / 不存在 | 确认是服务模式：`C:\frl\logs\frl.log` 由进程自己写（exe 目录下）；目录不可写时会退回 stdout（等于丢日志），日志里的一行 `[WARNING] 打开服务日志文件失败` 会出现在 stderr（服务下看不到）→ 用 `frl.exe --config … service status` 先确认服务项存在 |
 | 服务启动即退出，无任何日志 | 先看 `C:\frl\logs\frl.log` 里的 `[service] 服务运行失败: …`（启动早期失败也会追加一行）；再用前台跑同一条命令行复现 |
+| 某个功能静默失效（定时开关不触发、管理面请求无响应） | 日志里搜 `线程 panic`：后台任务 panic 会留下 `线程 panic: …` 与源码位置；隧道 accept / 调度任务带自愈，可用 `frl_tunnel_restarts_total` / `frl_schedule_restarts_total` 确认是否发生过重建 |
 | 库出现在 `C:\Windows\System32\data` | 旧版包装器/手工 `sc.exe create` 装的（内置入口会切到 exe 目录）。停服务、改绝对路径、把库搬过去（`db backup` → `db restore` 更稳），再用 `frl service install` 重装 |
 | 启动报「数据库完整性检查未通过」 | 上次强杀或断电。停服务，从 `C:\frl\data\backups\` 挑最近一份 `db restore --in … --force`（§5 回滚） |
 | 启动报 `os error 10013` | 端口落在系统保留段：`netsh int ipv4 show excludedportrange protocol=tcp`。Hyper-V / WSL2 会占掉大段端口，换接入点端口或调整保留段 |

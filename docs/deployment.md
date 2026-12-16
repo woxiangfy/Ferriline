@@ -488,7 +488,10 @@ HAProxy 对应 `bind :8080 accept-proxy`。要点：
 | 换库后规则没变           | 文件 mtime 未变（用 `cp` 而不是原地覆盖时注意）；`frl geoip reload` 校验，服务端 60s 内自动重载               |
 
 日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frlc -f`；  
-需要结构化就用 `[log] format = "json"`。
+需要结构化就用 `[log] format = "json"`。systemd 下 stdout/stderr 都进 journald：tracing 日志与
+线程 panic 的原生堆栈都在里面（`journalctl -u frl | grep -i panic`），轮转由 journald 负责。
+Windows 服务模式下日志落 `<exe 目录>\logs\frl.log` 并自行按大小轮转，panic 也写入同一文件，
+详见 `docs/deployment-windows.md` §2.2。
 
 ---
 

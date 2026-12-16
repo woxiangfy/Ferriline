@@ -126,6 +126,47 @@ pub fn init_tracing(level: &str, json: bool, service_name: &str, service_mode: b
     } else {
         builder.init();
     }
+    // 服务模式的 stderr 同样没有接收方：默认 panic hook 往 stderr 打的堆栈直接丢失，
+    // 后台任务 panic 只剩下「功能静默失效」。前台 / systemd 保留原生 hook（stderr
+    // 本来就被终端或 journald 收走），避免和 tracing 的 stdout 重复一行。
+    if service_mode {
+        install_panic_hook();
+    }
+}
+
+/// 把 panic 也写进服务日志文件
+///
+/// 走 tracing 而不是自己拼文件：与服务日志同一去向、同一时间戳与格式，`json` 模式
+/// 下仍是合法 JSON 行，`RUST_BACKTRACE` 打开时附带堆栈。panic 发生在持有日志锁的
+/// 路径上概率极低（写文件失败只会返回 `Err`，不会 panic），且轮转写入器的锁已做
+/// 毒化兜底，不会因 panic 二次死锁。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = panic_payload_message(info.payload());
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<未知>".to_string());
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("<未命名>");
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            tracing::error!(%location, thread, backtrace = %backtrace, "线程 panic: {message}");
+        } else {
+            tracing::error!(%location, thread, "线程 panic: {message}");
+        }
+    }));
+}
+
+/// panic 负载转文本（`panic!("…")` 是 `&str`，带格式化的 `panic!` 是 `String`）
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<非字符串 panic 负载>".to_string()
+    }
 }
 
 /// 本地时区日志时间戳：`%Y-%m-%d %H:%M:%S%.3f`（毫秒精度）
@@ -167,5 +208,23 @@ mod tests {
         let path = log_file_path("frl").unwrap();
         assert!(path.ends_with(Path::new("logs").join("frl.log")));
         assert!(path.is_absolute(), "服务日志必须落在确定位置");
+    }
+
+    #[test]
+    fn panic_payload_message_handles_str_and_string() {
+        let literal: &str = "静态消息";
+        let owned = "越界: index 3".to_string();
+        assert_eq!(
+            panic_payload_message(&literal as &(dyn std::any::Any + Send)),
+            "静态消息"
+        );
+        assert_eq!(
+            panic_payload_message(&owned as &(dyn std::any::Any + Send)),
+            "越界: index 3"
+        );
+        assert_eq!(
+            panic_payload_message(&42u32 as &(dyn std::any::Any + Send)),
+            "<非字符串 panic 负载>"
+        );
     }
 }
