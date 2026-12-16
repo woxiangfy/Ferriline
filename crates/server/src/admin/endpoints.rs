@@ -13,12 +13,8 @@ fn check_methods(endpoint: &str, methods: &[String]) -> Result<String, ApiError>
 }
 
 fn check_listen(endpoint: &str, listen: &str) -> Result<(), ApiError> {
-    if listen.parse::<SocketAddr>().is_err() {
-        return Err(ApiError::Unprocessable(format!(
-            "接入点 {endpoint} 的监听地址非法: {listen}（形如 0.0.0.0:443）"
-        )));
-    }
-    Ok(())
+    crate::store::validate_listen(listen)
+        .map_err(|err| ApiError::Unprocessable(format!("接入点 {endpoint} 的{err}")))
 }
 
 /// 把热重载结果转成响应体

@@ -367,3 +367,24 @@ R1 / R2 算「高」是因为它们静默放行：运维以为限制住了来源
 这里只调用踢下线、热重载、reconcile 等控制动作，是最低延迟的唯一通道）；`main.rs` 与
 `admin.rs` 偏长但都是装配与路由注册，属 composition root。
 
+
+---
+
+## 13. 架构与组织结构复查（2026-12-16）
+
+范围同上轮（五个 crate 的模块划分、职责边界、依赖方向、复用与死代码）。本轮没有动
+任何接口、迁移、wire 或页面结构；小问题处理见 `docs/changes/2026-12-16.md` 末节，
+下表是**暂缓待决策**的项（未改代码，按「建议 → 优点 / 代价」记录）。
+
+| 编号 | 现状 | 可选方案 | 优劣与建议 |
+| --- | --- | --- | --- |
+| B1 | `store` 调 `acl::Acl::parse` / `geo::normalize_list` 做入库校验；`security` 与 `client_policy` 互相引用（同 crate） | 抽 `domain`/`policy` 纯逻辑层，或校验全由调用方做完、`store` 只存 | 优：边界清晰、易单测、store 不依赖安全概念；劣：调用点与测试改动面大。**建议暂缓**：当前无跨 crate 循环，校验唯一份且已被 REST/CLI 共用，收益不抵迁移成本 |
+| B2 | `server::acl` 与 `frl_proto::rule::IpNet` 各有一套 CIDR 解析/掩码 | 合并到 `proto`（扩展 `IpNet` 支持归零/归一化/归因），或保留双实现 + 一致性测试 | 优：去重；劣：改共享 crate 公共 API、波及客户端与既有测试。**已处理（2026-12-16）**：选合并到 `proto`——`IpNet` 成为唯一实现（归一化 v4-mapped、解析清零主机位、`Display`、`octets_and_prefix`、`Hash`），`acl` 改为 `pub(crate) use ... as Net` 别名，调用点不变；解析/等值/展示用例迁入 `proto::rule`，新增 v4-mapped 白名单命中用例 |
+| B3 | `server` 单二进制 crate 约 3.9 万行，承载管理面 / 控制面 / 数据面 / SDUI | 拆 `frl-core` / `frl-store` 等库 crate | 优：编译并行、可测性、边界可执行；劣：跨 crate 可见性放大、装配层改动大、单一二进制交付不变。**建议暂缓**，等新功能停下再评估 |
+| B4 | `Supervisor::reconcile` 同时构造 `TunnelCtx` 与 `UdpCtx`，字段大量重复；`Running` 与 `TunnelCtx` 亦重叠 | 收敛为共享 `TunnelShared`（`Arc`） | 优：字段增减只改一处；劣：涉热路径与 8 处 `too_many_arguments`，需回归 e2e。**建议**：有下一次数据面改动时顺带做 |
+| B5 | `schedule::Handle::heartbeat_at` 无生产消费方，`/metrics` 不输出；看门狗最坏检出延迟约 180s（阈值 120s + 检查 60s） | ① 加指标 `frl_schedule_heartbeat_timestamp_seconds`；② 删除读口保持 allow；③ 调整阈值/间隔 | ① 溢出指标契约且要同步 17 册与监控文档；② 零成本但留一个死读口；③ 属行为参数。**建议**：先维持 ②（现状），若要接指标按 ① 走并补 18/17 册记录 |
+| B6 | SDUI 页面间同构 helper 重复：`create_button/create_dialog/create_form`、`enable_chain/disable_chain/delete_chain`、两处私有 `number_field` | 上收 `ui/parts.rs` 统一 | 优：页面少重复、改一处生效；劣：Schema 细节各页略有差异，单测断言要跟着改。**建议**：仅在新页或改页时顺手收，不为收而收 |
+| B7 | 双轨期 `/legacy` 经典页（`ui/index.html` 3090 行）仍在；`placeholder` 页按 16 册有意保留 | 按 16 册 P3 时点删除经典页与 `[admin] ui` 的 `classic` 分支 | 优：少一份 3090 行 HTML 与两套回归；劣：回退通道消失。**建议**：按 16 册排期，不提前删 |
+| B8 | `yamux_session.rs` 1583 行、`relay.rs` 776 行（含测试/压测），超出「承载适配 ≤300 行」的旧口径 | 拆 `driver` / `watchdog` 子模块，或修订口径为「承载协议适配 ≤300 行，基础设施不限」 | 优：口径与实际一致；劣：拆分对定位问题帮助有限（多为测试体量）。**建议**：改口径写进文档即可 |
+| B9 | 剩余 19 个依赖仍内联版本（`quinn`/`yamux`/`sqlx`/`axum`/`windows-*` 等） | 全量迁到 `[workspace.dependencies]` | 这些依赖当前都只被一个 crate 使用，不存在版本漂移。**建议不动**，等出现第二个使用方再迁 |
+| B10 | 设计文档 `01-architecture.md` / `16-ui-sdui.md` 保留当时的「约 40 行 shell」「锁 1.9.4」描述 | 保留历史原文，或加「现状见 AGENTS.md」注记 | 优：不篡改设计史；劣：新读者可能误读。**建议**：保持原文（AGENTS.md 已作为现状入口），必要时只在 16 册补注 |

@@ -11,6 +11,9 @@
 
 use std::net::IpAddr;
 
+/// 规则值类型统一用 [`frl_proto::rule::IpNet`]（仓库唯一的 CIDR 解析/归一化实现）
+pub(crate) use frl_proto::rule::IpNet as Net;
+
 /// 一条隧道生效的来源规则
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Acl {
@@ -18,12 +21,6 @@ pub struct Acl {
     deny: Vec<Net>,
     /// 「拒绝一切」：规则解析失败时的兜底，保证配置写错不会退化成放行
     deny_all: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Net {
-    addr: IpAddr,
-    prefix: u8,
 }
 
 /// 来源判定的结论
@@ -81,13 +78,12 @@ impl Acl {
     /// 拒绝记录要答得出「谁、被哪一条规则拒的」，只返回 `bool` 的话这两个事实都丢了，
     /// 调用方再想拿回来就得重查一遍规则表。
     ///
-    /// **必须先 `normalize(peer)`**：`::ffff:1.2.3.4` 归成 v4，否则按 v4 写的规则在
+    /// `::ffff:1.2.3.4` 由 [`Net::contains`] 归成 v4，否则按 v4 写的规则在
     /// 双栈监听下会重新开始漏判（`v4_mapped_v6_peer_matches_v4_rules` 是它的回归点）。
     pub(crate) fn check(&self, peer: IpAddr) -> AclVerdict {
         if self.deny_all {
             return AclVerdict::DenyAll;
         }
-        let peer = normalize(peer);
         if let Some(hit) = self.deny.iter().find(|net| net.contains(peer)) {
             return AclVerdict::Deny { hit: *hit };
         }
@@ -112,126 +108,6 @@ fn parse_list(text: &str, field: &str) -> Result<Vec<Net>, String> {
         out.push(Net::parse(item).map_err(|err| format!("{field} 里的 {item} 无法解析：{err}"))?);
     }
     Ok(out)
-}
-
-/// 把 `::ffff:1.2.3.4` 归一成 v4，否则「按 v4 写的规则」在双栈监听下会漏判
-fn normalize(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        v4 => v4,
-    }
-}
-
-impl Net {
-    /// `pub(crate)` 是为了让拒绝记录的用例能直接造一条规则（不必绕 `Acl::check`）
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let (addr_text, prefix_text) = match text.split_once('/') {
-            Some((addr, prefix)) => (addr, Some(prefix)),
-            None => (text, None),
-        };
-        let addr: IpAddr = addr_text
-            .parse()
-            .map_err(|_| "既不是 IPv4 也不是 IPv6 地址".to_string())?;
-        let addr = normalize(addr);
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix_text {
-            Some(text) => text
-                .parse::<u8>()
-                .map_err(|_| format!("前缀长度 {text} 不是数字"))
-                .and_then(|value| {
-                    if value > max {
-                        Err(format!("前缀长度 {value} 超出 {max}"))
-                    } else {
-                        Ok(value)
-                    }
-                })?,
-            None => max,
-        };
-        // 主机位清零：`10.9.1.2/16` 与 `10.9.0.0/16` 是同一条规则
-        //
-        // 不清零不只是「看着不整齐」：拒绝记录把 `Display` 的文本写进
-        // `connection_logs.error`，运维会拿 `10.9.1.2/16` 去配置里搜，而配置写的是
-        // `10.9.0.0/16`；同一规则的两种写法还会成为两个 `RejectKey`，各占一个 60s 窗口。
-        Ok(Self {
-            addr: clear_host_bits(addr, prefix),
-            prefix,
-        })
-    }
-
-    fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => matches_bits(
-                u32::from(net) as u128,
-                u32::from(ip) as u128,
-                self.prefix,
-                32,
-            ),
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                matches_bits(u128::from(net), u128::from(ip), self.prefix, 128)
-            }
-            _ => false,
-        }
-    }
-
-    /// 无锁节流槽位用的紧凑编码：地址 16 字节（v4 占低 4 字节）+ 前缀长度
-    ///
-    /// UDP 的拒绝计数槽把键放进原子量（15 册阶段 3），需要从 `Net` 拿到
-    /// 逐字节形式；`parse` 已做过 normalize 与主机位清零，编码天然是规范值。
-    pub(crate) fn octets_and_prefix(&self) -> ([u8; 16], u8) {
-        let mut bytes = [0u8; 16];
-        match self.addr {
-            IpAddr::V4(v4) => bytes[..4].copy_from_slice(&v4.octets()),
-            IpAddr::V6(v6) => bytes.copy_from_slice(&v6.octets()),
-        }
-        (bytes, self.prefix)
-    }
-}
-
-/// 归一化的 `a.b.c.d/len`：`parse` 里已经 `normalize` 过地址，这里天然输出 v4 形式
-impl std::fmt::Display for Net {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix)
-    }
-}
-
-/// `width` 位宽下的网络掩码（主机位全 0）
-///
-/// `/0` 必须单独处理：`full << 128` 在 Rust 里是溢出，debug 下会直接 panic。
-fn net_mask(width: u8, prefix: u8) -> u128 {
-    let full: u128 = match width {
-        32 => u32::MAX as u128,
-        _ => u128::MAX,
-    };
-    if prefix == 0 {
-        0
-    } else if prefix >= width {
-        full
-    } else {
-        (full << (width as u32 - prefix as u32)) & full
-    }
-}
-
-/// 主机位清零，得到规则的规范写法
-fn clear_host_bits(ip: IpAddr, prefix: u8) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => {
-            let masked = u32::from(v4) as u128 & net_mask(32, prefix);
-            IpAddr::V4(std::net::Ipv4Addr::from(masked as u32))
-        }
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
-            u128::from(v6) & net_mask(128, prefix),
-        )),
-    }
-}
-
-fn matches_bits(net: u128, ip: u128, prefix: u8, width: u8) -> bool {
-    // 掩码必须在**地址族自己的宽度**里移位：v4 的 /8 是 `0xFF000000`，
-    // 若按 128 位移位会得到 0，于是「任何地址都匹配」——这正是 e2e 抓到的 bug。
-    let mask = net_mask(width, prefix);
-    (net & mask) == (ip & mask)
 }
 
 #[cfg(test)]
@@ -342,37 +218,6 @@ mod tests {
         assert_eq!(
             Acl::parse("", "").unwrap().check(ip("203.0.113.9")),
             AclVerdict::Allow
-        );
-    }
-
-    /// 日志与记录里显示的是归一化后的 CIDR；`/0` 与主机路由都不能丢前缀
-    #[test]
-    fn net_display_is_normalized() {
-        let display = |text: &str| Net::parse(text).unwrap().to_string();
-        assert_eq!(display("10.0.0.0/8"), "10.0.0.0/8");
-        assert_eq!(display("203.0.113.9"), "203.0.113.9/32");
-        assert_eq!(display("2001:db8::/32"), "2001:db8::/32");
-        assert_eq!(display("0.0.0.0/0"), "0.0.0.0/0");
-        assert_eq!(display("::ffff:203.0.113.9/24"), "203.0.113.0/24");
-        // 主机位必须清零：否则拒绝记录里写的是 `10.9.1.2/16`，运维拿它去配置里搜不到
-        assert_eq!(display("10.9.1.2/16"), "10.9.0.0/16");
-        assert_eq!(display("2001:db8:1234::9/48"), "2001:db8:1234::/48");
-    }
-
-    /// 同一条规则的两种写法必须等价：既影响 `Display`，也影响节流键（`Hash` / `Eq`）
-    ///
-    /// 不等价时，配置里同时出现 `10.9.0.0/16` 与 `10.9.1.2/16` 会得到两个
-    /// `RejectKey`，各占一个 60s 窗口，同一规则被记成两行。
-    #[test]
-    fn equivalent_spellings_are_the_same_net() {
-        assert_eq!(
-            Net::parse("10.9.1.2/16").unwrap(),
-            Net::parse("10.9.0.0/16").unwrap()
-        );
-        assert_eq!(
-            Net::parse("::ffff:10.9.1.2/16").unwrap(),
-            Net::parse("10.9.0.0/16").unwrap(),
-            "v4-mapped 与 v4 也要归成同一个值"
         );
     }
 }

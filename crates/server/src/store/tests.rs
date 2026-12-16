@@ -1955,7 +1955,7 @@ async fn schedule_limit_and_cascade() {
     let tunnel = temp_tunnel(&store).await;
 
     // 塞满 16 条（cron 各不相同）
-    for hour in 0..MAX_SCHEDULES_PER_TUNNEL {
+    for hour in 0..super::schedules::MAX_SCHEDULES_PER_TUNNEL {
         store
             .add_schedule(
                 sched_spec(tunnel, "on", &format!("0 {hour} * * *")),

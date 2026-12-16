@@ -21,9 +21,7 @@ pub(crate) async fn endpoint_command(store: &Store, action: EndpointAction) -> R
             listen,
             methods,
         } => {
-            if listen.parse::<std::net::SocketAddr>().is_err() {
-                bail!("监听地址非法: {listen}（形如 0.0.0.0:443）");
-            }
+            crate::store::validate_listen(&listen)?;
             let methods = match methods {
                 Some(text) => parse_methods(&text)?,
                 None => frl_proto::carrier::default_methods()
@@ -67,6 +65,7 @@ pub(crate) async fn endpoint_command(store: &Store, action: EndpointAction) -> R
             Ok(())
         }
         EndpointAction::Listen { id, listen } => {
+            crate::store::validate_listen(&listen)?;
             if !store.set_endpoint_listen(id, &listen).await? {
                 bail!("接入点不存在: {id}");
             }

@@ -24,6 +24,16 @@ pub fn random_path() -> String {
     format!("/ws/{hex}")
 }
 
+/// 校验监听地址格式（管理面与 CLI 共用）
+///
+/// 只做语法检查（`ip:port`）；端口能不能绑是运行时的事，由重载监听的结果报告。
+pub fn validate_listen(raw: &str) -> Result<()> {
+    if raw.parse::<std::net::SocketAddr>().is_err() {
+        anyhow::bail!("监听地址非法: {raw}（形如 0.0.0.0:443）");
+    }
+    Ok(())
+}
+
 /// 校验并规范化接入方式列表（管理面与 CLI 共用同一套规则）
 ///
 /// 未知或未实现的方式**直接报错**：早先管理面用 `carrier::normalize` 静默丢掉未知项，

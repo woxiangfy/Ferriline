@@ -1,0 +1,45 @@
+name: Perf
+
+# 性能回归基线（原 S9，口径见 docs/performance-and-stability.md）：
+# 固定 ubuntu runner + release 构建 + 固定参数跑隧道吞吐/短连接/UDP 回显，
+# 结果写进 Job Summary 并作为 artifact 留存。共享 runner 噪声大，只做趋势记录、不做阈值门禁。
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC 周日 18:30 = 北京时间周一 02:30
+    - cron: "30 18 * * 0"
+
+concurrency:
+  group: perf
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: 性能基线
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建（release，性能基线不用 debug）
+        run: cargo build --release --all --locked
+      - name: 运行性能基线
+        run: bash tests/perf/perf-ci.sh
+      - name: 结果写进 Job Summary
+        if: always()
+        run: |
+          if [ -f tests/perf/out/summary.md ]; then
+            cat tests/perf/out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: 上传结果（含失败日志）
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-${{ github.run_id }}
+          path: tests/perf/out/
+          retention-days: 90
+          if-no-files-found: ignore

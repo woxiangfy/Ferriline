@@ -27,7 +27,7 @@ jobs:
       - name: e2e 脚本语法（bash -n）
         run: |
           set -euo pipefail
-          for f in tests/e2e/*.sh tests/e2e/lib/*.sh; do
+          for f in tests/e2e/*.sh tests/e2e/lib/*.sh tests/perf/*.sh; do
             bash -n "$f"
             echo "ok  - $f"
           done

@@ -43,7 +43,7 @@ pub(crate) async fn admin_command(
 /// **只读本地文件、不走 HTTP**：前缀忘了、书签丢了、连服务都没起，服务器 owner 也能拿回来。
 /// 这一条是「不把自己锁在门外」的最后保障，所以它必须是最简单的实现（读文件 + 拼字符串）。
 fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Result<()> {
-    let file = config.data_dir.join(crate::admin::ADMIN_PATH_FILE);
+    let file = config.data_dir.join(crate::admin_prefix::ADMIN_PATH_FILE);
     let explicit = config.admin.path.trim();
     if reset {
         if explicit != "auto" {
@@ -56,7 +56,7 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
         }
     }
 
-    let prefix = crate::admin::resolve_prefix(config)?;
+    let prefix = crate::admin_prefix::resolve_prefix(config)?;
     let scheme = if config.admin.tls { "https" } else { "http" };
     let port = config
         .admin

@@ -526,14 +526,10 @@ mod snapshots;
 mod traffic;
 mod tunnels;
 
-pub use endpoints::validate_methods;
+pub use endpoints::{validate_listen, validate_methods};
 pub use logs::ConnLogFilter;
-// 生产消费方：调度器（第 2 步）与 REST（第 3 步）用 ScheduleAction/FireOutcome；
-// UI 接线后其余类型不再悬空，届时移除 allow
-#[allow(unused_imports)]
 pub use schedules::{
-    FireOutcome, MAX_SCHEDULES_PER_TUNNEL, ScheduleAction, SchedulePatch, ScheduleRow,
-    ScheduleSpec, schedule_next_runs,
+    FireOutcome, ScheduleAction, SchedulePatch, ScheduleRow, ScheduleSpec, schedule_next_runs,
 };
 pub use settings::{SETTING_KEYS, is_editable_setting, validate_setting_value};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};

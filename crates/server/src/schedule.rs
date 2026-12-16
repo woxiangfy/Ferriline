@@ -49,22 +49,21 @@ impl Shared {
 }
 
 /// 调度器句柄：交给管理面（`AdminState.schedule`），写规则后 `wake()` 立即重排
-///
-/// `wake` / `heartbeat_at` 的消费方在 17 册第 3 步（REST/CLI 写规则后唤醒、
-/// 观测接口）接线，落地后移除 allow。
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct Handle {
     shared: Arc<Shared>,
 }
 
-#[allow(dead_code)]
 impl Handle {
     pub fn wake(&self) {
         self.shared.wake.notify_one();
     }
 
-    /// 最近一次心跳（UTC 毫秒；观测用，`/metrics` 不输出）
+    /// 最近一次心跳（UTC 毫秒；观测接口尚未接线，目前没有生产消费方）
+    ///
+    /// 保留读口给后续的观测（如 `/metrics` 导出）；是否导出属于指标契约变更，
+    /// 待定，所以先单独挂 allow，不影响 `dead_code` 对其它代码挡门禁。
+    #[allow(dead_code)]
     pub fn heartbeat_at(&self) -> i64 {
         self.shared.heartbeat.load(Ordering::Relaxed)
     }

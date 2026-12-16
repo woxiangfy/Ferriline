@@ -5,10 +5,6 @@
 //! 规则定义不进配置快照与 bundle（17 册拍板 D4），CRUD 不递增 `config_revision`；
 //! cron 一律按进程本地时区解释（拍板 D2）。
 
-// 实施第 1/2 步只有 store + 调度器（REST/CLI 的规则 CRUD 消费方在第 3 步接线）；
-// 接线落地后移除这个 allow，让 dead_code 重新挡门禁（与 TunnelRow 同一处理方式）。
-#![allow(dead_code)]
-
 use super::*;
 use chrono::Local;
 use croner::Cron;
@@ -68,7 +64,6 @@ impl ScheduleAction {
 }
 
 /// 规则行（定义 + 运行态；字段与 `tunnel_schedules` 对齐）
-#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct ScheduleRow {
     pub id: i64,
@@ -482,6 +477,10 @@ impl Store {
     /// CAS 推进规则运行态（执行前调用）：`expected_next` 不命中说明规则被并发改过
     ///
     /// 一次到期只允许一个执行方推进（误起两个进程时只有一个能成功）。
+    ///
+    /// 生产路径走 [`Store::fire_schedule`]（同一事务内推进）；这里保留单步接口供测试
+    /// 直接构造并发/过期场景。
+    #[cfg(test)]
     pub async fn advance_schedule(
         &self,
         id: i64,

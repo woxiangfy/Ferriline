@@ -179,7 +179,7 @@ impl Config {
             (None, None) => {}
         }
         if self.admin.path.trim() != "/" && self.admin.path.trim() != "auto" {
-            crate::admin::validate_prefix(&self.admin.path)
+            crate::admin_prefix::validate_prefix(&self.admin.path)
                 .map_err(|err| anyhow::anyhow!("[admin] path 非法: {err}"))?;
         }
         // 拼错不能在启动时静默退化成 classic：那会让「我明明配了 sdui」变成排查一小时的问题
