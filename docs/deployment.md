@@ -26,8 +26,7 @@
 | `frl-<版本>-x86_64-unknown-linux-gnu.tar.gz` | 动态链接宿主 **glibc** | 现代发行版（Debian 13 / Ubuntu 24.04 / RHEL 9 及以上）。体积最小、运行最快 |
 | `frl-<版本>-x86_64-unknown-linux-musl.tar.gz` | **全静态**（自带 musl libc，不用宿主任何 .so） | 任意 x86_64 Linux：CentOS 7（glibc 2.17）、Debian 11/12、Ubuntu 20.04/22.04、Alpine、容器基础镜像 |
 
-判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）
-上构建，目标机低于该版本直接报 `GLIBC_2.39 not found`——这不是缺依赖，是包选错了。
+判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）上构建，目标机低于该版本直接报 `GLIBC_2.39 not found`——这不是缺依赖，是包选错了。
 **拿不准就用 musl 包。**
 
 musl 包的两点差异，选之前先确认能接受：
@@ -95,8 +94,7 @@ sudo -u frl frl --config /etc/frl/frl.toml admin path
 > 这里必须显式写 `--config`：省略时默认读**可执行文件所在目录**的 `frl.toml`
 > （即 `/usr/local/bin/frl.toml`），而配置放在 `/etc/frl/frl.toml`。
 
-然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射
-（内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
+然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射（内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
 CLI 不再提供 `client add` / `tunnel add`：策略闸门与审计都只在管理面这一条路径上。
 
 > **CLI 一定要用 `frl` 账户跑。** 这些子命令直接写 SQLite；用 root 跑会生成 `root:root` 的  
@@ -172,8 +170,7 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 
 ### 3.1 `frl.toml` 能写什么
 
-只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）。
-完整的带注释模板（全部可用键与默认值）在仓库根 `frl.toml.example`，`cp` 成 `frl.toml` 后改 `data_dir` 即可：
+只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）。完整的带注释模板（全部可用键与默认值）在仓库根 `frl.toml.example`，`cp` 成 `frl.toml` 后改 `data_dir` 即可：
 
 | 键                                                        | 说明                                                                  |
 | -------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -182,8 +179,7 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 | `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
 | `[log] level` / `format`                                 | 日志                                                                  |
 
-其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期与行数上限、流量聚合保留期、数据面选路）**全在 DB**，  
-由 UI / CLI 修改后热生效。这是「DB 是唯一真相」的落地，不是遗漏。
+其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期与行数上限、流量聚合保留期、数据面选路）**全在 DB**，由 UI / CLI 修改后热生效。这是「DB 是唯一真相」的落地，不是遗漏。
 
 容器化时可以用环境变量覆盖，免去改文件：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、  
 `FRL_LOG_FORMAT`、`FRL_ALLOW_PLAINTEXT_TOKEN`。
@@ -195,8 +191,7 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 3. 播种默认接入点 `default`：`0.0.0.0:8024`，同时勾 `tls` + `wss` + `httpupgrade` + `quic`（TCP 与 UDP 同端口号，仅当表为空），并生成随机握手路径。
 4. 校验数据库完整性，损坏则**拒绝启动**（从 `data_dir/backups/` 恢复）。
 
-首次部署时先跑一次 `admin set-password`；没设口令时管理面拒绝登录。  
-它直接写库，所以服务端在跑也能设，但**已登录的会话仍然有效**，要强制下线得重启。
+首次部署时先跑一次 `admin set-password`；没设口令时管理面拒绝登录。它直接写库，所以服务端在跑也能设，但**已登录的会话仍然有效**，要强制下线得重启。
 
 ### 3.3 管理面怎么进去
 
@@ -227,10 +222,17 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 所以直连公网时应当配真证书。
 
 **入口路径**：`[admin] path` 默认 `"auto"`，首启生成 22 字符随机前缀（落在 `data_dir/admin.path`），
-扫不到也就猜不到；前缀之外的请求**直接断连、不回任何字节**（不是 404，404 仍等于承认这里有服务），
-所以探针漏配前缀时看到的是空回复而不是 404。启动日志的 `entry=` 与 `frl admin path` 都能取回，
-`frl admin path --reset` 重来。
-要从根路径访问就显式写 `path = "/"`——那等于放弃这层加固，别在公网部署上这么做。
+扫不到也就猜不到；前缀之外的请求**直接断连、不回任何字节**（不是 404，404 仍等于承认这里有服务），所以探针漏配前缀时看到的是空回复而不是 404。启动日志的 `entry=` 与 `frl admin path` 都能取回，
+`frl admin path --reset` 重来。要从根路径访问就显式写 `path = "/"`——那等于放弃这层加固，别在公网部署上这么做。
+
+**对外接口与 API 令牌**：Web 管理端只走 Cookie 会话；脚本 / 监控调 `<前缀>/v1/*` 只认
+`Authorization: Bearer frl_api_...`（`/v1/healthz`、`/v1/readyz` 需 `health:read`，`/v1/metrics` 需
+`metrics:read`），与管理端登录**完全独立**。令牌在管理面「API 令牌」页或本机
+`frl api-token create --name <名称> --scope health:read --scope metrics:read` 创建
+（默认 90 天，`--expires-days 0` 长期有效），明文只显示一次、库里只存 SHA-256，吊销立即生效。
+旧的免鉴权 `<前缀>/healthz`、`<前缀>/readyz`、`<前缀>/metrics` 已移除（前缀内 404）。
+Bearer 按明文传输（不强制 HTTPS），公网直连时按链路风险决定是否加反代 / TLS；
+`frl admin path --hint docker|k8s|prometheus` 会给出带 Bearer 的探针与抓取片段。
 
 ---
 
@@ -249,8 +251,7 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 
 ### 4.2 别把 token 写进命令行
 
-`--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。写进 `frlc.toml` 的
-`token_file`（指向一个 0600 文件）即可，`frlc.service` 已经按这个方式写好：
+`--token` 会出现在 `/proc/<pid>/cmdline` 与 shell history。写进 `frlc.toml` 的 `token_file`（指向一个 0600 文件）即可，`frlc.service` 已经按这个方式写好：
 
 ```toml
 # /etc/frlc/frlc.toml
@@ -265,8 +266,7 @@ addresses = ["1.2.3.4:8024"]
 
 ### 4.3 Windows
 
-完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。
-这里只提示三条最容易踩的：
+完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。这里只提示三条最容易踩的：
 
 - **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用内置的
   `frl service install` / `frlc service install`（进程内 service dispatcher）；
@@ -286,8 +286,7 @@ addresses = ["1.2.3.4:8024"]
   -Exe 'C:\frlc\frlc.exe' -Args '--config C:\frlc\frlc.toml'
 ```
 
-token 文件只授管理员与 `SYSTEM`（`icacls C:\frlc\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。
-`frlc.toml` 里没有凭据（`token_file` 指向上面那个文件），不需要同样的 ACL 收紧。
+token 文件只授管理员与 `SYSTEM`（`icacls C:\frlc\client.token /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"`）。`frlc.toml` 里没有凭据（`token_file` 指向上面那个文件），不需要同样的 ACL 收紧。
 
 ---
 
@@ -361,14 +360,17 @@ frl stats purge --keep-days 730                # 只保留最近两年日层（0
 
 ```bash
 systemctl stop frl
-install -m755 frl.new /usr/local/bin/frl       # 换二进制
-systemctl start frl                            # 启动时自动跑迁移，不需要手动执行
+frl db check                                   # 升级前：完整性 + 当前 schema 版本
+install -m755 frl.new /usr/local/bin/frl       # 换二进制（建议留一份 frl.old 供回滚）
+systemctl start frl                            # 启动时自动跑未应用的迁移，不需要手动执行
 ```
 
-迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动。
+迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动；降级必须连库一起恢复到升级前的备份（见下节「回滚」）。
 
-> `0.1.0` 未对外发版前是例外：schema 已合并为单一 `0001_init.sql`，拆分迁移时代建的旧库
-> 不能升级——启动会报「由合并前的拆分迁移创建」，按提示复制 `data_dir` 留档后删库重建。
+**迁移冻结约定**（`migrations/`，详见 `AGENTS.md` 4.2）：`0001_init.sql` 已冻结、**一个字节都不能改**（sqlx 校验 checksum，改过的库直接起不来），后续 schema 改动一律新增 `000N_*.sql`；升级只走 `sqlx::migrate!` 自动跑未应用版本，已跑版本记在 `_sqlx_migrations`。
+
+- 启动时若报「由合并前的拆分迁移创建」：该库是 0.1.0 合并迁移之前的拆分母库（`_sqlx_migrations` 里有当前二进制不认识的版本号），**不支持跨这条线升级**——复制整个 `data_dir` 留档，删掉其中 `frl.db`（连同 `-wal` / `-shm`）重新初始化。正常 `0.1.x` 库不会命中（每个已执行版本号都认识）。
+- `frl db restore` 先校验备份完整性与 schema 版本（高于本二进制则拒绝）再动现网库；回滚先停服、恢复备份，再换回旧二进制。
 
 ### 回滚
 
@@ -393,11 +395,9 @@ frl config import --in frl-config.json --dry-run
 
 ### 国家黑白名单（GeoIP 库）
 
-隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，
-不联网、不调用外部 API。
+隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，不联网、不调用外部 API。
 
-国家名单有**两级**：安全策略页的「来源与国家」是全局名单（对所有隧道生效，是合规下限），
-隧道自己的名单只能在它基础上**收窄**（拒绝取并集、允许取交集）。只想整机对中国大陆开放时，
+国家名单有**两级**：安全策略页的「来源与国家」是全局名单（对所有隧道生效，是合规下限），隧道自己的名单只能在它基础上**收窄**（拒绝取并集、允许取交集）。只想整机对中国大陆开放时，
 只配全局一份即可，不必逐条隧道填。
 
 > **两份文件都要放**：只放 `country-v4.csv` 时，所有 IPv6 访客都会因为「国家未知」被
@@ -405,12 +405,10 @@ frl config import --in frl-config.json --dry-run
 > `frl geoip status` 在 `v6_rows=0` 且配了名单时会直接告警。
 
 **发行包已内置** `data/geoip/country-v4.csv.gz` / `country-v6.csv.gz`（落盘约 4.7 MB，
-解压后约 32 MB）。解压后在包目录直接 `./frl server` 就会按默认 `data_dir=./data` 加载；
-systemd / Docker 部署把整个 `data/geoip/` 复制到实际 `data_dir/geoip/` 即可。
+解压后约 32 MB）。解压后在包目录直接 `./frl server` 就会按默认 `data_dir=./data` 加载；systemd / Docker 部署把整个 `data/geoip/` 复制到实际 `data_dir/geoip/` 即可。
 数据由 DB-IP 提供（CC BY 4.0），包内 `data/geoip/NOTICE.txt` 是必须保留的署名。
 
-加载器同时支持未压缩 `.csv` 和 `.csv.gz`；两者同时存在时优先 `.csv`。压缩文件解压后
-上限 64 MiB，用来挡住压缩炸弹。
+加载器同时支持未压缩 `.csv` 和 `.csv.gz`；两者同时存在时优先 `.csv`。压缩文件解压后上限 64 MiB，用来挡住压缩炸弹。
 
 需要更新或固定某个月份时：
 
@@ -448,11 +446,9 @@ frl geoip reload
 
 ### 让内网服务看到真实访客 IP（PROXY protocol）
 
-端口映射本身是四层透传，内网服务看到的来源 IP 是 **frlc 的地址**。要让日志里出现真实访客 IP，
-给隧道开 PROXY 注入，并让内网目标监听接受这段前缀：
+端口映射本身是四层透传，内网服务看到的来源 IP 是 **frlc 的地址**。要让日志里出现真实访客 IP，给隧道开 PROXY 注入，并让内网目标监听接受这段前缀：
 
-隧道级开关 `proxy_proto` 取 `none`（默认）/ `v1`（文本）/ `v2`（二进制），仅 tcp、sni 有效。
-建隧道时在管理面「隧道 → 新建」里选，已有隧道在「隧道编辑」里改；CLI 没有对应子命令。
+隧道级开关 `proxy_proto` 取 `none`（默认）/ `v1`（文本）/ `v2`（二进制），仅 tcp、sni 有效。建隧道时在管理面「隧道 → 新建」里选，已有隧道在「隧道编辑」里改；CLI 没有对应子命令。
 
 ```nginx
 server {
@@ -488,10 +484,8 @@ HAProxy 对应 `bind :8080 accept-proxy`。要点：
 | 换库后规则没变           | 文件 mtime 未变（用 `cp` 而不是原地覆盖时注意）；`frl geoip reload` 校验，服务端 60s 内自动重载               |
 
 日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frlc -f`；  
-需要结构化就用 `[log] format = "json"`。systemd 下 stdout/stderr 都进 journald：tracing 日志与
-线程 panic 的原生堆栈都在里面（`journalctl -u frl | grep -i panic`），轮转由 journald 负责。
-Windows 服务模式下日志落 `<exe 目录>\logs\frl.log` 并自行按大小轮转，panic 也写入同一文件，
-详见 `docs/deployment-windows.md` §2.2。
+需要结构化就用 `[log] format = "json"`。systemd 下 stdout/stderr 都进 journald：tracing 日志与线程 panic 的原生堆栈都在里面（`journalctl -u frl | grep -i panic`），轮转由 journald 负责。
+Windows 服务模式下日志落 `<exe 目录>\logs\frl.log` 并自行按大小轮转，panic 也写入同一文件，详见 `docs/deployment-windows.md` §2.2。
 
 ---
 
@@ -499,7 +493,7 @@ Windows 服务模式下日志落 `<exe 目录>\logs\frl.log` 并自行按大小�
 
 - **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
 - **别把接入码写进命令行、脚本参数、CI 变量日志**——它就是凭据。
-- **别手改 `migrations/0001_init.sql`**——发版前它是唯一迁移，改完必须删旧开发库重建；sqlx 校验 checksum，动过之后旧库直接起不来。
+- **别手改 `migrations/0001_init.sql`**——已冻结（`AGENTS.md` 4.2），改一个字节旧库就起不来；新改动一律新增 `000N_*.sql`，sqlx 校验 checksum。
 - **别把 `data_dir` 设成共享盘/NFS**——SQLite 的 WAL 在 NFS 上不可靠。
 - **别用 `root` 跑服务端**——unit 里已经限定 `frl` 账户 + `CAP_NET_BIND_SERVICE`，够用。
 - **别指望 `frl db backup` 替代异地备份**——同盘快照挡不住磁盘故障。

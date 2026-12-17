@@ -367,6 +367,11 @@ h2c prior-knowledge 直连不再被支持。
 `frl admin path --hint docker|k8s|prometheus` 直接把上表对应片段打出来（读文件 + 拼字符串，
 十行代码），省得用户自己琢磨拼接。
 
+> **2026-12-17 起**：上面的探针与 `/metrics` 已迁入 `<prefix>/v1/*` 并只认 Bearer API 令牌
+> （`/v1/healthz`、`/v1/readyz` 需 `health:read`，`/v1/metrics` 需 `metrics:read`），旧的免鉴权
+> `<prefix>/healthz`、`/readyz`、`/metrics` 已移除；`frl admin path --hint …` 已输出带 Bearer
+> 的新片段。本节保留为 E 阶段的历史设计，当前口径以 [20-api-token.md](20-api-token.md) 为准。
+
 三个不许做的动作：
 
 1. **不 301/302**：跳转到正确前缀，等于把前缀写进 `Location` 响应头。

@@ -27,7 +27,8 @@ cp frl.toml.example frl.toml
 ```
 
 管理面默认只监听 loopback、不启用 TLS。入口默认 `[admin] path = "auto"`：首启生成 22 字符
-随机前缀，**全部路由**（含 `/healthz`、`/metrics`）都在前缀下。具体 URL 看启动日志的 `entry=`，
+随机前缀，**全部路由**都在前缀下：Web 管理端（`/`、`/ui/*`、`/api/*`）与对外接口 `<前缀>/v1/*`。
+旧的免鉴权 `/healthz`、`/readyz`、`/metrics` 已移除，改为 `<前缀>/v1/healthz|readyz|metrics` 且只认 Bearer API 令牌（见下文「对外接口」）。具体 URL 看启动日志的 `entry=`，
 或随时 `frl admin path` 取回；确实要根路径就显式写 `path = "/"`。要 HTTPS 用 `[admin] tls = true`。
 默认一个**接入点** `default`（ADR-015：端口归接入点，方式勾选挂在端点上）：
 
@@ -76,6 +77,15 @@ export FRL_TOKEN="frl1://…" && ./frlc --server 1.2.3.4:8024
 地址必须给：接入码只含 token/pin/路径/方式，不含地址（公网 IP 与 NAT 端口映射由部署者决定）。同一服务器的多个入口按顺序作为故障切换候选：平时只用第一个，故障或不稳定才切下一个。命令行写法是 `--server 1.2.3.4:8024,8025`（只写端口复用前一个 host），配置文件里则拆成 `addresses` 的多个元素。
 
 隧道状态从 `stopped` 变为 `running` 后，访问 `服务端IP:10000` 即等于访问客户端的 `127.0.0.1:22`。
+
+## 对外接口（API 令牌）
+
+脚本与监控不要模拟浏览器登录：在管理面「API 令牌」页（或本机 CLI `frl api-token create|list|revoke`）
+创建令牌，用于 `<入口前缀>/v1/*` 对外接口，只认 `Authorization: Bearer frl_api_...`，与管理端 Cookie 会话
+**完全独立**（互不接受对方凭据，路径也不混用）。当前开放 `GET /v1/healthz`、`GET /v1/readyz`
+（scope `health:read`）与 `GET /v1/metrics`（scope `metrics:read`）；scope 严格独立、不隐含，默认有效期 90 天，
+可显式选长期有效。令牌只存 SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer 按明文传输
+（不强制 HTTPS），公网部署请自行评估链路风险。设计见 [docs/implementation-plan/20-api-token.md](docs/implementation-plan/20-api-token.md)。
 
 ## 配置边界
 
@@ -126,7 +136,7 @@ tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接
 ```
 
 CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
-`ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `/healthz` 冒烟；`e2e.yml` 在 PR 上跑最小子集
+`ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `/v1/healthz`（Bearer）冒烟；`e2e.yml` 在 PR 上跑最小子集
 （`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
 打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 3 份压缩包与 `SHA256SUMS`：
@@ -144,7 +154,7 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 | `crates/service` | 服务注册与管理（Windows SCM / Linux systemd），两个二进制共用 |
 | `crates/server` | 服务端 `frl`：控制面、数据面、管理面、存储 |
 | `crates/client` | 客户端 `frlc` |
-| `migrations/` | sqlx 迁移，编译期内嵌；未发版前只有单一 `0001_init.sql` |
+| `migrations/` | sqlx 迁移，编译期内嵌；`0001_init.sql` 已冻结，后续只增不改 |
 | `packaging/` | systemd unit 模板 / Dockerfile / NSSM 兜底脚本 |
 | `docs/` | 设计、验收、审查与变更记录 |
 | `tests/` | 集成 / e2e / 压测脚本；`tests/ui` 是管理面 Playwright 冒烟 |
@@ -158,9 +168,12 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 
 ## 状态
 
-`0.1.0`（未对外发布），M0–M9 已完成并通过验收。F6（高并发偶发停滞）已修复：
-driver 阻塞交接 + `relay` 半关闭兜底 + 连接看门狗，重复压测不再出现无法收场的停顿
-（见 [2026-12-09 变更记录](docs/changes/2026-12-09.md)）。下一步是 0.2：第二梯队 A/B 待做，C/D/E 已落地。
+当前版本 `0.1.14`（2026-12-17）：M0–M9 已完成并通过验收，`0.1.x` 已发布三平台发行包
+（Linux gnu / musl + Windows）。管理面为 Schema 驱动 SDUI（经典单文件页已移除）；
+已支持 TCP / UDP / SNI / 域名隧道、定时开关、来源 IP 与国家黑白名单、拒绝连接日志、配置快照与回滚、
+客户端策略与多方式接入点。
+
+后续排期见 [后续工作清单](docs/next-steps.md)，逐日改动见 [docs/changes/](docs/changes/)。
 
 ## 许可证
 

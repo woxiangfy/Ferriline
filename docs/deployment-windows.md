@@ -285,10 +285,13 @@ Copy-Item .\frl.exe.new C:\frl\frl.exe -Force     # 必须先停服务：运行�
 Start-Service frl                                 # 启动时自动跑迁移
 ```
 
-迁移只增不改，升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会拒绝启动。
+迁移只增不改，升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动。
+升级前可先 `.\frl.exe --config C:\frl\frl.toml db check` 看当前 schema 版本；`0001_init.sql`
+已冻结（`AGENTS.md` 4.2），后续改动一律新增 `000N_*.sql`，不要手改任何已应用迁移。
 
-> `0.1.0` 未对外发版前是例外：schema 已合并为单一 `0001_init.sql`，拆分迁移时代建的旧库
-> 不能升级——启动会报「由合并前的拆分迁移创建」，按提示复制 `data_dir` 留档后删库重建。
+若启动报「由合并前的拆分迁移创建」：该库来自 0.1.0 合并迁移之前的拆分母库，**不支持跨这条线升级**——
+把 `C:\frl\data` 整个复制留档，再删掉其中的 `frl.db`（连同 `-wal` / `-shm`）重新初始化。
+正常 `0.1.x` 库不会命中。降级须连库一起恢复升级前的备份（见下节「回滚」）。
 
 ### 回滚
 
@@ -313,6 +316,8 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 ```
 
 或者 RDP 到服务器本机开浏览器。要让管理面直接对外，按 `docs/deployment.md` §3.3 处理（配反代或 `[admin] tls = true` 加真证书），**别只把 bind 改成 `0.0.0.0`**。
+脚本 / 监控不要模拟登录：用 `.\frl.exe --config C:\frl\frl.toml api-token create --name monitor --scope health:read --scope metrics:read`
+创建 API 令牌，带 `Authorization: Bearer frl_api_...` 调 `<前缀>/v1/healthz`、`/v1/readyz`、`/v1/metrics`（旧的免鉴权 `/healthz`、`/readyz`、`/metrics` 已移除）。
 
 ---
 
@@ -346,4 +351,4 @@ ssh -N -L 8080:127.0.0.1:8080 user@服务器
 - **别在服务运行时覆盖 `frl.exe`**——文件被锁，先 `Stop-Service`。
 - **别把接入码写进服务参数或脚本**——`sc qc`、事件日志都看得见；用 `--token-file` + `icacls`。
 - **别把管理面 `bind` 改成 `0.0.0.0` 又不配 TLS/反代**——明文口令过公网。
-- **别手改 `migrations/0001_init.sql`**——发版前它是唯一迁移，改完必须删旧开发库重建；sqlx 校验 checksum，动过之后旧库直接起不来。
+- **别手改 `migrations/0001_init.sql`**——已冻结（`AGENTS.md` 4.2），改一个字节旧库就起不来；新改动一律新增 `000N_*.sql`，sqlx 校验 checksum。
