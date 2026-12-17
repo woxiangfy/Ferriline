@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "frl"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "argon2",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "frl-proto"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "frl-service"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "frl-transport"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "async-trait",
  "frl-proto",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "frlc"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "clap",
