@@ -76,7 +76,7 @@ step() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 ok()   { echo "  ok  - $*"; }
 die()  { echo "  FAIL- $*" >&2; exit 1; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
-metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
+metric() { v1_body "$ADMIN_BASE/v1/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
 
 cd "$RUN"
 cat > frl.toml <<EOF
@@ -93,6 +93,10 @@ EOF
 step "启动 echo（TCP/UDP）与服务端"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败"
+# 指标抓取 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_ECHO_UDP" >"$LOGS/echo-udp.log" 2>&1 &
@@ -108,7 +112,6 @@ done
 ok "服务端就绪"
 
 step "校验内置「服务端自身」已自动补齐"
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 # 下面的断言要解析管理面返回的 JSON：ubuntu 只有 python3，不能写死 `python`
 PY=$(command -v python3 || command -v python || true)

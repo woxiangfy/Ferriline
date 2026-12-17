@@ -6,7 +6,8 @@
 #      `/favicon.ico`、常见扫描路径全部**直接断连、零字节响应**（不是 404——404 仍等于
 #      承认「这里有服务」）；
 #   2. 前缀内语义不变：页面可登录、未登录的 `/api/overview` 是 401（不是 404）、
-#      `/healthz` 与 `/metrics` 仍是 200、前缀内打错路径仍是可读的 JSON 404；
+#      带 Bearer 的 `/v1/healthz`、`/v1/readyz`、`/v1/metrics` 是 200、旧的免鉴权
+#      `/healthz`、`/readyz`、`/metrics` 已移除（前缀内 404）、前缀内打错路径仍是可读的 JSON 404；
 #   3. 会话 Cookie 的 Path 缩到前缀下（同域反代下别的服务拿不到 sid）；
 #   4. 前缀稳定：重启不变；删掉 admin.path 才换新的，旧前缀立刻失效（断连）。
 set -euo pipefail
@@ -85,6 +86,10 @@ P=$(cat data/admin.path)
 [ -n "$P" ] || die "未生成 admin.path"
 [ "${#P}" -ge 8 ] || die "前缀太短: $P"
 ok "前缀 $P（${#P} 字符）"
+# 探针 /v1/healthz 与指标 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token prefix-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 
 start_server() {
   "$FRL" --config frl.toml server >>"$LOGS/server.log" 2>&1 &
@@ -92,13 +97,13 @@ start_server() {
   PIDS+=("$SERVER_PID")
   local deadline=$((SECONDS + WAIT_SECS))
   while :; do
-    [ "$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")" = "200" ] && return 0
+    [ "$(v1_hit "$ADMIN_BASE/$P/v1/healthz")" = "200" ] && return 0
     [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
     sleep 0.3
   done
 }
 start_server
-ok "服务端就绪（前缀内 /healthz 200）"
+ok "服务端就绪（前缀内 /v1/healthz 带 Bearer 200）"
 
 step "没有任何例外：根路径全部直接断连（零字节响应）"
 # curl 在这种情况下拿到空回复：http_code 是 000，响应体为空。
@@ -115,9 +120,8 @@ step "前缀内：页面与健康检查"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/")
 [ "$code" = "200" ] || die "前缀内 / 期望 200，实际 $code"
 html=$(body "http://127.0.0.1:$PORT_ADMIN/$P/")
-# `/` 交给哪个外壳由 `[admin] ui` 决定（默认 sdui）：外壳无关地断言「前缀已注入」——
-# 两个外壳共用 `__FRL_BASE__` 占位符，注入后分别是 `var base = "/$P"`（SDUI）与
-# `const BASE = "/$P"`（classic）；`href="/$P/..."` 因为引号后还有内容不会误匹配。
+# 断言外壳已注入前缀：外壳里 `__FRL_BASE__` 占位符注入后是 `var base = "/$P"`；
+# `href="/$P/..."` 因为引号后还有内容不会误匹配。
 case "$html" in
   *"= \"/$P\""*) : ;;
   *) die "页面没有注入 BASE 前缀（前端会打到根路径上）" ;;
@@ -126,13 +130,22 @@ ok "页面 200 且已注入 BASE=/$P"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P")
 [ "$code" = "200" ] || die "不带尾斜杠的 /$P 期望 200，实际 $code"
 ok "/$P 也 200（不依赖 nest 的边界行为）"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")
-[ "$code" = "200" ] || die "前缀内 /healthz 期望 200，实际 $code"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/readyz")
-[ "$code" = "200" ] || die "前缀内 /readyz 期望 200，实际 $code"
-metrics=$(body "http://127.0.0.1:$PORT_ADMIN/$P/metrics")
-case "$metrics" in *"frl_up 1"*) : ;; *) die "前缀内 /metrics 缺 frl_up" ;; esac
-ok "/healthz、/readyz → 200；/metrics 含 frl_up"
+code=$(v1_hit "$ADMIN_BASE/$P/v1/healthz")
+[ "$code" = "200" ] || die "前缀内 /v1/healthz 期望 200，实际 $code"
+code=$(v1_hit "$ADMIN_BASE/$P/v1/readyz")
+[ "$code" = "200" ] || die "前缀内 /v1/readyz 期望 200，实际 $code"
+metrics=$(v1_body "$ADMIN_BASE/$P/v1/metrics")
+case "$metrics" in *"frl_up 1"*) : ;; *) die "前缀内 /v1/metrics 缺 frl_up" ;; esac
+ok "/v1/healthz、/v1/readyz → 200；/v1/metrics 含 frl_up"
+for old_path in healthz readyz metrics; do
+  code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/$old_path")
+  [ "$code" = "404" ] || die "旧免鉴权 /$old_path 期望已移除（404），实际 $code"
+done
+ok "旧免鉴权 /healthz、/readyz、/metrics 已移除 → 404"
+# /v1/* 只认 Bearer：无令牌、仅 Cookie 都是 401
+code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/v1/metrics")
+[ "$code" = "401" ] || die "/v1/metrics 无令牌期望 401，实际 $code"
+ok "/v1/metrics 无令牌 → 401"
 # 前缀内打错路径仍是可读的 JSON 404：走到这儿的人已经知道前缀，不必再藏
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/api/nope")
 [ "$code" = "404" ] || die "前缀内未知路径期望 404，实际 $code"
@@ -157,7 +170,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -b "$JAR" \
 ok "带会话 → 200"
 
 step "扫描计数：前缀外的请求被计数"
-metrics=$(curl -s --max-time 3 -b "$JAR" "http://127.0.0.1:$PORT_ADMIN/$P/metrics")
+metrics=$(v1_body "$ADMIN_BASE/$P/v1/metrics")
 miss=$(printf '%s' "$metrics" | sed -n 's/^frl_admin_miss_total \([0-9]*\).*/\1/p' | head -1)
 [ -n "$miss" ] || die "指标里没有 frl_admin_miss_total"
 [ "$miss" -ge 8 ] || die "前缀外打了 8 次以上，计数却只有 $miss"
@@ -173,7 +186,7 @@ kill "$SERVER_PID" 2>/dev/null || true
 sleep 1
 start_server
 [ "$(cat data/admin.path)" = "$P" ] || die "重启后前缀变了"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")
+code=$(v1_hit "$ADMIN_BASE/$P/v1/healthz")
 [ "$code" = "200" ] || die "重启后旧前缀失效（$code）"
 ok "重启后仍是 /$P"
 
@@ -187,10 +200,10 @@ NEW=$("$FRL" --config frl.toml admin path | sed -n 's|.*/\([A-Za-z0-9_-]*\)/$|\1
 [ "$NEW" != "$P" ] || die "重新生成的前缀与旧前缀相同"
 P="$NEW"
 start_server
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/$P/healthz")
+code=$(v1_hit "$ADMIN_BASE/$P/v1/healthz")
 [ "$code" = "200" ] || die "新前缀不可用（$code）"
 ok "新前缀 /$P 可用"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/$OLD/healthz")
+code=$(hit "http://127.0.0.1:$PORT_ADMIN/$OLD/v1/healthz")
 [ "$code" = "000" ] || die "旧前缀仍可达（$code）：前缀没有真正轮换"
 ok "旧前缀 /$OLD 已失效（直接断连）"
 

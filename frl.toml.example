@@ -49,10 +49,8 @@ tls = false
 # 它与 bind 同属 bootstrap 层（决定「怎么到达管理面」），所以只能在 TOML。
 path = "auto"
 
-# 管理界面形态（双轨期开关）：
-#   "sdui"    默认：/ 交给 Schema 驱动界面（新版 UI）
-#   "classic"     ：/ 是经典单文件页（旧版，退到 /legacy 也有直达入口）
-# 两个直达入口（/sdui、/legacy）在任何模式下都可用，切回去不需要改这一项。
+# 管理界面：固定为 "sdui"（Schema 驱动界面）。
+# 经典单文件页与 `ui = "classic"` 已移除；本项保留仅为兼容旧配置并给出明确报错。
 ui = "sdui"
 
 [security]

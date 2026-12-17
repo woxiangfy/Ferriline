@@ -57,11 +57,10 @@ pub struct AdminConfig {
     /// 显式路径永远优先。默认值选 `auto` 而不是 `/`：随机前缀几乎没有成本，
     /// 却能让「管理面被扫到」这件事不发生。
     pub path: String,
-    /// 管理界面形态：`"sdui"`（默认，Schema 驱动）| `"classic"`（单文件手写页）
+    /// 管理界面形态：固定为 `"sdui"`（Schema 驱动）
     ///
-    /// 双轨期的开关：`sdui` 时 `/` 交给 Schema 驱动外壳，`classic` 时 `/` 是旧页。
-    /// 两个直达入口（`/sdui`、`/legacy`）在两种模式下都可用，所以切换与回退都不需要
-    /// 动配置——这一项只决定「默认给哪个」。P3 删掉旧页后本项固定为 `sdui`。
+    /// 经典单文件页已移除（2026-12-17），本项保留只为兼容既有配置并给出明确提示：
+    /// 只接受 `"sdui"`，写 `"classic"` 或其它值启动即报错。
     pub ui: String,
 }
 
@@ -182,10 +181,13 @@ impl Config {
             crate::admin_prefix::validate_prefix(&self.admin.path)
                 .map_err(|err| anyhow::anyhow!("[admin] path 非法: {err}"))?;
         }
-        // 拼错不能在启动时静默退化成 classic：那会让「我明明配了 sdui」变成排查一小时的问题
+        // 旧页已移除：拼错或仍写 classic 都在启动时报错，不静默忽略
         match self.admin.ui.trim() {
-            "classic" | "sdui" => {}
-            other => bail!("[admin] ui 取值非法: {other}（可选 classic/sdui）"),
+            "sdui" => {}
+            "classic" => bail!(
+                "[admin] ui = \"classic\" 已移除（经典单文件页已删除），请改为 \"sdui\" 或删除该项"
+            ),
+            other => bail!("[admin] ui 取值非法: {other}（唯一可选值 sdui）"),
         }
         match self.log.level.as_str() {
             "trace" | "debug" | "info" | "warn" | "error" => {}
@@ -269,6 +271,16 @@ mod tests {
         // 这里立刻失败，而不是等用户 cp 之后启动才报 deny_unknown_fields。
         let config: Config = toml::from_str(include_str!("../../../frl.toml.example")).unwrap();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn classic_ui_is_rejected_with_a_clear_hint() {
+        let mut config = Config::default();
+        config.admin.ui = "classic".to_string();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("已移除"), "报错应说明 classic 已移除：{err}");
+        config.admin.ui = "sdui".to_string();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

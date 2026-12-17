@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) async fn healthz(State(state): State<AdminState>) -> impl IntoResponse {
+pub(super) async fn healthz(
+    State(state): State<AdminState>,
+    _scope: Scoped<HealthRead>,
+) -> impl IntoResponse {
     let db_ok = state.store.healthy().await;
     let body = json!({
         "status": if db_ok { "ok" } else { "degraded" },
@@ -18,7 +21,10 @@ pub(super) async fn healthz(State(state): State<AdminState>) -> impl IntoRespons
     (code, Json(body))
 }
 
-pub(super) async fn readyz(State(state): State<AdminState>) -> impl IntoResponse {
+pub(super) async fn readyz(
+    State(state): State<AdminState>,
+    _scope: Scoped<HealthRead>,
+) -> impl IntoResponse {
     let ready = state.ready.load(Ordering::SeqCst);
     let body = json!({ "ready": ready });
     let code = if ready {
@@ -33,7 +39,10 @@ pub(super) async fn readyz(State(state): State<AdminState>) -> impl IntoResponse
 ///
 /// 只暴露「能直接用来报警或画图」的量：在线会话、隧道、活动流、累计字节、
 /// 安全拦截计数与配置版本。逐隧道指标带 `tunnel`/`kind` 标签。
-pub(super) async fn metrics(State(state): State<AdminState>) -> impl IntoResponse {
+pub(super) async fn metrics(
+    State(state): State<AdminState>,
+    _scope: Scoped<MetricsRead>,
+) -> impl IntoResponse {
     let stats = state.tunnels.stats().await;
     let sessions = state.registry.len().await;
     let clients = state.registry.client_count().await;

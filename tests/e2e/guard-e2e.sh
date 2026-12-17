@@ -88,7 +88,7 @@ ok()   { echo "  ok  - $*"; }
 die()  { echo "  FAIL- $*" >&2; exit 1; }
 hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
-metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
+metric() { v1_body "$ADMIN_BASE/v1/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
 # bench 输出「完成：… 耗时 3.02s …」，取秒数
 secs_of() { sed -n 's/.*耗时 \([0-9.]*\)s.*/\1/p' "$1" | tail -n 1; }
 
@@ -114,6 +114,10 @@ ok "endpoint listen=127.0.0.1:$PORT_AP"
 step "启动 echo（TCP/UDP）与服务端"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败"
+# 指标抓取 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_ECHO_UDP" >"$LOGS/echo-udp.log" 2>&1 &
@@ -122,13 +126,12 @@ PIDS+=($!)
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
 ok "服务端就绪"
 
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client e2e-g) || die "建客户端失败"
 TOKEN=$(invite_field t "$INVITE")
@@ -149,7 +152,7 @@ CLIENT_PID=$!
 PIDS+=($CLIENT_PID)
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
   # 两个条件都要：隧道监听起来比「会话注册」更早，只等 running 会抢跑——
   # 紧跟着的 bench 会因「没有在线会话」被断开（CI 上表现为 Broken pipe）
   ready=0

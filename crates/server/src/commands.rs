@@ -8,6 +8,7 @@
 //! 而它们之间**没有共享状态**（只有 `Store` 与几个打印工具），是天然的分片边界。
 
 mod admin;
+mod api_token;
 mod client;
 mod config;
 mod db;
@@ -19,6 +20,7 @@ mod stats;
 mod tunnel;
 
 pub(super) use admin::admin_command;
+pub(super) use api_token::api_token_command;
 pub(super) use client::client_command;
 pub(super) use config::config_command;
 pub(super) use db::db_command;

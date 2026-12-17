@@ -1,10 +1,12 @@
 //! 管理面（REST + 内嵌 UI）。
 //!
 //! 默认只监听 loopback、不启用 TLS（ADR-011）；`[admin] tls = true` 时只提供 HTTPS，
-//! `[admin] path = "auto"` 时全部路由挂到随机前缀下（探针与 `/metrics` 也不例外）。
+//! `[admin] path = "auto"` 时全部路由挂到随机前缀下（含 `/v1/*` 探针与指标）。
 //! 认证为单管理员 + Argon2id 口令，会话 Cookie 只存内存，写操作要求 `X-CSRF-Token`
-//! （见 [`crate::auth`]）。`/healthz`、`/readyz`、`/metrics` 不鉴权：它们供本机探针与
-//! Prometheus 抓取。
+//! （见 [`crate::auth`]）。Web 管理端只用 Cookie；对外接口 `<prefix>/v1/*` 只用 Bearer
+//! API 令牌（见 `admin/api_tokens.rs` 与 20 册），两套命名空间与中间件完全分开。
+//! 旧的免鉴权 `/healthz`、`/readyz`、`/metrics` 已移除，分别迁到 `/v1/healthz`、
+//! `/v1/readyz`、`/v1/metrics`。
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -36,19 +38,11 @@ use crate::store::{
     TunnelRow, now_ms,
 };
 
-/// 内嵌管理页（经典界面，零构建单文件；双轨期挂在 `/legacy`）
-const SHELL_HTML: &str = include_str!("ui/index.html");
-
-/// Schema 驱动外壳（P0 起挂在 `/sdui`，`[admin] ui = "sdui"` 时接管 `/`）
+/// Schema 驱动外壳（`/` 入口；页面结构全部由 `/api/ui/*` 下发）
 const SDUI_SHELL_HTML: &str = include_str!("ui/shell.html");
 
 /// 慢请求阈值：超过它的请求打 `warn`（「页面卡」的唯一现场证据）
 const SLOW_REQUEST: Duration = Duration::from_secs(1);
-
-/// 管理页注入前缀后的 HTML
-pub fn render_shell(prefix: &str) -> Arc<String> {
-    Arc::new(SHELL_HTML.replace("__FRL_BASE__", prefix))
-}
 
 /// 渲染 Schema 驱动外壳（注入入口前缀与 Budding 产物缓存键）
 ///
@@ -184,14 +178,10 @@ pub struct AdminState {
     pub schedule: crate::schedule::Handle,
     /// 管理面是否走 TLS（决定会话 Cookie 要不要带 `Secure`）
     pub secure_cookie: bool,
-    /// 注入过入口前缀的管理页 HTML（启动时渲染一次，不每请求替换上百 KB）
-    pub shell: Arc<String>,
-    /// Schema 驱动外壳（同一份前缀注入后的 HTML）
+    /// 注入过入口前缀的管理页外壳 HTML（启动时渲染一次，不每请求替换）
     pub sdui_shell: Arc<String>,
     /// 入口前缀（`""` 或 `/abc`）：Schema 生成与静态产物链接都要用
     pub ui_base: String,
-    /// `[admin] ui = "sdui"` 时 `/` 交给 Schema 驱动外壳；`classic` 时 `/` 仍是经典界面
-    pub sdui_default: bool,
     /// 会话 Cookie 的 `Path`（有前缀时缩到前缀下）
     pub cookie_path: String,
 }
@@ -208,7 +198,9 @@ pub async fn serve(
     cancel: CancellationToken,
 ) -> Result<SocketAddr> {
     // 登录接口单独挂载：它自己不需要会话，但要走同一套限流
-    let public_api = Router::new().route("/api/auth/login", post(login));
+    let public_api = Router::new()
+        .route("/api/auth/login", post(login))
+        .merge(ui::public_router());
 
     let guarded = Router::new()
         .route("/api/auth/logout", post(logout))
@@ -269,21 +261,28 @@ pub async fn serve(
         .route("/api/metrics", get(metrics_json))
         .route("/api/stats/traffic", get(traffic_series))
         .route("/api/logs/connections", get(connection_logs))
+        .route(
+            "/api/api-tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route("/api/api-tokens/{id}/revoke", post(revoke_api_token))
         .merge(ui::api_router())
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        .route_layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            require_auth,
+        ));
+
+    // 对外接口：只认 Bearer API 令牌，独立 Router / 独立中间件（Web 路由不读 Authorization，
+    // 这里也不读 Cookie / 不校验 CSRF / 不写 Cookie）。全部路由与 fallback 都在中间件之后。
+    let v1 = v1_router(&state);
 
     let app = Router::new()
-        .route("/", get(entry_page))
-        // 双轨固定入口：不管默认给哪个，两个界面都能直达（验收与回退都靠它）
-        .route("/sdui", get(sdui_page))
-        .route("/legacy", get(legacy_page))
+        .route("/", get(sdui_page))
         .merge(ui::asset_router())
         .route("/favicon.ico", get(favicon))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics))
         .merge(public_api)
         .merge(guarded)
+        .merge(v1)
         // §8.7 口径：管理面请求体上限 1 MiB（axum 默认 2 MiB，多一倍没必要）
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state.clone());
@@ -304,7 +303,7 @@ pub async fn serve(
         // `nest` 把 `/abc` 映射到内部 `/`，但 `/abc/` 映射到内部 ``（空），不匹配 `/` 路由。
         // 所以「带尾斜杠的入口」要单独挂一次，否则用户手敲地址时页面 404、而探针正常。
         let entry = Router::new()
-            .route(&format!("{prefix}/"), get(entry_page))
+            .route(&format!("{prefix}/"), get(sdui_page))
             .with_state(state);
         entry.nest(&prefix, app)
     };
@@ -461,10 +460,17 @@ async fn access_log(req: Request, next: Next) -> Response {
     let response = next.run(req).await;
     let status = response.status();
     let elapsed = started.elapsed();
+    // 认证身份由鉴权中间件写进响应扩展：admin:<user> 或 token:<name>#<id>（不含凭据原文）
+    let auth = response
+        .extensions()
+        .get::<AuthIdentity>()
+        .map(|identity| identity.0.as_str())
+        .unwrap_or("-");
     if status.is_server_error() || elapsed >= SLOW_REQUEST {
         tracing::warn!(
             %method,
             route,
+            auth,
             status = status.as_u16(),
             ms = elapsed.as_millis() as u64,
             peer = peer.as_deref().unwrap_or("-"),
@@ -474,6 +480,7 @@ async fn access_log(req: Request, next: Next) -> Response {
         tracing::debug!(
             %method,
             route,
+            auth,
             status = status.as_u16(),
             ms = elapsed.as_millis() as u64,
             peer = peer.as_deref().unwrap_or("-"),
@@ -489,19 +496,21 @@ async fn access_log(req: Request, next: Next) -> Response {
 /// 归到 `/other`——前端静态资源若将来从外部反代进来，也不该让日志里出现任意路径。
 fn route_label(path: &str) -> String {
     match path {
-        "/" | "/favicon.ico" | "/metrics" | "/healthz" | "/readyz" => return path.to_string(),
+        "/" | "/favicon.ico" => return path.to_string(),
         _ => {}
     }
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     match (segments.next(), segments.next()) {
         (Some("api"), Some(resource)) => format!("/api/{resource}"),
         (Some("api"), None) => "/api".to_string(),
+        (Some("v1"), Some(resource)) => format!("/v1/{resource}"),
+        (Some("v1"), None) => "/v1".to_string(),
         _ => "/other".to_string(),
     }
 }
 
 /// 鉴权中间件：Cookie 会话 + 写操作 CSRF
-async fn require_auth(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
+async fn require_auth(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
     let Some(session_id) = req
         .headers()
         .get(header::COOKIE)
@@ -511,7 +520,7 @@ async fn require_auth(State(state): State<AdminState>, mut req: Request, next: N
     else {
         return ApiError::Unauthorized("未登录".to_string()).into_response();
     };
-    let Some(session) = state.auth.session(&session_id) else {
+    let Some(session) = auth.session(&session_id) else {
         return ApiError::Unauthorized("会话已过期，请重新登录".to_string()).into_response();
     };
 
@@ -545,20 +554,11 @@ async fn require_auth(State(state): State<AdminState>, mut req: Request, next: N
         }
     }
 
+    let identity = AuthIdentity(format!("admin:{}", session.user));
     req.extensions_mut().insert(session);
-    next.run(req).await
-}
-
-/// 入口 `/`：按 `[admin] ui` 决定交给哪个外壳
-///
-/// 双轨期的默认值是 `classic`（升级后行为不变）；两个直达入口 `/sdui`、`/legacy`
-/// 永远可用，验收与回退都不需要改配置、不需要重启。
-async fn entry_page(State(state): State<AdminState>) -> Response {
-    if state.sdui_default {
-        sdui_page(State(state)).await
-    } else {
-        legacy_page(State(state)).await
-    }
+    let mut response = next.run(req).await;
+    response.extensions_mut().insert(identity);
+    response
 }
 
 /// Schema 驱动界面（外壳不含任何页面结构，结构全部走 `/api/ui/*`）
@@ -570,15 +570,6 @@ async fn sdui_page(State(state): State<AdminState>) -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         state.sdui_shell.to_string(),
-    )
-        .into_response()
-}
-
-/// 经典界面（旧单文件页；双轨期保留，P3 迁完后删除）
-async fn legacy_page(State(state): State<AdminState>) -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        state.shell.to_string(),
     )
         .into_response()
 }
@@ -607,6 +598,7 @@ async fn favicon() -> impl IntoResponse {
     )
 }
 
+mod api_tokens;
 mod audit;
 mod clients;
 mod endpoints;
@@ -623,6 +615,7 @@ mod traffic;
 mod tunnels;
 mod ui;
 
+use self::api_tokens::*;
 use self::audit::*;
 use self::clients::*;
 use self::endpoints::*;
@@ -653,8 +646,11 @@ mod tests {
         assert_eq!(route_label("/api/clients"), "/api/clients");
         assert_eq!(route_label("/api"), "/api");
         assert_eq!(route_label("/"), "/");
-        assert_eq!(route_label("/metrics"), "/metrics");
-        assert_eq!(route_label("/healthz"), "/healthz");
+        assert_eq!(route_label("/v1/metrics"), "/v1/metrics");
+        assert_eq!(route_label("/v1"), "/v1");
+        // 旧的免鉴权探针路径已移除：归一成 /other
+        assert_eq!(route_label("/metrics"), "/other");
+        assert_eq!(route_label("/healthz"), "/other");
         // 未知路径（扫描 payload / 未来的静态资源）一律归一，不落原文
         assert_eq!(route_label("/wp-admin/setup.php"), "/other");
         assert_eq!(route_label("/api/../secret"), "/api/..");

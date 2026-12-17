@@ -66,6 +66,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: AdminAction,
     },
+    /// 对外 API 令牌（Bearer：/<入口前缀>/v1/*，与 Web 登录会话完全独立）
+    ApiToken {
+        #[command(subcommand)]
+        action: ApiTokenAction,
+    },
     /// 配置导出/导入（DB 备份与迁移；M7）
     Config {
         #[command(subcommand)]
@@ -192,6 +197,29 @@ pub(super) enum AdminAction {
         /// 打印现成的探针/抓取配置片段：docker | k8s | prometheus
         #[arg(long, value_name = "TARGET")]
         hint: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum ApiTokenAction {
+    /// 新建令牌（明文只显示一次；默认 90 天有效）
+    Create {
+        /// 令牌名称（唯一，1–64 字符）
+        #[arg(long)]
+        name: String,
+        /// 权限范围，可重复指定：health:read / metrics:read / read / write（严格独立、不隐含）
+        #[arg(long = "scope", required = true)]
+        scope: Vec<String>,
+        /// 有效天数；省略 = 90 天，0 = 长期有效（风险自担）
+        #[arg(long)]
+        expires_days: Option<i64>,
+    },
+    /// 列出令牌（不含明文与哈希）
+    List,
+    /// 吊销令牌（id 或名称）
+    Revoke {
+        /// 令牌 id 或名称
+        target: String,
     },
 }
 

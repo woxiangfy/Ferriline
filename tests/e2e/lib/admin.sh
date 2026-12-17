@@ -12,6 +12,20 @@ ADMIN_BASE="http://127.0.0.1:$PORT_ADMIN"
 JAR="$RUN/cookies.txt"
 CSRF=""
 
+# 对外接口 /v1/* 只认 Bearer API 令牌（与 Web Cookie 会话完全独立；旧的免鉴权
+# /healthz、/readyz、/metrics 已移除）。令牌用本机 CLI 现场创建、明文只输出一次；
+# 探测/抓取所需 scope 严格独立、不隐含：探活要 health:read，指标要 metrics:read。
+create_api_token() {
+  local name=$1; shift
+  local args=(--config frl.toml api-token create --name "$name")
+  local scope
+  for scope in "$@"; do args+=(--scope "$scope"); done
+  "$FRL" "${args[@]}" 2>/dev/null | tail -n 1
+}
+# 带 Bearer 的 v1 请求（调用方先设 API_TOKEN）
+v1_hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer $API_TOKEN" "$1" 2>/dev/null || true; }
+v1_body() { curl -s --max-time 3 -H "Authorization: Bearer $API_TOKEN" "$1" 2>/dev/null || true; }
+
 # 登录并取 CSRF；失败返回非零（调用方决定提示文案）
 admin_login() {
   local login

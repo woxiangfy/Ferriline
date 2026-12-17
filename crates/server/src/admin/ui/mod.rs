@@ -20,12 +20,11 @@ pub mod routes;
 
 use std::time::Instant;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{AdminState, ApiError};
@@ -38,6 +37,11 @@ use node::Node;
 /// 产物时（2026-12-17 builtAt `07:38:26Z` 修了图层百分数宽度与 `pointer-events`），
 /// 目录不动，只改这里（`<版本>-<日期>`），即可破掉浏览器 `immutable` 长缓存。
 pub const VENDOR_CACHE_KEY: &str = "1.9.6-20261217";
+
+/// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
+pub(super) fn public_router() -> Router<AdminState> {
+    Router::new().route("/api/ui/login", get(login_schema))
+}
 
 /// 会话鉴权下的 Schema 端点（挂进 `guarded`）
 pub(super) fn api_router() -> Router<AdminState> {
@@ -123,32 +127,25 @@ async fn routes_json(State(state): State<AdminState>, headers: HeaderMap) -> Res
     json_response(etag, routes::routes(&ctx))
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct PageQuery {
-    /// 占位页用它指明目标页（`/api/ui/pages/placeholder?page=clients`）
-    #[serde(default)]
-    page: Option<String>,
+/// 登录页 Schema：不含任何数据，只描述用户名 / 口令表单
+async fn login_schema(State(state): State<AdminState>) -> Response {
+    let ctx = ctx_of(&state);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(pages::login::schema(&ctx)),
+    )
+        .into_response()
 }
 
 async fn page_schema(
     State(state): State<AdminState>,
     Path(key): Path<String>,
-    Query(query): Query<PageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let ctx = ctx_of(&state);
     let started = Instant::now();
-    // ETag 的输入要覆盖「决定结构」的全部量：页面 key 与占位页的目标页
-    let (etag_key, schema) = if key == "placeholder" {
-        let target = query.page.unwrap_or_default();
-        let schema = pages::placeholder::schema(&ctx, &target)
-            .ok_or_else(|| ApiError::NotFound(format!("未知页面: {target}")))?;
-        (format!("placeholder:{target}"), schema)
-    } else {
-        let schema = pages::schema(&ctx, &key)
-            .ok_or_else(|| ApiError::NotFound(format!("未知页面: {key}")))?;
-        (key.clone(), schema)
-    };
+    let schema =
+        pages::schema(&ctx, &key).ok_or_else(|| ApiError::NotFound(format!("未知页面: {key}")))?;
     let nodes = count_nodes(&schema);
     tracing::debug!(
         key = %key,
@@ -157,7 +154,7 @@ async fn page_schema(
         "生成页面 Schema"
     );
 
-    let etag = ctx.etag(&etag_key);
+    let etag = ctx.etag(&key);
     if not_modified(&headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
@@ -321,29 +318,30 @@ mod tests {
         assert!(not_modified(&headers, etag));
     }
 
-    /// 已迁移页的 Schema 必须：是 `page`、有 `source`、source 带入口前缀、
+    /// 每个页面 Schema 必须：是 `page`、有 `source`、source 带入口前缀、
     /// 且 testId 唯一（E2E 靠它定位，重复就等于没有）
     #[test]
-    fn migrated_pages_are_well_formed() {
+    fn pages_are_well_formed() {
         let ctx = UiCtx::new("/p");
-        let migrated: Vec<&str> = pages::registered();
+        let keys: Vec<&str> = pages::registered();
         assert_eq!(
-            migrated,
+            keys,
             vec![
                 "overview",
                 "clients",
                 "tunnels",
                 "endpoints",
                 "security",
+                "api_tokens",
                 "settings",
                 "snapshots",
                 "logs",
                 "audit"
             ],
-            "已迁移页清单变了就同步这条断言（防止漏注册）"
+            "页面清单变了就同步这条断言（防止漏注册）"
         );
         let mut ids: Vec<String> = Vec::new();
-        for key in migrated {
+        for key in keys {
             let schema = pages::schema(&ctx, key).unwrap_or_else(|| panic!("{key} 没生成 Schema"));
             assert_eq!(schema["type"], "page", "{key} 的根必须是 page");
             let source = schema["source"]["url"]

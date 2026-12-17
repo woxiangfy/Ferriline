@@ -101,7 +101,8 @@ jobs:
           "$BIN/frlc" --version
 
   # 镜像此前只有 Dockerfile、从未真构建过：基础镜像 tag 漂移、漏 COPY、运行期缺库
-  # 都会到发布才发现。这里在 ubuntu 上真构建 + 起容器打 /healthz。
+  # 都会到发布才发现。这里在 ubuntu 上真构建 + 起容器，用 CLI 现场建一条 API 令牌后
+  # 带 Bearer 打 /v1/healthz（旧的免鉴权 /healthz 已移除）。
   docker:
     name: 容器镜像冒烟
     runs-on: ubuntu-latest
@@ -110,7 +111,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: 构建镜像
         run: docker build -f packaging/Dockerfile -t frl:ci .
-      - name: 运行镜像并检查 /healthz
+      - name: 运行镜像并检查 /v1/healthz
         run: |
           set -euo pipefail
           CFG="$RUNNER_TEMP/frl.toml"
@@ -128,17 +129,44 @@ jobs:
           docker run --rm -v "$CFG:/etc/frl/frl.toml:ro" frl:ci --version
           docker run -d --name frl-ci -p 18090:8080 -v "$CFG:/etc/frl/frl.toml:ro" frl:ci
           cleanup() { docker logs frl-ci || true; docker rm -f frl-ci || true; }
+          # 等容器内 DB 就绪后建令牌：api-token create 的 stdout 末行即一次性明文
+          token=""
+          for _ in $(seq 1 60); do
+            token=$(docker exec frl-ci frl --config /etc/frl/frl.toml api-token create \
+              --name ci-probe --scope health:read 2>/dev/null | tail -n 1 || true)
+            case "$token" in frl_api_*) break ;; *) token="" ;; esac
+            sleep 1
+          done
+          if [ -z "$token" ]; then
+            echo "容器内未能创建 API 令牌"
+            cleanup
+            exit 1
+          fi
           ok=0
           for _ in $(seq 1 60); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz || true)
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
+              http://127.0.0.1:18090/v1/healthz || true)
             if [ "$code" = "200" ]; then ok=1; break; fi
             sleep 1
           done
           if [ "$ok" != "1" ]; then
-            echo "容器 /healthz 未在 60s 内就绪"
+            echo "容器 /v1/healthz 未在 60s 内就绪（最后状态码 $code）"
             cleanup
             exit 1
           fi
-          echo "容器 /healthz 200"
+          # 旧免鉴权路径必须已移除，且 /v1/healthz 无令牌必须 401
+          old=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz || true)
+          if [ "$old" != "404" ]; then
+            echo "旧 /healthz 期望 404，实际 $old"
+            cleanup
+            exit 1
+          fi
+          anon=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/v1/healthz || true)
+          if [ "$anon" != "401" ]; then
+            echo "无令牌 /v1/healthz 期望 401，实际 $anon"
+            cleanup
+            exit 1
+          fi
+          echo "容器 /v1/healthz（Bearer）200，旧 /healthz 404，匿名 401"
           docker rm -f frl-ci
 

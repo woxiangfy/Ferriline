@@ -117,6 +117,9 @@ step "启动 echo / 服务端"
 # 管理面登录要口令；CLI 直接写库，所以必须在服务端启动前设好
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败：$(cat "$LOGS/pass.log")"
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建探针 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 
@@ -124,14 +127,13 @@ PIDS+=($!)
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
-ok "服务端就绪（/healthz 200）"
+ok "服务端就绪（Bearer /v1/healthz 200）"
 
 step "管理面登录：签发接入码与隧道"
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client e2e-a) || die "建客户端失败"
 ok "接入码 ${#INVITE} 字符"
@@ -156,12 +158,14 @@ create_tunnel e2e-a t1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_TUNNEL" >"$LOGS/tunnel-
 ok "隧道 $PORT_TUNNEL → 127.0.0.1:$PORT_ECHO"
 
 step "启动客户端"
-"$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
+# Git Bash（MSYS）会把以 / 开头的参数（--path /ws/<hex>）改写成 Windows 路径再传给
+# 原生 exe；这里只对 frlc 调用局部禁用转换，curl 等仍依赖 MSYS 转换 /dev/null 等参数。
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" "${CLIENT_ARGS[@]}" >"$LOGS/client.log" 2>&1 &
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
   # 以「客户端在线」为准（同一客户端会持有多条会话，如 tcp 族 + udp 族，故按客户端去重）；
   # 隧道监听在客户端接入前就已就绪，只看 tunnels_running 会抢跑
   case "$metrics" in
@@ -170,7 +174,7 @@ while :; do
   [ "$SECONDS" -lt "$deadline" ] || die "客户端未在 ${WAIT_SECS}s 内上线：$(tail -n 20 "$LOGS/client.log")"
   sleep 0.3
 done
-case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+case "$(v1_body "$ADMIN_BASE/v1/metrics")" in
   *"frl_tunnels_running 1"*) ;;
   *) die "隧道未 running" ;;
 esac
@@ -212,14 +216,25 @@ ok "/api/sessions 逐会话也带 rtt_ms"
 step "管理面与鉴权边界"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/api/overview");  [ "$code" = "401" ] || die "/api/overview 期望 401，实际 $code"
 ok "未登录 /api/overview → 401"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/metrics");       [ "$code" = "200" ] || die "/metrics 期望 200，实际 $code"
-case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+# 旧免鉴权端点已移除：前缀内落到 JSON 404，不再回任何状态数据
+for old_path in /healthz /readyz /metrics; do
+  code=$(hit "http://127.0.0.1:$PORT_ADMIN$old_path")
+  [ "$code" = "404" ] || die "旧免鉴权 $old_path 应已移除（404），实际 $code"
+done
+ok "旧免鉴权 /healthz、/readyz、/metrics → 404"
+# /v1/* 只认 Bearer：无令牌、仅 Cookie 都是 401
+code=$(hit "http://127.0.0.1:$PORT_ADMIN/v1/metrics");    [ "$code" = "401" ] || die "/v1/metrics 无令牌期望 401，实际 $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -b "$JAR" "$ADMIN_BASE/v1/metrics" 2>/dev/null || true)
+[ "$code" = "401" ] || die "/v1/metrics 仅 Cookie 期望 401，实际 $code"
+ok "/v1/metrics 无令牌 / 仅 Cookie → 401"
+code=$(v1_hit "$ADMIN_BASE/v1/metrics");                  [ "$code" = "200" ] || die "Bearer /v1/metrics 期望 200，实际 $code"
+case "$(v1_body "$ADMIN_BASE/v1/metrics")" in
   *"frl_up 1"*) : ;;
-  *) die "/metrics 缺 frl_up" ;;
+  *) die "/v1/metrics 缺 frl_up" ;;
 esac
-ok "/metrics → 200 且含 frl_up"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/readyz");        [ "$code" = "200" ] || die "/readyz 期望 200，实际 $code"
-ok "/readyz → 200"
+ok "Bearer /v1/metrics → 200 且含 frl_up"
+code=$(v1_hit "$ADMIN_BASE/v1/readyz");                   [ "$code" = "200" ] || die "Bearer /v1/readyz 期望 200，实际 $code"
+ok "Bearer /v1/readyz → 200"
 code=$(hit "http://127.0.0.1:$PORT_ADMIN/");              [ "$code" = "200" ] || die "GET / 期望 200，实际 $code"
 ok "GET /（内嵌 UI）→ 200"
 

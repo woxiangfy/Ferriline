@@ -105,6 +105,10 @@ step "启动 echo / 服务端"
 # 管理面登录要口令；CLI 直接写库，所以必须在服务端启动前设好
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败：$(cat "$LOGS/pass.log")"
+# 探针 /v1/healthz 与指标 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" --udp >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo-tcp.log" 2>&1 &
@@ -115,14 +119,13 @@ SERVER_PID=$!
 PIDS+=($SERVER_PID)
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
 ok "服务端就绪"
 
 step "管理面登录：签发接入码与 5 条隧道"
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client geo-a) || die "建客户端失败"
 [ -n "$INVITE" ] || die "未解析到接入码"
@@ -150,7 +153,7 @@ PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
   # 会话上线与隧道 running 是两个时刻，只等其中一个会抢跑（见 sni-e2e.sh 同款注释）
   # 在线数按客户端去重：同一客户端并行持有 tcp 族与 udp 族两条会话
   ready=0
@@ -198,19 +201,19 @@ fi
 ok "UDP allow 命中 → 正常回包"
 
 step "指标与审计"
-metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
 case "$metrics" in
   *"frl_geo_db_ok 1"*) ;;
-  *) die "/metrics 缺 frl_geo_db_ok 1" ;;
+  *) die "/v1/metrics 缺 frl_geo_db_ok 1" ;;
 esac
 case "$metrics" in
   *'frl_geo_db_rows{family="v4"} 1'*) ;;
-  *) die "/metrics 缺 frl_geo_db_rows{v4}" ;;
+  *) die "/v1/metrics 缺 frl_geo_db_rows{v4}" ;;
 esac
 case "$metrics" in
   *"frl_geo_denied_total 0"*) die "拒绝计数没有增长：frl_geo_denied_total=0" ;;
   *"frl_geo_denied_total"*) ;;
-  *) die "/metrics 缺 frl_geo_denied_total" ;;
+  *) die "/v1/metrics 缺 frl_geo_denied_total" ;;
 esac
 ok "指标就绪（db_ok / rows / denied_total）"
 
@@ -221,7 +224,7 @@ create_tunnel geo-a tcp-open tcp "127.0.0.1:$PORT_ECHO" "$PORT_TCP_OPEN" \
   >"$LOGS/tunnel-open.log" 2>&1 || die "新增无国家规则隧道失败：$(cat "$LOGS/tunnel-open.log")"
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  case "$(body "http://127.0.0.1:$PORT_ADMIN/metrics")" in
+  case "$(v1_body "$ADMIN_BASE/v1/metrics")" in
     *"frl_tunnels_running 6"*) break ;;
   esac
   [ "$SECONDS" -lt "$deadline" ] || die "第 6 条隧道未在 ${WAIT_SECS}s 内 running"
@@ -248,11 +251,11 @@ if ! grep -q '来源国家被拒绝' "$LOGS/server.log"; then
   die "被拦截的来源没有写日志：$(grep -c . "$LOGS/server.log") 行里找不到「来源国家被拒绝」"
 fi
 ok "拒绝事件已记日志（含国家与归属）"
-metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
 case "$metrics" in
   *"frl_geo_global_denied_total 0"*) die "全局拒绝没有计入 frl_geo_global_denied_total" ;;
   *"frl_geo_global_denied_total"*) ;;
-  *) die "/metrics 缺 frl_geo_global_denied_total" ;;
+  *) die "/v1/metrics 缺 frl_geo_global_denied_total" ;;
 esac
 ok "全局拒绝单独计数（frl_geo_global_denied_total）"
 

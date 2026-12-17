@@ -6,6 +6,7 @@ mod acl;
 mod admin;
 mod admin_prefix;
 mod allocator;
+mod api_token;
 mod auth;
 mod bridge;
 mod cert;
@@ -170,6 +171,7 @@ async fn async_main(cli: Cli, service: Option<frl_service::ServiceContext>) -> R
         Command::Setting { action } => setting_command(&store, action).await,
         Command::Tunnel { action } => tunnel_command(&store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
+        Command::ApiToken { action } => api_token_command(&store, action).await,
         Command::Config { action } => config_command(&store, action).await,
         Command::Stats { action } => stats_command(&store, action).await,
         Command::Geoip { action } => geoip_command(&config, &store, action).await,
@@ -448,10 +450,8 @@ async fn run_server(
             bridge: Arc::clone(&bridge),
             schedule: schedule_handle,
             secure_cookie: config.admin.tls,
-            shell: admin::render_shell(&admin_prefix),
             sdui_shell: admin::render_sdui_shell(&admin_prefix),
             ui_base: admin_prefix.clone(),
-            sdui_default: config.admin.ui.trim() == "sdui",
             cookie_path: admin::cookie_path(&admin_prefix),
         },
         admin_tls,

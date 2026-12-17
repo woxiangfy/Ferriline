@@ -8,7 +8,7 @@
 
 | 脚本 | 覆盖 |
 | --- | --- |
-| `tcp-e2e.sh` | 单承载接入（默认 `tls`）→ 单条 TCP 隧道 → `bench` 4 MiB × 4 连接字节校验 → `/healthz`、`/metrics`、`/readyz`、`GET /` 状态码 → 未登录 `/api/overview` 必须 401 |
+| `tcp-e2e.sh` | 单承载接入（默认 `tls`）→ 单条 TCP 隧道 → `bench` 4 MiB × 4 连接字节校验 → 带 Bearer 的 `/v1/healthz`、`/v1/metrics`、`/v1/readyz` 状态码与旧免鉴权端点已移除（404）、`/v1/metrics` 无令牌 / 仅 Cookie 均 401 → `GET /` 状态码 → 未登录 `/api/overview` 必须 401 |
 | `access-point-e2e.sh` | **一个 TCP 端口**上按连接内容协商 `tls` / `wss` / `httpupgrade`（ADR-014），一个 UDP 端口上 `quic`，四种承载各跑一轮数据面校验；未启用的 `ws` 必须被拒且不建会话；接着用接入码接入验证 **tcp + udp 两条会话并行**（`sessions=2`、`clients=1`）、`data_plane` 非法值 422 与 `round_robin` 热生效；强杀后两条会话都要按空闲超时回收；最后验 **接入点热重建**（改端口 → 旧端口停、新端口起、数据面通、进程 PID 不变） |
 | `geo-e2e.sh` | 数据面国家黑白名单：allow / deny 判定、UDP 逐包判定、指标、库缺失与损坏的失败语义 |
 | `config-e2e.sh` | 配置快照与回滚：变更即落快照、重复对齐不落、回滚精确恢复、管理员口令不参与回滚 |
@@ -23,6 +23,7 @@
 - **PR**：`tcp-e2e.sh`（仅 `tls`）+ `sni-e2e.sh` + 管理面 UI 冒烟（`tests/ui`，Playwright）；只改文档等无关文件时由 `paths` 过滤跳过。
 - **每日 UTC 18:00**：`tcp-e2e.sh` 跑 `tls` / `wss` / `httpupgrade` / `quic` 四种承载，九个专项脚本全跑。
 - **手动**：可指定六种承载之一与并发数，专项脚本全跑。
+- **Windows 最小集**（`windows-latest`，三种触发都跑）：固定跑 `tcp-e2e.sh`（默认 `tls`）与 `access-point-e2e.sh`，作业内统一 `shell: bash`（Git Bash），覆盖 Windows 专属路径；不铺全量矩阵。
 
 ```bash
 cargo build --all                     # 脚本用 debug 构建
@@ -57,6 +58,7 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 - 脚本覆盖 `tcp` 隧道；UDP 映射的专项吞吐仍用 `frl udp-bench` 手工测（见 `docs/milestone-acceptance/02-m3-m5.md`），`quic` 数据面已由 `access-point-e2e.sh` 覆盖。
 - 登录 / CSRF 链路已由 `lib/admin.sh` 覆盖（未登录 401 由 `tcp-e2e.sh` 断言）；策略闸门的组合仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
+- Git Bash（MSYS）会把传给原生 exe 的 `/...` 参数改写成 Windows 路径：`frlc` 的 `--path /ws/<hex>` 必须用 `MSYS2_ARG_CONV_EXCL="*"` **局部**禁用转换（不能全局 export，否则 `curl -o /dev/null`、`-b <路径>` 会失效）。`tcp-e2e.sh` / `access-point-e2e.sh` 已按此处理。
 - `access-point-e2e.sh` / `guard-e2e.sh` / `recovery-e2e.sh` 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以这几个脚本比 `tcp-e2e.sh` 慢 20–40s。
 - 在线判定一律用 `frl_clients_online`（按客户端去重），不要用 `frl_sessions_online`：同一客户端会并行持有 tcp 族与 udp 族两条会话（ADR-014），等「会话 = 1」会永久不满足或只撞上几毫秒的窗口。
 - 「在线」≠「配置已生效」：服务端会话注册完还会异步下发配置，客户端没落地前会把数据流关掉（`未知隧道（配置可能尚未同步）`）。任何 `bench` / `udp-bench` / 分流计数之前都要先 `wait_client_tunnels <client.log> <最少条数>`，否则偶发 `Broken pipe`。

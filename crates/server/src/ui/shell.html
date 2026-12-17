@@ -382,7 +382,7 @@
   }
 
   /**
-   * 深色主题：与经典页同一套色板（`index.html` 的 `:root`），两套界面观感一致。
+   * 深色主题（沿用原深色色板）。
    *
    * `themeMode: "dark"` 同时喂内核主题服务与 Vuetify 底座——弹窗 / 抽屉 / 下拉这些
    * teleport 到 body 的浮层也在壳子树之外，只靠 admin 节点的 theme 令牌盖不到。
@@ -540,74 +540,82 @@
         method: "POST",
         credentials: "same-origin"
       }).then(function () {
-        location.replace(base + "/legacy");
+        // 回到入口重载：会话已清，外壳会再取 `/api/ui/login` 显示登录表单
+        location.replace(base + "/");
       });
     },
-    /**
-     * 整页跳转（双轨期去经典界面用）。
-     *
-     * 不能用内核 `navigate`：同源相对地址会被当成内部路由，`/legacy#/clients`
-     * 会被拼成 `#/legacy#/clients`（已经在浏览器里验证过）。这里直接改 location。
-     */
-    "frl:goto": function (args) {
-      if (!args || !args.url) throw new Error("frl:goto 需要 url");
-      location.href = args.url;
+    // 登录成功后整页重载：换成已登录会话再渲染正常管理界面
+    "frl:reload": function () {
+      location.reload();
     }
   };
 
-  // ---- 1) 会话前置检查：未登录直接去经典界面登录（P0 复用旧页登录表单） ----
+  // 一次 embed：外壳与登录页共用宿主能力、主题与产物地址
+  function embed(schema, data, routesUrl) {
+    var options = {
+      routerMode: "hash",
+      routerBase: base,
+      documentTitle: "{title} · Ferriline",
+      // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧版本的
+      // immutable 缓存）；显式传带版本号的地址，换版本后样式一定跟着换
+      css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_CACHE_KEY__",
+      theme: theme,
+      data: data,
+      // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
+      packs: {
+        echarts: {
+          url: base + "/ui/vendor/packs/echarts.mjs?v=__FRL_VENDOR_CACHE_KEY__",
+          namespace: "budding",
+          types: ["chart"]
+        }
+      },
+      helpers: helpers,
+      actions: actions,
+      // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）
+      platform: { request: requestWithMessage }
+    };
+    if (routesUrl) options.routesUrl = routesUrl;
+    return BuddingSDK.embed("#root", schema, options);
+  }
+
+  // 未登录：取登录页 Schema（结构同样来自服务端）渲染表单，登录成功后由
+  // `frl:reload` 重载页面回到正常管理界面
+  function showLogin() {
+    return fetch(base + "/api/ui/login", { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("登录页加载失败（HTTP " + response.status + "）");
+        return response.json();
+      })
+      .then(function (schema) {
+        return embed(schema, { base: base });
+      });
+  }
+
+  // ---- 1) 会话前置检查：未登录显示登录页；已登录取外壳 Schema 后 embed ----
   fetch(base + "/api/auth/me", { credentials: "same-origin", cache: "no-store" })
     .then(function (response) {
-      if (response.status === 401) {
-        location.replace(base + "/legacy?next=1");
-        return null;
-      }
+      if (response.status === 401) return showLogin();
       if (!response.ok) throw new Error("会话检查失败（HTTP " + response.status + "）");
-      return response.json();
-    })
-    .then(function (me) {
-      if (!me) return null;
-      session = me;
-      // ---- 2) 先取外壳 Schema（结构来自 HTTP），再 embed 这个对象 ----
-      // 注意：`{ type: 'page', src }` 这种「页面根自行拉取」的写法在 1.9.4 里不被接受
-      // （校验器报「未注册的顶层属性 src」），所以由宿主 fetch 一次再交给 embed。
-      return fetch(base + "/api/ui/shell", { credentials: "same-origin", cache: "no-cache" })
-        .then(function (response) {
-          if (response.status === 401) {
-            location.replace(base + "/legacy?next=1");
-            return null;
-          }
-          if (!response.ok) throw new Error("外壳加载失败（HTTP " + response.status + "）");
-          return response.json();
-        });
-    })
-    .then(function (shellSchema) {
-      if (!shellSchema) return null;
-      // ---- 3) 一次 embed：路由表与页面 Schema 仍由内核按 URL 实时取 ----
-      return BuddingSDK.embed("#root", shellSchema, {
-        routesUrl: base + "/api/ui/routes",
-        routerMode: "hash",
-        routerBase: base,
-        documentTitle: "{title} · Ferriline",
-        // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧版本的
-        // immutable 缓存）；显式传带版本号的地址，换版本后样式一定跟着换
-        css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_CACHE_KEY__",
-        theme: theme,
-        // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部，
-        // 页面 Schema 不依赖它（页面数据一律走各自的 source）
-        data: { user: session && session.user ? session.user : "", base: base },
-        // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
-        packs: {
-          echarts: {
-            url: base + "/ui/vendor/packs/echarts.mjs?v=__FRL_VENDOR_CACHE_KEY__",
-            namespace: "budding",
-            types: ["chart"]
-          }
-        },
-        helpers: helpers,
-        actions: actions,
-        // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）
-        platform: { request: requestWithMessage }
+      return response.json().then(function (me) {
+        session = me;
+        // ---- 2) 先取外壳 Schema（结构来自 HTTP），再 embed 这个对象 ----
+        // 注意：`{ type: 'page', src }` 这种「页面根自行拉取」的写法在 1.9.4 里不被接受
+        // （校验器报「未注册的顶层属性 src」），所以由宿主 fetch 一次再交给 embed。
+        return fetch(base + "/api/ui/shell", { credentials: "same-origin", cache: "no-cache" })
+          .then(function (shellResponse) {
+            if (shellResponse.status === 401) return showLogin();
+            if (!shellResponse.ok) throw new Error("外壳加载失败（HTTP " + shellResponse.status + "）");
+            return shellResponse.json().then(function (shellSchema) {
+              // ---- 3) 一次 embed：路由表与页面 Schema 仍由内核按 URL 实时取 ----
+              // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部，
+              // 页面 Schema 不依赖它（页面数据一律走各自的 source）
+              return embed(
+                shellSchema,
+                { user: session && session.user ? session.user : "", base: base },
+                base + "/api/ui/routes"
+              );
+            });
+          });
       });
     })
     .catch(function (error) {

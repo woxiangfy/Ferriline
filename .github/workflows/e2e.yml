@@ -4,6 +4,8 @@ name: E2E
 #   - pull_request：最小子集（tls 基础转发 + SNI/ACL/健康检查），只改无关文件时按 paths 跳过；
 #   - schedule：每日全量（4 种常用承载 + 9 个专项场景）；
 #   - workflow_dispatch：手动指定承载，专项场景全跑。
+# 另有一个固定跑在 windows-latest 的最小集 job（tcp-e2e.sh + access-point-e2e.sh），
+# 三种触发都执行，用 Git Bash（shell: bash）验证 Windows 专属路径。
 on:
   workflow_dispatch:
     inputs:
@@ -127,6 +129,37 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: e2e-logs-${{ matrix.script }}
+          path: tests/e2e/out/
+          if-no-files-found: ignore
+
+  # Windows 最小集：日常开发与验收在 Windows，前面的 job 全是 ubuntu-latest，覆盖不到
+  # Windows 专属路径（服务模式、文件锁、Git Bash 参数转换等）。只跑两个脚本，不铺全量矩阵。
+  windows:
+    name: Windows e2e（${{ matrix.script }}）
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [tcp-e2e.sh, access-point-e2e.sh]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # windows-latest 默认是 pwsh；脚本依赖 bash（Git Bash），构建也统一在 bash 下跑
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建（e2e 用调试构建，脚本按 target/debug 取二进制）
+        run: cargo build --all --locked
+      - name: 运行 ${{ matrix.script }}
+        run: bash "tests/e2e/${{ matrix.script }}"
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-windows-${{ matrix.script }}
           path: tests/e2e/out/
           if-no-files-found: ignore
 

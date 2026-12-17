@@ -84,7 +84,7 @@ step() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { echo "  FAIL- $*" >&2; exit 1; }
 hit() { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
-metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
+metric() { v1_body "$ADMIN_BASE/v1/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
 
 TICK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 proc_ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || true; }
@@ -124,6 +124,10 @@ step "准备：接入点 127.0.0.1:$PORT_CARRIER（wss）"
 
 step "启动 echo（TCP/UDP）与服务端"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 || die "设置管理员口令失败"
+# 探针 /v1/healthz 与指标 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token perf-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo-tcp.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_ECHO_UDP" >"$LOGS/echo-udp.log" 2>&1 &
@@ -133,13 +137,12 @@ SERVER_PID=$!
 PIDS+=("$SERVER_PID")
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪"
   sleep 0.3
 done
 
 step "建客户端与 TCP/UDP 隧道"
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 # 压测期间临时放开保护性默认值（与 docs/stress-test-m8.txt 同口径）：
 # 默认 accept_rate_per_tunnel=200 会把突发 2000 连接按设计丢弃、max_streams_per_client=4096

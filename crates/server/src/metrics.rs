@@ -2,7 +2,7 @@
 //!
 //! 这些数一旦只写进日志，线上就再也回答不了「到底发生过几次」——日志会被轮转、
 //! 会被 grep 漏掉，也不会进 Prometheus。凡是需要用来报警的量都放这里，
-//! 由 `admin/health.rs` 的 `/metrics` 输出。
+//! 由 `admin/health.rs` 的 `/v1/metrics` 输出。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

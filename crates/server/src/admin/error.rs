@@ -5,6 +5,7 @@ use super::*;
 use crate::allocator::PortUnavailable;
 
 /// 统一错误体 `{code, message}`
+#[derive(Debug)]
 pub(super) enum ApiError {
     BadRequest(String),
     Unauthorized(String),

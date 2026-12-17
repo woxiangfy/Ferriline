@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 
 // 管理面 Schema 驱动界面（SDUI）冒烟：外壳由 `/api/ui/shell` 渲染、菜单来自路由表、
-// 总览页四块内容都在、六个只读页是表格、写操作页（客户端 / 隧道 / 接入点 / 设置 /
-// 安全策略）的表单动作真的能打通 REST。
-// 与 ui.spec.ts 分开跑（那段验的是经典页），端口不同、各自一份临时库。
+// 总览页四块内容都在、七个只读页是表格、写操作页（客户端 / 隧道 / 接入点 / 设置 /
+// 安全策略 / API 令牌）的表单动作真的能打通 REST；未登录时在同一个外壳里渲染 `/api/ui/login`。
+// 对外探针 `/v1/*` 只认 Bearer 令牌（与 Web Cookie 会话独立），这里只等 Web 外壳 200 即可。
 
 const PORT = Number(process.env.FRL_UI_SDUI_PORT || "18088");
 const PASSWORD = "e2e-Passw0rd";
@@ -23,7 +23,8 @@ async function waitReady(): Promise<void> {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/healthz`);
+      // 等 Web 外壳可访问（旧免鉴权 /healthz 已移除，/v1/healthz 要 Bearer 令牌）
+      const res = await fetch(`http://127.0.0.1:${PORT}/`);
       if (res.status === 200) return;
     } catch {
       // 连接尚未就绪
@@ -38,7 +39,7 @@ test.beforeAll(async () => {
   const config = path.join(workDir, "frl.toml");
   writeFileSync(
     config,
-    `data_dir = "data"\n\n[admin]\nbind = "127.0.0.1:${PORT}"\npath = "/"\nui = "sdui"\n\n[log]\nlevel = "info"\n`,
+    `data_dir = "data"\n\n[admin]\nbind = "127.0.0.1:${PORT}"\npath = "/"\n\n[log]\nlevel = "info"\n`,
   );
   // 国家名单的写入要求 GeoIP 库可用：给一份最小库，安全策略页才能回显已保存的名单
   mkdirSync(path.join(workDir, "data", "geoip"), { recursive: true });
@@ -67,24 +68,31 @@ test.afterAll(async () => {
   if (workDir) rmSync(workDir, { recursive: true, force: true });
 });
 
-test("未登录跳经典界面登录，登录后回到 SDUI 总览", async ({ page }) => {
+async function login(page: import("@playwright/test").Page): Promise<void> {
   await page.goto(`http://127.0.0.1:${PORT}/`);
-  // 新外壳发现 401 会把浏览器送到 /legacy?next=1
-  await expect(page).toHaveURL(/\/legacy\?next=1$/);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
-  // 登录成功后按 next 送回 `/`（本实例 `ui = "sdui"`，即新界面）
+  // 输入框按 label 定位：Budding 的 testId 落在 VTextField 根包装上，不是 <input> 本身
+  await page.getByLabel("用户名", { exact: true }).fill("admin");
+  await page.getByLabel("口令", { exact: true }).fill(PASSWORD);
+  await page.getByTestId("login-btn").click();
+  await expect(page.getByText("近 24 小时流量")).toBeVisible();
+}
+
+test("未登录显示登录页，登录后进入 SDUI 总览", async ({ page }) => {
+  await page.goto(`http://127.0.0.1:${PORT}/`);
+  // 外壳发现 401 后在原地渲染 `/api/ui/login` 下发的登录表单（不再跳转旧页）
+  await expect(page.getByTestId("login-card")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`^http://127\\.0\\.0\\.1:${PORT}/$`));
+  await page.getByLabel("用户名", { exact: true }).fill("admin");
+  await page.getByLabel("口令", { exact: true }).fill(PASSWORD);
+  await page.getByTestId("login-btn").click();
+  await expect(page.getByText("近 24 小时流量")).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`^http://127\\.0\\.0\\.1:${PORT}/$`));
 });
 
 test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
 
-  // 路由表投影出的 9 个菜单项（菜单是唯一来源，不写第二份）
+  // 路由表投影出的 10 个菜单项（菜单是唯一来源，不写第二份）
   const nav = page.locator("aside").first();
   for (const title of [
     "总览",
@@ -92,6 +100,7 @@ test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ pag
     "隧道",
     "接入点",
     "安全策略",
+    "API 令牌",
     "设置",
     "配置快照",
     "连接日志",
@@ -112,10 +121,7 @@ test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ pag
 });
 
 test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」→ 搜索）", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await page.waitForTimeout(800);
 
   // 造一台在线下的普通客户端：内置「服务端自身」的 status 是 local，正好用来区分
@@ -153,11 +159,8 @@ test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」
   await expect(table).toContainText("e2e-filter");
 });
 
-test("安全策略已迁移：竖向标签页就位；经典页还在，两边能互相跳", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+test("安全策略页：竖向标签页就位", async ({ page }) => {
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   // 菜单进安全策略：已经是 Schema 页面（三层合并的说明条 + 五个控制段的竖向标签页）
@@ -207,22 +210,10 @@ test("安全策略已迁移：竖向标签页就位；经典页还在，两边�
     data: { allow_countries: "", deny_countries: "" },
   });
 
-  // 经典界面深链仍然有效（双轨期同一份策略两个界面都能改）
-  await page.goto(`http://127.0.0.1:${PORT}/legacy#/security`);
-  await expect(page.locator("#tabs")).toContainText("安全策略");
-
-  // 经典页顶栏的「新界面」入口（回到 SDUI 的总览，再点菜单进安全策略）
-  await page.click("#sdui-btn");
-  await expect(page).toHaveURL(new RegExp(`:${PORT}/sdui$`));
-  await page.locator("aside").first().getByText("安全策略", { exact: true }).click();
-  await expect(page.getByTestId("security-note")).toBeVisible();
 });
 
-test("六个只读页：菜单切过去就是表格，控制台无报错", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+test("七个只读页：菜单切过去就是表格，控制台无报错", async ({ page }) => {
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   // 监听放在登录之后：未登录时外壳探测 /api/auth/me 必然 401，
@@ -239,6 +230,7 @@ test("六个只读页：菜单切过去就是表格，控制台无报错", async
     ["客户端", "clients-table", "/#/clients"],
     ["隧道", "tunnels-table", "/#/tunnels"],
     ["接入点", "endpoints-table", "/#/endpoints"],
+    ["API 令牌", "api-tokens-table", "/#/api_tokens"],
     ["配置快照", "snapshots-table", "/#/snapshots"],
     ["连接日志", "logs-table", "/#/logs"],
     ["审计", "audit-table", "/#/audit"],
@@ -260,10 +252,7 @@ test("六个只读页：菜单切过去就是表格，控制台无报错", async
 });
 
 test("连接日志与审计：筛选和搜索都在表头弹窗里", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   // 连接日志：结果列表头漏斗 → 三档选项；不再有表格上方的筛选条
@@ -287,10 +276,7 @@ test("连接日志与审计：筛选和搜索都在表头弹窗里", async ({ pa
 });
 
 test("被拒绝的访问能在连接日志里看到（结果=拒绝，带原因）", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   // 造一条本机归属隧道：拒绝 127.0.0.1，并强制把拒绝记进连接日志（tunnel 级三态 = 1）
@@ -375,10 +361,7 @@ test("被拒绝的访问能在连接日志里看到（结果=拒绝，带原因�
 // 全部在浏览器里完成，用来盯住「Schema 里的动作真的能打通 REST」这层——
 // 只测 Schema 形状的话，`action` 写错位置、漏 refreshPage 都测不出来。
 test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/clients`);
@@ -511,10 +494,7 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
 // P2 第二刀：隧道页的写操作（新建 → 编辑 → 停用 → 删除）。
 // 顺带盯住「客户端下拉走 /api/clients 远程选项」这条——选不出来的话创建必失败。
 test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/tunnels`);
@@ -735,10 +715,7 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
 // 接入点写接口返回的是「重载报告」，是否真的在听以状态列（running / stopped）为准——
 // 所以这里每一步都核对表格里的状态，而不是只看「保存成功」的提示。
 test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → 重载监听", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/endpoints`);
@@ -795,10 +772,7 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
 // 之前在调试脚本里验过，正式化时同时盯住「数值以字符串进出」这条——
 // number 组件会把空初值变成 0，这里必须还是 input-text。
 test("设置页写操作：改日志保留生效；口令两次不一致被本地拦住", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/settings`);
@@ -834,10 +808,7 @@ test("设置页写操作：改日志保留生效；口令两次不一致被本�
 // 安全策略页：继承语义由服务端归一化承担（等于基线的值自动并入 reset 回到继承），
 // 所以这条链在浏览器里只做「改 → 存 → 读回」，再用 strict 的 422 验一次错误提示。
 test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部覆盖 → 切预设 → strict 拒绝放宽", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   await page.goto(`http://127.0.0.1:${PORT}/#/security`);
@@ -928,10 +899,7 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
 // 配置快照：差异预览（服务端算好给行）+ 回滚（确认后精确恢复）。
 // 放在最后一条：回滚会改配置，前面的用例不受影响。
 test("配置快照：差异预览与回滚", async ({ page }) => {
-  await page.goto(`http://127.0.0.1:${PORT}/`);
-  await page.fill("#login-user", "admin");
-  await page.fill("#login-pass", PASSWORD);
-  await page.click("#login-btn");
+  await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
   // 不依赖前面的用例留下多少快照：自己造两次设置变更（每次变更留一份快照）

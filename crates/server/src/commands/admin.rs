@@ -73,7 +73,13 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
 
     println!("管理面入口：{scheme}://{}{prefix}/", config.admin.bind);
     println!("  前缀文件：{}（0600）", file.display());
-    println!("  前缀之外一律直接断连（含 /healthz、/metrics）：探针与抓取也要带上前缀");
+    println!(
+        "  前缀之外一律直接断连；旧免鉴权探针已移除：探针/抓取改用 {prefix}/v1/healthz、\
+         {prefix}/v1/metrics，并带 Bearer 令牌（Bearer 与 Web Cookie 会话完全独立）"
+    );
+    println!(
+        "  创建令牌：frl api-token create --name <名称> --scope health:read（探活）/ --scope metrics:read（指标）"
+    );
     if explicit == "auto" {
         println!("  重置：frl admin path --reset（旧链接立即失效，需同步改探针/监控/反代）");
     }
@@ -81,18 +87,23 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
     match hint {
         None => {}
         Some("docker") => println!(
-            "\n# docker healthcheck\n\
-             HEALTHCHECK CMD-SHELL curl -fsS \"{scheme}://127.0.0.1:{port}{prefix}/healthz\" || exit 1"
+            "\n# docker healthcheck（先在容器内创建令牌并写入 secret 文件，例如 /run/secrets/frl_health）\n\
+             #   frl api-token create --name docker-health --scope health:read | tail -n 1 > /run/secrets/frl_health\n\
+             HEALTHCHECK CMD-SHELL curl -fsS -H \"Authorization: Bearer $(cat /run/secrets/frl_health)\" \"{scheme}://127.0.0.1:{port}{prefix}/v1/healthz\" || exit 1"
         ),
         Some("k8s") => println!(
-            "\n# k8s 探针必须用 exec：httpGet.path 是静态字段，塞不进随机前缀\n\
+            "\n# k8s 探针必须用 exec：httpGet 不能带 Authorization 头，且 path 是静态字段塞不进随机前缀\n\
+             # 令牌放 Secret → 环境变量 FRL_API_TOKEN（值取 frl api-token create 的输出）\n\
              livenessProbe:\n\
              \x20 exec:\n\
-             \x20   command: [\"sh\", \"-c\", \"curl -fsS {scheme}://127.0.0.1:{port}{prefix}/healthz\"]"
+             \x20   command: [\"sh\", \"-c\", \"curl -fsS -H \\\"Authorization: Bearer $FRL_API_TOKEN\\\" {scheme}://127.0.0.1:{port}{prefix}/v1/healthz\"]"
         ),
         Some("prometheus") => println!(
-            "\n# prometheus scrape_configs\n\
-             metrics_path: \"{prefix}/metrics\"\n\
+            "\n# prometheus scrape_configs（scope 需含 metrics:read；credentials_file 里是令牌原文）\n\
+             metrics_path: \"{prefix}/v1/metrics\"\n\
+             authorization:\n\
+             \x20 type: Bearer\n\
+             \x20 credentials_file: /etc/prometheus/frl_token\n\
              static_configs:\n\
              \x20 - targets: [\"<host>:{port}\"]"
         ),
@@ -101,8 +112,8 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
 
     // 容器里 `data_dir` 可能与宿主机不同，所以给出「按文件拼」的通用写法
     println!(
-        "\n# 通用写法（路径含随机值，只能先取前缀再拼 URL）\n\
-         curl -fsS \"{scheme}://127.0.0.1:{port}/$(cat {})/healthz\"",
+        "\n# 通用写法（路径含随机值，只能先取前缀再拼 URL；令牌按 scope 创建后用环境变量传入）\n\
+         curl -fsS -H \"Authorization: Bearer $FRL_API_TOKEN\" \"{scheme}://127.0.0.1:{port}/$(cat {})/v1/healthz\"",
         // Windows 上 display() 是反斜杠，粘进 bash 会变成转义；统一成正斜杠
         file.display().to_string().replace('\\', "/")
     );

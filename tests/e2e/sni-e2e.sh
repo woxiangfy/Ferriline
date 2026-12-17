@@ -86,6 +86,10 @@ step "启动 echo / 服务端"
 # 管理面登录要口令；CLI 直接写库，所以必须在服务端启动前设好
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败：$(cat "$LOGS/pass.log")"
+# 探针 /v1/healthz 与指标 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 "$FRL" --config frl.toml echo --udp --listen "127.0.0.1:$PORT_UDP_ECHO" >"$LOGS/echo-udp.log" 2>&1 &
@@ -94,14 +98,13 @@ PIDS+=($!)
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "服务端未就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
 ok "服务端就绪"
 
 step "管理面登录：签发接入码与隧道"
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client sni-a) || die "建客户端失败"
 [ -n "$INVITE" ] || die "未解析到接入码"
@@ -193,7 +196,7 @@ PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
 while :; do
-  metrics=$(body "http://127.0.0.1:$PORT_ADMIN/metrics")
+  metrics=$(v1_body "$ADMIN_BASE/v1/metrics")
   # 两个条件都要：隧道监听在「会话注册」之前就已经 running，只等 running 会抢跑，
   # 随后 SNI 分流以「客户端不在线」拒掉连接，计数断言必挂（CI 上实测 4ms 的窗口）
   # 在线数按客户端去重：同一客户端会并行持有 tcp 族与 udp 族两条会话，等「会话 = 1」会永久不满足
@@ -214,10 +217,10 @@ wait_client_tunnels "$LOGS/client.log" 11 || die "客户端未在 ${WAIT_SECS}s 
 # 后续 SNI 断言靠它发 ClientHello：缺了会表现为「计数一直是 0」，先给个明确报错
 command -v openssl >/dev/null 2>&1 || die "缺少 openssl（sni 分流验收要用它发 ClientHello）"
 
-metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | head -1; }
+metric() { v1_body "$ADMIN_BASE/v1/metrics" | grep -F "$1" | head -1; }
 total_of() { metric "frl_tunnel_total{tunnel=\"$1\"" | awk '{print $2}'; }
 metric_num() {
-  body "http://127.0.0.1:$PORT_ADMIN/metrics" | grep -F "$1" | grep -v '^#' | head -1 | awk '{print $2}'
+  v1_body "$ADMIN_BASE/v1/metrics" | grep -F "$1" | grep -v '^#' | head -1 | awk '{print $2}'
 }
 reason_count() { metric_num "frl_tunnel_dropped_reason_total{tunnel=\"$1\",kind=\"sni\",reason=\"$2\"}"; }
 
@@ -357,7 +360,7 @@ ok "隧道 5（连续两次真实连接失败）health=0"
 # 零流量隧道没有证据，必须保持 unknown：指标里根本不输出这一行，而不是假装 up
 [ -z "$(metric 'frl_tunnel_healthy{tunnel="6"' || true)" ] \
   || die "零流量隧道不应有健康结论，实际：$(metric 'frl_tunnel_healthy{tunnel="6"')"
-ok "零流量隧道保持 unknown（/metrics 不输出）"
+ok "零流量隧道保持 unknown（/v1/metrics 不输出）"
 
 "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP" --bytes 65536 --conns 1 >"$LOGS/bench2.log" 2>&1 \
   || die "健康判定期间正常隧道反而不可用：$(tail -n 5 "$LOGS/bench2.log")"

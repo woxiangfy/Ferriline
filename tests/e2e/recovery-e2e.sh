@@ -75,7 +75,7 @@ ok()   { echo "  ok  - $*"; }
 die()  { echo "  FAIL- $*" >&2; exit 1; }
 hit()  { curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$1" 2>/dev/null || true; }
 body() { curl -s --max-time 3 "$1" 2>/dev/null || true; }
-metric() { body "http://127.0.0.1:$PORT_ADMIN/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
+metric() { v1_body "$ADMIN_BASE/v1/metrics" | tr -d '\r' | awk -v key="$1" '$1==key {print $2}'; }
 
 cd "$RUN"
 cat > frl.toml <<EOF
@@ -94,7 +94,7 @@ start_server() {
   SERVER_PID=$!
   PIDS+=($SERVER_PID)
   local deadline=$((SECONDS + WAIT_SECS))
-  until [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+  until [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
     [ "$SECONDS" -lt "$deadline" ] || die "服务端未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server-$1.log")"
     sleep 0.3
   done
@@ -109,8 +109,8 @@ stop_server() {
   done
   wait "$SERVER_PID" 2>/dev/null || true
   deadline=$((SECONDS + 5))
-  while [ "$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
-    [ "$SECONDS" -lt "$deadline" ] || die "服务端停止后 /healthz 仍可访问"
+  while [ "$(v1_hit "$ADMIN_BASE/v1/healthz")" = "200" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || die "服务端停止后 /v1/healthz 仍可访问"
     sleep 0.2
   done
 }
@@ -120,6 +120,10 @@ step "准备：接入点 127.0.0.1:$PORT_AP、管理员口令、echo"
   || die "接入点监听设置失败：$(cat "$LOGS/endpoint.log")"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置管理员口令失败"
+# 探针 /v1/healthz 与指标 /v1/metrics 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read metrics:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 "$FRL" --config frl.toml echo --listen "127.0.0.1:$PORT_ECHO" >"$LOGS/echo.log" 2>&1 &
 PIDS+=($!)
 
@@ -127,7 +131,6 @@ step "首次启动并造数据"
 start_server 1
 ok "服务端就绪"
 
-. "$ROOT/tests/e2e/lib/admin.sh"
 admin_login || die "管理面登录失败"
 INVITE=$(create_client e2e-r) || die "建客户端失败"
 create_tunnel e2e-r t1 tcp "127.0.0.1:$PORT_ECHO" "$PORT_TUNNEL" >"$LOGS/tunnel.log" 2>&1 \
@@ -167,7 +170,7 @@ ok "$(grep 'schema 版本：' "$LOGS/check-backup.log" | head -n 1)"
 
 step "停服 → 无 --force 的恢复必须被拒绝"
 stop_server
-ok "服务端已停止（/healthz 不再 200）"
+ok "服务端已停止（/v1/healthz 不再 200）"
 if "$FRL" --config frl.toml db restore --in "$BACKUP" >"$LOGS/restore-noforce.log" 2>&1; then
   die "目标库已存在，未加 --force 竟然恢复成功"
 fi

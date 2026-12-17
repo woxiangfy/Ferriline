@@ -23,6 +23,7 @@ async fn temp_store() -> (Store, std::path::PathBuf) {
     (store, dir)
 }
 
+mod api_tokens;
 mod audit;
 mod clients;
 mod endpoints;

@@ -61,7 +61,7 @@ impl Handle {
 
     /// 最近一次心跳（UTC 毫秒；观测接口尚未接线，目前没有生产消费方）
     ///
-    /// 保留读口给后续的观测（如 `/metrics` 导出）；是否导出属于指标契约变更，
+    /// 保留读口给后续的观测（如 `/v1/metrics` 导出）；是否导出属于指标契约变更，
     /// 待定，所以先单独挂 allow，不影响 `dead_code` 对其它代码挡门禁。
     #[allow(dead_code)]
     pub fn heartbeat_at(&self) -> i64 {

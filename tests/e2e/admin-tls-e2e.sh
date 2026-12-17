@@ -5,8 +5,8 @@
 #   1. `[admin] tls = true` 时只监听 HTTPS：明文请求打同一端口拿不到任何响应；
 #   2. 会话 Cookie 带 `Secure`（TLS 下不加，等于把 sid 暴露在明文回程里）；
 #   3. 启动日志打印的 SHA-256 指纹与证书文件一致（自签唯一的信任锚）；
-#   4. 默认 `tls = false` 行为不变（明文 healthz 仍 200）——回归由 tcp-e2e.sh 覆盖，
-#      这里只断言「不配置时不生成 admin_tls 目录」。
+#   4. 默认 `tls = false` 行为不变（明文 /v1/healthz 带 Bearer 仍 200）——回归由 tcp-e2e.sh
+#      覆盖，这里只断言「不配置时不生成 admin_tls 目录」。
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -59,7 +59,8 @@ ok()   { echo "  ok  - $*"; }
 die()  { echo "  FAIL- $*" >&2; exit 1; }
 # curl 失败时 `-w` 自己会输出 000；再 `|| echo 000` 会拼成 000000（这个坑踩过一次）
 hit()  { curl -s  -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true; }
-hitk() { curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || true; }
+# 探针 /v1/healthz 只认 Bearer 令牌（与 Cookie 会话完全独立）
+hitk() { curl -sk -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer ${API_TOKEN:-}" "$1" 2>/dev/null || true; }
 
 cd "$RUN"
 cat > frl.toml <<EOF
@@ -77,19 +78,23 @@ EOF
 step "准备"
 "$FRL" --config frl.toml admin set-password --password "e2e-Passw0rd" >"$LOGS/pass.log" 2>&1 \
   || die "设置口令失败"
+# 探针 /v1/healthz 只认 Bearer 令牌：CLI 现场建一条（明文只打印一次）
+. "$ROOT/tests/e2e/lib/admin.sh"
+API_TOKEN=$(create_api_token e2e-probe health:read)
+[ -n "$API_TOKEN" ] || die "创建 API 令牌失败"
 # ADR-015：接入方式跟着接入点走；本脚本只测管理面 TLS，不动接入点。
 "$FRL" --config frl.toml server >"$LOGS/server.log" 2>&1 &
 PIDS+=($!)
 
 deadline=$((SECONDS + WAIT_SECS))
-until [ "$(hitk "https://127.0.0.1:$PORT_ADMIN/healthz")" = "200" ]; do
+until [ "$(hitk "https://127.0.0.1:$PORT_ADMIN/v1/healthz")" = "200" ]; do
   [ "$SECONDS" -lt "$deadline" ] || die "HTTPS 管理面未在 ${WAIT_SECS}s 内就绪：$(tail -n 20 "$LOGS/server.log")"
   sleep 0.3
 done
-ok "HTTPS /healthz → 200"
+ok "HTTPS /v1/healthz（Bearer）→ 200"
 
 step "只监听 HTTPS：明文打同一端口必须拿不到响应"
-code=$(hit "http://127.0.0.1:$PORT_ADMIN/healthz")
+code=$(hit "http://127.0.0.1:$PORT_ADMIN/v1/healthz")
 case "$code" in
   000|400|404) : ;;   # TLS 端口收到明文通常直接断开（000）；个别 curl 会给出 400
   *) die "明文请求竟返回 $code：管理面可能同时在监听 HTTP" ;;

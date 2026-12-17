@@ -4,8 +4,10 @@
 //! 冲突（端口被占、同名）用 [`TunnelConflict`] / [`ColumnConflict`] 表达，参数非法用
 //! [`TunnelInvalid`] 表达，供 REST 层分别映射为 409 / 422，而不是笼统的 500。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -275,6 +277,9 @@ pub struct ConnLogRow {
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// API 令牌 `last_used_*` 写库节流：同一令牌最多每 60 秒写一次。
+    /// 挂在库实例上而不是进程全局静态，避免同进程多个库（测试）的令牌 id 互相干扰。
+    token_touch: Arc<Mutex<HashMap<i64, Instant>>>,
 }
 
 /// 审计条目（写入用）
@@ -490,7 +495,10 @@ impl Store {
         reject_legacy_schema(&pool).await?;
         MIGRATOR.run(&pool).await.context("执行数据库迁移失败")?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            token_touch: Arc::new(Mutex::new(HashMap::new())),
+        };
         store.ensure_local_client().await?;
         store.seed_bridge_endpoints().await?;
         Ok(store)
@@ -510,6 +518,7 @@ fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+mod api_tokens;
 mod audit;
 pub mod backup;
 mod bundle;
@@ -522,6 +531,7 @@ mod snapshots;
 mod traffic;
 mod tunnels;
 
+pub use api_tokens::{ApiTokenNameTaken, ApiTokenRow};
 pub use endpoints::{validate_listen, validate_methods};
 pub use logs::ConnLogFilter;
 pub use schedules::{

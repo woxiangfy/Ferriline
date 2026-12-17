@@ -32,7 +32,7 @@ pub fn validate_prefix(raw: &str) -> Result<()> {
     if token.starts_with('-') {
         anyhow::bail!("不能以 `-` 开头");
     }
-    for reserved in ["api", "healthz", "readyz", "metrics", "favicon"] {
+    for reserved in ["api", "v1", "healthz", "readyz", "metrics", "favicon"] {
         if token.starts_with(reserved) {
             anyhow::bail!("不能以 `{reserved}` 开头（容易与标准路径混淆）");
         }
