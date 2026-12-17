@@ -10,9 +10,7 @@ pub(super) async fn patch_security(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let object = body
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let object = json_object(&body)?;
     // 允许只读的 TOML 项被显式拒绝，避免管理员以为改成功了
     for key in ["allow_insecure", "allow_plaintext_token"] {
         if object.contains_key(key) {

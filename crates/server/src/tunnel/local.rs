@@ -45,6 +45,7 @@ struct Inflight {
 impl Inflight {
     fn try_acquire(ctx: &TunnelCtx) -> Option<Self> {
         let limit = ctx
+            .shared
             .security
             .current()
             .settings
@@ -82,33 +83,41 @@ pub(super) async fn forward(
     // 本机归属没有会话，不设闸门就会成为唯一不受并发约束的形态——一个公网端口
     // 打满 fd 足以拖垮整个进程。这里复用同一个设置值，只把计数维度换成「这条隧道」。
     let Some(_inflight) = Inflight::try_acquire(ctx) else {
-        ctx.counters.drop_inc(DropReason::Quota);
+        ctx.shared.counters.drop_inc(DropReason::Quota);
         return (
             0,
             0,
             false,
             Err(anyhow!(
                 "本机隧道在途连接已达上限（max_streams_per_client={}）",
-                ctx.security.current().settings.max_streams_per_client
+                ctx.shared
+                    .security
+                    .current()
+                    .settings
+                    .max_streams_per_client
             )),
         );
     };
 
     // 每次连接都读一次目标：管理面改目标后，后续连接立刻走新地址
     let (host, port) = {
-        let guard = ctx.target.read().unwrap_or_else(|err| err.into_inner());
+        let guard = ctx
+            .shared
+            .target
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
         (guard.0.clone(), guard.1)
     };
     let target = format!("{host}:{port}");
 
     let mut upstream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
         Ok(Ok(upstream)) => {
-            ctx.health.note_connect_ok();
+            ctx.shared.health.note_connect_ok();
             upstream
         }
         Ok(Err(err)) => {
             if frl_proto::target::counts_as_unreachable(&err) {
-                ctx.health.note_connect_fail();
+                ctx.shared.health.note_connect_fail();
             }
             return (
                 0,
@@ -119,20 +128,21 @@ pub(super) async fn forward(
         }
         Err(_) => {
             // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
-            ctx.health.note_connect_fail();
+            ctx.shared.health.note_connect_fail();
             return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
         }
     };
     upstream.set_nodelay(true).ok();
 
-    let Ok(tunnel_id) = u32::try_from(ctx.tunnel_id) else {
+    let Ok(tunnel_id) = u32::try_from(ctx.shared.tunnel_id) else {
         return (0, 0, false, Err(anyhow!("隧道 id 超出 u32 范围")));
     };
     // 与远端路径同一套地址：访客实际连到的地址（NAT 后也准确），失败时退回监听端口
     let local = public
         .local_addr()
-        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.public_port)));
-    let prefix = StreamHead::tcp(tunnel_id, ctx.policy.proxy_mode(), peer, local).proxy_prefix();
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)));
+    let prefix =
+        StreamHead::tcp(tunnel_id, ctx.shared.policy.proxy_mode(), peer, local).proxy_prefix();
     if let Some(prefix) = prefix
         && let Err(err) = upstream.write_all(&prefix).await
     {
@@ -149,8 +159,8 @@ pub(super) async fn forward(
         public,
         upstream,
         frl_transport::HALF_CLOSE_IDLE,
-        ctx.policy.rate_bps(),
-        ctx.cancel.clone(),
+        ctx.shared.policy.rate_bps(),
+        ctx.shared.cancel.clone(),
     )
     .await;
     let (bytes_in, bytes_out) = match &copied {
@@ -159,7 +169,7 @@ pub(super) async fn forward(
     };
     if matches!(&copied, Ok(report) if report.stalled) {
         tracing::warn!(
-            tunnel_id = ctx.tunnel_id,
+            tunnel_id = ctx.shared.tunnel_id,
             %peer,
             target = %target,
             bytes_in,
@@ -192,7 +202,11 @@ pub(super) async fn forward(
 /// UDP 隧道的健康一律 `unknown`，不做快速拒绝。
 pub(crate) async fn connect_udp(ctx: &crate::udp::UdpCtx) -> Result<tokio::net::UdpSocket> {
     let (host, port) = {
-        let guard = ctx.target.read().unwrap_or_else(|err| err.into_inner());
+        let guard = ctx
+            .shared
+            .target
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
         (guard.0.clone(), guard.1)
     };
     let target = format!("{host}:{port}");

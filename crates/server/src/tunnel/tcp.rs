@@ -95,37 +95,17 @@ pub(crate) async fn open_tunnel_stream(
     ))
 }
 
-/// 一条隧道监听的上下文
+/// 一条 TCP / SNI 隧道监听的私有部件（共享运行态在 [`TunnelShared`]）
+///
+/// 身份、计数、策略、目标、健康、并发上限、拒绝入表与取消令牌都收在共享体里，
+/// supervisor 热更新直接改共享体；这里只留 TCP 侧准入独有的两项。
 pub(super) struct TunnelCtx {
-    pub(super) tunnel_id: i64,
-    pub(super) client_id: i64,
-    pub(super) client_name: String,
-    pub(super) public_port: u16,
-    pub(super) registry: Registry,
-    pub(super) connlog: ConnLogger,
-    pub(super) counters: Arc<TunnelCounters>,
-    pub(super) security: Arc<Security>,
+    pub(super) shared: Arc<TunnelShared>,
+    /// 每隧道 accept 限速（TCP accept 与 SNI 分流共用同一套准入闸门）
     pub(super) rate: Arc<AcceptRate>,
-    pub(super) policy: Arc<SourcePolicy>,
-    pub(super) health: Arc<super::health::HealthCell>,
-    pub(super) geo: Arc<crate::geo::GeoStore>,
-    pub(super) kind: String,
-    /// 归属是「服务端自身」：不找客户端会话，直接连 `target`（见 `tunnel/local.rs`）
-    pub(super) local: bool,
-    /// 当前目标（本地隧道每次连接都读它，改目标无需重建监听）
-    pub(super) target: Arc<StdRwLock<(String, u16)>>,
-    /// 隧道级并发连接上限（`0` = 不限）；管理面改完热生效，不必重建监听
-    pub(super) max_conns: Arc<std::sync::atomic::AtomicUsize>,
-    /// 拒绝连接入表：开关（全局 + 隧道三态合成）与 60s 汇总窗口，与数据面共享
-    pub(super) reject_log: Arc<super::reject::RejectLog>,
     /// 本机归属的在途连接计数：远端按客户端会话结算配额，本机没有会话，
     /// 只能按隧道计（见 `tunnel/local.rs` 的 `Inflight`）。远端隧道恒为 0。
     pub(super) local_inflight: Arc<std::sync::atomic::AtomicU64>,
-    /// 隧道级取消令牌：停用 / 删除 / 改端口时取消，**在途连接随之强制收尾**
-    ///
-    /// 监听停止只是「不再接新连接」，已建立的数据流不在 accept 循环里；不把令牌带到
-    /// 转发任务，被关掉的隧道会继续传到对端关闭为止。
-    pub(super) cancel: CancellationToken,
 }
 
 /// 在途连接计数：随转发任务结束自动减一
@@ -237,12 +217,12 @@ const REBIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub(super) fn spawn_accept(
     ctx: Arc<TunnelCtx>,
     listener: TcpListener,
-    cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // 第一次用 reconcile 里已经 bind 好的监听，之后的重建自己重新 bind
+        let cancel = ctx.shared.cancel.clone();
         let mut pending = Some(listener);
-        let restarts = supervise(&cancel, ctx.tunnel_id, {
+        let restarts = supervise(&cancel, ctx.shared.tunnel_id, {
             let ctx = Arc::clone(&ctx);
             let cancel = cancel.clone();
             move || {
@@ -251,11 +231,11 @@ pub(super) fn spawn_accept(
                 let bound = match pending.take() {
                     Some(listener) => Some(listener),
                     None => {
-                        let bind = format!("0.0.0.0:{}", ctx.public_port);
+                        let bind = format!("0.0.0.0:{}", ctx.shared.public_port);
                         match bind_listener(&bind) {
                             Ok(listener) => {
                                 tracing::info!(
-                                    tunnel_id = ctx.tunnel_id,
+                                    tunnel_id = ctx.shared.tunnel_id,
                                     %bind,
                                     "隧道监听已重建"
                                 );
@@ -263,7 +243,7 @@ pub(super) fn spawn_accept(
                             }
                             Err(err) => {
                                 tracing::debug!(
-                                    tunnel_id = ctx.tunnel_id,
+                                    tunnel_id = ctx.shared.tunnel_id,
                                     %bind,
                                     error = %err,
                                     "重建隧道监听失败，退避后重试"
@@ -288,7 +268,7 @@ pub(super) fn spawn_accept(
         .await;
         if restarts > 0 {
             tracing::warn!(
-                tunnel_id = ctx.tunnel_id,
+                tunnel_id = ctx.shared.tunnel_id,
                 restarts,
                 "隧道 accept 任务曾被重建（查看上方的 panic / 异常退出日志）"
             );
@@ -348,9 +328,9 @@ pub(super) async fn accept_loop(
     cancel: CancellationToken,
 ) {
     tracing::info!(
-        tunnel_id = ctx.tunnel_id,
-        client = %ctx.client_name,
-        port = ctx.public_port,
+        tunnel_id = ctx.shared.tunnel_id,
+        client = %ctx.shared.client_name(),
+        port = ctx.shared.public_port,
         "隧道已监听公网端口"
     );
     loop {
@@ -371,7 +351,7 @@ pub(super) async fn accept_loop(
                 tokio::spawn(async move {
                     if let Err(err) = forward(&ctx, socket, peer, slot).await {
                         tracing::debug!(
-                            tunnel_id = ctx.tunnel_id,
+                            tunnel_id = ctx.shared.tunnel_id,
                             %peer,
                             error = %err,
                             "公网连接结束"
@@ -380,12 +360,12 @@ pub(super) async fn accept_loop(
                 });
             }
             Err(err) => {
-                tracing::warn!(tunnel_id = ctx.tunnel_id, error = %err, "公网端口 accept 失败");
+                tracing::warn!(tunnel_id = ctx.shared.tunnel_id, error = %err, "公网端口 accept 失败");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
-    tracing::info!(tunnel_id = ctx.tunnel_id, "隧道监听已停止");
+    tracing::info!(tunnel_id = ctx.shared.tunnel_id, "隧道监听已停止");
 }
 
 /// 一道闸门的结论
@@ -429,13 +409,24 @@ impl Gate {
 /// 2. 并发槽原子预占：失败同样不消耗 accept 令牌；
 /// 3. accept 限速最后：只统计真正会进入转发的连接。
 pub(super) fn admit(ctx: &TunnelCtx, peer: SocketAddr) -> Option<AdmitSlot> {
-    let per_sec = ctx.security.current().settings.accept_rate_per_tunnel;
-    let max = ctx.max_conns.load(Ordering::Relaxed);
-    if let Some(gate) = policy_gate(&ctx.policy, &ctx.health, &ctx.geo, &ctx.security, peer) {
+    let per_sec = ctx
+        .shared
+        .security
+        .current()
+        .settings
+        .accept_rate_per_tunnel;
+    let max = ctx.shared.max_conns.load(Ordering::Relaxed);
+    if let Some(gate) = policy_gate(
+        &ctx.shared.policy,
+        &ctx.shared.health,
+        &ctx.shared.geo,
+        &ctx.shared.security,
+        peer,
+    ) {
         reject_gate(ctx, peer, gate, max, per_sec);
         return None;
     }
-    let Some(slot) = AdmitSlot::reserve(Arc::clone(&ctx.counters), max) else {
+    let Some(slot) = AdmitSlot::reserve(Arc::clone(&ctx.shared.counters), max) else {
         reject_gate(ctx, peer, Gate::TunnelLimit, max, per_sec);
         return None;
     };
@@ -481,19 +472,19 @@ fn policy_gate(
 
 /// 被闸门拒绝的连接：计数、按原因打日志、按开关注入拒绝日志
 fn reject_gate(ctx: &TunnelCtx, peer: SocketAddr, gate: Gate, max: usize, per_sec: u32) {
-    ctx.counters.drop_inc(gate.reason());
+    ctx.shared.counters.drop_inc(gate.reason());
     match gate {
         Gate::Acl(verdict) => {
             tracing::debug!(
-                tunnel_id = ctx.tunnel_id,
+                tunnel_id = ctx.shared.tunnel_id,
                 %peer,
                 "来源地址不在隧道允许范围，已拒绝"
             );
             // 拒绝入表：默认关，开启时按「隧道 × 规则」60s 汇总（见 `tunnel/reject.rs`）
             if let Some(key) = super::reject::RejectKey::of_acl(verdict)
-                && let Some(text) = ctx.reject_log.note(key, now_ms())
+                && let Some(text) = ctx.shared.reject_log.note(key, now_ms())
             {
-                ctx.connlog.record(denied_entry(ctx, peer, text));
+                ctx.shared.connlog.record(denied_entry(ctx, peer, text));
             }
         }
         // 国家拒绝的日志在 `note_country_denied` 里按 60s 窗口节流（含全局/隧道归属），
@@ -501,34 +492,37 @@ fn reject_gate(ctx: &TunnelCtx, peer: SocketAddr, gate: Gate, max: usize, per_se
         // 记录与控制台日志**共用同一道窗口**，因此不会出现「日志说首次、库里说 36 次」。
         Gate::Geo(verdict) => {
             let note = ctx
+                .shared
                 .policy
-                .note_country_denied(ctx.tunnel_id, peer, &verdict);
+                .note_country_denied(ctx.shared.tunnel_id, peer, &verdict);
             // 先看开关再拼文案：关闭时不分配任何字符串
-            if ctx.reject_log.enabled()
+            if ctx.shared.reject_log.enabled()
                 && let Some(note) = note
             {
-                ctx.connlog.record(denied_entry(ctx, peer, note.text()));
+                ctx.shared
+                    .connlog
+                    .record(denied_entry(ctx, peer, note.text()));
             }
         }
         Gate::TargetDown => tracing::debug!(
-            tunnel_id = ctx.tunnel_id,
+            tunnel_id = ctx.shared.tunnel_id,
             %peer,
             "目标不可用，已快速拒绝连接"
         ),
         // 超限是「容量问题」而不是「攻击信号」，逐连接 warn 会自己变成日志放大器；
         // 告警走 `frl_tunnel_dropped_reason_total{reason="tunnel_limit"}`
         Gate::TunnelLimit => tracing::debug!(
-            tunnel_id = ctx.tunnel_id,
+            tunnel_id = ctx.shared.tunnel_id,
             %peer,
             max,
-            active = ctx.counters.active.load(Ordering::Relaxed),
+            active = ctx.shared.counters.active.load(Ordering::Relaxed),
             "隧道并发连接已达上限，已拒绝连接"
         ),
         // 与 TargetDown / TunnelLimit 同档：accept 限速默认 200/秒（`Balanced` 预设），
         // ACL 未配置时一次端口扫描就能把它打满，逐连接 warn 是这套代码里最吵的一条路径。
         // 告警交给 `frl_tunnel_dropped_reason_total{reason="rate_limit"}`
         Gate::RateLimit => tracing::debug!(
-            tunnel_id = ctx.tunnel_id,
+            tunnel_id = ctx.shared.tunnel_id,
             %peer,
             per_sec,
             "公网 accept 速率超限，已丢弃连接"
@@ -540,7 +534,7 @@ fn reject_gate(ctx: &TunnelCtx, peer: SocketAddr, gate: Gate, max: usize, per_se
 ///
 /// 与转发结束那条共用 `connection_logs`，用 `stage` 区分（见 [`ConnLogEntry::denied`]）。
 pub(super) fn denied_entry(ctx: &TunnelCtx, peer: SocketAddr, text: String) -> ConnLogEntry {
-    ConnLogEntry::denied(ctx.tunnel_id, ctx.client_id, peer, text)
+    ConnLogEntry::denied(ctx.shared.tunnel_id, ctx.shared.client_id, peer, text)
 }
 
 /// 闸门测试输入（把生产里分成三步的「策略判定 → 并发槽 → 限速」串起来做单测）
@@ -630,7 +624,7 @@ pub(super) async fn forward(
 
     let result = async {
         // 本机归属：没有客户端会话可开，服务端自己连目标（`tunnel/local.rs`）
-        if ctx.local {
+        if ctx.shared.local {
             let (copied_in, copied_out, local_entered, outcome) =
                 super::local::forward(ctx, public, peer, slot).await;
             bytes_in = copied_in;
@@ -638,30 +632,33 @@ pub(super) async fn forward(
             entered = local_entered;
             return outcome;
         }
-        let tunnel_id = u32::try_from(ctx.tunnel_id).context("隧道 id 超出 u32 范围")?;
+        let tunnel_id = u32::try_from(ctx.shared.tunnel_id).context("隧道 id 超出 u32 范围")?;
         // 真实来源地址随流头下发：客户端据此在连上内网目标后写一段 PROXY 前缀。
         // `local_addr` 是访客实际连到的地址（NAT 后也准确），失败时退回监听端口。
         let local = public
             .local_addr()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.public_port)));
-        let head = StreamHead::tcp(tunnel_id, ctx.policy.proxy_mode(), peer, local).encode();
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)));
+        let head = StreamHead::tcp(tunnel_id, ctx.shared.policy.proxy_mode(), peer, local).encode();
         // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条重试一次。
         // 此处失败都还没写出任何业务字节，因此能安全重试；对应原因计入 dropped。
-        let (tunnel, _slot) = match open_tunnel_stream(&ctx.registry, ctx.client_id, &head).await {
-            Ok(opened) => opened,
-            Err(OpenError::Offline) => {
-                ctx.counters.drop_inc(DropReason::Offline);
-                bail!("客户端 {} 不在线", ctx.client_name)
-            }
-            Err(OpenError::Quota) => {
-                ctx.counters.drop_inc(DropReason::Quota);
-                bail!("客户端 {} 并发流已达上限", ctx.client_name)
-            }
-            Err(OpenError::OpenStream(err)) => {
-                ctx.counters.drop_inc(DropReason::OpenStream);
-                return Err(err.context(format!("客户端 {} 开流失败", ctx.client_name)));
-            }
-        };
+        let (tunnel, _slot) =
+            match open_tunnel_stream(&ctx.shared.registry, ctx.shared.client_id, &head).await {
+                Ok(opened) => opened,
+                Err(OpenError::Offline) => {
+                    ctx.shared.counters.drop_inc(DropReason::Offline);
+                    bail!("客户端 {} 不在线", ctx.shared.client_name())
+                }
+                Err(OpenError::Quota) => {
+                    ctx.shared.counters.drop_inc(DropReason::Quota);
+                    bail!("客户端 {} 并发流已达上限", ctx.shared.client_name())
+                }
+                Err(OpenError::OpenStream(err)) => {
+                    ctx.shared.counters.drop_inc(DropReason::OpenStream);
+                    return Err(
+                        err.context(format!("客户端 {} 开流失败", ctx.shared.client_name()))
+                    );
+                }
+            };
 
         // 到这里才算「真的开了一条流」：`active`/`total` 从这一刻开始计。
         // 放在函数开头会把「客户端离线、配额用尽、开流失败」也当成连接，
@@ -680,8 +677,8 @@ pub(super) async fn forward(
             tunnel,
             public,
             frl_transport::HALF_CLOSE_IDLE,
-            ctx.policy.rate_bps(),
-            ctx.cancel.clone(),
+            ctx.shared.policy.rate_bps(),
+            ctx.shared.cancel.clone(),
         )
         .await;
         // 失败也要结算：`RelayError` 里带着出错前已搬运的字节。RST / 会话中断
@@ -695,7 +692,7 @@ pub(super) async fn forward(
                 }
                 if report.stalled {
                     tracing::warn!(
-                        tunnel_id = ctx.tunnel_id,
+                        tunnel_id = ctx.shared.tunnel_id,
                         %peer,
                         bytes_in,
                         bytes_out,
@@ -719,17 +716,17 @@ pub(super) async fn forward(
     }
     .await;
 
-    ctx.counters.add_in(bytes_in);
-    ctx.counters.add_out(bytes_out);
+    ctx.shared.counters.add_in(bytes_in);
+    ctx.shared.counters.add_out(bytes_out);
     if result.is_err() {
         // 失败连接不抬高 total，但要单独计数：流量聚合的成功率曲线靠它
-        ctx.counters.fail_inc();
+        ctx.shared.counters.fail_inc();
     }
     // 只有进入转发的连接才写连接日志：未进入转发的失败只进指标（见函数文档）
     if entered {
-        ctx.connlog.record(ConnLogEntry {
-            tunnel_id: ctx.tunnel_id,
-            client_id: ctx.client_id,
+        ctx.shared.connlog.record(ConnLogEntry {
+            tunnel_id: ctx.shared.tunnel_id,
+            client_id: ctx.shared.client_id,
             remote: peer.to_string(),
             started_at,
             ended_at: now_ms(),
@@ -741,7 +738,7 @@ pub(super) async fn forward(
     }
     // 每条连接一行，量大时开 debug 才可见
     tracing::debug!(
-        tunnel_id = ctx.tunnel_id,
+        tunnel_id = ctx.shared.tunnel_id,
         %peer,
         secs = started.elapsed().as_secs(),
         bytes_in,

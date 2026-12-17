@@ -52,7 +52,7 @@
 ### 1.2 非目标（明确不做）
 
 - 域名/SNI 路由（80/443 反代）、HTTP 代理、SOCKS5、P2P 直连、内网文件服务、SNMP。
-- 客户端自升级、插件加载、远程命令下发：**后置能力，不进 MVP**。命令通道的协议设计已定稿待实现（能力协商 + 最多一次语义 + 仅加密承载），见 [14-command-channel.md](14-command-channel.md)（ADR-018）；客户端配置文件已随 ADR-017 落地，见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
+- 客户端自升级、插件加载、远程命令下发：**后置能力，不进 MVP**。命令通道已有设计稿（未实施：能力协商 + argv 执行 + 最多一次语义 + 仅加密承载），见 [14-command-channel.md](14-command-channel.md)（ADR-018）；客户端配置文件已随 ADR-017 落地，见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
 - 多租户、多用户与 RBAC、计费与配额、服务端集群与集中式控制面。
 - 七层内容审计 / DPI / WAF；策略只在连接与流这一层生效。
 - 自研加密与自研混淆协议（ADR-009）。

@@ -322,7 +322,7 @@ pub fn drawer(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> V
 
 /// 指定宽度的抽屉（放表格的抽屉要更宽，否则列会被挤成竖排）
 pub fn drawer_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("drawer", title, json!(width), data, body, footer)
+    layer("drawer", title, json!(width), data, body, footer, false)
 }
 
 /// 按视口百分比取宽的抽屉（如「定时规则」管理要 80% 宽）
@@ -340,6 +340,7 @@ pub fn drawer_pct(
         data,
         body,
         footer,
+        false,
     )
 }
 
@@ -349,8 +350,21 @@ pub fn dialog(title: &str, data: Value, body: Vec<Node>, footer: Vec<Node>) -> V
 }
 
 /// 指定宽度的弹窗
+///
+/// 弹窗一律 `persistent`（1.9.6 图层属性）：点遮罩或按 Esc 不关闭、只抖动提示，
+/// 避免表单填到一半误触丢内容；仍可点右上角 × 或表单里的「取消 / 保存」退出。
 pub fn dialog_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: Vec<Node>) -> Value {
-    layer("dialog", title, json!(width), data, body, footer)
+    layer("dialog", title, json!(width), data, body, footer, true)
+}
+
+/// 新增 / 修改类抽屉：同样带 `persistent`，防误触关掉填了一半的表单
+///
+/// 只读 / 管理抽屉（最近连接、管理客户端、差异预览等）仍保持默认，点遮罩或 Esc 可关。
+pub fn persistent(mut layer: Value) -> Value {
+    if let Some(props) = layer.get_mut("props").and_then(Value::as_object_mut) {
+        props.insert("persistent".to_string(), Value::Bool(true));
+    }
+    layer
 }
 
 fn layer(
@@ -360,11 +374,16 @@ fn layer(
     data: Value,
     body: Vec<Node>,
     footer: Vec<Node>,
+    persistent: bool,
 ) -> Value {
     let mut props = json!({ "title": title, "width": width });
     if kind == "drawer" {
         // 抽屉默认从右边滑出：编辑表单竖向排列，宽度够放两列网格
         props["placement"] = json!("right");
+    }
+    if persistent {
+        // 图层动作属性与 title / width / data 同放在 props 里（内核 openLayer 读取）
+        props["persistent"] = json!(true);
     }
     if !data.is_null() {
         props["data"] = data;

@@ -248,9 +248,7 @@ pub(super) async fn update_client(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let object = body
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let object = json_object(&body)?;
     let existing = state
         .store
         .client_by_id(id)

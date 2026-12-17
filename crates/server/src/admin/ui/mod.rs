@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! GET /                     shell（约 40 行 HTML，唯一留在页面里的东西）
-//! GET /ui/vendor/*          Budding 产物（编译期嵌入，immutable）
+//! GET /ui/vendor/*          Budding 产物（编译期嵌入，immutable；外壳引用带 ?v= 版本号）
 //! GET /api/ui/{shell,routes,pages/:key}
 //! GET /api/clients|…        现有 REST，数据照旧
 //! ```
@@ -33,7 +33,7 @@ use ctx::UiCtx;
 use node::Node;
 
 /// Budding 版本（目录名与 `/healthz` 的 `ui_vendor` 同源）
-pub const VENDOR_VERSION: &str = "1.9.5";
+pub const VENDOR_VERSION: &str = "1.9.6";
 
 /// 会话鉴权下的 Schema 端点（挂进 `guarded`）
 pub(super) fn api_router() -> Router<AdminState> {
@@ -43,7 +43,7 @@ pub(super) fn api_router() -> Router<AdminState> {
         .route("/api/ui/pages/{key}", get(page_schema))
 }
 
-/// 免鉴权的静态产物（路径自带版本，内容不可变）
+/// 免鉴权的静态产物（内容不可变；外壳引用带 `?v=<VENDOR_VERSION>` 版本号）
 pub(super) fn asset_router() -> Router<AdminState> {
     Router::new().route("/ui/vendor/{*path}", get(vendor))
 }
@@ -218,27 +218,27 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: "budding.js",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding.js"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding.js"),
     },
     Asset {
         path: "budding.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding.css"),
     },
     Asset {
         path: "budding-icons.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding-icons.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding-icons.css"),
     },
     Asset {
         path: "budding-icons.woff2",
         mime: "font/woff2",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/budding-icons.woff2"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding-icons.woff2"),
     },
     Asset {
         path: "packs/echarts.mjs",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.5/packs/echarts.mjs"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/packs/echarts.mjs"),
     },
 ];
 
@@ -254,13 +254,18 @@ async fn vendor(Path(path): Path<String>) -> Response {
     // 文件名与版本绑定、内容不可变：长缓存；ETag 用「版本 + 相对路径」即可
     // （不需要算内容哈希——换版本一定换目录，内容变而路径不变的情况不存在）
     let etag = format!("\"{VENDOR_VERSION}/{}\"", asset.path);
+    // 图标字体由 `budding-icons.css` 内置的 `url("./budding-icons.woff2")` 相对引用，
+    // 外壳给 CSS 加的 `?v=` 不会传到字体请求上；若字体也 immutable 缓存，升级后可能
+    // 继续用旧字形。字体只有 4 KB，改成每次协商（ETag 带版本，换版本必然重新下载）。
+    let cache_control = if asset.path.ends_with(".woff2") {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
     (
         [
             (header::CONTENT_TYPE, asset.mime.to_string()),
-            (
-                header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
-            ),
+            (header::CACHE_CONTROL, cache_control.to_string()),
             (header::ETAG, etag),
         ],
         asset.body,
@@ -419,6 +424,101 @@ mod tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 新增 / 修改类图层必须 `persistent`（1.9.6）：点遮罩或按 Esc 不关闭，避免填到一半误触丢表单
+    ///
+    /// - `dialog` 全部是新增 / 修改 / 一次性接入码 / 预设切换，一律常驻；
+    /// - 正文含 `form` 的抽屉（编辑隧道 / 来源限制 / 客户端策略 / 编辑接入点）必须常驻；
+    /// - 规则管理、最近连接、管理客户端等列表 / 只读抽屉仍可 Esc / 点遮罩关闭。
+    #[test]
+    fn every_form_layer_is_persistent() {
+        let ctx = UiCtx::new("");
+        let mut counts = LayerCounts::default();
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).unwrap_or_else(|| panic!("{key} 没生成 Schema"));
+            assert_layers(&schema, key, &mut counts);
+        }
+        assert!(counts.dialogs >= 7, "弹窗数量异常：{:?}", counts);
+        assert!(counts.form_drawers >= 4, "表单抽屉数量异常：{:?}", counts);
+        assert!(
+            counts.persistent_drawers >= 4,
+            "修改类抽屉没有全部常驻：{:?}",
+            counts
+        );
+        assert!(
+            counts.closable_drawers >= 5,
+            "只读 / 管理抽屉不应被设成常驻：{:?}",
+            counts
+        );
+    }
+
+    #[derive(Default, Debug)]
+    struct LayerCounts {
+        dialogs: usize,
+        persistent_drawers: usize,
+        form_drawers: usize,
+        closable_drawers: usize,
+    }
+
+    fn assert_layers(node: &Value, key: &str, counts: &mut LayerCounts) {
+        match node {
+            Value::Object(map) => {
+                let kind = map.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("dialog") | Some("drawer"))
+                    && let Some(props) = map.get("props")
+                {
+                    let persistent = props.get("persistent") == Some(&Value::Bool(true));
+                    if kind == Some("dialog") {
+                        counts.dialogs += 1;
+                        assert!(
+                            persistent,
+                            "{key} 的弹窗「{}」没有 persistent",
+                            props["title"].as_str().unwrap_or("?")
+                        );
+                    } else if contains_form(map.get("content").unwrap_or(&Value::Null)) {
+                        counts.form_drawers += 1;
+                        assert!(
+                            persistent,
+                            "{key} 的表单抽屉「{}」没有 persistent",
+                            props["title"].as_str().unwrap_or("?")
+                        );
+                    }
+                    if kind == Some("drawer") {
+                        if persistent {
+                            counts.persistent_drawers += 1;
+                        } else {
+                            counts.closable_drawers += 1;
+                        }
+                    }
+                }
+                for child in map.values() {
+                    assert_layers(child, key, counts);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    assert_layers(child, key, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn contains_form(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("form") {
+                    return true;
+                }
+                map.iter().any(|(name, child)| {
+                    // 只认正文里的表单；按钮动作里的嵌套弹窗（onEvent / action）不算这个抽屉
+                    !matches!(name.as_str(), "props" | "onEvent" | "action") && contains_form(child)
+                })
+            }
+            Value::Array(items) => items.iter().any(contains_form),
+            _ => false,
         }
     }
 

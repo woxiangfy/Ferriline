@@ -28,9 +28,7 @@ pub(super) async fn patch_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let object = body
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let object = json_object(&body)?;
     // 先把所有值解析并做单值校验，任何一项不合法都不写库
     let mut items: Vec<(String, String)> = Vec::with_capacity(object.len());
     for (key, value) in object {

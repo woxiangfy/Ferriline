@@ -13,8 +13,8 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half, muted,
-    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
-    status,
+    persistent, query_table, refresh_button, row_actions, row_button, search_field, search_panel,
+    stack_w, status,
 };
 
 /// 接入点变化由管理面写接口触发，页面不再定时自刷新
@@ -244,7 +244,7 @@ fn create_form(ctx: &UiCtx) -> Node {
 /// 走 `api` 模式：`PATCH /api/endpoints/{id}` 只认 `listen` / `methods` / `enabled`，
 /// `initialValues: ${record}` 多带的 `id` / `status` 之类会被服务端忽略。
 fn edit_action(ctx: &UiCtx) -> Value {
-    drawer(
+    persistent(drawer(
         "编辑接入点",
         json!({ "record": "${record}" }),
         vec![
@@ -297,7 +297,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
                 .prop("onSuccess", json!([dismiss()])),
         ],
         vec![],
-    )
+    ))
 }
 
 /// 接入方式多选：选项固定（协议名是代码里的事实），不勾选则由服务端填安全默认

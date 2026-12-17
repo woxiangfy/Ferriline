@@ -16,8 +16,8 @@ use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
     country_options, dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if,
-    property, query_table, refresh_button, row_actions, row_button, search_field, search_panel,
-    stack, stack_w, status, tile_actions, tile_button,
+    persistent, property, query_table, refresh_button, row_actions, row_button, search_field,
+    search_panel, stack, stack_w, status, tile_actions, tile_button,
 };
 
 /// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
@@ -324,11 +324,8 @@ fn create_form(ctx: &UiCtx) -> Node {
             json!({ "method": "POST", "url": ctx.url("/api/tunnels") }),
         )
         .prop("successMessage", "隧道已创建")
-        // 内核拿不到 4xx 的响应体，把三种常见原因写进静态文案（同客户端页）
-        .prop(
-            "errorMessage",
-            "创建失败：客户端不允许该协议、隧道数已达上限、端口越界、域名隧道没填域名或协议非法",
-        )
+        // 不写静态 errorMessage：宿主请求适配器会把服务端 4xx 的 {message} 抛成
+        // Error.message，表单缺省分支直接展示真实原因（端口越界 / 重名 / 目标冲突等）
         .body(
             [
                 vec![half(client_field(ctx))],
@@ -374,7 +371,7 @@ fn create_form(ctx: &UiCtx) -> Node {
 /// 来源 IP / 国家规则与拒绝入表也不再这里改（用户要求）：它们改由「来源限制」列的
 /// 修改按钮维护，编辑抽屉只管这条隧道本身。
 fn edit_action(ctx: &UiCtx) -> Value {
-    drawer_w(
+    persistent(drawer_w(
         "编辑隧道",
         600,
         json!({ "record": "${record}" }),
@@ -393,10 +390,6 @@ fn edit_action(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存")
-                .prop(
-                    "errorMessage",
-                    "保存失败：端口不在允许区间、目标非法或来源规则格式不对",
-                )
                 .prop("actionsAlign", "end")
                 .body(
                     [
@@ -440,7 +433,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
                 .prop("onSuccess", json!([dismiss_layers(2)])),
         ],
         vec![],
-    )
+    ))
 }
 
 /// 「来源限制」列的修改抽屉：来源 IP 三态 + 国家三态 + 拒绝入表
@@ -449,7 +442,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 字段照常提交），行为与旧表单完全一致，只是入口从「管理 → 编辑」挪到列表列里。
 /// 初值三件套沿用 18 册 §9 的结论：`data` 整块 `${record}` + `dataExp` 派生三态键。
 fn policy_action(ctx: &UiCtx) -> Value {
-    drawer_w(
+    persistent(drawer_w(
         "来源限制",
         600,
         json!({ "record": "${record}" }),
@@ -468,7 +461,6 @@ fn policy_action(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存")
-                .prop("errorMessage", "保存失败：来源规则格式不对或国家码非法")
                 .prop("actionsAlign", "end")
                 .body([rule_fields(), denied_fields()].concat())
                 .content(
@@ -488,7 +480,7 @@ fn policy_action(ctx: &UiCtx) -> Value {
                 .prop("onSuccess", json!([dismiss()])),
         ],
         vec![],
-    )
+    ))
 }
 
 /// 最近连接：单隧道视图的抽屉（15 册 §5.3）
@@ -621,7 +613,15 @@ fn public_port_field() -> Node {
             .prop("min", 1)
             .prop("max", 65535)
             .prop("placeholder", "留空自动分配")
-            .prop("hint", "改动会重建监听，在线连接会中断"),
+            // 区间以设置页为准，这里只给默认值提醒（写死 42782 这类区间外端口是常见失败）
+            .prop(
+                "hint",
+                format!(
+                    "改动会重建监听，在线连接会中断；须在端口区间内（默认 {}–{}，见「设置」）",
+                    crate::allocator::DEFAULT_RANGE_START,
+                    crate::allocator::DEFAULT_RANGE_END
+                ),
+            ),
     )
 }
 
@@ -1095,6 +1095,36 @@ mod tests {
         assert_eq!(select["props"]["items"], "/api/clients");
         assert_eq!(select["props"]["itemTitle"], "name");
         assert_eq!(select["props"]["itemValue"], "id");
+    }
+
+    /// 写操作表单不写静态 errorMessage：宿主请求适配器已把服务端 4xx 的 `message`
+    /// 抛成 `Error.message`，表单缺省分支直接展示真实原因；静态猜谜列表会盖住它
+    #[test]
+    fn tunnel_forms_surface_the_server_error_message() {
+        let schema = schema();
+        let create = create_form(&schema);
+        assert!(create["props"].get("errorMessage").is_none());
+        let edit = &chain(&manage_button(&schema, "编辑"))[0];
+        assert!(
+            edit["content"]["body"][0]["props"]
+                .get("errorMessage")
+                .is_none()
+        );
+        let policy = policy_drawer(&schema);
+        assert!(
+            policy["content"]["body"][0]["props"]
+                .get("errorMessage")
+                .is_none()
+        );
+        // 公网端口提示写明默认区间：区间外端口（如 42782）是新建失败最常见的原因
+        let port = create["body"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["props"]["name"] == "public_port")
+            .expect("create form 有 public_port");
+        let hint = port["props"]["hint"].as_str().unwrap();
+        assert!(hint.contains("10000–20000"), "{hint}");
     }
 
     #[test]

@@ -50,9 +50,17 @@ pub fn render_shell(prefix: &str) -> Arc<String> {
     Arc::new(SHELL_HTML.replace("__FRL_BASE__", prefix))
 }
 
-/// 渲染 Schema 驱动外壳（注入入口前缀；两个外壳共用同一个替换占位符）
+/// 渲染 Schema 驱动外壳（注入入口前缀与 Budding 产物版本号）
+///
+/// 产物 URL 带 `?v=<VENDOR_VERSION>`：`/ui/vendor/*` 是 `immutable` 长缓存，换版本时
+/// 引用必须跟着变，否则浏览器会继续用旧内核 / 样式（`budding.css` 由内核按脚本目录
+/// 自动引入，不走外壳 link，所以 `embed` 里显式传 `css` 一并带版本）。
 pub fn render_sdui_shell(prefix: &str) -> Arc<String> {
-    Arc::new(SDUI_SHELL_HTML.replace("__FRL_BASE__", prefix))
+    Arc::new(
+        SDUI_SHELL_HTML
+            .replace("__FRL_BASE__", prefix)
+            .replace("__FRL_VENDOR_VERSION__", ui::VENDOR_VERSION),
+    )
 }
 
 /// 会话 Cookie 的 `Path`：有前缀时必须缩到前缀下
@@ -650,6 +658,40 @@ mod tests {
         // 未知路径（扫描 payload / 未来的静态资源）一律归一，不落原文
         assert_eq!(route_label("/wp-admin/setup.php"), "/other");
         assert_eq!(route_label("/api/../secret"), "/api/..");
+    }
+
+    /// 外壳里的 Budding 产物引用必须带 `?v=<VENDOR_VERSION>`：`/ui/vendor/*` 是 immutable
+    /// 长缓存，不带版本号时升级后浏览器会继续用旧内核 / 样式
+    #[test]
+    fn sdui_shell_vendor_refs_are_versioned() {
+        let html = render_sdui_shell("/p");
+        assert!(!html.contains("__FRL_BASE__"));
+        assert!(!html.contains("__FRL_VENDOR_VERSION__"));
+        let suffix = format!("?v={}", ui::VENDOR_VERSION);
+        for path in [
+            "budding.js",
+            "budding.css",
+            "budding-icons.css",
+            "packs/echarts.mjs",
+        ] {
+            let expected = format!("/ui/vendor/{path}{suffix}");
+            assert!(
+                html.contains(&expected),
+                "外壳缺少带版本号的引用：{expected}"
+            );
+        }
+        // CSS 由 JS 用 base 拼绝对路径（base 变量值由页面运行时决定）
+        assert!(html.contains("base + \"/ui/vendor/budding.css?v="));
+        // 不能漏掉任何一处 /ui/vendor/ 引用
+        for (start, _) in html.match_indices("/ui/vendor/") {
+            let tail = &html[start..];
+            let end = tail.find(['"', '\'']).unwrap_or(tail.len());
+            assert!(
+                tail[..end].contains(&suffix),
+                "外壳引用没带版本号：{}",
+                &tail[..end]
+            );
+        }
     }
 
     #[test]

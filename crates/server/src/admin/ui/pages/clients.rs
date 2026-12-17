@@ -22,7 +22,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if, property,
+    dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if, persistent, property,
     query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
     status, tile_actions, tile_button,
 };
@@ -494,7 +494,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 名单类字段初值是数组、编辑后变字符串，两种形状服务端都收（见
 /// `client_policy::normalize_form_json`）。
 fn policy_action(ctx: &UiCtx) -> Value {
-    drawer_w(
+    persistent(drawer_w(
         "编辑策略",
         560,
         json!({ "record": "${record}" }),
@@ -508,7 +508,7 @@ fn policy_action(ctx: &UiCtx) -> Value {
                 .body([policy_form(ctx)]),
         ],
         vec![],
-    )
+    ))
 }
 
 fn policy_form(ctx: &UiCtx) -> Node {

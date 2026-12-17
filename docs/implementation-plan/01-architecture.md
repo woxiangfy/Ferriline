@@ -228,11 +228,11 @@ wire 影响：接入码 v3 payload 变为扁平 `p` / `m`；`PROTO_VER`、帧、
 
 `00-overview.md` 1.2 曾把「远程命令下发 / 脚本执行」列为非目标；真要做时，协议层不是难点——难点是三条容易被忽略的语义：
 
-1. **先协商，再发命令**：`Hello` / `HelloAck` 各加 `caps: [String]`（`command.v1`、`command.script`），缺失即「不支持」。原因：两侧对未知 `MsgType` 都是「忽略 + debug」（ADR-008），老客户端收到命令不会报错也不会做事，服务端无从区分「没执行」与「执行失败」。`caps` 本身不改变任何现有行为，可独立先上线。
-2. **最多一次，不重试**：`Command{id, action, script?, argv?, timeout_ms}` → `CommandResult{id, status, …}`，同一会话同时只允许 1 条在途。`restart` 成功后连接即断，结果包永远不来——成功判据是「断连 + 新会话」；任何重试逻辑都会变成重启风暴。失败走 `CommandResult` 而非 `Error`（后者无关联 id，且语义是会话级异常）。
-3. **动作是枚举 + 具名脚本**：脚本体只存在客户端本地配置里（白名单），服务端 DB 只有名字与执行记录；客户端 `[commands] enabled` 默认关、有权回 `rejected`；仅加密承载可下发，明文直接 422。
+1. **先协商，再发命令**：`Hello` / `HelloAck` 各加 `caps: [String]`（v1 只定 `command.v1`），缺失即「不支持」。原因：两侧对未知 `MsgType` 都是「忽略 + debug」（ADR-008），老客户端收到命令不会报错也不会做事，服务端无从区分「没执行」与「执行失败」。`caps` 本身不改变任何现有行为，可独立先上线。
+2. **命令即 argv，最多一次、不重试**：`Command{id, argv, timeout_ms, issued_at}` → 客户端立即 `CommandAccepted{id}`（拒绝则直接 `CommandResult{rejected}`）→ 终态 `CommandResult{id, status, reason?, exit_code?, signal?, duration_ms, stdout?, stderr?, stdout_bytes, stderr_bytes, truncated, omitted_bytes}`；同一客户端同时只允许 1 条在途。命令是参数数组、直接 exec 不经 shell，`argv[0]` 以 `@` 开头为内置快捷命令（`@restart` / `@reboot`，先回执再动作）。结果丢失、断连、服务端重启都是合法终态（`lost`），任何重试逻辑都不允许。失败走 `CommandResult` 而非 `Error`（后者无关联 id，且语义是会话级异常）。
+3. **客户端有权否决**：客户端 `[commands] enabled` 默认关、可回 `rejected`（含 `disabled` / `busy` / `allow` 白名单拒绝）；仅加密承载可下发，明文直接 422；输出按流各自保留头尾 32 KiB 并标 `truncated`；下发与终态各记审计。
 
-不升 `PROTO_VER`（仍 3）：新增消息号 10/11 + 可选字段，属小版本演进；不加流类型、不动 `ConfigSync` / `StatsSync`。完整设计、验收与复审记录见 [14-command-channel.md](14-command-channel.md)。
+不升 `PROTO_VER`（仍 3）：新增消息号 10/11/12 + 可选字段，属小版本演进；不加流类型、不动 `ConfigSync` / `StatsSync`。完整设计、验收与复审记录见 [14-command-channel.md](14-command-channel.md)。
 
 **ADR-019 域名隧道：单域名白名单，HTTP 按 Host、HTTPS 按 SNI**（已实施，2026-12-15）
 

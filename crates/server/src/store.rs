@@ -60,7 +60,6 @@ pub fn now_ms() -> i64 {
 }
 
 /// 客户端记录（字段与 schema 对齐，M0 只用到其中一部分）
-#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ClientRow {
     pub id: i64,
@@ -108,7 +107,6 @@ pub const LOCAL_CLIENT_NAME: &str = "server-self";
 ///
 /// 握手路径不在端点里：ADR-016 起它是服务器级设置（`settings.bridge_path`），
 /// 所有接入点共用一条路径，故障切换后客户端仍用同一个 `p`。
-#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EndpointRow {
     pub id: i64,
@@ -131,7 +129,6 @@ impl EndpointRow {
 }
 
 /// 隧道记录（字段与 schema 对齐）
-#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TunnelRow {
     pub id: i64,
@@ -259,7 +256,6 @@ impl ConnLogEntry {
 }
 
 /// 连接日志记录
-#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct ConnLogRow {
     pub id: i64,

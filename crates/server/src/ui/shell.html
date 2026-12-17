@@ -6,11 +6,11 @@
 <title>Ferriline</title>
 <link rel="icon" href="__FRL_BASE__/favicon.ico">
 <!-- 图标字形来自内置子集（约 4 KB）；不引则图标空白，其余功能正常 -->
-<link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css">
+<link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css?v=__FRL_VENDOR_VERSION__">
 </head>
 <body>
 <div id="root"></div>
-<script src="__FRL_BASE__/ui/vendor/budding.js"></script>
+<script src="__FRL_BASE__/ui/vendor/budding.js?v=__FRL_VENDOR_VERSION__"></script>
 <script>
 /**
  * 管理面外壳：唯一留在页面里的东西。
@@ -471,6 +471,68 @@
     entryUrl: entryUrl
   };
 
+  /**
+   * 请求适配器（`platform.request`）：内核默认实现在非 2xx 时只抛 `HTTP <status>`，
+   * 服务端统一错误体 `{code, message}` 里的具体原因被丢掉，表单只能显示静态
+   * `errorMessage`（猜谜式列举）。这里保持默认行为——GET/HEAD 把 data + params
+   * 编进查询串、其余发 JSON、204 返回 null——只在失败时优先把响应体的 `message`
+   * 作为 `Error.message` 抛出；表单未配置 `errorMessage` 时内核会直接展示它。
+   *
+   * 消息会再经过一次模板求值（`errorMessage ?? e.message`），所以把 `${` 拆开，
+   * 避免隧道名等用户输入被当成表达式执行。
+   */
+  function requestWithMessage(req) {
+    var method = String((req && req.method) || "GET").toUpperCase();
+    var url = String((req && req.url) || "");
+    var headers = Object.assign({}, (req && req.headers) || {});
+    var init = { method: method, headers: headers, credentials: "same-origin", signal: req && req.signal };
+    if (method === "GET" || method === "HEAD") {
+      var query = new URLSearchParams();
+      var merged = Object.assign(
+        {},
+        req && req.data && typeof req.data === "object" ? req.data : {},
+        req && req.params && typeof req.params === "object" ? req.params : {}
+      );
+      Object.keys(merged).forEach(function (key) {
+        var value = merged[key];
+        if (value === null || value === undefined) return;
+        (Array.isArray(value) ? value : [value]).forEach(function (item) {
+          if (item !== null && item !== undefined) query.append(key, String(item));
+        });
+      });
+      var qs = query.toString();
+      if (qs) url += (url.indexOf("?") >= 0 ? "&" : "?") + qs;
+    } else if (typeof FormData !== "undefined" && req.data instanceof FormData) {
+      init.body = req.data;
+    } else {
+      if (!headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(req && req.data !== undefined ? req.data : {});
+    }
+    return fetch(url, init).then(function (response) {
+      if (!response.ok) {
+        return response.text().then(function (text) {
+          var message = "HTTP " + response.status;
+          if (text) {
+            try {
+              var body = JSON.parse(text);
+              if (body && typeof body.message === "string" && body.message) message = body.message;
+              else message = text;
+            } catch (e) {
+              message = text;
+            }
+          }
+          message = String(message).trim().slice(0, 300).replace(/\$\{/g, "$ {");
+          throw new Error(message || "HTTP " + response.status);
+        });
+      }
+      if (response.status === 204) return null;
+      return response.text().then(function (text) {
+        if (!text) return null;
+        try { return JSON.parse(text); } catch (e) { return text; }
+      });
+    });
+  }
+
   var actions = {
     // 退出登录：服务端已放宽为「头缺失时比对同值 Cookie」，所以这里不必再取 CSRF
     "frl:logout": function () {
@@ -527,6 +589,9 @@
         routerMode: "hash",
         routerBase: base,
         documentTitle: "{title} · Ferriline",
+        // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧版本的
+        // immutable 缓存）；显式传带版本号的地址，换版本后样式一定跟着换
+        css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_VERSION__",
         theme: theme,
         // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部，
         // 页面 Schema 不依赖它（页面数据一律走各自的 source）
@@ -534,13 +599,15 @@
         // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
         packs: {
           echarts: {
-            url: base + "/ui/vendor/packs/echarts.mjs",
+            url: base + "/ui/vendor/packs/echarts.mjs?v=__FRL_VENDOR_VERSION__",
             namespace: "budding",
             types: ["chart"]
           }
         },
         helpers: helpers,
-        actions: actions
+        actions: actions,
+        // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）
+        platform: { request: requestWithMessage }
       });
     })
     .catch(function (error) {

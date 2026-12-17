@@ -114,7 +114,7 @@
 | 项目说明（对外） | `README.md` | 定位、快速开始、配置边界、部署与构建入口 |
 | 方案与实施计划（索引） | `docs/implementation-plan.md` | 总体设计、ADR、协议、服务端/客户端设计、安全策略、实施与测试策略 |
 | 里程碑验收手册（索引） | `docs/milestone-acceptance.md` | M0–M9 每步的可执行验收命令与期望结果 |
-| 全面审查报告 | `docs/full-review.md` | 架构一致性、错误路径、竞态、泄漏审查与遗留问题清单 |
+| 审查与遗留清单 | `docs/full-review.md` | 未关闭的遗留问题、待决策项、回归要点与技术约束 |
 | M8 压测结果 | `docs/stress-test-m8.txt` | 压测口径、环境与实测数字 |
 | 部署手册（Linux） | `docs/deployment.md` | 单机自托管部署：端口清单、systemd / 容器、管理面接入、备份升级回滚、排障 |
 | 部署手册（Windows） | `docs/deployment-windows.md` | Windows 服务端 / 客户端：绝对路径陷阱、服务注册、NSSM 兜底、防火墙、排障 |

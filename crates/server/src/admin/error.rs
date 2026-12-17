@@ -42,6 +42,14 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+/// 写操作请求体必须是 JSON 对象；不是就返回 400（各 handler 共用同一份错误文案）
+pub(super) fn json_object(
+    body: &Value,
+) -> std::result::Result<&serde_json::Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {

@@ -86,7 +86,7 @@ Framing      控制流：长度前缀帧（JSON）
 | `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
 | `Error` | 双向 | `{code, reason?, message, tunnel_id?}` | `reason` 供 客户端输出可操作提示，见 5.8 |
 
-**预留（未实施，type 10 / 11）**：`Command`（server → client）与 `CommandResult`（client → server），用于「服务端让客户端重启 / 跑一个具名脚本」。设计要点：`Hello` / `HelloAck` 增加 `caps` 做能力协商（缺失即不支持）；命令带会话内单调 `id`，语义为**最多一次**（`restart` 成功后连接即断，结果包不会返回，成功判据是「断连 + 新会话」）；`action` 只允许枚举值，脚本体只存在客户端本地白名单；仅加密承载可下发。不升 `PROTO_VER`、不加流类型。完整定义见 [14-command-channel.md](14-command-channel.md)（ADR-018）。
+**预留（未实施，type 10 / 11 / 12）**：`Command`（server → client）、`CommandAccepted`（client → server）、`CommandResult`（client → server），用于「服务端向客户端提交一条命令并取回结果」。`Command{id, argv, timeout_ms, issued_at}` 的 `argv` 为参数数组、客户端直接 exec（不经 shell），`argv[0]` 以 `@` 开头为内置快捷命令（`@restart` / `@reboot`）；`Hello` / `HelloAck` 增加 `caps` 做能力协商（`command.v1`，缺失即不支持）；`id` 为服务端全局唯一标识（即 `command_logs.id`），交互为「`Command` → 立即 `CommandAccepted`（拒绝则直接 `CommandResult{rejected}`）→ 终态 `CommandResult`」，语义为**最多一次**、同客户端单在途；仅加密承载可下发。不升 `PROTO_VER`、不加流类型。完整定义见 [14-command-channel.md](14-command-channel.md)（ADR-018）。
 
 ### 5.6 TCP 数据流
 

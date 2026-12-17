@@ -253,9 +253,7 @@ pub(super) async fn update_tunnel(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let object = body
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_string()))?;
+    let object = json_object(&body)?;
 
     let name = object.get("name").and_then(Value::as_str);
     let enabled = object.get("enabled").and_then(Value::as_bool);

@@ -76,7 +76,7 @@ S6 accept 自愈、S12 管理面访问日志。
 | SOCKS5 / P2P / 文件服务 / gRPC 承载 / KCP | 不做 | 见 `00-overview.md` §1.2 / §2.3 |
 | 多用户 RBAC | 待决策 | 推翻单管理员假设；先看真实多租户需求 |
 | 客户端自升级 | 待决策 | 供应链风险最高；要做必须先有签名与回滚 |
-| 客户端上游代理（`--proxy`） | 暂缓 | 改客户端 CLI 契约，QUIC 降级语义未定（`full-review.md` §9.2） |
+| 客户端上游代理（`--proxy`） | 暂缓 | 改客户端 CLI 契约，QUIC 降级语义未定（见 `docs/changes/2026-12-11.md`） |
 | 证书轮换 / 自定义证书 | 待决策 | 自签 + SPKI pin 下换证 = 全量重发接入码；需先设计双 pin 过渡期 |
 | mTLS / 内置 CA / REALITY / ECH | 不做 | 与「运维工具」定位不符，复杂度与合规风险高 |
 
@@ -100,7 +100,7 @@ S6 accept 自愈、S12 管理面访问日志。
 ## 8. 与现有文档的关系
 
 - 性能与稳定性（基线/容量/长稳/fuzz/优化清单）：`docs/performance-and-stability.md`
-- 遗留问题与 P2 小项：`docs/full-review.md` §9.2
+- 遗留问题与 P2 小项：`docs/full-review.md` §1 / §2
 - 主备设计：`docs/implementation-plan/10-tier2-design.md` §1；命令通道：`14-command-channel.md`
 - Geo 后续：`docs/implementation-plan/13-global-geo-acl.md`（已收口）
 - 本文只做**排序与验收口径**，设计细节在各自分册，避免两处漂移。

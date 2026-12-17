@@ -57,11 +57,6 @@ pub fn spki_sha256_from_pem(cert_pem: &str) -> Result<[u8; 32], Error> {
     spki_sha256(der.as_ref())
 }
 
-/// 用 PEM 证书与私钥构造服务端 TLS 接收器
-pub fn acceptor_from_pem(cert_pem: &str, key_pem: &str) -> Result<TlsAcceptor, Error> {
-    acceptor_from_pem_alpn(cert_pem, key_pem, &[ALPN])
-}
-
 /// 构造服务端 TLS 接收器，并列出允许协商的 ALPN（顺序即优先级）
 ///
 /// 接入点需要同时接受 `frl/1`（裸 `tls`）与 `http/1.1`（`wss`/`httpupgrade`），

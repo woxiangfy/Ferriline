@@ -153,14 +153,14 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 
 - [方案与实施计划](docs/implementation-plan.md)：架构、协议、服务端/客户端设计、安全策略
 - [里程碑验收手册](docs/milestone-acceptance.md)：M0–M9 可执行验收命令
-- [全面审查报告](docs/full-review.md)：架构一致性、错误路径、遗留问题清单
+- [审查与遗留清单](docs/full-review.md)：未关闭的遗留问题、待决策项与回归要点
 - [变更记录](docs/changes/)：每轮改动的「改了什么 / 为什么 / 影响面」
 
 ## 状态
 
 `0.1.0`（未对外发布），M0–M9 已完成并通过验收。F6（高并发偶发停滞）已修复：
 driver 阻塞交接 + `relay` 半关闭兜底 + 连接看门狗，重复压测不再出现无法收场的停顿
-（见 [全面审查报告](docs/full-review.md) §9.1）。下一步是 0.2：第二梯队 A/B 待做，C/D/E 已落地。
+（见 [2026-12-09 变更记录](docs/changes/2026-12-09.md)）。下一步是 0.2：第二梯队 A/B 待做，C/D/E 已落地。
 
 ## 许可证
 

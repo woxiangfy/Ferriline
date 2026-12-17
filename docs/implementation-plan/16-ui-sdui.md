@@ -105,7 +105,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.4/budding-icons.json`，共 83 个字形）：
+- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.6/budding-icons.json`，共 83 个字形）：
   写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs` 有一条单测拿这份清单校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
 
@@ -197,7 +197,7 @@ pub struct UiCtx {
 | 端点 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /` | 免 | shell，`text/html`，注入 `__BASE__`，`Cache-Control: no-cache` |
-| `GET /ui/vendor/*` | 免 | 编译期嵌入的产物，`ETag: sha256`，`Cache-Control: public, max-age=31536000, immutable`（文件名带版本） |
+| `GET /ui/vendor/*` | 免 | 编译期嵌入的产物，`ETag: <VENDOR_VERSION>/<path>`，`Cache-Control: public, max-age=31536000, immutable`；外壳引用带 `?v=<VENDOR_VERSION>`（图标字体因 CSS 内相对引用不带查询串，改 `no-cache` 协商） |
 | `GET /api/ui/shell` | 会话 | 外壳 Schema |
 | `GET /api/ui/routes` | 会话 | 路由表（按账号裁剪） |
 | `GET /api/ui/pages/{key}` | 会话 | 单页 Schema；未知 key → 404，无权限 → 403（outlet 显示 `forbidden` 插槽） |
@@ -232,9 +232,9 @@ pub struct UiCtx {
 ### 5.1 版本锁定与目录（已落地）
 
 ```
-assets/ui-vendor/1.9.5/
-├── budding.js             1 121 360 B（gzip ≈ 400 KB）
-├── budding.css              592 995 B（gzip ≈ 79 KB）
+assets/ui-vendor/1.9.6/
+├── budding.js             1 140 451 B（gzip ≈ 405 KB）
+├── budding.css              602 428 B（gzip ≈ 80 KB）
 ├── budding-icons.css          4 747 B
 ├── budding-icons.woff2        4 048 B
 ├── budding-icons.json         8 464 B（图标子集清单，测试用它校验 Schema 里的图标名）
@@ -244,13 +244,16 @@ assets/ui-vendor/1.9.5/
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.5.zip`（重建后 4 381 889 B，解压即用；2026-12-16 上游未升版本号重建，补 `flex` 等 `noMargin`）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.6.zip`（4 410 413 B，`builtAt = 2026-12-17T05:47:59.008Z`，解压即用）。**只解出用得到的 8 个文件**，
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
-- 体积账：未压缩 **+2.56 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
+- 体积账：未压缩 **+2.61 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
   （`Content-Encoding: gzip` 直接下发压缩字节）；先不做，等实测再说。
 - 升级契约：换目录 + 改 `ui::VENDOR_VERSION` 常量，跑一遍 UI 冒烟。**不跟随 latest**。
+- 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的引用统一带 `?v=<VENDOR_VERSION>`
+  （`shell.html` 的 `__FRL_VENDOR_VERSION__` 占位符由 `render_sdui_shell` 注入；`budding.css`
+  由 `embed` 的 `css` 选项显式传带版本地址，不依赖脚本目录推导）；图标字体见 §3.3 表。
 
 ### 5.2 与"零构建"原则的取舍
 
@@ -507,9 +510,12 @@ P2 的第一刀选客户端页，因为它串起了「写操作」需要的全�
    toast 正常，但面板不切换。只能再用一层弹窗承接响应。
 4. **提交事件的作用域里只有 `values`**。`data: { name: "${name}" }` 会发出 `{}`（服务端
    422「客户端名称不能为空」）；正确写法是 `data: "${values}"`。
-5. **HTTP 4xx 的响应体读不到**。内核把非 2xx 统一成 `ApiError: HTTP 422`，`messages.error`
-   里 `${error.message}`、`{message}` 都不会被插值，最终只剩「操作失败，请稍后重试」。
-   这直接引出 15.3。
+5. **HTTP 4xx 的响应体默认读不到**。内核默认请求适配器把非 2xx 统一成
+   `ApiError: HTTP 422`，`messages.error` 里的 `${error.message}` 不会被插值，
+   最终只剩静态文案。**宿主已在 `shell.html` 用 `platform.request` 自定义适配器补上**：
+   失败时解析服务端 `{code, message}` 并以 `Error.message` 抛出；表单不写
+   `errorMessage` 时内核的 `errorMessage ?? e.message` 缺省分支就会展示真实原因
+   （隧道页已按此改，其余页仍保留静态文案，见 15.3）。
 
 ### 15.3 因为读不到 4xx，判重前移到客户端
 
@@ -519,8 +525,10 @@ P2 的第一刀选客户端页，因为它串起了「写操作」需要的全�
 - `/api/clients` 增加 `names`（**additive**，与 `items` 同源），列表页把它经 `dataExp`
   递进表单，字段规则 `ARRAY_CONTAINS` 直接给出「这个名称已被占用，换一个」；
   改名成自己不算重名（`value === original`）。
-- 其余失败（数量上限、没有可用接入点）用静态 `messages.error` 讲清三种常见原因，
-  比一句「操作失败」有用；真正的服务端原因等内核支持错误体、或宿主拿到请求适配点后再补。
+- 其余失败（数量上限、没有可用接入点）此前用静态 `messages.error` 讲清三种常见原因，
+  比一句「操作失败」有用。现在宿主适配器已能透出服务端 `message`（15.2-5）：新写的
+  表单**不写 `errorMessage`** 即可显示真实原因；存量页的静态文案属过渡，逐页改掉前
+  仍会盖住真实原因（隧道页的创建 / 编辑 / 来源限制表单已改）。
 
 ### 15.4 为什么新建表单不放在抽屉里
 

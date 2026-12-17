@@ -23,9 +23,9 @@
 | [11-geo-ip-acl.md](implementation-plan/11-geo-ip-acl.md) | 第三梯队：**数据面**来源 IP 国家黑白名单（per-tunnel）、本地库选型、失败语义与验收；接入面 Geo 暂不做 | 排 Geo / 来源治理工作时读（已实施） |
 | [12-client-config-and-rename.md](implementation-plan/12-client-config-and-rename.md) | 客户端配置化（`frlc.toml`）+ 二进制改名（`frl-client` → `frlc`）：来源优先级、`service install` 零参数、改名影响面与实施顺序 | 动客户端启动参数 / 服务安装流程前读（已实施，ADR-017） |
 | [13-global-geo-acl.md](implementation-plan/13-global-geo-acl.md) | 第四梯队：全局 + 隧道两级的来源国家黑白名单（AND 合成、比特集与代际缓存、拒绝日志节流、交集为空的告警口径） | 动国家名单 / 数据面准入顺序 / 被拒可观测性前读（已实施） |
-| [14-command-channel.md](implementation-plan/14-command-channel.md) | 第五梯队：命令通道（服务端 → 客户端重启 / 具名脚本）的协议设计——`caps` 能力协商、`Command`/`CommandResult` 与关联 id、**最多一次**语义、仅加密承载与客户端本地开关 | 做「服务端要求客户端做事」的任何能力前读（**设计稿，未实施**，ADR-018） |
+| [14-command-channel.md](implementation-plan/14-command-channel.md) | 第五梯队：命令通道（服务端 → 客户端执行命令，`@restart` / `@reboot` 为内置快捷命令）的协议设计——`caps` 能力协商、`Command`/`CommandAccepted`/`CommandResult` 与关联 `id`、`argv` 执行与头尾截断输出、**最多一次**语义、仅加密承载与客户端开关 | 做「服务端要求客户端做事」的任何能力前读（**设计稿，未实施**，ADR-018） |
 | [15-denied-conn-logs.md](implementation-plan/15-denied-conn-logs.md) | 可观测性：被闸门拒绝（首批只做 ACL / 国家，目标不可用与并发上限待拍板）的连接写入 `connection_logs`——`stage` 列、全局 + 隧道两级三态开关（默认关）、60s 汇总节流（行内次数为上一窗口合并数，国家拒绝复用既有 `DenyLog` 窗口）、查询下推移到阶段 1、bundle v9 | 排「为什么连不上」这类排查能力时读（**阶段 1+2 内核已实施**，2026-12-14；UI 与 UDP ACL 未做，见该册 §12） |
-| [16-ui-sdui.md](implementation-plan/16-ui-sdui.md) | 管理面改为 Schema 驱动（SDUI）：薄 shell + `/api/ui/{shell,routes,pages/*}` 每请求返回 JSON、Budding 1.9.4 运行时编译期嵌入（零 Node 构建）、CSRF 双提交回退、P0–P3 分期与双轨开关 `[admin] ui` | 动管理面前端 / 加页面 / 加字段前必读（**P0–P2 已落地**：九页全部迁移，写操作在浏览器完成；P3 删旧页） |
+| [16-ui-sdui.md](implementation-plan/16-ui-sdui.md) | 管理面改为 Schema 驱动（SDUI）：薄 shell + `/api/ui/{shell,routes,pages/*}` 每请求返回 JSON、Budding 运行时（当前 1.9.6）编译期嵌入（零 Node 构建）、CSRF 双提交回退、P0–P3 分期与双轨开关 `[admin] ui` | 动管理面前端 / 加页面 / 加字段前必读（**P0–P2 已落地**：九页全部迁移，写操作在浏览器完成；P3 删旧页） |
 | [17-tunnel-schedule.md](implementation-plan/17-tunnel-schedule.md) | 第六梯队：隧道定时开关（cron 规则）——`tunnel_schedules` 表、`on`/`off`/`toggle` 三动作、`next_run_at` 门闩与「错过不补」、全局暂停（默认关）、REST / CLI / SDUI（规则不进 bundle） | 做定时开停、营业时间窗口前读（**D1–D7 已全部拍板，实施中**，见该册 §11–12） |
 | [18-ui-interaction-alignment.md](implementation-plan/18-ui-interaction-alignment.md) | 管理面交互对齐轮（二）：逐页截图对照经典页的退步清单与处理——深色主题、去页签条、页头主操作、行操作抽屉、`query-table` 本地筛选、表格列宽、表单初值（`visibleOn` + `dataExp`）、说明常显、快照差异与回滚，以及本轮新核实的 Budding 1.9.4 行为 | 动管理面交互 / 写 Schema 字段前读（**已实施**） |
 | [19-domain-tunnel.md](implementation-plan/19-domain-tunnel.md) | 第七梯队：**域名隧道**——一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中/非所选协议直接断开；复用 `kind='sni'` + 新增 `protocol`（tls/http/both），80/443 不特殊处理、新建默认 both、不做通配符 | 做「按域名匹配 / 隐藏入口 / 域名白名单」前读（**已实施**，2026-12-15，迁移 0005、bundle v10，ADR-019） |
@@ -44,4 +44,4 @@
 10. `18` 是管理面**交互对齐轮（二）**的实现记录：逐页截图对照经典页找退步并修（深色主题、页头主操作、行操作抽屉、列表筛选、表格列宽、表单初值与常显说明、快照差异与回滚），并记下这一轮新核实的 Budding 行为——写 Schema 字段前先读它的 §3，能省掉一轮「为什么没生效」。
 11. `19` 是**域名隧道**的实现记录（**已实施**，2026-12-15，ADR-019，迁移 0005、bundle v10）：一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中直接断开；复用 `kind='sni'` + 新增 `protocol` 列。五项决策已全部拍板（80/443 不特殊处理、新建默认 both、未命中直接断开、通配符本轮不做、协议创建后可 PATCH 修改）；实现记录见该册 §12，后续方向见该册 §11。注意未命中没有隧道归属，不入拒绝日志、只计数——别按「可选入表」设计。
 
-相关文档：[里程碑验收手册](milestone-acceptance.md)、[全面审查报告](full-review.md)、[M8 压测结果](stress-test-m8.txt)。
+相关文档：[里程碑验收手册](milestone-acceptance.md)、[审查与遗留清单](full-review.md)、[M8 压测结果](stress-test-m8.txt)。

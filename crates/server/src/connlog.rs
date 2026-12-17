@@ -242,6 +242,15 @@ async fn prune(store: &Store) {
 }
 
 #[cfg(test)]
+impl ConnLogger {
+    /// 单测用空句柄：接收端已丢弃，`record` 走 Closed 分支（不落库、不阻塞）
+    pub(crate) fn for_test() -> Self {
+        let (tx, _rx) = mpsc::channel(1);
+        Self { tx }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

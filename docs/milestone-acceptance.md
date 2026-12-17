@@ -23,4 +23,4 @@
   `POST /api/clients`（响应里的 `invite`）与 `POST /api/tunnels` 的说明，最小脚本见 `tests/e2e/lib/admin.sh`。
 - 结论写回 `docs/changes/YYYY-MM-DD.md`，带数值（吞吐、时延、重连次数），不要只写「通过」。
 
-同时参考：[方案与实施计划](implementation-plan.md)、[M8 压测结果](stress-test-m8.txt)、[全面审查报告](full-review.md)。
+同时参考：[方案与实施计划](implementation-plan.md)、[M8 压测结果](stress-test-m8.txt)、[审查与遗留清单](full-review.md)。

@@ -43,22 +43,77 @@ const DEFAULT_UDP_IDLE_SECS: i64 = 60;
 /// UDP 每隧道会话上限默认值
 const DEFAULT_UDP_MAX_SESSIONS: i64 = 8192;
 
-/// 一条正在监听中的隧道
-struct Running {
-    cancel: CancellationToken,
-    counters: Arc<TunnelCounters>,
-    policy: Arc<SourcePolicy>,
-    health: Arc<health::HealthCell>,
-    client_id: i64,
-    client_name: String,
-    kind: String,
-    public_port: u16,
-    /// 当前目标；本地隧道的数据面直接读它（改目标不必重建监听）
-    target: Arc<StdRwLock<(String, u16)>>,
+/// 一条隧道的共享运行态（TCP / UDP / SNI 与 supervisor 共用同一份）
+///
+/// 身份与可热更新的运行态只有这一处出处：`reconcile` 直接改这份共享体，数据面、
+/// 统计与配置快照看到的是同一个 `Arc`。`client_name` 用读写锁只因为改名要热生效；
+/// 它只在日志 / 连接日志 / 错误路径读取，不在逐包热路径上。
+pub(crate) struct TunnelShared {
+    pub(crate) tunnel_id: i64,
+    pub(crate) client_id: i64,
+    pub(crate) kind: String,
+    /// 归属是「服务端自身」：不找客户端会话，直接连 `target`（见 `tunnel/local.rs`）
+    pub(crate) local: bool,
+    pub(crate) public_port: u16,
+    client_name: StdRwLock<Arc<str>>,
+    pub(crate) registry: Registry,
+    pub(crate) connlog: ConnLogger,
+    pub(crate) security: Arc<Security>,
+    /// 数据面国家黑白名单的本地库
+    pub(crate) geo: Arc<crate::geo::GeoStore>,
+    pub(crate) counters: Arc<TunnelCounters>,
+    pub(crate) policy: Arc<SourcePolicy>,
+    pub(crate) health: Arc<health::HealthCell>,
+    /// 当前目标；本地隧道的数据面每次连接读它（改目标不必重建监听）
+    pub(crate) target: Arc<StdRwLock<(String, u16)>>,
     /// 隧道级并发上限（`0` = 不限）：与数据面共享，改完热生效
-    limit: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) max_conns: Arc<std::sync::atomic::AtomicUsize>,
     /// 拒绝连接入表：开关与 60s 汇总窗口（与数据面共享，改完热生效）
-    reject_log: Arc<reject::RejectLog>,
+    pub(crate) reject_log: Arc<reject::RejectLog>,
+    /// 隧道级取消令牌：监听停止 / 隧道停用时在途连接随之收尾
+    pub(crate) cancel: CancellationToken,
+}
+
+impl TunnelShared {
+    /// 当前客户端名（改名热生效；只在日志 / 连接日志路径读）
+    pub(crate) fn client_name(&self) -> Arc<str> {
+        self.client_name
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 同步客户端名，返回是否真的变化（改名也要进配置快照）
+    fn set_client_name(&self, name: &str) -> bool {
+        let mut guard = self
+            .client_name
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        if &**guard == name {
+            return false;
+        }
+        *guard = Arc::from(name);
+        true
+    }
+
+    /// 管理面统计行：TCP / UDP / SNI 同口径，只从共享体取
+    pub(crate) fn stat(&self) -> TunnelStat {
+        TunnelStat {
+            tunnel_id: self.tunnel_id,
+            client_id: self.client_id,
+            client_name: self.client_name().to_string(),
+            kind: self.kind.clone(),
+            public_port: self.public_port,
+            active_streams: self.counters.active.load(Ordering::Relaxed),
+            total_streams: self.counters.total.load(Ordering::Relaxed),
+            failed: self.counters.failed.load(Ordering::Relaxed),
+            bytes_in: self.counters.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.counters.bytes_out.load(Ordering::Relaxed),
+            dropped: self.counters.dropped_total(),
+            dropped_by_reason: self.counters.dropped_by_reason(),
+            health: health::health_str(self.health.state()),
+        }
+    }
 }
 
 /// 隧道的归属客户端（名称 + 是否本机）
@@ -76,28 +131,6 @@ fn meta_of(clients: &HashMap<i64, ClientMeta>, client_id: i64) -> ClientMeta {
     })
 }
 
-/// 组装 [`TunnelCtx`] 所需的运行期部件（普通隧道起监听与 SNI 建路由条目共用）
-///
-/// 包一层而不是摊平成参数：`TunnelCtx` 有 14 个字段，摊平会触发 clippy 的
-/// `too_many_arguments`，也看不出哪一份 `Arc` 归谁。`kind` / `public_port` / 目标
-/// 都从 `row` 取（SNI 行本身就是 `kind = "sni"`），两处构造因此完全同构。
-struct CtxParts<'a> {
-    row: &'a TunnelRow,
-    client_name: String,
-    local: bool,
-    counters: Arc<TunnelCounters>,
-    rate: Arc<AcceptRate>,
-    policy: Arc<SourcePolicy>,
-    health: Arc<health::HealthCell>,
-    target: Arc<StdRwLock<(String, u16)>>,
-    /// 隧道级并发上限（`0` = 不限）
-    limit: Arc<std::sync::atomic::AtomicUsize>,
-    /// 拒绝连接入表（普通监听与 SNI 路由条目都必须带上，漏了 SNI 侧就永远不记）
-    reject_log: Arc<reject::RejectLog>,
-    /// 隧道级取消令牌：监听停止时在途连接也随之收尾
-    cancel: CancellationToken,
-}
-
 /// 隧道监听 supervisor
 pub struct Supervisor {
     store: Store,
@@ -108,7 +141,7 @@ pub struct Supervisor {
     geo: Arc<crate::geo::GeoStore>,
     /// 隧道变更后的配置下发（与监听器生命周期解耦）
     config: ConfigHub,
-    running: Mutex<HashMap<i64, Running>>,
+    running: Mutex<HashMap<i64, Arc<TunnelShared>>>,
     /// SNI 隧道按 tunnel_id 的运行态（与 `running` 并列，供统计与热更新）
     sni: Mutex<HashMap<i64, sni::SniRuntime>>,
     /// SNI 端口级监听与路由表（按 public_port）
@@ -199,7 +232,7 @@ impl Supervisor {
         drop(map);
         let sni = self.sni.lock().await;
         for (id, runtime) in sni.iter() {
-            if runtime.ctx.client_id == client_id && runtime.ctx.health.reset() {
+            if runtime.ctx.shared.client_id == client_id && runtime.ctx.shared.health.reset() {
                 cleared.push(*id);
             }
         }
@@ -235,7 +268,9 @@ impl Supervisor {
                 let Some(runtime) = sni.get(&report.tunnel_id) else {
                     continue;
                 };
-                if runtime.ctx.client_id == client_id && runtime.ctx.health.apply(report.health) {
+                if runtime.ctx.shared.client_id == client_id
+                    && runtime.ctx.shared.health.apply(report.health)
+                {
                     changed.push((report.tunnel_id, report.health));
                 }
             }
@@ -283,28 +318,11 @@ impl Supervisor {
     /// 当前所有在监听隧道的统计
     pub async fn stats(&self) -> Vec<TunnelStat> {
         let running = self.running.lock().await;
-        let mut stats: Vec<TunnelStat> = running
-            .iter()
-            .map(|(tunnel_id, entry)| TunnelStat {
-                tunnel_id: *tunnel_id,
-                client_id: entry.client_id,
-                client_name: entry.client_name.clone(),
-                kind: entry.kind.clone(),
-                public_port: entry.public_port,
-                active_streams: entry.counters.active.load(Ordering::Relaxed),
-                total_streams: entry.counters.total.load(Ordering::Relaxed),
-                failed: entry.counters.failed.load(Ordering::Relaxed),
-                bytes_in: entry.counters.bytes_in.load(Ordering::Relaxed),
-                bytes_out: entry.counters.bytes_out.load(Ordering::Relaxed),
-                dropped: entry.counters.dropped_total(),
-                dropped_by_reason: entry.counters.dropped_by_reason(),
-                health: health::health_str(entry.health.state()),
-            })
-            .collect();
+        let mut stats: Vec<TunnelStat> = running.values().map(|entry| entry.stat()).collect();
         drop(running);
         // SNI 隧道没有独立 listener，但同样要有统计
-        for (tunnel_id, runtime) in self.sni.lock().await.iter() {
-            stats.push(stat_of_ctx(*tunnel_id, &runtime.ctx));
+        for runtime in self.sni.lock().await.values() {
+            stats.push(runtime.ctx.shared.stat());
         }
         stats.sort_by_key(|stat| stat.tunnel_id);
         stats
@@ -427,13 +445,10 @@ impl Supervisor {
                         };
                         let target_moved =
                             target_host != row.target_host || target_port != row.target_port as u16;
-                        let renamed = entry.client_name != meta.name;
-                        if target_moved || renamed {
-                            if target_moved {
-                                *entry.target.write().unwrap_or_else(|err| err.into_inner()) =
-                                    (row.target_host.clone(), row.target_port as u16);
-                            }
-                            entry.client_name = meta.name;
+                        let renamed = entry.set_client_name(&meta.name);
+                        if target_moved {
+                            *entry.target.write().unwrap_or_else(|err| err.into_inner()) =
+                                (row.target_host.clone(), row.target_port as u16);
                         }
                         // 目标换了，旧目标的健康结论对新目标无效：退回 unknown 等真实连接重判。
                         // 不复位的话，「旧目标已死（down）+ 新目标可用」会卡在快速拒绝里，
@@ -457,9 +472,9 @@ impl Supervisor {
                         );
                         // 并发上限同样是就地生效：改造它不必重建监听（会打断在途连接）
                         let next_limit = row.max_conns.max(0) as usize;
-                        let limit_changed = entry.limit.load(Ordering::Relaxed) != next_limit;
+                        let limit_changed = entry.max_conns.load(Ordering::Relaxed) != next_limit;
                         if limit_changed {
-                            entry.limit.store(next_limit, Ordering::Relaxed);
+                            entry.max_conns.store(next_limit, Ordering::Relaxed);
                         }
                         // 拒绝入表开关也热生效。返回值只跟「隧道字段变了」走：全局翻转会改变
                         // 生效值但不是隧道配置变更，不该每轮都记配置快照
@@ -486,30 +501,8 @@ impl Supervisor {
                 continue;
             }
 
-            let counters = Arc::new(TunnelCounters::default());
-            let rate = Arc::new(AcceptRate::new());
-            let policy = Arc::new(SourcePolicy::new(
-                self.security.global_geo(),
-                &row.allow_cidrs,
-                &row.deny_cidrs,
-                &row.allow_countries,
-                &row.deny_countries,
-                row.rate_kbps,
-                &row.proxy_proto,
-            ));
-            let health = Arc::new(health::HealthCell::default());
-            let limit = Arc::new(std::sync::atomic::AtomicUsize::new(
-                row.max_conns.max(0) as usize
-            ));
-            let reject_log = Arc::new(reject::RejectLog::new(row.log_denied, denied_global));
-            let cancel = self.cancel.child_token();
             let meta = meta_of(&names, row.client_id);
-            let client_name = meta.name;
-            // 目标用共享单元：本地隧道的数据面直接读它，改目标不必重建监听
-            let target = Arc::new(StdRwLock::new((
-                row.target_host.clone(),
-                row.target_port as u16,
-            )));
+            let shared = self.shared_of(row, &meta, denied_global);
 
             let bound = if row.kind == "udp" {
                 let bind = format!("0.0.0.0:{}", row.public_port);
@@ -526,24 +519,11 @@ impl Supervisor {
                             .await?
                             .clamp(1, 3_600) as u64;
                         let ctx = Arc::new(crate::udp::UdpCtx {
-                            tunnel_id: row.id,
-                            client_id: row.client_id,
-                            client_name: client_name.clone(),
-                            public_port: row.public_port as u16,
-                            registry: self.registry.clone(),
-                            connlog: self.connlog.clone(),
-                            counters: Arc::clone(&counters),
+                            shared: Arc::clone(&shared),
                             max_sessions,
                             idle: Duration::from_secs(idle_secs),
-                            security: Arc::clone(&self.security),
-                            policy: Arc::clone(&policy),
-                            geo: Arc::clone(&self.geo),
-                            local: meta.local,
-                            target: Arc::clone(&target),
-                            reject_log: Arc::clone(&reject_log),
-                            max_conns: Arc::clone(&limit),
                         });
-                        tokio::spawn(crate::udp::run(ctx, socket, cancel.clone()));
+                        tokio::spawn(crate::udp::run(ctx, socket));
                         Ok(())
                     }
                     Err(err) => Err(format!("绑定 {bind} 失败: {err}")),
@@ -552,21 +532,9 @@ impl Supervisor {
                 let bind = format!("0.0.0.0:{}", row.public_port);
                 match bind_listener(&bind) {
                     Ok(listener) => {
-                        let ctx = Arc::new(self.tunnel_ctx(CtxParts {
-                            row,
-                            client_name: client_name.clone(),
-                            local: meta.local,
-                            counters: Arc::clone(&counters),
-                            rate: Arc::clone(&rate),
-                            policy: Arc::clone(&policy),
-                            health: Arc::clone(&health),
-                            target: Arc::clone(&target),
-                            limit: Arc::clone(&limit),
-                            reject_log: Arc::clone(&reject_log),
-                            cancel: cancel.clone(),
-                        }));
+                        let ctx = Arc::new(self.tunnel_ctx(&shared));
                         // 崩溃能自愈：panic 后按退避重建监听，并计入 frl_tunnel_restarts_total
-                        let _task = spawn_accept(ctx, listener, cancel.clone());
+                        let _task = spawn_accept(ctx, listener);
                         Ok(())
                     }
                     Err(err) => Err(format!("绑定 {bind} 失败: {err}")),
@@ -575,22 +543,7 @@ impl Supervisor {
 
             match bound {
                 Ok(()) => {
-                    self.running.lock().await.insert(
-                        row.id,
-                        Running {
-                            cancel,
-                            counters,
-                            policy,
-                            health: Arc::clone(&health),
-                            client_id: row.client_id,
-                            client_name,
-                            kind: row.kind.clone(),
-                            public_port: row.public_port as u16,
-                            target,
-                            limit,
-                            reject_log,
-                        },
-                    );
+                    self.running.lock().await.insert(row.id, shared);
                     self.store.set_tunnel_state(row.id, "running", None).await?;
                     // 健康不再由服务端探测：客户端用真实数据连接被动判定，随
                     // `StatsSync` 上报（见 `Supervisor::apply_health`）
@@ -620,31 +573,56 @@ impl Supervisor {
         Ok(())
     }
 
-    /// 组装一条隧道的运行期上下文
+    /// 组装一条隧道的共享运行态（TCP / UDP / SNI 共用同一套字段与初始值）
     ///
-    /// 普通隧道起监听与 SNI 建路由条目共用；两者只是「监听归谁所有」不同，上下文
-    /// 字段完全同构。
-    fn tunnel_ctx(&self, parts: CtxParts<'_>) -> TunnelCtx {
-        TunnelCtx {
-            tunnel_id: parts.row.id,
-            client_id: parts.row.client_id,
-            client_name: parts.client_name,
-            public_port: parts.row.public_port as u16,
+    /// 普通隧道起监听与 SNI 建路由条目都只经这一处构造；`tunnel_ctx` 只补
+    /// accept 限速与本机在途计数，类型特有的字段留在各自的薄包装里。
+    fn shared_of(
+        &self,
+        row: &TunnelRow,
+        meta: &ClientMeta,
+        denied_global: bool,
+    ) -> Arc<TunnelShared> {
+        Arc::new(TunnelShared {
+            tunnel_id: row.id,
+            client_id: row.client_id,
+            kind: row.kind.clone(),
+            local: meta.local,
+            public_port: row.public_port as u16,
+            client_name: StdRwLock::new(Arc::from(meta.name.as_str())),
             registry: self.registry.clone(),
             connlog: self.connlog.clone(),
-            counters: parts.counters,
             security: Arc::clone(&self.security),
-            rate: parts.rate,
-            policy: parts.policy,
-            health: parts.health,
-            max_conns: parts.limit,
-            reject_log: parts.reject_log,
             geo: Arc::clone(&self.geo),
-            kind: parts.row.kind.clone(),
-            local: parts.local,
-            target: parts.target,
+            counters: Arc::new(TunnelCounters::default()),
+            policy: Arc::new(SourcePolicy::new(
+                self.security.global_geo(),
+                &row.allow_cidrs,
+                &row.deny_cidrs,
+                &row.allow_countries,
+                &row.deny_countries,
+                row.rate_kbps,
+                &row.proxy_proto,
+            )),
+            health: Arc::new(health::HealthCell::default()),
+            target: Arc::new(StdRwLock::new((
+                row.target_host.clone(),
+                row.target_port as u16,
+            ))),
+            max_conns: Arc::new(std::sync::atomic::AtomicUsize::new(
+                row.max_conns.max(0) as usize
+            )),
+            reject_log: Arc::new(reject::RejectLog::new(row.log_denied, denied_global)),
+            cancel: self.cancel.child_token(),
+        })
+    }
+
+    /// 普通隧道起监听与 SNI 建路由条目共用的上下文（共享体 + TCP 侧私有部件）
+    fn tunnel_ctx(&self, shared: &Arc<TunnelShared>) -> TunnelCtx {
+        TunnelCtx {
+            shared: Arc::clone(shared),
+            rate: Arc::new(AcceptRate::new()),
             local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            cancel: parts.cancel,
         }
     }
 }
@@ -699,22 +677,90 @@ fn io_reason(err: &std::io::Error) -> String {
     format!("{label}（os error {code}）")
 }
 
-/// 由运行期上下文生成统计行（SNI 与普通隧道共用）
-fn stat_of_ctx(tunnel_id: i64, ctx: &TunnelCtx) -> TunnelStat {
-    TunnelStat {
-        tunnel_id,
-        client_id: ctx.client_id,
-        client_name: ctx.client_name.clone(),
-        kind: ctx.kind.clone(),
-        public_port: ctx.public_port,
-        active_streams: ctx.counters.active.load(Ordering::Relaxed),
-        total_streams: ctx.counters.total.load(Ordering::Relaxed),
-        failed: ctx.counters.failed.load(Ordering::Relaxed),
-        bytes_in: ctx.counters.bytes_in.load(Ordering::Relaxed),
-        bytes_out: ctx.counters.bytes_out.load(Ordering::Relaxed),
-        dropped: ctx.counters.dropped_total(),
-        dropped_by_reason: ctx.counters.dropped_by_reason(),
-        health: health::health_str(ctx.health.state()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::security::{Patch, Preset, Security};
+
+    /// 最小共享体夹具：验证共享单元的身份与热更新语义（不绑端口、不建库）
+    fn test_shared(name: &str) -> Arc<TunnelShared> {
+        let security = Arc::new(Security::new(
+            Preset::Balanced,
+            Preset::Balanced.baseline(),
+            Patch::default(),
+            false,
+            false,
+        ));
+        let geo = Arc::new(crate::geo::GeoStore::new(
+            std::env::temp_dir().join(format!("frl-shared-test-{}-{}", std::process::id(), name)),
+        ));
+        Arc::new(TunnelShared {
+            tunnel_id: 7,
+            client_id: 3,
+            kind: "tcp".to_string(),
+            local: false,
+            public_port: 10_011,
+            client_name: StdRwLock::new(Arc::from("client-a")),
+            registry: Registry::new(),
+            connlog: ConnLogger::for_test(),
+            policy: Arc::new(SourcePolicy::new(
+                security.global_geo(),
+                "",
+                "",
+                "",
+                "",
+                0,
+                "none",
+            )),
+            security,
+            geo,
+            counters: Arc::new(TunnelCounters::default()),
+            health: Arc::new(health::HealthCell::default()),
+            target: Arc::new(StdRwLock::new(("127.0.0.1".to_string(), 9))),
+            max_conns: Arc::new(AtomicUsize::new(4)),
+            reject_log: Arc::new(reject::RejectLog::new(-1, false)),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    /// 回归：上下文与 supervisor 必须共用同一份共享体
+    ///
+    /// 早先 `Running` / `TunnelCtx` / `UdpCtx` 各存一份字段，改名只改到 `Running`，
+    /// 监听上下文仍持旧名；目标与并发上限也依赖手工同步。现在它们共享同一个
+    /// `Arc<TunnelShared>`，改共享体即对所有持有方生效。
+    #[test]
+    fn shared_state_is_single_source_across_handles() {
+        let shared = test_shared("single-source");
+        let ctx = TunnelCtx {
+            shared: Arc::clone(&shared),
+            rate: Arc::new(AcceptRate::new()),
+            local_inflight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        assert_eq!(&*shared.client_name(), "client-a");
+        assert!(!shared.set_client_name("client-a"), "同名不应报告变化");
+        assert!(shared.set_client_name("client-b"), "改名应报告变化");
+        assert_eq!(
+            &*ctx.shared.client_name(),
+            "client-b",
+            "监听上下文必须看到 supervisor 的改名结果"
+        );
+        assert_eq!(shared.stat().client_name, "client-b");
+
+        shared.max_conns.store(9, Ordering::Relaxed);
+        assert_eq!(ctx.shared.max_conns.load(Ordering::Relaxed), 9);
+        *shared.target.write().unwrap_or_else(|err| err.into_inner()) =
+            ("10.0.0.2".to_string(), 80);
+        assert_eq!(
+            ctx.shared
+                .target
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
+            ("10.0.0.2".to_string(), 80)
+        );
+        assert!(Arc::ptr_eq(&shared, &ctx.shared));
     }
 }
 
@@ -731,5 +777,5 @@ use tcp::{TunnelCtx, bind_listener, spawn_accept};
 pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};
 pub(crate) use policy::{CountryGate, SourcePolicy};
-pub(crate) use reject::{RejectKey, RejectLog};
+pub(crate) use reject::RejectKey;
 pub(crate) use tcp::{ActiveGuard, AdmitSlot, OpenError, open_tunnel_stream};

@@ -133,12 +133,18 @@ impl Store {
         Ok(())
     }
 
-    /// 接入码里的公网主机名：DB 设置优先，其次环境变量，最后退回 loopback
+    /// 公网主机名（管理面展示与接入码命令提示用）
+    ///
+    /// 只读 DB 设置，缺省退回 loopback；空串 / 纯空白按未设置处理。
+    /// 不读任何环境变量：它是普通设置项，来源只能是 DB，快照 / 回滚 / 导出才看得到真实值。
     pub async fn public_host(&self) -> Result<String> {
         if let Some(host) = self.setting("public_host").await? {
-            return Ok(host);
+            let host = host.trim();
+            if !host.is_empty() {
+                return Ok(host.to_string());
+            }
         }
-        Ok(std::env::var("FRL_PUBLIC_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()))
+        Ok("127.0.0.1".to_string())
     }
 
     pub async fn setting_i64(&self, key: &str, default: i64) -> Result<i64> {
@@ -186,6 +192,19 @@ mod tests {
             !super::is_editable_setting("bridge_path"),
             "握手路径只能由 rotate-path 轮换，不该随手改"
         );
+    }
+
+    /// 空串 / 纯空白是「恢复默认」的写法：写侧不能拦（经典页清空公网主机名就是提交
+    /// `public_host: ""`，读侧归一为未设置后回落 `127.0.0.1`，与 `admin_username` 同套路）
+    #[test]
+    fn public_host_allows_blank_to_reset_default() {
+        assert!(super::validate_setting_value("public_host", "ferriline.example.com").is_ok());
+        for blank in ["", "   "] {
+            assert!(
+                super::validate_setting_value("public_host", blank).is_ok(),
+                "{blank:?} 应被接受并按未设置处理"
+            );
+        }
     }
 
     /// 拒绝入表的开关只认 0/1：写进别的值只能靠猜，且会让数据面与 UI 口径分叉

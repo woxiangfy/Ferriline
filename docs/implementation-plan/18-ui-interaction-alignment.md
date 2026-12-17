@@ -71,6 +71,12 @@
     `tabs` / `collapse` / `steps`）加了 `noMargin` 布尔属性（默认 `false`，语义即去掉根元素 `mb-4`）。
     单元格里的 flex（`stack` / `stack_w` / `row_actions` / `cell_with_edit`）统一写
     `.prop("noMargin", true)`；旧的 `style: { marginBottom: 0 }` 绕过写法已移除。
+11. **表单的真实失败原因要经 `platform.request` 适配器透出**：`embed` 的 `platform.request`
+    可替换内核默认请求实现（`crates/server/src/ui/shell.html` 已替换）。默认实现非 2xx 只抛
+    `HTTP <status>`；自定义实现解析服务端 `{code, message}` 后抛 `Error(message)`。
+    表单提交 catch 走 `Z(n, d, schema.errorMessage ?? e.message ?? '提交失败')`，所以
+    **不写 `errorMessage`** 时看到的就是服务端原话；写了静态 `errorMessage` 仍会把它盖住。
+    消息会被再当模板求值一次，适配器里把 `${` 拆成 `$ {` 防止用户输入被求值。
 
 ## 4. 服务端新增接口（只读，additive）
 
@@ -442,3 +448,55 @@
   单测 `rule_form_posts_to_the_tunnel_scope` 断言 `props.initialValues` 且节点无 `data`。
   编辑规则仍保留 `.data("${record}")`（`initialValues` 不接受字符串表达式）。
 - 未改后端接口、迁移与页面结构。
+
+## 16. 隧道页错误提示透出服务端真实原因（2026-12-16）
+
+用户截图：新建域名隧道（server-self / u9web / 127.0.0.1:80 / 公网端口 42782 /
+u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允许该协议、隧道数已达上限、
+端口越界、域名隧道没填域名或协议非法」，无法判断到底哪一条不满足。
+
+- 根因：SDUI 内核默认请求适配器在非 2xx 时只抛 `HTTP <status>`，服务端
+  `{code, message}` 被丢弃；表单写了静态 `errorMessage`，界面只能展示这段猜谜式文案。
+  按默认端口区间 10000–20000，42782 会命中「对外端口 42782 不在允许区间 10000-20000 内」。
+- 修复：`crates/server/src/ui/shell.html` 的 `embed` 传入 `platform.request` 自定义适配器，
+  保持默认请求语义（GET 合并查询串、非 GET 发 JSON、204 返回 null），失败时解析服务端
+  `message` 抛成 `Error.message`（`${` 拆开避免二次模板求值）。
+- 页面：`crates/server/src/admin/ui/pages/tunnels.rs` 的创建 / 编辑 / 来源限制三张表单
+  去掉静态 `errorMessage`，改由内核缺省分支展示 `e.message`；公网端口提示补默认区间
+  （10000–20000，取自 `allocator` 常量）。其余页面仍保留静态文案，待后续逐页收敛。
+- 验证：见 `docs/changes/2026-12-16.md`（门禁 + `node --check` 校验外壳脚本）。
+
+## 17. 上游 1.9.6 升级：图层 `persistent` 与资源防缓存（2026-12-17）
+
+### 17.1 同步内容
+
+- `assets/ui-vendor/1.9.5/` → `1.9.6/`：8 个用得到的文件 + 重算 `SHA256SUMS`。
+  取包 `/download/budding-web-1.9.6.zip`（4 410 413 B，`builtAt = 2026-12-17T05:47:59.008Z`）；
+  `budding.js` 1 121 360 → 1 140 451 B，`budding.css` 592 995 → 602 428 B，图标子集 json 有更新，
+  echarts Pack / 图标字体与 1.9.5 逐字节相同。`admin::ui::VENDOR_VERSION` 改为 `1.9.6`，
+  `include_bytes!` 与图标清单断言路径同步。
+- 1.9.6 新增图层动作属性 **`persistent`**（`props.persistent: true`，点击遮罩 / 按 Esc 不关闭，
+  只抖动提示；关闭按钮与 `close` 动作仍可用；旧的 `closeOnOutside` / `closeOnMask` / `closeOnEsc` 已弃用）。
+
+### 17.2 落地
+
+- **`persistent`**：`parts::layer` 让所有 `dialog`（新建 / 编辑客户端、新建隧道、新增接入点、
+  预设切换、定时规则新增 / 编辑、一次性接入码弹窗）默认带 `persistent: true`；新增
+  `parts::persistent(layer)`，包在 4 个表单编辑抽屉上（客户端策略、编辑隧道、来源限制、
+  编辑接入点）。只读 / 管理抽屉（管理客户端 / 管理隧道 / 客户端隧道 / 定时规则 /
+  最近连接 / 回滚差异预览）保持可点遮罩或 Esc 关闭。单测 `every_form_layer_is_persistent`
+  遍历九页 Schema：弹窗必须常驻、正文含 `form` 的抽屉必须常驻，并钉住两类抽屉数量。
+- **资源引用版本号**：`shell.html` 对 `budding.js` / `budding.css` / `budding-icons.css` /
+  `packs/echarts.mjs` 的统一引用改为带 `?v=__FRL_VENDOR_VERSION__`，由
+  `render_sdui_shell` 注入 `VENDOR_VERSION`；`budding.css` 通过 `embed` 的 `css` 选项
+  显式传版本化地址（内核默认按脚本目录自动加载，不带查询串，会命中旧版本 `immutable` 缓存）。
+  图标字体由图标 CSS 内部相对路径引用、无法带查询串，`/ui/vendor/*.woff2` 改 `no-cache`
+  （ETag 含版本号，换版本必重新拉取）。单测 `sdui_shell_vendor_refs_are_versioned` 断言
+  外壳里每一处 `/ui/vendor/` 引用都带当前版本号且无残留占位符。
+
+### 17.3 验证
+
+- `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all`
+  （数字见 `docs/changes/2026-12-17.md`）；`sha256sum -c assets/ui-vendor/1.9.6/SHA256SUMS` 全 OK；
+  外壳内联脚本经 `new Function` 语法校验通过。
+- 浏览器级交互（含常驻图层点击遮罩 / Esc 不关闭）由 CI 的 UI 冒烟与 E2E 场景覆盖（见当日变更记录）。

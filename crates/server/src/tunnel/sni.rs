@@ -137,7 +137,6 @@ pub(super) struct SniRuntime {
     pub(super) host: String,
     pub(super) protocol: Protocol,
     pub(super) ctx: Arc<TunnelCtx>,
-    pub(super) cancel: CancellationToken,
 }
 
 /// 一个域名端口的共享部件（accept 循环与每条连接共用）
@@ -212,7 +211,7 @@ impl Supervisor {
                 .collect();
             for id in dropped {
                 if let Some(runtime) = current.remove(&id) {
-                    runtime.cancel.cancel();
+                    runtime.ctx.shared.cancel.cancel();
                     structural = true;
                 }
             }
@@ -238,7 +237,7 @@ impl Supervisor {
                         runtime.host = host.clone();
                         runtime.protocol = protocol;
                         // 策略变更同样要进快照（返回值只用于触发广播）
-                        if runtime.ctx.policy.apply(
+                        if runtime.ctx.shared.policy.apply(
                             &row.allow_cidrs,
                             &row.deny_cidrs,
                             &row.allow_countries,
@@ -250,22 +249,32 @@ impl Supervisor {
                         }
                         // 域名隧道共用端口 listener，但并发上限仍按隧道各算一份
                         let next_limit = row.max_conns.max(0) as usize;
-                        if runtime.ctx.max_conns.load(Ordering::Relaxed) != next_limit {
-                            runtime.ctx.max_conns.store(next_limit, Ordering::Relaxed);
+                        if runtime.ctx.shared.max_conns.load(Ordering::Relaxed) != next_limit {
+                            runtime
+                                .ctx
+                                .shared
+                                .max_conns
+                                .store(next_limit, Ordering::Relaxed);
                             structural = true;
                         }
                         // 拒绝入表开关同样要在这里对齐：漏掉这一处，域名隧道的开关要等它
                         // 被重建（端口/域名变更）才生效
-                        if runtime.ctx.reject_log.align(row.log_denied, denied_global) {
+                        if runtime
+                            .ctx
+                            .shared
+                            .reject_log
+                            .align(row.log_denied, denied_global)
+                        {
                             structural = true;
                         }
                         // 本机域名隧道：目标由服务端自己连，改目标必须就地换掉，
                         // 否则会一直往旧地址转发（普通隧道由客户端拿新配置解决）
-                        if runtime.ctx.local {
+                        if runtime.ctx.shared.local {
                             let next = (row.target_host.clone(), row.target_port as u16);
                             let moved = {
                                 let mut guard = runtime
                                     .ctx
+                                    .shared
                                     .target
                                     .write()
                                     .unwrap_or_else(|err| err.into_inner());
@@ -277,52 +286,22 @@ impl Supervisor {
                                 }
                             };
                             if moved {
-                                runtime.ctx.health.reset();
+                                runtime.ctx.shared.health.reset();
                                 structural = true;
                             }
                         }
                         runtime
                     }
                     None => {
-                        let policy = Arc::new(SourcePolicy::new(
-                            self.security.global_geo(),
-                            &row.allow_cidrs,
-                            &row.deny_cidrs,
-                            &row.allow_countries,
-                            &row.deny_countries,
-                            row.rate_kbps,
-                            &row.proxy_proto,
-                        ));
-                        let cancel = self.cancel.child_token();
                         let meta = meta_of(names, row.client_id);
-                        let ctx = Arc::new(self.tunnel_ctx(CtxParts {
-                            row,
-                            client_name: meta.name,
-                            local: meta.local,
-                            counters: Arc::new(TunnelCounters::default()),
-                            rate: Arc::new(AcceptRate::new()),
-                            policy,
-                            health: Arc::new(health::HealthCell::default()),
-                            target: Arc::new(StdRwLock::new((
-                                row.target_host.clone(),
-                                row.target_port as u16,
-                            ))),
-                            limit: Arc::new(std::sync::atomic::AtomicUsize::new(
-                                row.max_conns.max(0) as usize,
-                            )),
-                            reject_log: Arc::new(super::reject::RejectLog::new(
-                                row.log_denied,
-                                denied_global,
-                            )),
-                            cancel: cancel.clone(),
-                        }));
+                        let shared = self.shared_of(row, &meta, denied_global);
+                        let ctx = Arc::new(self.tunnel_ctx(&shared));
                         structural = true;
                         current.entry(row.id).or_insert(SniRuntime {
                             port,
                             host: host.clone(),
                             protocol,
                             ctx,
-                            cancel,
                         })
                     }
                 };
@@ -496,16 +475,18 @@ async fn handle(port: u16, shared: PortShared, socket: TcpStream, peer: SocketAd
     };
     if let Some(ctx) = denied {
         // 协议不符：域名命中有隧道归属 → 按该隧道计丢弃并按拒绝入表三态决定是否落库
-        ctx.counters.drop_inc(DropReason::Protocol);
+        ctx.shared.counters.drop_inc(DropReason::Protocol);
         if let Some(text) = ctx
+            .shared
             .reject_log
             .note(RejectKey::Protocol, crate::store::now_ms())
         {
-            ctx.connlog
+            ctx.shared
+                .connlog
                 .record(super::tcp::denied_entry(&ctx, peer, text));
         }
         tracing::debug!(
-            tunnel_id = ctx.tunnel_id,
+            tunnel_id = ctx.shared.tunnel_id,
             port,
             %peer,
             domain = host.unwrap_or("-"),
