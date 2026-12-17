@@ -1,12 +1,12 @@
-# Ferriline 后续工作清单（`0.1.14` 之后）
+# Ferriline 后续工作清单（`0.1.15` 之后）
 
 > 本文只列**还没做或做得不够硬**的排期项；已完成能力见 `AGENTS.md` 与 `docs/changes/`，
 > 具体设计在 `docs/implementation-plan/` 各分册。性能与稳定性专项（原 S7/S8/S9/S11：
 > fuzz、24h 长稳、性能回归基线、容量基线）见 `docs/performance-and-stability.md`。
 >
-> 当前状态（2026-12-17）：`0.1.14` 已发布，标签 `v0.1.0`–`v0.1.14` 共 15 个，三平台包与
+> 当前状态（2026-12-17）：`0.1.15` 已发布，标签 `v0.1.0`–`v0.1.15` 共 16 个，三平台包与
 > `SHA256SUMS` 由 `release.yml` 产出；CI 门禁与每日全量 e2e（Linux）+ Windows 最小集
-> （`windows-latest`：`tcp-e2e.sh` + `access-point-e2e.sh`）全绿；测试基线 460 passed / 6 ignored。
+> （`windows-latest`：`tcp-e2e.sh` + `access-point-e2e.sh`）全绿；测试基线 473 passed / 6 ignored。
 
 ## 0. 级别与结论
 
