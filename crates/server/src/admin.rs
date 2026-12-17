@@ -50,16 +50,16 @@ pub fn render_shell(prefix: &str) -> Arc<String> {
     Arc::new(SHELL_HTML.replace("__FRL_BASE__", prefix))
 }
 
-/// 渲染 Schema 驱动外壳（注入入口前缀与 Budding 产物版本号）
+/// 渲染 Schema 驱动外壳（注入入口前缀与 Budding 产物缓存键）
 ///
-/// 产物 URL 带 `?v=<VENDOR_VERSION>`：`/ui/vendor/*` 是 `immutable` 长缓存，换版本时
-/// 引用必须跟着变，否则浏览器会继续用旧内核 / 样式（`budding.css` 由内核按脚本目录
-/// 自动引入，不走外壳 link，所以 `embed` 里显式传 `css` 一并带版本）。
+/// 产物 URL 带 `?v=<VENDOR_CACHE_KEY>`：`/ui/vendor/*` 是 `immutable` 长缓存，换版本
+/// 或同版本热修时引用必须跟着变，否则浏览器会继续用旧内核 / 样式（`budding.css` 由内核
+/// 按脚本目录自动引入，不走外壳 link，所以 `embed` 里显式传 `css` 一并带缓存键）。
 pub fn render_sdui_shell(prefix: &str) -> Arc<String> {
     Arc::new(
         SDUI_SHELL_HTML
             .replace("__FRL_BASE__", prefix)
-            .replace("__FRL_VENDOR_VERSION__", ui::VENDOR_VERSION),
+            .replace("__FRL_VENDOR_CACHE_KEY__", ui::VENDOR_CACHE_KEY),
     )
 }
 
@@ -660,14 +660,15 @@ mod tests {
         assert_eq!(route_label("/api/../secret"), "/api/..");
     }
 
-    /// 外壳里的 Budding 产物引用必须带 `?v=<VENDOR_VERSION>`：`/ui/vendor/*` 是 immutable
+    /// 外壳里的 Budding 产物引用必须带 `?v=<VENDOR_CACHE_KEY>`：`/ui/vendor/*` 是 immutable
     /// 长缓存，不带版本号时升级后浏览器会继续用旧内核 / 样式
     #[test]
     fn sdui_shell_vendor_refs_are_versioned() {
         let html = render_sdui_shell("/p");
         assert!(!html.contains("__FRL_BASE__"));
+        assert!(!html.contains("__FRL_VENDOR_CACHE_KEY__"));
         assert!(!html.contains("__FRL_VENDOR_VERSION__"));
-        let suffix = format!("?v={}", ui::VENDOR_VERSION);
+        let suffix = format!("?v={}", ui::VENDOR_CACHE_KEY);
         for path in [
             "budding.js",
             "budding.css",

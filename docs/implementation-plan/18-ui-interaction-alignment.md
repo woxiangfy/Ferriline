@@ -517,3 +517,21 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
   （会同时匹配到正在离场的上一个），改用带标题的 `getByRole("alertdialog", { name })`；
   断言"图层已关"仍用 `toHaveCount(0)`（Playwright 会等到 DOM 摘除）。`sdui.spec.ts`
   接入点写操作用例已按此修正。
+
+### 17.5 上游同版本热修（1.9.6，`builtAt 2026-12-17T07:38:26Z`）
+
+用户反馈百分数宽度回归后，上游未发新版、直接热修了 1.9.6 产物（`budding-web-1.9.6.zip`
+4 410 858 B）。逐文件比对仅两处变化：`budding.js`（+350 B）把 `VLayerOverlay` 的
+`content-props` 从「左右 `height: 100%` / 上下 `width: 100%`」改为 `inset: 0` + `display: flex`
+铺满，并按 `placement` 设 `flexDirection` / `justifyContent` / `alignItems`（`pointerEvents: none`），
+卡片上的百分数宽度改为相对满宽 content 解析；`budding.css`（+95 B）给 `.bud-layer-card` 补
+`pointer-events: auto`（离场时 `none`）。其余 6 文件逐字节未变。
+
+- 同步：替换 `assets/ui-vendor/1.9.6/budding.js`、`budding.css`，重算 `SHA256SUMS`（全 OK）。
+- 验证：临时把 `parts::drawer_pct` 改回 `"80%"` 构建，`tests/ui` 的「隧道写操作」用例通过
+  （抽屉宽 > 896px，即 1280 视口 80%），确认百分数宽度已恢复；随后回退为 `80vw`（对父级
+  布局不敏感，上游再变也不受影响）。
+- 缓存键：上游没升版本号，`?v=1.9.6` 与 ETag `"1.9.6/<path>"` 已访问过的浏览器仍会命中旧
+  `immutable` 缓存。新增 `admin::ui::VENDOR_CACHE_KEY = "1.9.6-20261217"`，外壳 `?v=` 与
+  产物 ETag 改用它；占位符随之改名 `__FRL_VENDOR_CACHE_KEY__`。原 `VENDOR_VERSION` 常量
+  与缓存键合并为 `VENDOR_CACHE_KEY`（目录名仍 `1.9.6`，注释注明来源目录）。

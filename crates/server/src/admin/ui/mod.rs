@@ -32,8 +32,12 @@ use super::{AdminState, ApiError};
 use ctx::UiCtx;
 use node::Node;
 
-/// Budding 版本（目录名与 `/healthz` 的 `ui_vendor` 同源）
-pub const VENDOR_VERSION: &str = "1.9.6";
+/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.6/`）：外壳 `?v=` 与 ETag 都用它。
+///
+/// 与目录名解耦：换版本时换目录并把这里改成新版本号；上游未发新版、同版本热修了
+/// 产物时（2026-12-17 builtAt `07:38:26Z` 修了图层百分数宽度与 `pointer-events`），
+/// 目录不动，只改这里（`<版本>-<日期>`），即可破掉浏览器 `immutable` 长缓存。
+pub const VENDOR_CACHE_KEY: &str = "1.9.6-20261217";
 
 /// 会话鉴权下的 Schema 端点（挂进 `guarded`）
 pub(super) fn api_router() -> Router<AdminState> {
@@ -43,7 +47,7 @@ pub(super) fn api_router() -> Router<AdminState> {
         .route("/api/ui/pages/{key}", get(page_schema))
 }
 
-/// 免鉴权的静态产物（内容不可变；外壳引用带 `?v=<VENDOR_VERSION>` 版本号）
+/// 免鉴权的静态产物（内容不可变；外壳引用带 `?v=<VENDOR_CACHE_KEY>` 版本号）
 pub(super) fn asset_router() -> Router<AdminState> {
     Router::new().route("/ui/vendor/{*path}", get(vendor))
 }
@@ -251,9 +255,9 @@ async fn vendor(Path(path): Path<String>) -> Response {
         )
             .into_response();
     };
-    // 文件名与版本绑定、内容不可变：长缓存；ETag 用「版本 + 相对路径」即可
-    // （不需要算内容哈希——换版本一定换目录，内容变而路径不变的情况不存在）
-    let etag = format!("\"{VENDOR_VERSION}/{}\"", asset.path);
+    // 内容不可变：长缓存；ETag 用「缓存键 + 相对路径」即可。缓存键（`VENDOR_CACHE_KEY`）
+    // 覆盖「同版本热修」：上游没发新版但换了产物时，改缓存键让 ETag 与 `?v=` 一起变。
+    let etag = format!("\"{VENDOR_CACHE_KEY}/{}\"", asset.path);
     // 图标字体由 `budding-icons.css` 内置的 `url("./budding-icons.woff2")` 相对引用，
     // 外壳给 CSS 加的 `?v=` 不会传到字体请求上；若字体也 immutable 缓存，升级后可能
     // 继续用旧字形。字体只有 4 KB，改成每次协商（ETag 带版本，换版本必然重新下载）。

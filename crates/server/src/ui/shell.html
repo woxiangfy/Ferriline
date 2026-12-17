@@ -6,11 +6,11 @@
 <title>Ferriline</title>
 <link rel="icon" href="__FRL_BASE__/favicon.ico">
 <!-- 图标字形来自内置子集（约 4 KB）；不引则图标空白，其余功能正常 -->
-<link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css?v=__FRL_VENDOR_VERSION__">
+<link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css?v=__FRL_VENDOR_CACHE_KEY__">
 </head>
 <body>
 <div id="root"></div>
-<script src="__FRL_BASE__/ui/vendor/budding.js?v=__FRL_VENDOR_VERSION__"></script>
+<script src="__FRL_BASE__/ui/vendor/budding.js?v=__FRL_VENDOR_CACHE_KEY__"></script>
 <script>
 /**
  * 管理面外壳：唯一留在页面里的东西。
@@ -591,7 +591,7 @@
         documentTitle: "{title} · Ferriline",
         // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧版本的
         // immutable 缓存）；显式传带版本号的地址，换版本后样式一定跟着换
-        css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_VERSION__",
+        css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_CACHE_KEY__",
         theme: theme,
         // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部，
         // 页面 Schema 不依赖它（页面数据一律走各自的 source）
@@ -599,7 +599,7 @@
         // 官方 Pack 导出的是内置裸类型，必须显式声明命名空间与类型（不能简写）
         packs: {
           echarts: {
-            url: base + "/ui/vendor/packs/echarts.mjs?v=__FRL_VENDOR_VERSION__",
+            url: base + "/ui/vendor/packs/echarts.mjs?v=__FRL_VENDOR_CACHE_KEY__",
             namespace: "budding",
             types: ["chart"]
           }

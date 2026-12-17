@@ -197,7 +197,7 @@ pub struct UiCtx {
 | 端点 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /` | 免 | shell，`text/html`，注入 `__BASE__`，`Cache-Control: no-cache` |
-| `GET /ui/vendor/*` | 免 | 编译期嵌入的产物，`ETag: <VENDOR_VERSION>/<path>`，`Cache-Control: public, max-age=31536000, immutable`；外壳引用带 `?v=<VENDOR_VERSION>`（图标字体因 CSS 内相对引用不带查询串，改 `no-cache` 协商） |
+| `GET /ui/vendor/*` | 免 | 编译期嵌入的产物，`ETag: <VENDOR_CACHE_KEY>/<path>`，`Cache-Control: public, max-age=31536000, immutable`；外壳引用带 `?v=<VENDOR_CACHE_KEY>`（图标字体因 CSS 内相对引用不带查询串，改 `no-cache` 协商） |
 | `GET /api/ui/shell` | 会话 | 外壳 Schema |
 | `GET /api/ui/routes` | 会话 | 路由表（按账号裁剪） |
 | `GET /api/ui/pages/{key}` | 会话 | 单页 Schema；未知 key → 404，无权限 → 403（outlet 显示 `forbidden` 插槽） |
@@ -250,10 +250,13 @@ assets/ui-vendor/1.9.6/
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
 - 体积账：未压缩 **+2.61 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
   （`Content-Encoding: gzip` 直接下发压缩字节）；先不做，等实测再说。
-- 升级契约：换目录 + 改 `ui::VENDOR_VERSION` 常量，跑一遍 UI 冒烟。**不跟随 latest**。
-- 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的引用统一带 `?v=<VENDOR_VERSION>`
-  （`shell.html` 的 `__FRL_VENDOR_VERSION__` 占位符由 `render_sdui_shell` 注入；`budding.css`
+- 升级契约：换目录 + 改 `ui::VENDOR_CACHE_KEY` 常量，跑一遍 UI 冒烟。**不跟随 latest**。
+- 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的引用统一带 `?v=<VENDOR_CACHE_KEY>`
+  （`shell.html` 的 `__FRL_VENDOR_CACHE_KEY__` 占位符由 `render_sdui_shell` 注入；`budding.css`
   由 `embed` 的 `css` 选项显式传带版本地址，不依赖脚本目录推导）；图标字体见 §3.3 表。
+  `VENDOR_CACHE_KEY` 与目录名解耦：上游未发新版但同版本热修产物时（如 2026-12-17 的 1.9.6
+  热修），目录不动，只改缓存键（形如 `<版本>-<日期>`），`?v=` 与 ETag 一起失效，
+  浏览器不会再拿旧产物。
 
 ### 5.2 与"零构建"原则的取舍
 
