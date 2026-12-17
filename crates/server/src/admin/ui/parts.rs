@@ -326,6 +326,11 @@ pub fn drawer_w(title: &str, width: u32, data: Value, body: Vec<Node>, footer: V
 }
 
 /// 按视口百分比取宽的抽屉（如「定时规则」管理要 80% 宽）
+///
+/// 宽度下发为 `vw`（如 `80vw`）而不是 `80%`：1.9.6 的图层改用 Vuetify `VOverlay`
+/// 承载（`VLayerOverlay`），抽屉卡片的父级 `.v-overlay__content` 按内容收缩，
+/// 百分数宽度会退化成 `auto`（实测 80% 视口变成约 456px）。`vw` 直接按视口解析，
+/// 不依赖父级宽度；上限 `86vw` 仍由内核 `maxWidth` 兜住。
 pub fn drawer_pct(
     title: &str,
     percent: u32,
@@ -336,7 +341,7 @@ pub fn drawer_pct(
     layer(
         "drawer",
         title,
-        json!(format!("{percent}%")),
+        json!(format!("{percent}vw")),
         data,
         body,
         footer,

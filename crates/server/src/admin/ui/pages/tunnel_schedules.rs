@@ -22,7 +22,7 @@ const DRAWER_REFRESH_MS: u64 = 4_000;
 
 /// 「定时」列的修改按钮打开的抽屉（17 册 §8）
 ///
-/// 抽屉占 80% 视口宽：规则表有五列 + 行操作，460px 会把「表达式 / 接下来」挤成竖排。
+/// 抽屉占 80vw（视口宽度的 80%）：规则表有五列 + 行操作，460px 会把「表达式 / 接下来」挤成竖排。
 /// 规则表不套 card（多一圈边框）：`query-table` 直接做抽屉正文，`autoRefresh` 让列表
 /// 在写操作后 4s 内自动更新（`refreshPage` 不会重拉抽屉自己的 source）；新增规则走
 /// 表格工具栏的按钮打开弹窗。
@@ -375,8 +375,8 @@ mod tests {
     fn drawer_is_wide_and_add_rule_is_a_dialog() {
         let schema = drawer();
         assert_eq!(schema["type"], "drawer");
-        // 80% 视口宽
-        assert_eq!(schema["props"]["width"], "80%");
+        // 80vw：1.9.6 的图层壳下百分数宽度会退化成按内容收缩，必须用视口单位
+        assert_eq!(schema["props"]["width"], "80vw");
         // 隧道行作用域传进来：表格 source 与新增表单都靠 record.id
         assert_eq!(schema["props"]["data"]["record"], "${record}");
         let table = table_node(&schema);

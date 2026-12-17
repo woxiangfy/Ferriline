@@ -564,7 +564,7 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   await table.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(row()).toContainText("运行中");
 
-  // 「定时」列的修改按钮 → 80% 宽抽屉；新增规则是表格工具栏按钮 → 弹窗
+  // 「定时」列的修改按钮 → 80vw 宽抽屉（宽度断言用视口占比）；新增规则是表格工具栏按钮 → 弹窗
   await row().getByTestId("tunnels-schedule-edit").click();
   const scheduleDrawer = page.getByRole("dialog").last();
   await expect(scheduleDrawer).toContainText("定时规则");
@@ -768,7 +768,7 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
 
   // 3) 停用：确认后状态变「已停用」；再启用回到「生效中」
   await row().getByRole("button", { name: "停用", exact: true }).click();
-  const confirm = page.getByRole("alertdialog");
+  const confirm = page.getByRole("alertdialog", { name: "停用这个接入点？" });
   await expect(confirm).toContainText("停用这个接入点？");
   await confirm.getByRole("button", { name: "停用", exact: true }).click();
   await expect(row()).toContainText("已停用");
@@ -776,8 +776,10 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
   await expect(row()).toContainText("生效中");
 
   // 4) 删除：确认后行消失
+  //    1.9.6 的图层壳（VLayerOverlay）在关闭后最多保留 300ms 才从 DOM 摘除
+  //    （离场动画），上一步的确认框可能还在离场，所以按标题定位、不用裸 role
   await row().getByRole("button", { name: "删除", exact: true }).click();
-  const drop = page.getByRole("alertdialog");
+  const drop = page.getByRole("alertdialog", { name: "删除这个接入点？" });
   await expect(drop).toContainText("删除这个接入点？");
   await drop.getByRole("button", { name: "删除", exact: true }).click();
   await expect(table).not.toContainText("e2e-port");

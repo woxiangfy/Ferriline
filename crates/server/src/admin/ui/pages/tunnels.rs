@@ -1375,9 +1375,9 @@ mod tests {
         let policy_col = columns.iter().find(|c| c["key"] == "policy").unwrap();
         assert_eq!(policy_col["body"]["props"]["noMargin"], true);
         assert!(policy_col["body"]["style"].get("marginBottom").is_none());
-        // 定时列：摘要 + 修改按钮打开 80% 宽的规则抽屉
+        // 定时列：摘要 + 修改按钮打开 80vw 宽的规则抽屉
         let drawer = schedule_drawer(&schema);
-        assert_eq!(drawer["props"]["width"], "80%");
+        assert_eq!(drawer["props"]["width"], "80vw");
         assert_eq!(
             drawer["content"]["body"][0]["source"]["url"],
             "/api/tunnels/${record.id}/schedules"
