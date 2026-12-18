@@ -635,8 +635,19 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("停用这条隧道？");
   await confirm.getByRole("button", { name: "停用", exact: true }).click();
-  await expect(renamed()).toContainText("已停止");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // 与新建时同理：PATCH 返回时监听器由 supervisor 异步关闭，`state` 要等它回写成
+  // stopped；列表不自动轮询，所以先等后端状态收敛，再点工具栏「刷新」断言界面。
+  await expect
+    .poll(async () => {
+      const list = (await (
+        await page.request.get(`http://127.0.0.1:${PORT}/api/tunnels`)
+      ).json()) as { items: { name: string; state: string }[] };
+      return list.items.find((item) => item.name === "e2e-ssh-2")?.state;
+    })
+    .toBe("stopped");
+  await table.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(renamed()).toContainText("已停止");
 
   // 4) 删除：确认后行消失
   drawer = await manage();
