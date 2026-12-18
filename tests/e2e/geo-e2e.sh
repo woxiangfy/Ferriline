@@ -230,6 +230,9 @@ while :; do
   [ "$SECONDS" -lt "$deadline" ] || die "第 6 条隧道未在 ${WAIT_SECS}s 内 running"
   sleep 0.3
 done
+# 服务端 running 只代表监听已起；客户端应用隧道表是随后的异步步骤，
+# 不等这一行会概率性撞上客户端「未知隧道 6（配置可能尚未同步）」
+wait_client_tunnels "$LOGS/client.log" 6 || die "客户端未在 ${WAIT_SECS}s 内拿到第 6 条隧道"
 if ! "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TCP_OPEN" --bytes 4096 --conns 1 \
      >"$LOGS/bench-open.log" 2>&1; then
   die "未配置国家规则的隧道被误拒：$(tail -n 5 "$LOGS/bench-open.log")"
