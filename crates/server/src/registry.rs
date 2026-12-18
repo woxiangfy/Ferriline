@@ -145,6 +145,70 @@ impl OnlineSession {
     }
 }
 
+/// 每客户端在途流计数表的分片数（必须是 2 的幂）
+///
+/// 早先所有客户端共用一把全局 `Mutex<HashMap<client_id, 在途流数>>`：每次开流
+/// （[`Registry::pick_session_and_acquire`]）与每次流结束（[`StreamSlot::drop`]）
+/// 都要抢这把锁，高建连速率下不同客户端互相串行化。按 `client_id` 分片后只有
+/// 落到同一分片的客户端才竞争；计数语义（按客户端共享、离线清理）保持不变。
+const STREAM_SHARDS: usize = 16;
+
+/// 每客户端在途流计数（按 `client_id` 分片，用于 `max_streams` 配额）
+struct StreamQuota {
+    shards: [StdMutex<HashMap<i64, usize>>; STREAM_SHARDS],
+}
+
+impl Default for StreamQuota {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| StdMutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl StreamQuota {
+    fn shard(&self, client_id: i64) -> &StdMutex<HashMap<i64, usize>> {
+        &self.shards[(client_id as usize) & (STREAM_SHARDS - 1)]
+    }
+
+    /// 尝试申请一个名额；已达 `limit` 返回 `false`
+    fn try_acquire(&self, client_id: i64, limit: usize) -> bool {
+        let mut map = self
+            .shard(client_id)
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let count = map.entry(client_id).or_insert(0);
+        if *count >= limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    /// 归还一个名额（随 `StreamSlot` 结束）；客户端已离线被清理时是空操作
+    fn release(&self, client_id: i64) {
+        let mut map = self
+            .shard(client_id)
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = map.get_mut(&client_id) {
+            *count -= 1;
+            // 归零即移除：表里不会残留 0 计数条目（旧实现在线客户端逐个留下空条目）
+            if *count == 0 {
+                map.remove(&client_id);
+            }
+        }
+    }
+
+    /// 客户端彻底离线：清掉残留计数，避免下次接入继承脏配额
+    fn forget(&self, client_id: i64) {
+        self.shard(client_id)
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&client_id);
+    }
+}
+
 /// 在线会话注册表
 #[derive(Clone, Default)]
 pub struct Registry {
@@ -156,7 +220,7 @@ pub struct Registry {
     /// 会话数在单机是几十到几百，扁平化遍历的代价远小于维护两张表。
     sessions: Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     /// 每个客户端当前在途的数据流数（含 UDP 会话），用于 `max_streams` 配额
-    streams: Arc<StdMutex<HashMap<i64, usize>>>,
+    streams: Arc<StreamQuota>,
     /// 选路策略，管理面改设置后热切换
     selection: Arc<AtomicU8>,
     /// 轮转游标（只在 `round_robin` 下使用）
@@ -181,7 +245,7 @@ struct SessionSlot {
 
 /// 数据流配额槽：随转发任务结束自动归还
 pub struct StreamSlot {
-    streams: Arc<StdMutex<HashMap<i64, usize>>>,
+    streams: Arc<StreamQuota>,
     client_id: i64,
 }
 
@@ -196,10 +260,7 @@ pub enum PickError {
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        let mut map = self.streams.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(count) = map.get_mut(&self.client_id) {
-            *count -= 1;
-        }
+        self.streams.release(self.client_id);
     }
 }
 
@@ -388,13 +449,9 @@ impl Registry {
                 Arc::clone(&slot.info.routed),
             )
         };
-        let mut streams = self.streams.lock().unwrap_or_else(|err| err.into_inner());
-        let count = streams.entry(client_id).or_insert(0);
-        if *count >= limit {
+        if !self.streams.try_acquire(client_id, limit) {
             return Err(PickError::Quota);
         }
-        *count += 1;
-        drop(streams);
         routed.fetch_add(1, Ordering::Relaxed);
         Ok((
             session_id,
@@ -526,12 +583,9 @@ impl Registry {
                 None => fallback_max as usize,
             }
         };
-        let mut map = self.streams.lock().unwrap_or_else(|err| err.into_inner());
-        let count = map.entry(client_id).or_insert(0);
-        if *count >= limit {
+        if !self.streams.try_acquire(client_id, limit) {
             return None;
         }
-        *count += 1;
         Some(StreamSlot {
             streams: Arc::clone(&self.streams),
             client_id,
@@ -542,7 +596,7 @@ impl Registry {
 /// 从注册表移除一条会话，返回「该客户端是否已完全离线」
 fn release(
     sessions: &Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
-    streams: &Arc<StdMutex<HashMap<i64, usize>>>,
+    streams: &Arc<StreamQuota>,
     session_id: u64,
     client_id: i64,
 ) -> bool {
@@ -563,10 +617,7 @@ fn release(
     };
     if offline {
         // 客户端已彻底离线：残留的流计数一并清掉，避免下次接入继承脏配额
-        streams
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&client_id);
+        streams.forget(client_id);
     }
     offline
 }
@@ -574,7 +625,7 @@ fn release(
 /// 会话守卫：随会话结束自动从注册表移除自己那一条
 pub struct SessionGuard {
     sessions: Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
-    streams: Arc<StdMutex<HashMap<i64, usize>>>,
+    streams: Arc<StreamQuota>,
     session_id: u64,
     client_id: i64,
     /// 本会话的 RTT 采样槽（与控制面循环共享，会话结束随之失效）
@@ -783,6 +834,67 @@ mod tests {
         assert!(registry.try_acquire_stream(9, 8).await.is_none());
         drop(held);
         assert!(registry.try_acquire_stream(9, 8).await.is_some());
+    }
+
+    /// 分片后配额语义不变：多客户端并发申请/归还不互相干扰、不超限，也不泄漏名额
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sharded_stream_quota_holds_under_concurrent_clients() {
+        let registry = Arc::new(Registry::new());
+        const CLIENTS: i64 = 64;
+        // 保留会话守卫，避免客户端被异步注销后退化成「无会话用 fallback 限额」
+        let mut guards = Vec::new();
+        for id in 1..=CLIENTS {
+            guards.push(add(&registry, id, "tls", 2).await.0);
+        }
+
+        let mut tasks = Vec::new();
+        for id in 1..=CLIENTS {
+            let registry = Arc::clone(&registry);
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    let first = registry.try_acquire_stream(id, 1).await.expect("首个名额");
+                    let second = registry
+                        .try_acquire_stream(id, 1)
+                        .await
+                        .expect("第二个名额");
+                    // 上限 2：再多一条必须被挡住
+                    assert!(registry.try_acquire_stream(id, 1).await.is_none());
+                    drop(first);
+                    // 归还一条后又可以申请；另一条仍占着，总数不能越界
+                    let again = registry
+                        .try_acquire_stream(id, 1)
+                        .await
+                        .expect("归还后重占");
+                    assert!(registry.try_acquire_stream(id, 1).await.is_none());
+                    drop(second);
+                    drop(again);
+                }
+                // 全部归还后两个名额都回来了（分片计数无泄漏）
+                let a = registry
+                    .try_acquire_stream(id, 1)
+                    .await
+                    .expect("收尾名额一");
+                let b = registry
+                    .try_acquire_stream(id, 1)
+                    .await
+                    .expect("收尾名额二");
+                assert!(registry.try_acquire_stream(id, 1).await.is_none());
+                drop(a);
+                drop(b);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("并发配额任务不应 panic");
+        }
+        // 所有任务结束后每个客户端仍可申请满额（没有残留占用）
+        for id in 1..=CLIENTS {
+            let held = registry
+                .try_acquire_stream(id, 1)
+                .await
+                .expect("客户端名额已归零");
+            drop(held);
+        }
+        drop(guards);
     }
 
     #[tokio::test]

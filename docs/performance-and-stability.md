@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | 用户态拷贝 | 字节路径 `socket → relay 8 KiB 缓冲 → yamux 帧 → TLS 加密 → socket`，Linux `splice` 未使用 | 大流量 CPU 成本高于内核转发 |
 | 单会话串行 | 同一客户端的多条流共享一条会话的 driver 任务与 TLS 状态 | 单客户端吞吐受单核限制，多客户端才能占满多核 |
-| 全局锁 | `Registry::streams` 为全局 `Mutex<HashMap>`，`ConnectionLimiter::per_ip` 为全局 `Mutex`；流建立/释放与建连准入都要抢锁 | 高建连速率下的跨线程竞争点 |
+| 锁竞争（2026-12-18 已缓解） | `Registry::streams`（每客户端在途流计数）与 `ConnectionLimiter::per_ip`（每 IP 接入连接数）原各为全局 `Mutex<HashMap>`；现各分 16 片（按 `client_id` / 来源 IP），建连准入的全局名额改 CAS 原子占位 | 跨客户端/跨来源竞争已拆开；同一客户端（或同一 IP）仍落同一分片串行 |
 | 每连接固定成本 | 每流两条泵各 8 KiB 缓冲 + 任务/future；万级并发线性增长 | 内存与调度开销 |
 | UDP 逐包处理 | 每包查表、判 ACL/Geo、过有界队列；无 `recvmmsg/sendmmsg` 批处理 | 高 PPS 时系统调用与锁开销偏高 |
 | SQLite 单写者 | 连接日志、流量聚合、审计日志共用一个库；日志已做有界队列（满即丢并计数）与批量提交 | 不会阻塞转发，但高连接速率下会丢日志、存在写放大 |
@@ -128,8 +128,10 @@
 
 ### P1：低风险、不改协议与对外契约
 
-1. **拆分热点全局锁**：把 `Registry::streams`（按 `client_id` 分片）与 `ConnectionLimiter::per_ip`
-   （按 IP 分片或每 worker 一份）改掉单一全局 `Mutex`；先看基线/火焰图确认锁竞争占比，再动手。
+1. **拆分热点全局锁（已落地，2026-12-18）**：`Registry::streams` 按 `client_id`、`ConnectionLimiter::per_ip`
+   按来源 IP 各分 16 片；建连准入的全局名额改 CAS 原子占位（顺带收紧原先可短暂越界的全局上限）。
+   语义与接口不变，新增 5 条并发/限流单测；锁竞争微基准（4 线程）约 3 倍，详见
+   `docs/changes/2026-12-18.md`。端到端吞吐收益未单独归因（共享 CI runner 波动大）。
 2. **引导多会话 + `RoundRobin` 选路**：`Registry` 已支持同一客户端多条会话以及主备/轮询选路；
    单客户端吞吐受单会话单 driver 限制，多会话并行是当前成本最低的突破方式。
    若要让客户端自动对同一服务器开多条会话，属产品决策，需先确认方案。

@@ -25,17 +25,33 @@ use crate::security;
 /// 承载建连与 TLS 握手超时
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(frl_proto::CONNECT_TIMEOUT_SECS);
 
+/// 每 IP 在途连接表的分片数（必须是 2 的幂）
+const IP_SHARDS: usize = 16;
+
+/// 来源 IP 落在哪个分片：取 IP 各 32 位段的混合低比特，同一 /24 的相邻地址也会散开
+fn ip_shard(ip: IpAddr) -> usize {
+    let bits: u128 = match ip {
+        IpAddr::V4(v4) => u32::from_be_bytes(v4.octets()) as u128,
+        IpAddr::V6(v6) => u128::from_be_bytes(v6.octets()),
+    };
+    ((bits ^ (bits >> 32) ^ (bits >> 64) ^ (bits >> 96)) as usize) & (IP_SHARDS - 1)
+}
+
 /// 并发连接限制器：全局 + 每 IP；上限来自安全策略（热更新后下一次 accept 即生效）
+///
+/// `per_ip` 按来源 IP 分片：accept 与连接结束（守卫 drop）都可能在不同 worker 上
+/// 并发，早先单一全局锁会在高建连速率下让不同来源互相串行化。全局名额改为 CAS
+/// 原子占位、不再靠分片锁串行，跨分片同时接入也不会突破 `max_conns_global`。
 pub(super) struct ConnectionLimiter {
     global: AtomicUsize,
-    per_ip: StdMutex<HashMap<IpAddr, usize>>,
+    per_ip: [StdMutex<HashMap<IpAddr, usize>>; IP_SHARDS],
 }
 
 impl ConnectionLimiter {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             global: AtomicUsize::new(0),
-            per_ip: StdMutex::new(HashMap::new()),
+            per_ip: std::array::from_fn(|_| StdMutex::new(HashMap::new())),
         })
     }
 
@@ -45,16 +61,32 @@ impl ConnectionLimiter {
         max_global: usize,
         max_per_ip: usize,
     ) -> Option<ConnectionGuard> {
-        if self.global.load(Ordering::Relaxed) >= max_global {
-            return None;
+        // 先原子预留全局名额：分片后各 IP 走各自的锁，不能再用锁把「检查 + 自增」串起来
+        let mut current = self.global.load(Ordering::Relaxed);
+        loop {
+            if current >= max_global {
+                return None;
+            }
+            match self.global.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
-        let mut per_ip = self.per_ip.lock().unwrap_or_else(|err| err.into_inner());
+        let mut per_ip = self.per_ip[ip_shard(ip)]
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let count = per_ip.entry(ip).or_insert(0);
         if *count >= max_per_ip {
+            drop(per_ip);
+            self.global.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
         *count += 1;
-        self.global.fetch_add(1, Ordering::Relaxed);
         Some(ConnectionGuard {
             limiter: Arc::clone(self),
             ip,
@@ -71,9 +103,7 @@ pub(super) struct ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.limiter.global.fetch_sub(1, Ordering::Relaxed);
-        let mut per_ip = self
-            .limiter
-            .per_ip
+        let mut per_ip = self.limiter.per_ip[ip_shard(self.ip)]
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if let Some(count) = per_ip.get_mut(&self.ip) {
@@ -266,4 +296,126 @@ async fn serve_endpoint(
         default_config(),
     ));
     serve_session(ctx, session, peer, carrier, secure, promised).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([127, 0, 0, last])
+    }
+
+    #[test]
+    fn global_limit_is_enforced_across_different_ips() {
+        let limiter = ConnectionLimiter::new();
+        // 全局上限 3、单 IP 不限：跨不同 IP 合计也只能拿到 3 个
+        let a = limiter.acquire(ip(1), 3, 100).expect("名额 1");
+        let b = limiter.acquire(ip(2), 3, 100).expect("名额 2");
+        let c = limiter.acquire(ip(3), 3, 100).expect("名额 3");
+        assert!(
+            limiter.acquire(ip(4), 3, 100).is_none(),
+            "全局名额用尽必须拒绝"
+        );
+        drop(b);
+        let d = limiter.acquire(ip(4), 3, 100).expect("归还后可再占");
+        drop((a, c, d));
+        assert!(
+            limiter.acquire(ip(1), 3, 100).is_some(),
+            "全部归还后名额恢复"
+        );
+    }
+
+    #[test]
+    fn per_ip_limit_is_independent_and_releases_at_zero() {
+        let limiter = ConnectionLimiter::new();
+        let a = limiter.acquire(ip(10), 100, 1).expect("IP 10 首个");
+        assert!(
+            limiter.acquire(ip(10), 100, 1).is_none(),
+            "同 IP 超限必须拒绝"
+        );
+        let b = limiter.acquire(ip(11), 100, 1).expect("其他 IP 不受影响");
+        drop(a);
+        assert!(
+            limiter.per_ip[ip_shard(ip(10))]
+                .lock()
+                .unwrap()
+                .get(&ip(10))
+                .is_none(),
+            "计数归零应移除条目，避免表随来源增长"
+        );
+        assert!(limiter.acquire(ip(10), 100, 1).is_some());
+        drop(b);
+    }
+
+    /// 并发抢占时全局在途连接数严格不超过 `max_global`（跨分片也不越界）
+    #[test]
+    fn concurrent_acquire_never_exceeds_global_limit() {
+        let limiter = ConnectionLimiter::new();
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for thread in 0..8u8 {
+            let limiter = Arc::clone(&limiter);
+            let live = Arc::clone(&live);
+            handles.push(std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for round in 0..300u32 {
+                    let addr = ip(thread * 16 + (round % 16) as u8);
+                    if let Some(guard) = limiter.acquire(addr, 8, 4) {
+                        let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert!(now <= 8, "全局在途连接数超过上限：{now}");
+                        held.push(guard);
+                    }
+                    if held.len() >= 2 || round % 3 == 0 {
+                        while let Some(guard) = held.pop() {
+                            live.fetch_sub(1, Ordering::SeqCst);
+                            drop(guard);
+                        }
+                    }
+                }
+                for guard in held {
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("线程不应 panic");
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 0, "收尾后不应有残留占用");
+    }
+
+    #[test]
+    fn concurrent_acquire_and_release_never_leaks_global_slots() {
+        let limiter = ConnectionLimiter::new();
+        let mut handles = Vec::new();
+        for thread in 0..8u8 {
+            let limiter = Arc::clone(&limiter);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..200u32 {
+                    // 每个线程轮换 16 个来源，尽量分散到不同分片
+                    let addr = ip(thread * 16 + (round % 16) as u8);
+                    if let Some(guard) = limiter.acquire(addr, 32, 4) {
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("线程不应 panic");
+        }
+        // 并发收尾后全局计数归零、每 IP 条目也为空：32 个名额都能重新拿到
+        let held: Vec<_> = (0..32u8)
+            .map(|n| {
+                limiter
+                    .acquire(ip(200 + n), 32, 64)
+                    .expect("并发归还后名额应全部恢复")
+            })
+            .collect();
+        assert!(
+            limiter.acquire(ip(250), 32, 64).is_none(),
+            "全局上限仍必须严格生效"
+        );
+        drop(held);
+    }
 }
