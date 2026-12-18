@@ -7,6 +7,11 @@
 <link rel="icon" href="__FRL_BASE__/favicon.ico">
 <!-- 图标字形来自内置子集（约 4 KB）；不引则图标空白，其余功能正常 -->
 <link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css?v=__FRL_VENDOR_CACHE_KEY__">
+<style>
+/* 内核把表格导出按钮渲染在 .bud-table-toolbar 独立一行（与 query-table 工具栏分开）；
+   统一改由 query-table 工具栏的「导出 CSV」按钮触发，这里只收起那一行，避免多占一行 */
+.bud-query-table .bud-table-toolbar { display: none !important; }
+</style>
 </head>
 <body>
 <div id="root"></div>
@@ -248,6 +253,11 @@
   function auditSummary(list) {
     return "最近 " + ((list || []).length) + " 条";
   }
+  function apiTokensSummary(list) {
+    var arr = list || [];
+    var active = arr.filter(function (t) { return t.status === "active"; }).length;
+    return "共 " + arr.length + " 条" + (active ? " · 有效 " + active : "");
+  }
 
   function splitList(value) {
     return String(value || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
@@ -352,16 +362,45 @@
   function scheduleActionLabel(a) {
     return { on: "开", off: "关", toggle: "翻转" }[a] || a || "-";
   }
-  /** 定时列：`2 条 · 下次 12-15 18:00 关`；无规则显示 `-` */
-  function scheduleSummary(t) {
+  /** 定时列的紧凑时间：MM-DD HH:MM（本地时区，与日志同口径）；非本年带年份、有秒时带秒 */
+  function fmtScheduleTime(ms) {
+    if (!ms) return "-";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "-";
+    var pad = function (n) { return n < 10 ? "0" + n : "" + n; };
+    var md = pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+    if (d.getFullYear() !== new Date().getFullYear()) md = d.getFullYear() + "-" + md;
+    var hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+    if (d.getSeconds()) hm += ":" + pad(d.getSeconds());
+    return md + " " + hm;
+  }
+  /** 定时列第一行：`2 条` 或 `2 条 · 启用 1`；无规则显示 `-` */
+  function scheduleHead(t) {
     var count = t.schedule_count || 0;
     if (!count) return "-";
-    var parts = [count + " 条"];
-    if ((t.schedule_enabled || 0) < count) parts.push("启用 " + (t.schedule_enabled || 0));
+    var text = count + " 条";
+    if ((t.schedule_enabled || 0) < count) text += " · 启用 " + (t.schedule_enabled || 0);
+    return text;
+  }
+  /**
+   * 定时列第二行：全局暂停时显示「全局暂停」（优先于下次时间——暂停期间下次时间不会真的执行）；
+   * `full` 为 true 时用完整时间（管理抽屉），否则用紧凑时间（列表列宽有限）
+   */
+  function scheduleNextText(t, full) {
+    if (!(t.schedule_count || 0)) return "";
+    if (t.schedule_paused) return "全局暂停";
     if (t.schedule_next_at) {
-      parts.push("下次 " + fmtTime(t.schedule_next_at) + " " + scheduleActionLabel(t.schedule_next_action));
+      var at = full ? fmtTime(t.schedule_next_at) : fmtScheduleTime(t.schedule_next_at);
+      return "下次 " + at + " " + scheduleActionLabel(t.schedule_next_action);
     }
-    return parts.join(" · ");
+    return "";
+  }
+  /** 单行摘要（「管理」抽屉的属性表）：`2 条 · 下次 12-15 18:00 关` / `2 条 · 全局暂停` */
+  function scheduleSummary(t) {
+    var head = scheduleHead(t);
+    if (head === "-") return "-";
+    var next = scheduleNextText(t, true);
+    return next ? head + " · " + next : head;
   }
   /** 抽屉规则行的「接下来」一列（服务端已按本地时区格式化） */
   function nextRunsText(r) {
@@ -452,6 +491,7 @@
     endpointsSummary: endpointsSummary,
     logsSummary: logsSummary,
     auditSummary: auditSummary,
+    apiTokensSummary: apiTokensSummary,
     tunnelSub: tunnelSub,
     tunnelHint: tunnelHint,
     trafficPair: trafficPair,
@@ -461,6 +501,9 @@
     tunnelLimits: tunnelLimits,
     clientTunnels: clientTunnels,
     scheduleActionLabel: scheduleActionLabel,
+    fmtScheduleTime: fmtScheduleTime,
+    scheduleHead: scheduleHead,
+    scheduleNextText: scheduleNextText,
     scheduleSummary: scheduleSummary,
     nextRunsText: nextRunsText,
     logResultText: logResultText,
@@ -533,6 +576,47 @@
     });
   }
 
+  // 剪贴板（`platform.clipboard`）：内核默认只用 `navigator.clipboard`，它仅在
+  // HTTPS / localhost 可用；内网 HTTP 地址访问时它是 undefined 或拒绝，复制动作
+  // 只会显示「操作失败，请稍后重试」。这里优先用现代 API，失败 / 不可用时回退到
+  // 隐藏 textarea + execCommand('copy')，保证管理面的复制地址 / 接入码 / 令牌可用。
+  function legacyCopyText(text) {
+    return new Promise(function (resolve, reject) {
+      var area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.top = "0";
+      area.style.left = "0";
+      area.style.width = "1px";
+      area.style.height = "1px";
+      area.style.opacity = "0";
+      var previous = document.activeElement;
+      document.body.appendChild(area);
+      area.focus();
+      area.select();
+      area.setSelectionRange(0, area.value.length);
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      document.body.removeChild(area);
+      if (previous && typeof previous.focus === "function") {
+        try { previous.focus(); } catch (e) { /* 忽略恢复焦点失败 */ }
+      }
+      if (ok) resolve();
+      else reject(new Error("当前环境不支持剪贴板"));
+    });
+  }
+
+  function copyText(text) {
+    var value = text == null ? "" : String(text);
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(value).catch(function () {
+        return legacyCopyText(value);
+      });
+    }
+    return legacyCopyText(value);
+  }
+
   var actions = {
     // 退出登录：服务端已放宽为「头缺失时比对同值 Cookie」，所以这里不必再取 CSRF
     "frl:logout": function () {
@@ -547,6 +631,17 @@
     // 登录成功后整页重载：换成已登录会话再渲染正常管理界面
     "frl:reload": function () {
       location.reload();
+    },
+    // 导出当前表格 CSV：内核导出按钮被 CSS 收起，这里触发同一个按钮（沿用内核的列与筛选口径）
+    "frl:exportCsv": function () {
+      var buttons = document.querySelectorAll(".bud-query-table .bud-table-export");
+      for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].offsetParent !== null) {
+          buttons[i].click();
+          return;
+        }
+      }
+      if (buttons.length) buttons[0].click();
     }
   };
 
@@ -571,8 +666,12 @@
       },
       helpers: helpers,
       actions: actions,
-      // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）
-      platform: { request: requestWithMessage }
+      // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）；
+      // 剪贴板带 HTTP 回退（见 copyText 注释）
+      platform: {
+        request: requestWithMessage,
+        clipboard: { writeText: copyText }
+      }
     };
     if (routesUrl) options.routesUrl = routesUrl;
     return BuddingSDK.embed("#root", schema, options);

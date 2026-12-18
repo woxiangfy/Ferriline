@@ -15,9 +15,9 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
-    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if,
-    persistent, property, query_table, refresh_button, row_actions, row_button, search_field,
-    search_panel, stack, stack_w, status, tile_actions, tile_button,
+    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono,
+    muted, muted_if, persistent, property, query_table, refresh_button, row_actions, row_button,
+    search_field, search_panel, stack, stack_w, status, tile_actions, tile_button,
 };
 
 /// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
@@ -110,9 +110,27 @@ pub fn schema(ctx: &UiCtx) -> Value {
         {
             "key": "schedule",
             "label": "定时",
-            "width": 210,
+            // 两行：第一行条数，第二行下次执行（紧凑时间）或「全局暂停」；列宽按最长一行留足，
+            // 避免完整时间被截成「下次 202…」
+            "width": 230,
             "body": cell_with_edit(
-                clip_muted("${scheduleSummary(record)}", 120),
+                stack_w(vec![
+                    clip_muted("${scheduleHead(record)}", 156),
+                    // 全局暂停优先展示：暂停期间 next_run_at 仍会被滚动到未来，只显示
+                    // 「下次…」会让人误以为规则会到点执行
+                    text("全局暂停")
+                        .prop("size", "small")
+                        .prop("color", "warning")
+                        .style(json!({ "maxWidth": "156px" }))
+                        .visible_on("${record.schedule_paused && record.schedule_count}")
+                        .build(),
+                    text("${scheduleNextText(record)}")
+                        .prop("size", "small")
+                        .prop("truncate", true)
+                        .style(json!({ "maxWidth": "156px", "opacity": 0.7 }))
+                        .visible_on("${!record.schedule_paused && scheduleNextText(record)}")
+                        .build(),
+                ], 156),
                 super::tunnel_schedules::drawer_action(ctx),
                 "tunnels-schedule-edit",
             ),
@@ -121,7 +139,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
 
     Node::new("page")
         .source(ctx.url("/api/tunnels"))
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
+        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏一行放摘要与动作
         .body([query_table(
             columns,
             Some("还没有隧道"),
@@ -131,7 +149,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 create_button(ctx),
             ],
         )
-        .prop("title", "隧道列表")
         .prop("items", "${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
@@ -310,10 +327,11 @@ fn create_dialog(ctx: &UiCtx) -> Value {
     dialog_w("新建隧道", 720, json!({}), vec![create_form(ctx)], vec![])
 }
 
-/// 新建表单：公网端口留空自动分配；SNI / 限速在同一张表单里
+/// 新建表单：公网端口留空自动分配；SNI 在同一张表单里
 ///
-/// 来源 IP / 国家限制与拒绝入表不再出现在新建表单里（用户要求）：新建一律默认
-/// 「不启用」与「跟随全局」（后端缺省值），要配置时用「来源限制」列的修改按钮。
+/// 新建只保留必填项与 PROXY 协议：限速 / 并发上限隐藏（后端缺省 0 = 不限）、
+/// 来源 IP / 国家限制与拒绝入表也不出现（用户要求），要配置时走「来源限制」列与「管理」
+/// 抽屉里的编辑入口。
 fn create_form(ctx: &UiCtx) -> Node {
     Node::new("form")
         .prop("layout", "grid")
@@ -343,7 +361,8 @@ fn create_form(ctx: &UiCtx) -> Node {
                 ],
                 target_fields(),
                 vec![public_port_field(), sni_host_field(), protocol_field(true)],
-                limit_fields(),
+                // 限速 / 并发上限按默认 0（不限）创建：新建要填的内容最小化
+                vec![proxy_proto_field()],
             ]
             .concat(),
         )
@@ -368,8 +387,9 @@ fn create_form(ctx: &UiCtx) -> Node {
 ///
 /// 类型与 SNI 主机名不可改（`PATCH /api/tunnels/{id}` 不接受，改它们要重建隧道）；
 /// 域名隧道的 `protocol` 可改（D5-B：只影响路由条目的协议过滤，不重建监听）。
-/// 来源 IP / 国家规则与拒绝入表也不再这里改（用户要求）：它们改由「来源限制」列的
-/// 修改按钮维护，编辑抽屉只管这条隧道本身。
+/// 来源 IP / 国家规则与拒绝入表不再这里改（用户要求）：它们改由「来源限制」列的
+/// 修改按钮维护，编辑抽屉只管这条隧道本身；启停也不在表单里（「管理」抽屉已有
+/// 停用 / 启用操作，用户要求去掉这里的重复开关）。保存 / 取消落在图层页脚。
 fn edit_action(ctx: &UiCtx) -> Value {
     persistent(drawer_w(
         "编辑隧道",
@@ -390,7 +410,6 @@ fn edit_action(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存")
-                .prop("actionsAlign", "end")
                 .body(
                     [
                         vec![
@@ -406,33 +425,13 @@ fn edit_action(ctx: &UiCtx) -> Value {
                         target_fields(),
                         vec![sni_readonly_field(), protocol_field(false)],
                         limit_fields(),
-                        vec![
-                            Node::new("switch")
-                                .prop("name", "enabled")
-                                .prop("label", "启用（关闭则保留配置、停止监听）")
-                                .prop("color", "primary")
-                                .prop("hideDetails", "auto"),
-                        ],
                     ]
                     .concat(),
-                )
-                .content(
-                    "actions",
-                    [
-                        Node::new("button")
-                            .prop("text", "取消")
-                            .prop("variant", "outlined")
-                            .action(super::super::parts::close()),
-                        Node::new("button")
-                            .prop("text", "保存")
-                            .prop("color", "primary")
-                            .action(json!({ "type": "submit" })),
-                    ],
                 )
                 // 本抽屉叠在「管理」抽屉上面：保存后两层一起关（多关一层无害）
                 .prop("onSuccess", json!([dismiss_layers(2)])),
         ],
-        vec![],
+        footer_cancel_save("保存"),
     ))
 }
 
@@ -441,6 +440,8 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 与编辑抽屉同用一张 `PATCH /api/tunnels/{id}`（`submitData` 只覆盖四列折算 + 常规
 /// 字段照常提交），行为与旧表单完全一致，只是入口从「管理 → 编辑」挪到列表列里。
 /// 初值三件套沿用 18 册 §9 的结论：`data` 整块 `${record}` + `dataExp` 派生三态键。
+/// 表单项整行竖向排布（不做两列栅格，用户要求：初始只显示 IP 三态 / 国家三态 / 拒绝入表
+/// 三项，两列会把第三项挤成半宽孤行）；保存 / 取消放图层页脚。
 fn policy_action(ctx: &UiCtx) -> Value {
     persistent(drawer_w(
         "来源限制",
@@ -448,8 +449,6 @@ fn policy_action(ctx: &UiCtx) -> Value {
         json!({ "record": "${record}" }),
         vec![
             Node::new("form")
-                .prop("layout", "grid")
-                .prop("columns", 2)
                 .data(json!("${record}"))
                 .data_exp(rule_initial_rules())
                 .prop("submitData", rule_submit_data())
@@ -461,25 +460,11 @@ fn policy_action(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存")
-                .prop("actionsAlign", "end")
                 .body([rule_fields(), denied_fields()].concat())
-                .content(
-                    "actions",
-                    [
-                        Node::new("button")
-                            .prop("text", "取消")
-                            .prop("variant", "outlined")
-                            .action(close()),
-                        Node::new("button")
-                            .prop("text", "保存")
-                            .prop("color", "primary")
-                            .action(json!({ "type": "submit" })),
-                    ],
-                )
                 // 独立抽屉（不叠层）：关一层 + 刷新
                 .prop("onSuccess", json!([dismiss()])),
         ],
-        vec![],
+        footer_cancel_save("保存"),
     ))
 }
 
@@ -688,6 +673,7 @@ fn sni_readonly_field() -> Node {
     )
 }
 
+/// 编辑用的限速 / 并发上限 / PROXY 协议（新建不显示前两项，按默认 0 创建）
 fn limit_fields() -> Vec<Node> {
     vec![
         half(
@@ -706,22 +692,26 @@ fn limit_fields() -> Vec<Node> {
                 .prop("defaultValue", 0)
                 .prop("hint", "在途连接数，0 = 不限（UDP 用全局会话上限）"),
         ),
-        half(
-            Node::new("select")
-                .prop("name", "proxy_proto")
-                .prop("label", "PROXY 协议")
-                .prop("defaultValue", "none")
-                .prop(
-                    "items",
-                    json!([
-                        { "label": "不注入", "value": "none" },
-                        { "label": "v1（文本）", "value": "v1" },
-                        { "label": "v2（二进制）", "value": "v2" },
-                    ]),
-                )
-                .prop("hint", "目标监听需开启 proxy_protocol（UDP 不支持）"),
-        ),
+        proxy_proto_field(),
     ]
+}
+
+fn proxy_proto_field() -> Node {
+    half(
+        Node::new("select")
+            .prop("name", "proxy_proto")
+            .prop("label", "PROXY 协议")
+            .prop("defaultValue", "none")
+            .prop(
+                "items",
+                json!([
+                    { "label": "不注入", "value": "none" },
+                    { "label": "v1（文本）", "value": "v1" },
+                    { "label": "v2（二进制）", "value": "v2" },
+                ]),
+            )
+            .prop("hint", "目标监听需开启 proxy_protocol（UDP 不支持）"),
+    )
 }
 
 /// 来源 IP / 国家限制：三态（不启用 / 白名单 / 黑名单）+ 输入框（旧版 ruleEditor 口径）
@@ -734,24 +724,22 @@ fn limit_fields() -> Vec<Node> {
 /// 补充文本域」是两个输入表达同一个值，用户明确要求合并。
 fn rule_fields() -> Vec<Node> {
     vec![
-        half(
-            Node::new("radio")
-                .prop("name", "ip_mode")
-                .prop("label", "来源 IP 限制")
-                .prop("inline", true)
-                .prop(
-                    "items",
-                    json!([
-                        { "label": "不启用", "value": "none" },
-                        { "label": "黑名单", "value": "deny" },
-                        { "label": "白名单", "value": "allow" },
-                    ]),
-                )
-                .prop(
-                    "hint",
-                    "白名单只放行名单内的来源；黑名单拒绝名单内的来源，其余放行",
-                ),
-        ),
+        Node::new("radio")
+            .prop("name", "ip_mode")
+            .prop("label", "来源 IP 限制")
+            .prop("inline", true)
+            .prop(
+                "items",
+                json!([
+                    { "label": "不启用", "value": "none" },
+                    { "label": "黑名单", "value": "deny" },
+                    { "label": "白名单", "value": "allow" },
+                ]),
+            )
+            .prop(
+                "hint",
+                "白名单只放行名单内的来源；黑名单拒绝名单内的来源，其余放行",
+            ),
         Node::new("textarea")
             .prop("name", "ip_text")
             .prop(
@@ -765,24 +753,22 @@ fn rule_fields() -> Vec<Node> {
             )
             .prop("hint", "逗号或换行分隔；留空 = 不限制（等同不启用）")
             .visible_on("${ip_mode !== 'none'}"),
-        half(
-            Node::new("radio")
-                .prop("name", "country_mode")
-                .prop("label", "国家 / 地区限制")
-                .prop("inline", true)
-                .prop(
-                    "items",
-                    json!([
-                        { "label": "不启用", "value": "none" },
-                        { "label": "黑名单", "value": "deny" },
-                        { "label": "白名单", "value": "allow" },
-                    ]),
-                )
-                .prop(
-                    "hint",
-                    "需要服务端在 data_dir/geoip/ 放好国家库；全局名单仍然生效，隧道不能放宽全局",
-                ),
-        ),
+        Node::new("radio")
+            .prop("name", "country_mode")
+            .prop("label", "国家 / 地区限制")
+            .prop("inline", true)
+            .prop(
+                "items",
+                json!([
+                    { "label": "不启用", "value": "none" },
+                    { "label": "黑名单", "value": "deny" },
+                    { "label": "白名单", "value": "allow" },
+                ]),
+            )
+            .prop(
+                "hint",
+                "需要服务端在 data_dir/geoip/ 放好国家库；全局名单仍然生效，隧道不能放宽全局",
+            ),
         Node::new("autocomplete")
             .prop("name", "country_list")
             .prop(
@@ -834,7 +820,7 @@ fn rule_initial_rules() -> Value {
 /// `${record.log_denied}`，`/api/tunnels` 已带该字段。缺省「跟随全局」——
 /// 升级后行为与开关上线前一致。
 fn denied_fields() -> Vec<Node> {
-    vec![half(
+    vec![
         Node::new("select")
             .prop("name", "log_denied")
             .prop("label", "拒绝入表")
@@ -851,7 +837,7 @@ fn denied_fields() -> Vec<Node> {
                 "hint",
                 "把被规则拒绝的连接写入连接日志；全局开关在「设置 · 日志与 UDP」，改动最迟 15s 生效",
             ),
-    )]
+    ]
 }
 
 #[cfg(test)]
@@ -938,6 +924,14 @@ mod tests {
         cell_edit_layer(schema, "schedule")
     }
 
+    /// 抽屉页脚里的按钮数组
+    fn footer_buttons(layer: &Value) -> Vec<Value> {
+        layer["content"]["footer"]
+            .as_array()
+            .unwrap_or_else(|| panic!("图层没有 footer：{}", layer["props"]["title"]))
+            .clone()
+    }
+
     /// 表单字段名清单（两层 grid 都拍平）
     fn field_names(form: &Value) -> Vec<String> {
         form["body"]
@@ -974,8 +968,6 @@ mod tests {
             "public_port",
             "sni_host",
             "protocol",
-            "rate_kbps",
-            "max_conns",
             "proxy_proto",
         ] {
             assert!(
@@ -984,13 +976,17 @@ mod tests {
             );
         }
         // 来源 IP / 国家规则与拒绝入表已从新建表单移除（用户要求）：新建默认
-        // 「不启用 / 跟随全局」（后端缺省），要配置走「来源限制」列的修改按钮
+        // 「不启用 / 跟随全局」（后端缺省），要配置走「来源限制」列的修改按钮。
+        // 限速 / 并发上限也不出现在新建弹窗（用户要求：新建要填的内容最小化），
+        // 隐藏时按默认 0 = 不限创建（后端 `unwrap_or(0)`）。
         for removed in [
             "ip_mode",
             "ip_text",
             "country_mode",
             "country_list",
             "log_denied",
+            "rate_kbps",
+            "max_conns",
         ] {
             assert!(
                 !names.contains(&removed.to_string()),
@@ -1036,6 +1032,27 @@ mod tests {
         }
         // 输入框只在选中白/黑名单时出现
         assert_eq!(field("ip_text")["visibleOn"], "${ip_mode !== 'none'}");
+        // 整行排布：不做两列栅格，所有字段都不带半宽 span（初始只有 IP 三态 / 国家三态 /
+        // 拒绝入表三项，两列会把第三项挤成半宽孤行）
+        assert!(form["props"].get("layout").is_none(), "不再走 grid 两列");
+        assert!(form["props"].get("columns").is_none());
+        for node in form["body"].as_array().unwrap() {
+            assert!(
+                node["props"].get("span").is_none(),
+                "来源限制字段应整行排布：{}",
+                node["props"]["name"]
+            );
+        }
+        // 保存 / 取消在图层页脚（不是表单 content.actions）
+        assert!(form["content"].get("actions").is_none());
+        let footer = footer_buttons(&drawer);
+        let labels: Vec<&str> = footer
+            .iter()
+            .map(|b| b["props"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, vec!["取消", "保存"]);
+        assert_eq!(footer[0]["action"]["type"], "close");
+        assert_eq!(footer[1]["action"]["type"], "submit");
         // 国家只留一个自动补全多选：候选是全部 ISO 码，选项形状是 autocomplete 的 title/value
         let countries = field("country_list");
         assert_eq!(countries["type"], "autocomplete");
@@ -1254,7 +1271,25 @@ mod tests {
             names.contains(&"protocol".to_string()),
             "编辑表单要能改域名协议"
         );
-        assert!(names.contains(&"enabled".to_string()), "编辑表单要能启停");
+        // 启停不在编辑表单里（「管理」抽屉已有停用 / 启用按钮，用户要求去重）
+        assert!(
+            !names.contains(&"enabled".to_string()),
+            "编辑表单不该再有 enabled 开关"
+        );
+        // 编辑仍保留限额三项（新建隐藏的限速 / 并发上限在这里可改）
+        for kept in ["rate_kbps", "max_conns", "proxy_proto"] {
+            assert!(names.contains(&kept.to_string()), "编辑表单缺 {kept}");
+        }
+        // 保存 / 取消在图层页脚
+        assert!(form["content"].get("actions").is_none());
+        let footer = footer_buttons(edit);
+        let labels: Vec<&str> = footer
+            .iter()
+            .map(|b| b["props"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, vec!["取消", "保存"]);
+        assert_eq!(footer[0]["action"]["type"], "close");
+        assert_eq!(footer[1]["action"]["type"], "submit");
         // 来源 IP / 国家规则与拒绝入表改由「来源限制」列的修改按钮维护（用户要求）：
         // 编辑抽屉里不该再有它们，也没有对应的折算提交
         for moved in [
@@ -1376,11 +1411,42 @@ mod tests {
         assert_eq!(policy_col["body"]["props"]["noMargin"], true);
         assert!(policy_col["body"]["style"].get("marginBottom").is_none());
         // 定时列：摘要 + 修改按钮打开 80vw 宽的规则抽屉
+        let schedule_col = columns.iter().find(|c| c["key"] == "schedule").unwrap();
         let drawer = schedule_drawer(&schema);
         assert_eq!(drawer["props"]["width"], "80vw");
         assert_eq!(
             drawer["content"]["body"][0]["source"]["url"],
             "/api/tunnels/${record.id}/schedules"
         );
+        // 两行展示：条数与「下次执行」分行，不再挤在一行被截成「下次 202…」；
+        // 全局暂停时有独立的「全局暂停」行（优先于下次时间）
+        let lines = schedule_col["body"]["body"][0]["body"]
+            .as_array()
+            .expect("定时列是竖向两行/三节点");
+        assert_eq!(lines.len(), 3);
+        let text_of = |node: &Value| node["props"]["text"].as_str().unwrap_or("").to_string();
+        assert!(text_of(&lines[0]).contains("scheduleHead(record)"));
+        assert_eq!(text_of(&lines[1]), "全局暂停");
+        assert!(
+            lines[1]["visibleOn"]
+                .as_str()
+                .unwrap_or("")
+                .contains("schedule_paused")
+        );
+        assert!(text_of(&lines[2]).contains("scheduleNextText(record)"));
+        // 列宽与截断宽度：完整「下次 12-15 18:00:00 关」不被截断
+        assert_eq!(schedule_col["width"], 230);
+        assert!(serde_json::to_string(&lines).unwrap().contains("156px"));
+        // 壳子 helper：全局暂停与紧凑时间都在、且已注册
+        let shell = include_str!("../../../ui/shell.html");
+        for needle in [
+            "function fmtScheduleTime(ms)",
+            "function scheduleHead(t)",
+            "function scheduleNextText(t, full)",
+            "if (t.schedule_paused) return \"全局暂停\"",
+            "scheduleNextText: scheduleNextText,",
+        ] {
+            assert!(shell.contains(needle), "shell.html 缺少 {needle}");
+        }
     }
 }

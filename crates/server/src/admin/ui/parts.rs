@@ -75,6 +75,22 @@ pub fn refresh_button() -> Node {
         .action(json!({ "type": "refreshPage" }))
 }
 
+/// 表格工具栏的「导出 CSV」按钮
+///
+/// 内核把 `exportable` 的导出按钮渲染在表格自己的 `.bud-table-toolbar` 行（与
+/// `query-table` 工具栏分属两行）；外壳已用 CSS 收起那一行，页面在工具栏里放这个按钮，
+/// 点击时由宿主动作触发内核原按钮，导出逻辑与列/筛选口径保持不变。
+pub fn export_button() -> Node {
+    Node::new("button")
+        .prop("text", "导出 CSV")
+        .prop("variant", "tonal")
+        .prop("size", "small")
+        .on(
+            "click",
+            json!([{ "type": "custom", "props": { "name": "frl:exportCsv" } }]),
+        )
+}
+
 /// 表头弹窗里的搜索框（列级 `searchable` 的字段）
 ///
 /// **字段名必须是行字段**：内核把弹窗里的每个字段都当查询条件，在本地模式下按键名取行值
@@ -401,6 +417,23 @@ fn layer(
             "footer": footer.into_iter().map(Node::build).collect::<Vec<_>>(),
         },
     })
+}
+
+/// 抽屉页脚的「取消 / 保存」按钮（图层 `content.footer`）
+///
+/// 抽屉表单的提交与取消按钮统一放页脚（用户要求），不再塞进表单 `content.actions`；
+/// 页脚本身右对齐。提交动作由内核按「本图层唯一表单」解析，表单留在正文即可。
+pub fn footer_cancel_save(save_text: &str) -> Vec<Node> {
+    vec![
+        Node::new("button")
+            .prop("text", "取消")
+            .prop("variant", "outlined")
+            .action(close()),
+        Node::new("button")
+            .prop("text", save_text)
+            .prop("color", "primary")
+            .action(json!({ "type": "submit" })),
+    ]
 }
 
 /// 确认框动作：用户取消会中止整条动作链（所以不需要写 `onError` 分支）

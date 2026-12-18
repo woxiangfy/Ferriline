@@ -50,6 +50,13 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
     // 定时规则汇总（17 册 §6）：一次查询全部分组，不逐隧道查。
     // 下次执行取「启用的规则里最早的一条」，停用的不参与，UI 显示才不会误导。
     let schedule_rows = state.store.schedules().await?;
+    // 全局暂停开关（默认 0 = 暂停）：列表页「定时」列要据此明确显示「全局暂停」，
+    // 不能让暂停期间仍展示一个看似正常的下次时间
+    let schedule_paused = state
+        .store
+        .setting_i64(crate::schedule::PAUSE_SETTING_KEY, 0)
+        .await?
+        == 0;
     let mut schedule_by_tunnel: std::collections::HashMap<i64, Vec<&crate::store::ScheduleRow>> =
         std::collections::HashMap::new();
     for row in &schedule_rows {
@@ -91,6 +98,7 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
         value["schedule_enabled"] = json!(upcoming.len() as i64);
         value["schedule_next_at"] = json!(upcoming.first().and_then(|row| row.next_run_at));
         value["schedule_next_action"] = json!(upcoming.first().map(|row| row.action.as_str()));
+        value["schedule_paused"] = json!(schedule_paused);
         items.push(value);
     }
     Ok(Json(json!({ "items": items, "public_host": public_host })))

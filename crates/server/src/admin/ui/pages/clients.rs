@@ -22,9 +22,9 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer_w, half, mono, muted, muted_if, persistent, property,
-    query_table, refresh_button, row_actions, row_button, search_field, search_panel, stack_w,
-    status, tile_actions, tile_button,
+    dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono, muted, muted_if,
+    persistent, property, query_table, refresh_button, row_actions, row_button, search_field,
+    search_panel, stack_w, status, tile_actions, tile_button,
 };
 
 pub fn schema(ctx: &UiCtx) -> Value {
@@ -120,7 +120,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     Node::new("page")
         // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
         .source(ctx.url("/api/clients"))
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带的 title，摘要进工具栏
+        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏一行放摘要与动作
         .body([query_table(
             columns,
             Some("还没有登记任何客户端"),
@@ -131,7 +131,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
             ],
         )
         // IP 列的表头弹窗在列定义里（`searchable`）
-        .prop("title", "客户端列表")
         .prop("items", "${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
@@ -507,7 +506,7 @@ fn policy_action(ctx: &UiCtx) -> Value {
                 )
                 .body([policy_form(ctx)]),
         ],
-        vec![],
+        footer_cancel_save("保存策略"),
     ))
 }
 
@@ -525,7 +524,6 @@ fn policy_form(ctx: &UiCtx) -> Node {
             "max_streams": "${record.policy ? record.policy.max_streams : 0}",
         }))
         .prop("submitMode", "event")
-        .prop("actionsAlign", "end")
         .body([
             half(
                 Node::new("select")
@@ -585,19 +583,6 @@ fn policy_form(ctx: &UiCtx) -> Node {
                     .prop("hint", "0 = 沿用全局值"),
             ),
         ])
-        .content(
-            "actions",
-            [
-                Node::new("button")
-                    .prop("text", "取消")
-                    .prop("variant", "outlined")
-                    .action(close()),
-                Node::new("button")
-                    .prop("text", "保存策略")
-                    .prop("color", "primary")
-                    .action(json!({ "type": "submit" })),
-            ],
-        )
         .on(
             "submit",
             json!({
@@ -1241,6 +1226,14 @@ mod tests {
         let closing = &submit_chain[1];
         assert_eq!(closing["type"], "parallel");
         assert_eq!(closing["props"]["actions"].as_array().unwrap().len(), 3);
+        // 保存策略 / 取消放图层页脚（不在表单 content.actions 里）
+        assert!(form["content"].get("actions").is_none());
+        let footer = action["content"]["footer"].as_array().unwrap();
+        assert_eq!(footer.len(), 2);
+        assert_eq!(footer[0]["props"]["text"], "取消");
+        assert_eq!(footer[0]["action"]["type"], "close");
+        assert_eq!(footer[1]["props"]["text"], "保存策略");
+        assert_eq!(footer[1]["action"]["type"], "submit");
     }
 
     /// 隧道抽屉：全量隧道表 + 预填「客户端」筛选（本轮拍板：不加 client_id 查询参数）

@@ -163,10 +163,10 @@ test("安全策略页：竖向标签页就位", async ({ page }) => {
   await login(page);
   await expect(page.getByText("近 24 小时流量")).toBeVisible();
 
-  // 菜单进安全策略：已经是 Schema 页面（三层合并的说明条 + 五个控制段的竖向标签页）
+  // 菜单进安全策略：标题与副标题由顶栏承担，页头不再有整段说明；正文直接是五个控制段的竖向标签页
   await page.locator("aside").first().getByText("安全策略", { exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`:${PORT}/#/security$`));
-  await expect(page.getByTestId("security-note")).toBeVisible();
+  await expect(page.getByTestId("security-note")).toHaveCount(0);
   const tabs = page.getByTestId("security-tabs");
   await expect(tabs).toBeVisible();
   for (const label of ["访问控制", "容量上限", "限流与封禁", "凭据与接入", "来源与国家"]) {

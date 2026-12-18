@@ -68,28 +68,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
+    // 页面标题由顶栏路由 meta 承担；用法与明文警示已在一屏弹窗（创建/展示令牌）里，
+    // 列表页不再放页头警示；工具栏一行：摘要 · 刷新 · 新建
     let body = vec![
-        Node::new("alert")
-            .prop("type", "warning")
-            .prop("variant", "tonal")
-            .prop("density", "compact")
-            .prop(
-                "text",
-                "API 令牌只用于对外接口（/v1/*，Authorization: Bearer），与 Web 登录会话（Cookie）完全独立：\
-                 令牌不能登录管理端，Cookie 也不能调用 /v1。令牌以明文传输（服务端不强制 HTTPS），\
-                 请妥善保管；泄露后立即吊销。",
-            )
-            .test_id("api-tokens-note"),
         query_table(
             columns,
             Some("还没有 API 令牌"),
             vec![
-                Node::from(muted("令牌明文只在创建时显示一次；服务端只保存 SHA-256 哈希")),
+                Node::from(muted("${apiTokensSummary(items)}")),
                 refresh_button(),
                 create_button(ctx),
             ],
         )
-        .prop("title", "API 令牌")
         .prop("items", "${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
@@ -295,8 +285,14 @@ mod tests {
     fn table_shows_only_safe_columns_and_never_token_hash() {
         let schema = schema();
         assert_eq!(schema["source"]["url"], "/api/api-tokens");
-        let table = &schema["body"][1];
+        // 页头不再有整段说明与重复标题，表格是 body[0]
+        assert_eq!(schema["body"].as_array().unwrap().len(), 1);
+        let table = &schema["body"][0];
         assert_eq!(table["type"], "query-table");
+        assert!(table["props"].get("title").is_none());
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 3);
+        assert!(toolbar[0].to_string().contains("apiTokensSummary(items)"));
         let columns = table["props"]["columns"].as_array().unwrap();
         let keys: Vec<&str> = columns.iter().filter_map(|c| c["key"].as_str()).collect();
         for required in [
@@ -315,7 +311,6 @@ mod tests {
 
     #[test]
     fn create_form_is_event_mode_with_independent_scopes_and_default_expiry() {
-        let schema = schema();
         let form = create_form(&UiCtx::new("")).build();
         assert_eq!(form["props"]["submitMode"], "event");
         let body = form["body"].as_array().unwrap();
@@ -348,13 +343,10 @@ mod tests {
         // 创建成功后叠开一次性令牌弹窗
         assert_eq!(submit[1]["type"], "dialog");
 
-        // 页面带前置说明与创建按钮
-        assert!(
-            schema["body"][0]["props"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("完全独立")
-        );
+        // 页面不再带页头警示；用法与警示集中在一次性令牌弹窗里
+        let modal = serde_json::to_string(&token_dialog(2)).unwrap();
+        assert!(modal.contains("Bearer"));
+        assert!(modal.contains("SHA-256"));
     }
 
     #[test]

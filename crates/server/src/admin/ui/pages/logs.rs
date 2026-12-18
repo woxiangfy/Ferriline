@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chip, clip_mono, clip_muted_if, mono, muted, query_table, refresh_button, stack_w,
+    chip, clip_mono, clip_muted_if, export_button, mono, muted, query_table, refresh_button,
+    stack_w,
 };
 
 /// 一次取多少条（旧页 200，前端分页 25）
@@ -105,15 +106,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
+    // 页面标题与口径说明不再挂在页头（标题由顶栏路由 meta 承担，口径见 15 册文档）；
+    // 工具栏一行：摘要 · 刷新 · 导出 CSV
     let body = vec![
-        Node::from(muted(throttle_hint())),
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
         query_table(
             columns,
             Some("还没有连接记录"),
-            vec![Node::from(muted("${logsSummary(items)}")), refresh_button()],
+            vec![
+                Node::from(muted("${logsSummary(items)}")),
+                refresh_button(),
+                export_button(),
+            ],
         )
-        .prop("title", "连接日志")
         .prop("items", "${items}")
         .prop("pagination", true)
         .prop("perPage", 25)
@@ -131,18 +135,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .build()
 }
 
-/// 节流口径提示（15 册 §12.5）：同一事件有两个数字，必须写清不然会被当成 bug
-///
-/// 同时把「为什么看不到拒绝记录」的两个前提写在页面上：拒绝入表默认关，
-/// fail2ban 拦截发生在知道隧道之前、不进这张表。
-fn throttle_hint() -> &'static str {
-    "拒绝记录按规则汇总：一行 = 一个 60s 窗口，行内次数是上一窗口的合并数；\
-     指标里的 drops 是次数口径，两处数字不对应是正常的。\
-     拒绝入表默认关（设置 · 拒绝连接入表，隧道可单独强制）；\
-     fail2ban 封禁拦截不在本表，看服务端日志或 /api/metrics 的 blocked_conns。\
-     列口径：入 = 用户→目标，出 = 目标→用户"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,9 +143,9 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 表格节点：`body[1]`（`body[0]` 是节流提示；表格不再套 card）
+    /// 表格节点：页面头部不再有长提示，表格是 body[0]
     fn table(schema: &Value) -> &Value {
-        &schema["body"][1]
+        &schema["body"][0]
     }
 
     #[test]
@@ -192,7 +184,13 @@ mod tests {
         // 失败 / 拒绝的原因在结果列的副行里（与旧版一致）
         let stack = result["body"]["body"].as_array().unwrap();
         assert_eq!(stack.len(), 2, "结果列要有原因副行");
-        // 表格要可导出（旧页口径：CSV 与页面同列）
+        // 表格要可导出（旧页口径：CSV 与页面同列）；标题由顶栏承担，工具栏一行含导出
         assert_eq!(table["props"]["exportable"], true);
+        assert!(table["props"].get("title").is_none());
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 3);
+        let export = serde_json::to_string(&toolbar[2]).unwrap();
+        assert!(export.contains("导出 CSV"), "{export}");
+        assert!(export.contains("frl:exportCsv"), "{export}");
     }
 }

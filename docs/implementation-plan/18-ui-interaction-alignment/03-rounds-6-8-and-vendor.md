@@ -33,6 +33,14 @@
 - `cargo test --all`：**418 passed / 6 ignored**（页面 Schema 单测 49 passed）；
   `npx playwright test`：**14 passed**。
 
+**后续调整（2026-12-18）**：顶栏路由 meta 已有页面标题 / 副标题，页内 `query-table.title`
+全部移除（客户端 / 隧道 / 接入点 / 连接日志 / 审计 / 配置快照 / API 令牌）；页头静态口径
+说明与警示从列表页移除（审计明文说明、连接日志节流口径、快照两条说明、接入点 / API 令牌 /
+安全策略 / 设置页说明），必要的操作后果收进弹窗、抽屉或字段 hint；`exportable` 的
+`.bud-table-toolbar` 导出行由外壳 CSS 收起，审计 / 连接日志页在 `query-table` 工具栏加
+「导出 CSV」按钮（`parts::export_button` → 宿主动作 `frl:exportCsv` 触发内核原按钮），
+工具栏保持「摘要 · 刷新 · 导出 CSV / 新建」一行。
+
 ## 11. 第七轮：隧道页列内修改入口（2026-12-15）
 
 用户逐条反馈的六处，全部落在 Schema 层与壳子 helper，没有动 REST 语义
@@ -274,3 +282,21 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
   `immutable` 缓存。新增 `admin::ui::VENDOR_CACHE_KEY = "1.9.6-20261217"`，外壳 `?v=` 与
   产物 ETag 改用它；占位符随之改名 `__FRL_VENDOR_CACHE_KEY__`。原 `VENDOR_VERSION` 常量
   与缓存键合并为 `VENDOR_CACHE_KEY`（目录名仍 `1.9.6`，注释注明来源目录）。
+
+## 18. 隧道页交互优化：新建最小化、去重复开关、复制地址回退、整行来源限制与抽屉页脚（2026-12-18）
+
+用户逐条反馈隧道页五处交互问题，均落在 Schema / 外壳层，不动 REST 与数据库：
+
+| # | 要求 | 落地 |
+| --- | --- | --- |
+| 1 | 新建隧道弹窗隐藏限速与并发上限，按默认新建，新建内容最小化 | `pages/tunnels.rs` 新建表单不再渲染 `rate_kbps` / `max_conns` 两个字段（仅保留 `proxy_proto_field()`）；不提交即走服务端缺省 `0`（不限）。编辑抽屉仍保留这两项可调 |
+| 2 | 编辑隧道不需要启用切换 | 编辑表单移除 `enabled` 开关；启停只走「管理」抽屉的停用 / 启用按钮（`PATCH` 缺省字段保持原值） |
+| 3 | 「管理隧道 → 复制地址」报「操作失败，请稍后重试」 | 根因：内核复制动作默认只用 `navigator.clipboard`，HTTP（非 HTTPS / 非 localhost）下不可用或拒绝。修复：`shell.html` 通过 `platform.clipboard.writeText` 注入 `copyText`，安全上下文优先现代 API、失败 / 不可用回退隐藏 textarea + `document.execCommand("copy")`；接入码、API 令牌等全部复制按钮一并受用 |
+| 4 | 来源限制修改界面初始只有 3 项，整行排布、不要两列 | 「来源限制」抽屉表单去掉 `layout: grid` + `columns: 2`，`ip_mode` / `country_mode` / `log_denied` 等字段去掉 `half()`，初始三项与条件出现的 CIDR / 国家输入都占整行 |
+| 5 | 抽屉按钮放页脚（footer），一般为保存和取消 | `parts::footer_cancel_save(save_text)` 生成页脚「取消 → 保存」；用于隧道编辑、隧道来源限制、接入点编辑、客户端策略四个表单抽屉，表单内 `content.actions` / `actionsAlign` 移除。内核图层页脚与正文共用 layer extras，页脚 `submit` 可提交本层唯一表单 |
+
+### 18.1 验证
+
+- 单测：`tunnels` 的创建（排除 `rate_kbps` / `max_conns`）、编辑（排除 `enabled`、保留限额与页脚按钮）、来源限制（无 grid、无 span、页脚取消 / 保存）断言；`endpoints`、`clients::policy_form_submits_all_fields_via_event_mode` 补页脚断言；`admin::ui::tests::shell_provides_clipboard_fallback_for_http_admin` 锚定剪贴板回退。
+- 门禁：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`cargo test --all` = frl 322 + frl-proto 62 + frl-service 14 + frl-transport 32（6 ignored）+ frlc 46 全过；外壳内联脚本 `node` 语法校验通过。
+- 未做浏览器实测（Playwright 按约定不自动安装）；既有 `tests/ui/sdui.spec.ts` 隧道用例按按钮文案定位，不受按钮移至页脚影响。

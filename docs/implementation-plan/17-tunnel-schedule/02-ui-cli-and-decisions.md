@@ -24,7 +24,9 @@ frl schedule pause | resume    # 全局开关，等价 frl setting set tunnel_sc
 
 只做 SDUI，不新增菜单页；规则是隧道的附属信息，入口放在隧道页：
 
-1. **隧道表格**新增「定时」列：`2 条 · 下次 18:00 关`；无规则显示 `-`。
+1. **隧道表格**新增「定时」列，单元格两行展示：第一行 `2 条`（有停用规则时 `2 条 · 启用 1`），
+   第二行 `下次 12-15 18:00 关`（紧凑时间，不截断）；**全局暂停时第二行显示「全局暂停」**
+   而不是下次时间（暂停期间 `next_run_at` 仍会滚动到未来，只显示下次时间会误导）；无规则显示 `-`。
 2. 行操作新增「定时」：打开抽屉，列出该隧道规则（动作、cron 人类可读描述、
    下次 / 上次、启用开关、编辑、删除），底部「新增规则」。
 3. 新增 / 编辑表单：动作下拉（开 / 关 / 翻转）、cron 输入 + 常用预设
@@ -47,6 +49,11 @@ frl schedule pause | resume    # 全局开关，等价 frl setting set tunnel_sc
 - 抽屉列表用 `autoRefresh: 4s` 自刷新，写操作后最迟 4s 看到新列表；
   写链路一律 `refreshPage`（已验证原语），不依赖未验证的局部刷新动作。
 - 页首暂停 `alert` 未做（列表抽屉副标题已提示「全局暂停在设置页」），够用且少一个状态源。
+- **定时列两行 + 全局暂停显式展示（2026-12-18）**：`/api/tunnels` 每条新增 `schedule_paused`
+  布尔字段（该请求内统一读一次 `settings.tunnel_schedule_enabled`）；列宽 210 → 230，
+  摘要拆成 `scheduleHead` / `scheduleNextText` 两行，时间改为紧凑格式 `fmtScheduleTime`
+  （`MM-DD HH:MM`，非本年带年份、有秒带秒）避免完整 `toLocaleString` 被截断；全局暂停时
+  第二行显示 warning 色「全局暂停」；「管理」抽屉的 `scheduleSummary` 同步带出「全局暂停」。
 
 **旧 classic 页不加**：双轨期新功能只进 SDUI（16 册 §11 的既定策略）。若部署仍以
 `classic` 为默认入口，需访问 `/sdui`，或按 16 册计划把默认入口切到 `sdui`（§12 D5）。

@@ -65,38 +65,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
+    // 页面标题由顶栏路由 meta 承担；快照保留口径与回滚注意事项不再作为页头长提示
+    // （回滚的破坏性后果写在确认框里），工具栏一行：摘要 · 刷新
     let body = vec![
-        Node::new("alert")
-            .prop("type", "info")
-            .prop("variant", "tonal")
-            .prop("density", "compact")
-            .prop(
-                "text",
-                "${'每次配置变更（隧道、客户端、策略、设置）都会自动留一份快照，保留最近 ' + keep + ' 份 / ' + retention_days + ' 天。当前版本 #' + current + '。'}",
-            )
-            .test_id("snapshots-note"),
-        // 与旧页同一条警示：回滚是精确恢复，先看差异再回滚
-        Node::new("alert")
-            .prop("type", "warning")
-            .prop("variant", "tonal")
-            .prop("density", "compact")
-            .prop(
-                "text",
-                "回滚是精确恢复：快照里没有的隧道会被删除；客户端只更新不删除（删客户端会连带作废接入码）。\
-                 回滚本身也会产生一条新快照，所以「回滚的回滚」可用。回滚前请先看差异。",
-            )
-            .test_id("snapshots-warn"),
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
         query_table(
             columns,
             Some("还没有配置快照"),
             vec![
-                Node::from(muted("${items.length + ' 条'}")),
+                Node::from(muted("${items.length + ' 条 · 当前 #' + current}")),
                 refresh_button(),
             ],
         )
         // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
-        .prop("title", "历史版本")
         .prop("filters", json!({ "revision": "number-range" }))
         .prop("items", "${items}")
         .content("rowActions", [row_actions_cell(ctx)])
@@ -211,8 +191,8 @@ mod tests {
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
-        // body = [说明, 警告, 表格]（表格不再套 card）
-        schema["body"][2]["content"]["rowActions"][0]["body"]
+        // 页头不再有提示与标题，表格是 body[0]
+        schema["body"][0]["content"]["rowActions"][0]["body"]
             .as_array()
             .expect("表格 rowActions 里有一排按钮")
             .clone()

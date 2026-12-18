@@ -295,6 +295,65 @@ mod tests {
         assert_eq!(admin["content"]["actions"][2]["testId"], "logout");
     }
 
+    /// 壳子承载「表格导出收进工具栏」：CSS 收起内核导出行 + 宿主动作触发原按钮
+    #[test]
+    fn shell_moves_table_export_into_the_toolbar_row() {
+        let html = include_str!("../../ui/shell.html");
+        assert!(html.contains(".bud-query-table .bud-table-toolbar { display: none !important; }"));
+        assert!(html.contains("\"frl:exportCsv\": function ()"));
+        assert!(html.contains(".bud-query-table .bud-table-export"));
+    }
+
+    /// 外壳提供带回退的剪贴板实现：HTTP（非安全上下文）下 `navigator.clipboard`
+    /// 不可用 / 拒绝时改走 textarea + execCommand，复制动作不再弹「操作失败」
+    #[test]
+    fn shell_provides_clipboard_fallback_for_http_admin() {
+        let html = include_str!("../../ui/shell.html");
+        assert!(html.contains("clipboard: { writeText: copyText }"));
+        assert!(html.contains("function copyText(text)"));
+        assert!(html.contains("function legacyCopyText(text)"));
+        assert!(html.contains("document.execCommand(\"copy\")"));
+        assert!(html.contains("navigator.clipboard.writeText(value)"));
+    }
+
+    /// 统一页头约定：页面标题只在顶栏路由 meta 展示（表格不再写 title）；
+    /// 除总览的条件状态告警外，页头不再挂静态 alert / 说明文本
+    #[test]
+    fn pages_do_not_repeat_titles_or_static_header_hints() {
+        fn walk(value: &Value, key: &str) {
+            match value {
+                Value::Object(map) => {
+                    if map.get("type").and_then(Value::as_str) == Some("query-table") {
+                        let props = map.get("props").and_then(Value::as_object);
+                        assert!(
+                            props.is_none_or(|p| p.get("title").is_none()),
+                            "{key} 的 query-table 不应写 title（与顶栏重复）"
+                        );
+                    }
+                    for child in map.values() {
+                        walk(child, key);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| walk(item, key)),
+                _ => {}
+            }
+        }
+        let ctx = UiCtx::new("");
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).expect("页面 Schema 可生成");
+            if key != "overview" {
+                for node in schema["body"].as_array().expect("页面 body 是数组") {
+                    let kind = node["type"].as_str().unwrap_or("");
+                    assert!(
+                        kind != "alert" && kind != "text",
+                        "{key} 页头不应有静态提示节点：{kind}"
+                    );
+                }
+            }
+            walk(&schema, key);
+        }
+    }
+
     #[test]
     fn every_bundled_asset_is_reachable_by_path() {
         // 路径写错就是 404，而 404 在浏览器里只表现为「白屏」——用测试兜住

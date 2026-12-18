@@ -26,16 +26,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "autoRefresh": REFRESH_MS,
         }))
         .body([
-            Node::new("alert")
-                .prop("type", "info")
-                .prop("variant", "tonal")
-                .prop("density", "compact")
-                .prop(
-                    "text",
-                    "输入框里是已保存的值（端口区间两栏是当前生效值）；留空表示用默认值，清空后保存即恢复默认。\
-                     每张卡片单独保存，只提交改动过的项，端口区间与日志保留有取值范围校验。",
-                )
-                .test_id("settings-note"),
+            // 页面标题由顶栏路由 meta 承担；输入框总说明不再作为页头提示占用空间
+            // （各字段 hint 常显，保存口径见设置页各卡片与文档）
             Node::new("tabs")
                 .prop("direction", "vertical")
                 .items(json!([

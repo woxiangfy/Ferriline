@@ -27,21 +27,9 @@ const REFRESH_MS: u64 = 30_000;
 const SAVE_ERROR: &str = "保存失败：取值越界，或 strict 预设下只能收紧（不能放宽或关闭限制）；国家名单还需要 GeoIP 库可用";
 
 pub fn schema(ctx: &UiCtx) -> Value {
-    let body = vec![
-        Node::new("alert")
-            .prop("type", "info")
-            .prop("variant", "tonal")
-            .prop(
-                "text",
-                "三层合并：预设基线 → 本页全局覆盖 → 单客户端策略。当前预设 ${preset}，\
-                 ${override_keys.length} 项显式覆盖。输入框显示的是生效值；\
-                 把字段改回预设基线值即回到「继承」，不会留下覆盖。\
-                 每次保存会清空 fail2ban 封禁状态，新策略立即生效；\
-                 allow_insecure 与 allow_plaintext_token 只能在 TOML 修改，管理面不允许放宽。",
-            )
-            .test_id("security-note"),
-        tabs(ctx),
-    ];
+    // 页面标题与说明由顶栏路由 meta 承担；三层合并 / 继承规则的说明不再挂在页头占位
+    // （预设切换弹窗里有同一套继承与覆盖说明）
+    let body = vec![tabs(ctx)];
 
     Node::new("page")
         .source_with(json!({

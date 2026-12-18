@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{clip, clip_mono, mono, muted, query_table, refresh_button};
+use super::super::parts::{
+    clip, clip_mono, export_button, mono, muted, query_table, refresh_button,
+};
 
 /// 旧页 300 条、前端分页 25
 const LIMIT: i64 = 300;
@@ -73,19 +75,18 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
+    // 页面标题与说明由顶栏（路由 meta）承担，页内不再重复标题与静态提示；
+    // 工具栏一行：摘要 · 刷新 · 导出 CSV
     let body = vec![
-        // 原卡片 subtitle 的口径说明改挂表格上方一行
-        Node::from(muted("接入码与 token 明文不会写入审计记录")),
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
         query_table(
             columns,
             Some("还没有审计记录"),
             vec![
                 Node::from(muted("${auditSummary(items)}")),
                 refresh_button(),
+                export_button(),
             ],
         )
-        .prop("title", "审计记录")
         .prop("items", "${items}")
         .prop("pagination", true)
         .prop("perPage", 25)
@@ -112,8 +113,20 @@ mod tests {
     #[test]
     fn table_uses_header_popup_filters_instead_of_a_filter_bar() {
         let schema = schema();
-        let table = &schema["body"][1];
+        let table = &schema["body"][0];
         assert_eq!(table["type"], "query-table");
+        // 页内不重复标题、不挂静态提示：页面标题由顶栏路由 meta 展示
+        assert!(
+            table["props"].get("title").is_none(),
+            "表格自带标题会与顶栏重复"
+        );
+        assert!(!schema.to_string().contains("明文不会写入审计记录"));
+        // 工具栏一行：摘要 + 刷新 + 导出（内核单独的导出行已收起）
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 3);
+        let export = serde_json::to_string(&toolbar[2]).unwrap();
+        assert!(export.contains("导出 CSV"), "{export}");
+        assert!(export.contains("frl:exportCsv"), "{export}");
         assert!(table["content"].get("filter").is_none(), "筛选条已移除");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();

@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer, half, muted,
-    persistent, query_table, refresh_button, row_actions, row_button, search_field, search_panel,
-    stack_w, status,
+    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer,
+    footer_cancel_save, half, muted, persistent, query_table, refresh_button, row_actions,
+    row_button, search_field, search_panel, stack_w, status,
 };
 
 /// 接入点变化由管理面写接口触发，页面不再定时自刷新
@@ -61,20 +61,9 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }
     ]);
 
+    // 页面标题由顶栏路由 meta 承担；原页头警示里的「改动会断开在线会话」移到编辑抽屉的
+    // 监听地址字段 hint（改动场景就在抽屉里看得到），不再在列表页占一大段
     let body = vec![
-        // 与旧页同一条警示：重建监听会断开该端口上的在线会话（16 册 §19.3）
-        Node::new("alert")
-            .prop("type", "warning")
-            .prop("variant", "tonal")
-            .prop("density", "compact")
-            .prop(
-                "text",
-                "一个接入点 = 一个监听端口 + 它允许的接入方式。\
-                 保存后立即重建监听，不需重启；改动监听地址或接入方式会断开该端口上的在线会话\
-                 （客户端会自行重连到其余接入点），所以建议先加新接入点、再停旧的。",
-            )
-            .test_id("endpoints-note"),
-        // 不再套 card（卡片会再画一圈边框）：标题用表格自带 title，摘要进工具栏
         query_table(
             columns,
             Some("还没有接入点，服务端不会接受任何客户端接入"),
@@ -85,7 +74,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
             ],
         )
         // 监听地址列的筛选在列定义的 `searchable` 里
-        .prop("title", "接入点列表")
         .prop("items", "${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
@@ -264,14 +252,13 @@ fn edit_action(ctx: &UiCtx) -> Value {
                     "errorMessage",
                     "保存失败：监听地址非法，或启用状态下没有可用的接入方式",
                 )
-                .prop("actionsAlign", "end")
                 .body([
                     half(
                         Node::new("input-text")
                             .prop("name", "listen")
                             .prop("label", "监听地址")
                             .prop("required", true)
-                            .prop("hint", "改动会重建监听"),
+                            .prop("hint", "改动会重建监听，并断开该端口上的在线会话（客户端会自动重连到其余接入点）"),
                     ),
                     methods_field().prop("span", 2),
                     half(
@@ -281,22 +268,9 @@ fn edit_action(ctx: &UiCtx) -> Value {
                             .prop("color", "primary"),
                     ),
                 ])
-                .content(
-                    "actions",
-                    [
-                        Node::new("button")
-                            .prop("text", "取消")
-                            .prop("variant", "outlined")
-                            .action(close()),
-                        Node::new("button")
-                            .prop("text", "保存")
-                            .prop("color", "primary")
-                            .action(json!({ "type": "submit" })),
-                    ],
-                )
                 .prop("onSuccess", json!([dismiss()])),
         ],
-        vec![],
+        footer_cancel_save("保存"),
     ))
 }
 
@@ -384,7 +358,7 @@ mod tests {
     }
 
     fn table_node(schema: &Value) -> &Value {
-        &schema["body"][1]
+        &schema["body"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -463,6 +437,14 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["listen", "methods", "enabled"]);
         assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
+        // 保存 / 取消放图层页脚（表单内不再有 actions 插槽）
+        assert!(form["content"].get("actions").is_none());
+        let footer = edit["content"]["footer"].as_array().unwrap();
+        assert_eq!(footer.len(), 2);
+        assert_eq!(footer[0]["props"]["text"], "取消");
+        assert_eq!(footer[0]["action"]["type"], "close");
+        assert_eq!(footer[1]["props"]["text"], "保存");
+        assert_eq!(footer[1]["action"]["type"], "submit");
     }
 
     #[test]

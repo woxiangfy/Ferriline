@@ -362,7 +362,8 @@ audit(action = "tunnel.schedule", actor = "scheduler:<id>",
 
 - `GET /api/tunnels` 的每个条目增加汇总字段（一次查询全部规则后分组，不逐隧道查）：
   `schedule_count`（规则总数）、`schedule_enabled`（**启用且已排期**的规则数）、
-  `schedule_next_at` 与 `schedule_next_action`（启用规则里最早的一条），
+  `schedule_next_at` 与 `schedule_next_action`（启用规则里最早的一条）、
+  `schedule_paused`（全局暂停开关为 0，2026-12-18 补，供列表「定时」列显式展示「全局暂停」），
   UI 表格直接显示「2 条 · 下次 18:00 关」。
 - 错误：cron / 永不触发 → `422`；不存在 → `404`；重复 → `409`；超过 16 条 → `422`。
 - 写接口沿用现有鉴权、CSRF 与 `DefaultBodyLimit`；审计动作：
