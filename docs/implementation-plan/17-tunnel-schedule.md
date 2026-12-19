@@ -3,7 +3,7 @@
 > 状态：**D1–D7 已全部拍板（§12）；第 1–3 步 + 管理面 UI 已落地（迁移 0004 +
 > `store/schedules.rs` + `schedule.rs` 调度器 + REST `/api/tunnels/{id}/schedules` 与
 > `/api/schedules/{id}` + SDUI 隧道页「定时」抽屉 + 设置页「定时任务」卡，2026-12-14）**。
-> **CLI（`frl schedule` 子命令）与 `tests/e2e/schedule-e2e.sh` 未实现**，改规则目前只有管理面一条入口。
+> **CLI（`frl schedule list|add|set|rm|run|pause|resume`）与 `tests/e2e/schedule-e2e.sh` 已落地（2026-12-19）**，与管理面走同一份 store 校验。
 > 不改 wire、不升 `PROTO_VER`、不改客户端；
 > **配置 bundle 保持 v9（规则不进 bundle，拍板 D4）**。
 >

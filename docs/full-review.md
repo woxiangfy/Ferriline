@@ -16,27 +16,26 @@
 | B9 | 剩余 19 个依赖仍内联版本（`quinn` / `yamux` / `sqlx` / `axum` / `windows-*` 等） | 迁到 `[workspace.dependencies]`。**不动**：均只有一个使用方，无版本漂移，出现第二使用方再迁 |
 | B10 | 设计文档 `01-architecture.md` / `16-ui-sdui.md` 保留当时的「约 40 行 shell」「锁 1.9.4」描述 | **保持原文**（不篡改设计史；AGENTS.md 已作为现状入口），必要时只在 16 册补注 |
 | C3 | `admin/*.rs`（10 个）与 `client/session/*.rs` 子模块统一 `use super::*;`，隐式依赖父模块全部导入 | **旧文件不动**；新文件写显式导入，避免父模块 import 变动产生隐形耦合 |
-| D2 | 崩溃自愈只覆盖 TCP 隧道（`tunnel/tcp.rs::spawn_accept` / `supervise` → `frl_tunnel_restarts_total`）；UDP（`udp::run`）与域名端口（`sni::accept_loop`）直接 `tokio::spawn`，panic 后端口静默失联、无计数且 DB 仍为 `running` | ① 把 `supervise` 提到共用位置，UDP 与域名端口接入同一套重建与计数（**推荐**，需补重建单测）；② 维持现状并在 19 册记录为已知边界 |
 
 ## 2. P2 遗留与已知限制
 
-> 编号说明：本节 S2 / S5 是**审查项编号**，与 `docs/next-steps.md` §3 的排期编号 S1–S12 不是同一套（同名不同物，引用时写清归属）。
+> 编号说明：本节 S5 是**审查项编号**，与 `docs/next-steps.md` §3 的排期编号 S1–S12 不是同一套（同名不同物，引用时写清归属）。
 
 | 编号 | 事项 | 说明 |
 | --- | --- | --- |
-| S2 | `tls.min_version` 未按预设收紧 | `compat` 仍为 rustls 默认版本；收紧需 `ServerConfig::builder_with_protocol_versions` |
 | S5 | 客户端不执行 `max_streams` | 仅服务端限流；客户端数据面无并发控制 |
-| R12 | 公网监听固定 `0.0.0.0` | 纯 IPv6 部署不可用（`tunnel.rs` 监听绑定处）；与 ACL 的 `::ffff:` 归一化配合可工作，属既有限制 |
 | — | 限速 e2e 未覆盖 | 只有 `relay` 单测（64 KiB @ 32 KiB/s，下界 500 ms）；跑满场景需数十秒，留 Linux 环境一并验 |
 
 ## 3. 回归要点
 
 | 项 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于 AGENTS.md 基线（2026-12-19：486 passed / 6 ignored） |
+| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于 AGENTS.md 基线（2026-12-19：503 passed / 6 ignored） |
 | F6 高并发停滞（低频观测） | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 干净跑完；再出现先看看门狗日志与 `relay` 的 60s 兜底 `warn`（§4） |
 | 安全策略整体 | `GET /api/security` 的 `effective` 与 `baseline` 对比；单测 `strict_scope_applies_when_preset_omitted` | strict 下 `ip_allowlist_enabled` 恒为 true；省略 `preset` 只提交放宽字段返回 422 |
+| IPv6 双栈监听 | `bash tests/e2e/ipv6-e2e.sh`；单测 `bind::tests` 与 `quic::tests::quic_dial_over_ipv6_loopback` | `[::]` 双栈端口同时接受 `127.0.0.1` 与 `[::1]`，IPv4 对端归一成 v4；客户端 IPv6 接入与 IPv6 目标转发均通 |
 | SNI / UDP ACL | `tests/e2e/sni-e2e.sh` | 命中 ACL 的计数保持 0、未建流；不带 ACL 的 UDP 隧道回包 0 丢失 |
+| 升级演练 | `bash tests/e2e/upgrade-e2e.sh` | 0005 旧 schema 库自动迁移到最新、数据 / 接入码 / 隧道保留；未来版本库被拒绝并提示可达版本 |
 
 ## 4. 技术约束（改动相关模块前先看）
 

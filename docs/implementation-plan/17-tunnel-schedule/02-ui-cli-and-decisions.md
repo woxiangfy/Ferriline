@@ -19,6 +19,7 @@ frl schedule pause | resume    # 全局开关，等价 frl setting set tunnel_sc
 - 运行中的服务端最迟 30s 看到 CLI 的规则变更（§5.4）；管理面操作是即时的。
 - `frl schedule list` 输出：ID、隧道、动作、cron、下次执行、上次结果、启用。
 - 规则不进 `frl config export`（拍板 D4）；换机部署用 `frl schedule add` 重建。
+- 已实现（2026-12-19）：`crates/server/src/commands/schedule.rs`；审计 actor 记 `cli`；改动最迟 30s 被运行中服务端调度器发现（急用走管理面）。
 
 ## 8. 管理面 UI（SDUI）
 
@@ -87,18 +88,20 @@ frl schedule pause | resume    # 全局开关，等价 frl setting set tunnel_sc
 
 **e2e（`tests/e2e/schedule-e2e.sh`，端口按仓库约定用 18xxx / 19xxx）**
 
-1. 建客户端 + 隧道（REST），加 6 段规则 `*/10 * * * * *` 动作 `off`；等待 ≤15s，
-   校验 `/api/tunnels/{id}` 的 `enabled=false`、`state=stopped`、`/api/clients` 的
-   隧道表已更新（用 `frl_clients_online` + 客户端日志「本地隧道表已更新」双条件）。
-2. 再加 `*/10 * * * * *` 动作 `on`；等待 ≤15s 后 `enabled=true`、`state=running`，
-   并用 `frl bench` 跑一次字节一致性（证明真的恢复转发，不只看状态）。
-3. 人工禁用后等下一次 `on` 命中 → 被规则覆盖；审计出现 `scheduler:` 行。
-4. 全局暂停 → 等一个周期状态不变；恢复 → 错过的规则**不执行**，`next_run_at` 重算指向未来。
-5. 重启服务端且保留一条已到期规则 → 启动后**不执行**该规则，`next_run_at` 直接重算指向未来。
-6. 删除隧道 → 规则级联消失；`config export` 含规则，导入新目录后规则恢复。
+已实现（2026-12-19）：
+1. 建客户端 + TCP 隧道，打开全局开关；加 6 段规则 `*/10 * * * * *` 动作 `off` → 等到
+   `enabled=false`、客户端日志「本地隧道表已更新 tunnels=0」；停用该规则避免干扰后续步骤。
+2. 加 `on` 规则 → 等到 `enabled=true`、`state=running`、客户端隧道表回到 1 条，并 `bench` 校验一致。
+3. 人工禁用 → 下一次 `on` 命中覆盖；审计出现 `scheduler:<id>` 与 `tunnel.schedule`。
+4. 全局暂停 → 到期规则只滚动 `next_run_at`，人工禁用后跨过一个周期仍为停用；恢复后立刻仍停用、
+   `next_run_at` 不变（错过的执行不补），下一个正常到点照常触发。
+5. 停用 `on` 规则后在服务端停服期间构造到期 `off` 规则 → 重启后不执行该规则、`next_run_at` 重算到未来。
+6. `frl schedule` CLI：`add`（停用）/ `list --tunnel` / `set --enable` / `run` / `rm` / 重复规则被拒 /
+   `pause` / `resume` 全流程，审计 `actor=cli`、`schedule.run`。
+7. 删除隧道 → 规则级联消失；`config export` **不含规则**（拍板 D4）。
 
 **门禁**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings &&
-cargo test --all`；当前基线 351 passed / 6 ignored，新增用例只增不减。
+cargo test --all`；当前基线以 `AGENTS.md` 为准（2026-12-19：496 passed / 6 ignored），新增用例只增不减。
 
 ## 11. 实施顺序（每步独立可合入）
 

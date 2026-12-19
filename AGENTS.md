@@ -44,7 +44,7 @@
 - **长稳压测**：见 `docs/stress-test-m8.txt` 的命令段（`stress_soak_short_lived_real_sockets`，`#[ignore]`）
 - **管理面 UI 冒烟**：`cd tests/ui && npm ci && npx playwright install --with-deps chromium && npx playwright test`（需先构建；用例自行拉起 `target/debug/frl`）
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`
-- **运维子命令**：`frl client list`、`frl tunnel list|enable|disable`（建客户端与建隧道只走管理面）、`frl endpoint …`、`frl setting list|set`、`frl admin …`、`frl api-token create|list|revoke`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge`、`frl geoip status|reload`、`frl service install|uninstall|start|stop|restart|status`（`frlc` 同名，安装只写 `--config`）；内置自测 `frl echo` / `bench` / `udp-bench`。细节见 `README.md` 与 `--help`
+- **运维子命令**：`frl client list`、`frl tunnel list|enable|disable`（建客户端与建隧道只走管理面）、`frl endpoint …`、`frl setting list|set`、`frl schedule list|add|set|rm|run|pause|resume`、`frl admin …`、`frl api-token create|list|revoke`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge`、`frl geoip status|reload`、`frl service install|uninstall|start|stop|restart|status`（`frlc` 同名，安装只写 `--config`）；内置自测 `frl echo` / `bench` / `udp-bench`。细节见 `README.md` 与 `--help`
 
 > 迁移通过 `sqlx::migrate!` 编译期内嵌，改 `migrations/*.sql` 后必须重新编译才生效。
 
@@ -122,6 +122,9 @@
 | 后续工作清单 | `docs/next-steps.md` | 按 P0–P3 排序的待办、证据、成本与验收口径 |
 | 性能与稳定性 | `docs/performance-and-stability.md` | 运行模型与已知开销、性能基线 CI、容量/长稳暂缓项与优化清单 |
 | 变更记录目录 | `docs/changes/` | 每日详细变更记录 |
+| 更新日志 | `CHANGELOG.md` | 对外可见的版本变更（按版本汇总新增 / 变更 / 修复 / 兼容性） |
+| 发布清单 | `docs/release-checklist.md` | 发版前检查、版本与标签、工作流预期产物、发布后验证与回滚 |
+| Linux 验收记录 | `docs/linux-acceptance.md` | Linux 下对外交付版本的 CI 证据、覆盖范围与已知缺口 |
 
 > **维护规则**：新增全局专项文档时，**必须**同步登记至上表。
 

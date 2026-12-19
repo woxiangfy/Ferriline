@@ -96,6 +96,6 @@ Invoke-RestMethod http://127.0.0.1:18080/metrics
 - `--log-level debug` 才能看到「公网连接结束」「数据流结束」这类逐连接日志。
 - 服务端日志里的 `revision=N` 与 客户端日志里的「配置快照已应用 revision=N」可对齐，
   用来判断配置是否真的下发到 客户端 （这是「热更新是否生效」最直接的证据）。
-- 端口被占的表现：`tunnels.state=error`、`last_error` 带 `绑定 0.0.0.0:port 失败`。
+- 端口被占的表现：`tunnels.state=error`、`last_error` 带 `绑定 … 失败`（含端口号与系统错误）。
 
 ---

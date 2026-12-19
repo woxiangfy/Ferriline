@@ -32,7 +32,7 @@ cp frl.toml.example frl.toml
 或随时 `frl admin path` 取回；确实要根路径就显式写 `path = "/"`。要 HTTPS 用 `[admin] tls = true`。
 默认一个**接入点** `default`（ADR-015：端口归接入点，方式勾选挂在端点上）：
 
-- `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `wss` / `httpupgrade`（裸 `tls` 与明文 `ws` / `tcp` 需显式勾选），UDP 面只有 `quic`
+- `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `wss` / `httpupgrade`（裸 `tls` 与明文 `ws` / `tcp` 需显式勾选），UDP 面只有 `quic`。接入点监听改成 `[::]:8024` 即可同时接受 IPv4 / IPv6（双栈）；隧道公网端口默认 `[::]` 双栈（系统无 IPv6 自动回退 `0.0.0.0`）
 
 ### 2. 建客户端，拿接入码
 
@@ -105,7 +105,7 @@ SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer
 
 数据库每日自动 `VACUUM INTO` 备份到 `data/backups/`，保留最近 7 份；启动时做
 `PRAGMA integrity_check`，损坏则拒绝启动。手工备份 / 恢复 / 校验用 `frl db backup|restore|check`，
-跨机迁移用 `frl config export|import`。
+跨机迁移用 `frl config export|import`；隧道定时开关规则用 `frl schedule list|add|set|rm|run|pause|resume`（与管理面共用同一份 store 校验）。
 
 ## 部署
 
@@ -141,7 +141,7 @@ tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接
 
 CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
 `ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `<前缀>/v1/healthz`（Bearer）冒烟；`e2e.yml` 在 PR 上跑最小子集
-（`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
+（`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 11 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
 打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 3 份压缩包与 `SHA256SUMS`：
 Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好，要求目标机 glibc 不低于构建机）
@@ -169,6 +169,8 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 - [里程碑验收手册](docs/milestone-acceptance.md)：M0–M9 可执行验收命令
 - [审查与遗留清单](docs/full-review.md)：未关闭的遗留问题、待决策项与回归要点
 - [变更记录](docs/changes/)：每轮改动的「改了什么 / 为什么 / 影响面」
+- [更新日志](CHANGELOG.md)：按版本汇总的对外变更与升级提示
+- [发布清单](docs/release-checklist.md) 与 [Linux 验收记录](docs/linux-acceptance.md)：发版检查、产物校验与 CI 证据
 
 ## 状态
 

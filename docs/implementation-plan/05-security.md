@@ -83,7 +83,7 @@ max_login_attempts  = 5
 
 | 项 | `strict` | `balanced`（默认） | `compat` |
 | --- | --- | --- | --- |
-| `tls.min_version`（未实施） | `1.3` | `1.3` | `1.2` |
+| `tls.min_version`（由预设固定，只读） | `1.3` | `1.3` | `1.2` |
 | 允许承载 | 仅加密承载（`tls`/`wss`/`httpupgrade+`/`quic`） | 全部已启用 | 全部含明文 |
 | `allow_plaintext_token` | 强制 false | false | true |
 | `acl.ip_allowlist_enabled` | 强制 true | false | false |
@@ -93,7 +93,7 @@ max_login_attempts  = 5
 | `token_ttl_days` | 30 | 0（不限） | 0（不限） |
 | `decoy_response` | `nginx404` | `nginx404` | `unauthorized` |
 
-> 预设只是默认值集合，切换不覆盖已显式配置的字段；UI 展示「当前生效值」。`tls.min_version` 尚未随预设收紧（`full-review.md` §2 S2）。
+> 预设只是默认值集合，切换不覆盖已显式配置的字段；UI 展示「当前生效值」。`tls.min_version` 由预设决定（不提供单独覆盖）：`GET /api/security` 的 `tls_min_version` 返回当前生效下限；预设切换时服务端重建数据面 TLS 接收器（`acceptor_from_pem_alpn_min_version`），只影响新连接。
 
 ### 8.5 执行点映射
 
