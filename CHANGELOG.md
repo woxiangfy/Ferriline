@@ -4,7 +4,7 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
-## [Unreleased]
+## [0.1.18] - 2026-12-19
 
 ### 新增
 
