@@ -110,28 +110,30 @@ pub(super) async fn forward(
     };
     let target = format!("{host}:{port}");
 
-    let mut upstream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
-        Ok(Ok(upstream)) => {
-            ctx.shared.health.note_connect_ok();
-            upstream
-        }
-        Ok(Err(err)) => {
-            if frl_proto::target::counts_as_unreachable(&err) {
-                ctx.shared.health.note_connect_fail();
+    // 用 (host, port) 解析：IPv6 字面量目标（如 `::1`）不能拼成 `::1:8080`
+    let mut upstream =
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+            Ok(Ok(upstream)) => {
+                ctx.shared.health.note_connect_ok();
+                upstream
             }
-            return (
-                0,
-                0,
-                false,
-                Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
-            );
-        }
-        Err(_) => {
-            // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
-            ctx.shared.health.note_connect_fail();
-            return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
-        }
-    };
+            Ok(Err(err)) => {
+                if frl_proto::target::counts_as_unreachable(&err) {
+                    ctx.shared.health.note_connect_fail();
+                }
+                return (
+                    0,
+                    0,
+                    false,
+                    Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
+                );
+            }
+            Err(_) => {
+                // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
+                ctx.shared.health.note_connect_fail();
+                return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
+            }
+        };
     upstream.set_nodelay(true).ok();
 
     let Ok(tunnel_id) = u32::try_from(ctx.shared.tunnel_id) else {
@@ -210,10 +212,23 @@ pub(crate) async fn connect_udp(ctx: &crate::udp::UdpCtx) -> Result<tokio::net::
         (guard.0.clone(), guard.1)
     };
     let target = format!("{host}:{port}");
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+    // 先解析目标再按地址族绑本地 UDP socket：写死 `0.0.0.0:0` 时连不上 IPv6 目标
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .with_context(|| format!("解析本机目标 {target} 失败"))?
+        .collect();
+    let addr = *addrs
+        .first()
+        .ok_or_else(|| anyhow!("本机目标 {target} 没有可用地址"))?;
+    let bind = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind)
         .await
         .context("绑定本地 UDP 端口失败")?;
-    match timeout(CONNECT_TIMEOUT, socket.connect(&target)).await {
+    match timeout(CONNECT_TIMEOUT, socket.connect(addr)).await {
         Ok(Ok(())) => Ok(socket),
         Ok(Err(err)) => Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
         Err(_) => Err(anyhow!("连接本机目标 {target} 超时")),

@@ -186,6 +186,17 @@ impl Preset {
     pub fn requires_secure_carrier(self) -> bool {
         matches!(self, Self::Strict)
     }
+
+    /// 数据面 TLS 最低版本（05 册 §8.4）：strict / balanced 只收 TLS 1.3，compat 允许 1.2
+    ///
+    /// 由预设固定，不提供单独覆盖：收紧方向与 `requires_secure_carrier` 一致，
+    /// 切换预设时由管理面重建接入点 TLS 接收器（新连接生效）。
+    pub fn tls_min_version(self) -> frl_transport::tls::TlsMinVersion {
+        match self {
+            Self::Strict | Self::Balanced => frl_transport::tls::TlsMinVersion::Tls13,
+            Self::Compat => frl_transport::tls::TlsMinVersion::Tls12,
+        }
+    }
 }
 
 /// 未通过鉴权时的伪装响应（设计文档 8.7）
@@ -331,6 +342,7 @@ impl Loaded {
             "allow_insecure": self.allow_insecure,
             "allow_plaintext_token": self.allow_plaintext_token,
             "secure_carriers_only": self.preset.requires_secure_carrier(),
+            "tls_min_version": self.preset.tls_min_version().as_str(),
             "readonly_from_toml": [
                 "allow_insecure",
                 "allow_plaintext_token",
@@ -899,6 +911,10 @@ mod tests {
         assert!(!carrier_allowed_by_preset(Preset::Strict, false));
         assert!(carrier_allowed_by_preset(Preset::Strict, true));
         assert!(carrier_allowed_by_preset(Preset::Balanced, false));
+        // TLS 最低版本按预设收紧：strict / balanced 仅 1.3，compat 放宽到 1.2
+        assert_eq!(Preset::Strict.tls_min_version().as_str(), "1.3");
+        assert_eq!(Preset::Balanced.tls_min_version().as_str(), "1.3");
+        assert_eq!(Preset::Compat.tls_min_version().as_str(), "1.2");
     }
 
     #[test]

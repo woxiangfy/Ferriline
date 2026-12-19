@@ -238,7 +238,16 @@ pub(super) async fn persist_security_patch(
         .store
         .set_setting(security::SECURITY_KEY, &text)
         .await?;
+    let old_tls_min = state.security.current().preset.tls_min_version();
     let loaded = state.security.reload(&state.store).await?;
+    // 预设切换可能改变数据面 TLS 最低版本：只重建接收器，不断在线会话
+    if loaded.preset.tls_min_version() != old_tls_min {
+        state
+            .bridge
+            .refresh_tls()
+            .await
+            .map_err(|err| ApiError::Internal(format!("刷新数据面 TLS 接收器失败: {err:#}")))?;
+    }
     Ok((loaded, warnings))
 }
 

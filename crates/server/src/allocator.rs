@@ -209,12 +209,13 @@ impl TunnelWriter {
 }
 
 /// 试探端口是否可绑定（绑定成功即释放，留给 supervisor 真正监听）
+///
+/// 与真实监听共用 [`crate::bind`] 的隧道绑定（`[::]` 双栈优先、IPv6 不可用回退
+/// `0.0.0.0`）：探测绑得上的端口，真正监听时也必须绑得上。
 async fn probe_bind(kind: &str, port: u16) -> bool {
     match kind {
-        "tcp" => tokio::net::TcpListener::bind(("0.0.0.0", port))
-            .await
-            .is_ok(),
-        "udp" => tokio::net::UdpSocket::bind(("0.0.0.0", port)).await.is_ok(),
+        "tcp" => crate::bind::bind_tunnel_tcp(port).is_ok(),
+        "udp" => crate::bind::bind_tunnel_udp(port).is_ok(),
         _ => false,
     }
 }

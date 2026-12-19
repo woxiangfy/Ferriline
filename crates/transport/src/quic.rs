@@ -97,16 +97,21 @@ pub fn server_endpoint(
     quinn::Endpoint::server(config, bind).map_err(|err| Error::Quic(err.to_string()))
 }
 
-/// 客户端端点（绑定随机本地 UDP 端口）
+/// 客户端端点（绑定随机本地 UDP 端口，IPv4）
 pub fn client_endpoint(pin: [u8; 32]) -> Result<quinn::Endpoint, Error> {
+    client_endpoint_for(pin, false)
+}
+
+/// 客户端端点：按目标地址族绑定本地 UDP 端口（IPv6 目标必须用 IPv6 socket）
+pub fn client_endpoint_for(pin: [u8; 32], ipv6: bool) -> Result<quinn::Endpoint, Error> {
     let crypto = QuicClientConfig::try_from(client_config_with_pin(pin))
         .map_err(|err| Error::Quic(format!("QUIC 客户端 TLS 配置失败: {err}")))?;
-    let mut endpoint = quinn::Endpoint::client(
-        "0.0.0.0:0"
-            .parse()
-            .map_err(|_| Error::Quic("本地 UDP 绑定地址非法".to_string()))?,
-    )
-    .map_err(|err| Error::Quic(err.to_string()))?;
+    let bind: SocketAddr = if ipv6 {
+        "[::]:0".parse().expect("固定 IPv6 绑定地址")
+    } else {
+        "0.0.0.0:0".parse().expect("固定 IPv4 绑定地址")
+    };
+    let mut endpoint = quinn::Endpoint::client(bind).map_err(|err| Error::Quic(err.to_string()))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport_config()?));
     endpoint.set_default_client_config(config);
@@ -120,11 +125,26 @@ pub async fn connect(
     server_name: &str,
     timeout: Duration,
 ) -> Result<quinn::Connection, Error> {
+    let socket = resolve_first(addr, timeout).await?;
+    connect_resolved(endpoint, socket, server_name, timeout).await
+}
+
+/// 解析目标地址并取第一个（地址族由调用方决定绑哪种本地 socket）
+async fn resolve_first(addr: &str, timeout: Duration) -> Result<SocketAddr, Error> {
     let socket = tokio::time::timeout(timeout, tokio::net::lookup_host(addr))
         .await
         .map_err(|_| Error::Timeout)??
         .next()
         .ok_or_else(|| Error::Quic(format!("无法解析地址: {addr}")))?;
+    Ok(socket)
+}
+
+async fn connect_resolved(
+    endpoint: &quinn::Endpoint,
+    socket: SocketAddr,
+    server_name: &str,
+    timeout: Duration,
+) -> Result<quinn::Connection, Error> {
     let connecting = endpoint
         .connect(socket, server_name)
         .map_err(|err| Error::Quic(err.to_string()))?;
@@ -161,15 +181,16 @@ impl Session for QuicClientSession {
     }
 }
 
-/// 客户端完整拨号：建端点 + 握手
+/// 客户端完整拨号：解析目标 → 按目标地址族建端点 → 握手
 pub async fn dial(
     pin: [u8; 32],
     addr: &str,
     server_name: &str,
     timeout: Duration,
 ) -> Result<QuicClientSession, Error> {
-    let endpoint = client_endpoint(pin)?;
-    let conn = connect(&endpoint, addr, server_name, timeout).await?;
+    let socket = resolve_first(addr, timeout).await?;
+    let endpoint = client_endpoint_for(pin, socket.is_ipv6())?;
+    let conn = connect_resolved(&endpoint, socket, server_name, timeout).await?;
     Ok(QuicClientSession {
         _endpoint: endpoint,
         session: QuicSession::new(conn),
@@ -346,6 +367,42 @@ mod tests {
         .await
         .unwrap();
         let session = QuicSession::new(conn);
+        let mut stream = session.open_stream().await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        server.await.unwrap();
+    }
+
+    /// IPv6 服务器地址：`dial` 必须按目标地址族绑本地 UDP socket（不能写死 IPv4）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_dial_over_ipv6_loopback() {
+        crate::tls::install_crypto_provider();
+        let (cert_pem, key_pem, pin) = self_signed();
+        let Ok(endpoint) = server_endpoint("[::1]:0".parse().unwrap(), &cert_pem, &key_pem) else {
+            return; // 运行环境未启用 IPv6：跳过
+        };
+        let addr = endpoint.local_addr().unwrap();
+        assert!(addr.is_ipv6());
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let session = QuicSession::new(conn);
+            let mut stream = session.accept_stream().await.unwrap();
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+            stream.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let session = dial(pin, &addr.to_string(), "localhost", Duration::from_secs(5))
+            .await
+            .unwrap();
         let mut stream = session.open_stream().await.unwrap();
         stream.write_all(b"ping").await.unwrap();
         stream.flush().await.unwrap();

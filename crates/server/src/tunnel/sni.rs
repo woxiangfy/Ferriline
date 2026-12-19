@@ -339,8 +339,7 @@ impl Supervisor {
                         .unwrap_or_else(|err| err.into_inner()) = table;
                 }
                 None => {
-                    let bind = format!("0.0.0.0:{port}");
-                    match bind_listener(&bind) {
+                    match crate::bind::bind_tunnel_tcp(port) {
                         Ok(listener) => {
                             let shared = PortShared {
                                 routes: Arc::new(StdRwLock::new(table)),
@@ -352,16 +351,13 @@ impl Supervisor {
                                 geo: Arc::clone(&self.geo),
                             };
                             let cancel = self.cancel.child_token();
-                            tokio::spawn(accept_loop(
-                                port,
-                                shared.clone(),
-                                listener,
-                                cancel.clone(),
-                            ));
+                            // 崩溃能自愈：panic 后按退避重建该端口监听，并计入
+                            // frl_tunnel_restarts_total
+                            spawn_port_accept(port, shared.clone(), listener, cancel.clone());
                             ports.insert(port, SniPort { cancel, shared });
                         }
                         Err(err) => {
-                            let message = format!("绑定 {bind} 失败: {err}");
+                            let message = err.to_string();
                             for row in sni_rows.iter().filter(|row| row.public_port as u16 == port)
                             {
                                 if row.state != "error"
@@ -392,6 +388,62 @@ impl Supervisor {
     }
 }
 
+/// 起一条「崩溃能自愈」的域名端口 accept 任务
+///
+/// 一个域名端口由多条隧道共享；这里的监管粒度是**端口**（重建时按同一端口重新
+/// bind，保留同一份路由表 `PortShared`）。panic 或未取消自行退出按退避重建并计入
+/// `frl_tunnel_restarts_total`；bind 失败继续退避重试、不算重建。
+fn spawn_port_accept(
+    port: u16,
+    shared: PortShared,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        // 第一次用 ensure_ports 里已经 bind 好的监听，之后的重建自己重新 bind
+        let mut pending = Some(listener);
+        let scope = crate::tunnel::supervise::Scope::Port(port);
+        let restarts =
+            crate::tunnel::supervise::supervise(&cancel, scope, "域名端口 accept 循环", {
+                let shared = shared.clone();
+                let cancel = cancel.clone();
+                move || {
+                    let shared = shared.clone();
+                    let cancel = cancel.clone();
+                    let bound = pending.take();
+                    async move {
+                        let listener = match bound {
+                            Some(listener) => Some(listener),
+                            None => match crate::bind::bind_tunnel_tcp(port) {
+                                Ok(listener) => {
+                                    tracing::info!(port, "域名端口监听已重建");
+                                    Some(listener)
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        port,
+                                        error = %err,
+                                        "重建域名端口监听失败，退避后重试"
+                                    );
+                                    None
+                                }
+                            },
+                        };
+                        match listener {
+                            Some(listener) => {
+                                accept_loop(port, shared, listener, cancel).await;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+            })
+            .await;
+        crate::tunnel::supervise::log_summary(scope, "域名端口 accept 循环", restarts);
+    });
+}
+
 pub(super) async fn accept_loop(
     port: u16,
     shared: PortShared,
@@ -412,6 +464,8 @@ pub(super) async fn accept_loop(
                 continue;
             }
         };
+        // 双栈监听下 IPv4 访客以 `::ffff:a.b.c.d` 出现：入口归一成 v4，与旧行为一致
+        let peer = crate::bind::canonical_peer(peer);
         let shared = shared.clone();
         tokio::spawn(async move {
             if let Err(err) = handle(port, shared, socket, peer).await {

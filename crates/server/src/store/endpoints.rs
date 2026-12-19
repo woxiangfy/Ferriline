@@ -29,7 +29,7 @@ pub fn random_path() -> String {
 /// 只做语法检查（`ip:port`）；端口能不能绑是运行时的事，由重载监听的结果报告。
 pub fn validate_listen(raw: &str) -> Result<()> {
     if raw.parse::<std::net::SocketAddr>().is_err() {
-        anyhow::bail!("监听地址非法: {raw}（形如 0.0.0.0:443）");
+        anyhow::bail!("监听地址非法: {raw}（形如 0.0.0.0:443 或 [::]:443，后者为 IPv4/IPv6 双栈）");
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ mod admin_prefix;
 mod allocator;
 mod api_token;
 mod auth;
+mod bind;
 mod bridge;
 mod cert;
 mod cli;
@@ -170,6 +171,7 @@ async fn async_main(cli: Cli, service: Option<frl_service::ServiceContext>) -> R
         Command::Endpoint { action } => endpoint_command(&store, action).await,
         Command::Setting { action } => setting_command(&store, action).await,
         Command::Tunnel { action } => tunnel_command(&store, action).await,
+        Command::Schedule { action } => schedule_command(&store, action).await,
         Command::Admin { action } => admin_command(&config, &store, action).await,
         Command::ApiToken { action } => api_token_command(&store, action).await,
         Command::Config { action } => config_command(&store, action).await,

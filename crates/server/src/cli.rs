@@ -4,10 +4,14 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+/// `--version` 输出：`frl 0.1.17 (<短 commit>)`，commit 由 `build.rs` 编入
+pub(super) const VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), " (", env!("FRL_GIT_COMMIT"), ")");
+
 #[derive(Debug, Parser)]
 #[command(
     name = "frl",
-    version,
+    version = VERSION,
     about = "ferriline 反向代理服务端",
     after_help = "客户端是独立二进制 `frlc`，零配置，只需一条接入码：\n  frlc --token \"frl1://...\""
 )]
@@ -65,6 +69,11 @@ pub(super) enum Command {
     Admin {
         #[command(subcommand)]
         action: AdminAction,
+    },
+    /// 隧道定时开关规则（cron：到点只改 tunnels.enabled）
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
     },
     /// 对外 API 令牌（Bearer：/<入口前缀>/v1/*，与 Web 登录会话完全独立）
     ApiToken {
@@ -151,7 +160,7 @@ pub(super) enum EndpointAction {
     Add {
         #[arg(long)]
         name: String,
-        /// 监听地址，如 0.0.0.0:443（TCP 与 UDP 共用这个端口号）
+        /// 监听地址，如 0.0.0.0:443 或 [::]:443（双栈）；TCP 与 UDP 共用这个端口号
         #[arg(long)]
         listen: String,
         /// 允许的接入方式，逗号分隔：tls,wss,httpupgrade,quic,tcp,ws
@@ -198,6 +207,69 @@ pub(super) enum AdminAction {
         #[arg(long, value_name = "TARGET")]
         hint: Option<String>,
     },
+}
+
+/// 隧道定时规则的 CLI（17 册 §7）；校验与写入全部走 `store::schedules` 同一份实现
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum ScheduleAction {
+    /// 列出规则（含停用；可按隧道过滤）
+    List {
+        /// 只看某条隧道：`<client>/<name>`
+        #[arg(long)]
+        tunnel: Option<String>,
+    },
+    /// 新增规则
+    Add {
+        /// 隧道：`<client>/<name>`
+        #[arg(long)]
+        tunnel: String,
+        /// cron 表达式（5 段分钟；6 段秒级用于验证，按服务器本地时区）
+        #[arg(long)]
+        cron: String,
+        /// 到点动作：on / off / toggle
+        #[arg(long, value_parser = ["on", "off", "toggle"])]
+        action: String,
+        /// 备注（最长 200 字符）
+        #[arg(long, default_value = "")]
+        note: String,
+        /// 创建为停用状态（不排期；之后用 `set <id> --enable` 启用）
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// 修改规则（只改给出的字段）
+    Set {
+        /// 规则 id
+        id: i64,
+        /// 新的 cron 表达式
+        #[arg(long)]
+        cron: Option<String>,
+        /// 新的动作：on / off / toggle
+        #[arg(long, value_parser = ["on", "off", "toggle"])]
+        action: Option<String>,
+        /// 新的备注（传空串清空）
+        #[arg(long)]
+        note: Option<String>,
+        /// 启用规则（重新排期）
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// 停用规则（清空下次执行）
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+    /// 删除规则
+    Rm {
+        /// 规则 id
+        id: i64,
+    },
+    /// 立即执行一次（应用动作，不推进 next_run_at、不改 last_*）
+    Run {
+        /// 规则 id
+        id: i64,
+    },
+    /// 全局暂停定时（等价 `frl setting set tunnel_schedule_enabled 0`）
+    Pause,
+    /// 全局恢复定时（等价 `frl setting set tunnel_schedule_enabled 1`）
+    Resume,
 }
 
 #[derive(Debug, Subcommand)]
@@ -342,6 +414,77 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// `--version` 必须带上包版本与构建时的短 commit（发布现场据此对上提交）
+    #[test]
+    fn version_includes_package_version_and_short_commit() {
+        use clap::CommandFactory;
+        let rendered = Cli::command().render_version();
+        assert!(
+            rendered.starts_with(&format!("frl {}", env!("CARGO_PKG_VERSION"))),
+            "{rendered}"
+        );
+        assert!(rendered.contains(env!("FRL_GIT_COMMIT")), "{rendered}");
+    }
+
+    /// `frl schedule` 子命令：CRUD / 立即执行 / 全局暂停恢复都能解析；非法动作与互斥开关被拒。
+    #[test]
+    fn schedule_subcommands_parse() {
+        assert!(Cli::try_parse_from(["frl", "schedule", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "schedule", "list", "--tunnel", "a/t"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "frl",
+                "schedule",
+                "add",
+                "--tunnel",
+                "a/t",
+                "--cron",
+                "0 8 * * *",
+                "--action",
+                "on",
+                "--note",
+                "早班",
+                "--disabled",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "frl",
+                "schedule",
+                "add",
+                "--tunnel",
+                "a/t",
+                "--cron",
+                "0 8 * * *",
+                "--action",
+                "bogus",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "frl",
+                "schedule",
+                "set",
+                "3",
+                "--cron",
+                "*/5 * * * *",
+                "--action",
+                "toggle",
+                "--enable",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["frl", "schedule", "set", "3", "--enable", "--disable"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["frl", "schedule", "rm", "3"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "schedule", "run", "3"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "schedule", "pause"]).is_ok());
+        assert!(Cli::try_parse_from(["frl", "schedule", "resume"]).is_ok());
     }
 
     /// 服务子命令不依赖配置与库；`--start-type` 只接受三个取值。

@@ -309,8 +309,7 @@ pub async fn serve(
     };
 
     let addr: SocketAddr = bind.parse().context("管理面地址非法")?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
+    let listener = crate::bind::tcp_listener(addr, crate::bind::SERVICE_BACKLOG)
         .with_context(|| format!("管理面绑定失败: {bind}"))?;
     let local = listener.local_addr()?;
 

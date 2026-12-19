@@ -200,7 +200,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                 .prop("placeholder", "0.0.0.0:443")
                 .prop(
                     "hint",
-                    "形如 0.0.0.0:443；端口被占用时状态列会显示「未监听」",
+                    "形如 0.0.0.0:443；填 [::]:443 可同时监听 IPv4/IPv6（双栈）。端口被占用时状态列会显示「未监听」",
                 ),
             // 方式多选跨满整行：`style` 是节点级能力，不进 props
             Node::new("wrapper")

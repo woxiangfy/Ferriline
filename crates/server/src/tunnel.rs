@@ -505,8 +505,8 @@ impl Supervisor {
             let shared = self.shared_of(row, &meta, denied_global);
 
             let bound = if row.kind == "udp" {
-                let bind = format!("0.0.0.0:{}", row.public_port);
-                match tokio::net::UdpSocket::bind(&bind).await {
+                let port = row.public_port as u16;
+                match crate::bind::bind_tunnel_udp(port) {
                     Ok(socket) => {
                         let max_sessions = self
                             .store
@@ -523,21 +523,22 @@ impl Supervisor {
                             max_sessions,
                             idle: Duration::from_secs(idle_secs),
                         });
-                        tokio::spawn(crate::udp::run(ctx, socket));
+                        // 崩溃能自愈：panic 后按退避重建 UDP socket，并计入 frl_tunnel_restarts_total
+                        let _task = crate::udp::spawn(ctx, socket);
                         Ok(())
                     }
-                    Err(err) => Err(format!("绑定 {bind} 失败: {err}")),
+                    Err(err) => Err(err.to_string()),
                 }
             } else {
-                let bind = format!("0.0.0.0:{}", row.public_port);
-                match bind_listener(&bind) {
+                let port = row.public_port as u16;
+                match crate::bind::bind_tunnel_tcp(port) {
                     Ok(listener) => {
                         let ctx = Arc::new(self.tunnel_ctx(&shared));
                         // 崩溃能自愈：panic 后按退避重建监听，并计入 frl_tunnel_restarts_total
                         let _task = spawn_accept(ctx, listener);
                         Ok(())
                     }
-                    Err(err) => Err(format!("绑定 {bind} 失败: {err}")),
+                    Err(err) => Err(err.to_string()),
                 }
             };
 
@@ -770,9 +771,10 @@ pub(crate) mod local;
 mod policy;
 mod reject;
 mod sni;
+pub(crate) mod supervise;
 mod tcp;
 
-use tcp::{TunnelCtx, bind_listener, spawn_accept};
+use tcp::{TunnelCtx, spawn_accept};
 
 pub use counters::TunnelStat;
 pub(crate) use counters::{AcceptRate, DropReason, TunnelCounters};

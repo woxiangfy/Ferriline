@@ -142,7 +142,7 @@ pub async fn client<S>(io: S, host: &str, path: &str) -> Result<WsStream<S>, Err
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let url = format!("ws://{host}{path}");
+    let url = format!("ws://{}{path}", crate::http::authority(host));
     let request = url
         .into_client_request()
         .map_err(|err| Error::WebSocket(err.to_string()))?;
@@ -324,6 +324,21 @@ mod tests {
         let mut buf = [0u8; 4];
         io.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
+        server.await.unwrap();
+    }
+
+    /// IPv6 主机（`host_of("[::1]:8024")` 得裸 `::1`）必须装进带括号的 URL 才能握手
+    #[tokio::test]
+    async fn ws_client_brackets_ipv6_host() {
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let io = server(server_io, "/ws/v6").await.unwrap();
+            drop(io);
+        });
+        let io = client(client_io, "::1", "/ws/v6")
+            .await
+            .expect("IPv6 字面量主机应能构造合法 ws URL 并完成握手");
+        drop(io);
         server.await.unwrap();
     }
 }

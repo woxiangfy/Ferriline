@@ -171,6 +171,64 @@ impl SessionHandle {
     }
 }
 
+/// 起一条「崩溃能自愈」的 UDP 收包任务
+///
+/// 与 TCP accept / 域名端口共用 [`crate::tunnel::supervise::supervise`]：panic 或
+/// 未取消自行退出时按退避重建 UDP socket（同一公网端口）并计入
+/// `frl_tunnel_restarts_total`，不再让端口静默失联而 DB 仍显示 `running`。
+pub fn spawn(ctx: Arc<UdpCtx>, socket: UdpSocket) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // 第一次用 reconcile 里已经 bind 好的 socket，之后的重建自己重新 bind
+        let cancel = ctx.shared.cancel.clone();
+        let mut pending = Some(socket);
+        let scope = crate::tunnel::supervise::Scope::Tunnel(ctx.shared.tunnel_id);
+        let restarts =
+            crate::tunnel::supervise::supervise(&cancel, scope, "UDP 隧道接收循环", {
+                let ctx = Arc::clone(&ctx);
+                move || {
+                    let ctx = Arc::clone(&ctx);
+                    let bound = pending.take();
+                    async move {
+                        let socket = match bound {
+                            Some(socket) => Some(socket),
+                            None => {
+                                let port = ctx.shared.public_port;
+                                match crate::bind::bind_tunnel_udp(port) {
+                                    Ok(socket) => {
+                                        tracing::info!(
+                                            tunnel_id = ctx.shared.tunnel_id,
+                                            port,
+                                            "UDP 隧道监听已重建"
+                                        );
+                                        Some(socket)
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            tunnel_id = ctx.shared.tunnel_id,
+                                            port,
+                                            error = %err,
+                                            "重建 UDP 隧道监听失败，退避后重试"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        match socket {
+                            Some(socket) => {
+                                run(ctx, socket).await;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+            })
+            .await;
+        crate::tunnel::supervise::log_summary(scope, "UDP 隧道接收循环", restarts);
+    })
+}
+
 /// 启动 UDP 隧道监听
 pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket) {
     let runtime = Arc::new(UdpRuntime {
@@ -220,7 +278,8 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket) {
             Some(handle) => {
                 let verdict = cached_verdict(shared, &handle.verdict, peer);
                 if !matches!(verdict, SourceVerdict::Allow) {
-                    deny_packet(shared, peer, verdict);
+                    // 日志/连接记录用归一后的来源地址；会话表键与回包地址仍是原始 peer
+                    deny_packet(shared, crate::bind::canonical_peer(peer), verdict);
                     continue;
                 }
                 handle
@@ -228,7 +287,7 @@ pub async fn run(ctx: Arc<UdpCtx>, socket: UdpSocket) {
             None => {
                 let verdict = evaluate_source(shared, peer);
                 if !matches!(verdict, SourceVerdict::Allow) {
-                    deny_packet(shared, peer, verdict);
+                    deny_packet(shared, crate::bind::canonical_peer(peer), verdict);
                     continue;
                 }
                 // 慢路径（选路 / 开流最长 10s，本机连目标同理）绝不在收包循环里 await：
@@ -857,10 +916,11 @@ fn finish_session(
         }
     };
     if let Some(session) = removed {
+        let shown = crate::bind::canonical_peer(peer);
         shared.connlog.record(ConnLogEntry {
             tunnel_id: shared.tunnel_id,
             client_id: shared.client_id,
-            remote: peer.to_string(),
+            remote: shown.to_string(),
             started_at: session.started_at,
             ended_at: now_ms(),
             bytes_in: session.stats.bytes_in.load(Ordering::Relaxed) as i64,
@@ -868,7 +928,7 @@ fn finish_session(
             error: None,
             stage: crate::store::STAGE_CONN,
         });
-        tracing::debug!(tunnel_id = shared.tunnel_id, %peer, "UDP 会话已回收");
+        tracing::debug!(tunnel_id = shared.tunnel_id, peer = %shown, "UDP 会话已回收");
     }
 }
 

@@ -3,10 +3,24 @@
 //! 逐字节读到 `\r\n\r\n`：既避免 `BufReader` 预读吞掉升级后的数据，也让「读了多少字节」
 //! 与「还给底层流多少字节」严格一致（见 `ws::Prefixed`）。
 
+use std::borrow::Cow;
 use std::io;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// 把主机名/地址装进 URL 或 `Host` 头：IPv6 字面量必须带方括号（`[::1]`）。
+///
+/// 客户端用 `tls::host_of` 从 `[::1]:8024` 拆出的主机是裸 `::1`；直接拼 `ws://::1/...`
+/// 会因不是合法 URL 而握手失败，`Host: ::1` 也不合 HTTP 语法。仅对含冒号且未带括号
+/// 的输入加括号（域名 / IPv4 原样返回）。
+pub(crate) fn authority(host: &str) -> Cow<'_, str> {
+    if host.contains(':') && !host.starts_with('[') {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    }
+}
 
 /// 握手头上限
 pub(crate) const MAX_HEAD: usize = 8 * 1024;
@@ -86,6 +100,15 @@ mod tests {
             .unwrap();
         let head = reader.await.unwrap();
         assert_eq!(head, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+
+    #[test]
+    fn authority_brackets_ipv6_literals_only() {
+        assert_eq!(authority("::1"), "[::1]");
+        assert_eq!(authority("[::1]"), "[::1]");
+        assert_eq!(authority("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(authority("example.com"), "example.com");
+        assert_eq!(authority("127.0.0.1"), "127.0.0.1");
     }
 
     #[tokio::test]

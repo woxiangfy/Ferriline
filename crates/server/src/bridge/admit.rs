@@ -134,7 +134,8 @@ pub(super) async fn quic_accept_loop(
             item = quic.accept() => item,
         };
         let Some(connecting) = incoming else { break };
-        let remote = connecting.remote_address();
+        // 双栈 listener 上 IPv4 对端可能是 `::ffff:a.b.c.d`：按 v4 归一后再做准入与日志
+        let remote = crate::bind::canonical_peer(connecting.remote_address());
         let Some(slot) = admit(&ctx, remote.ip(), "quic") else {
             continue;
         };
@@ -192,6 +193,9 @@ pub(super) async fn tcp_endpoint_loop(
         };
         match accepted {
             Ok((socket, peer)) => {
+                // 双栈接入点上 IPv4 对端以 `::ffff:a.b.c.d` 出现：入口归一成 v4，
+                // 准入计数与会话日志沿用旧的 v4 形状
+                let peer = crate::bind::canonical_peer(peer);
                 if let Err(err) = socket.set_nodelay(true) {
                     tracing::debug!(error = %err, "设置 TCP_NODELAY 失败");
                 }
@@ -268,25 +272,19 @@ async fn serve_endpoint(
     decoy: frl_transport::Decoy,
     _slot: ConnectionGuard,
 ) -> Result<()> {
-    let negotiated = match negotiate(
-        socket,
-        Some(&ctx.acceptor),
-        &allowed,
-        decoy,
-        CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        Ok(negotiated) => negotiated,
-        Err(err) => {
-            // 失败也要落到指标：同端口协商五种方式，只看日志答不出「哪个方式在失败」
-            crate::metrics::handshake_failed_inc(
-                err.carrier.unwrap_or("unknown"),
-                err.reason.as_str(),
-            );
-            return Err(anyhow::Error::new(err).context("接入点承载协商失败"));
-        }
-    };
+    let acceptor = ctx.acceptor();
+    let negotiated =
+        match negotiate(socket, Some(&acceptor), &allowed, decoy, CONNECT_TIMEOUT).await {
+            Ok(negotiated) => negotiated,
+            Err(err) => {
+                // 失败也要落到指标：同端口协商五种方式，只看日志答不出「哪个方式在失败」
+                crate::metrics::handshake_failed_inc(
+                    err.carrier.unwrap_or("unknown"),
+                    err.reason.as_str(),
+                );
+                return Err(anyhow::Error::new(err).context("接入点承载协商失败"));
+            }
+        };
     let carrier = negotiated.carrier;
     // 是否加密由握手事实决定，不看方式名：明文 HTTP Upgrade 也归在 httpupgrade 名下
     let secure = negotiated.secure;

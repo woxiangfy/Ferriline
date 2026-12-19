@@ -66,12 +66,56 @@ pub fn acceptor_from_pem_alpn(
     key_pem: &str,
     alpns: &[&[u8]],
 ) -> Result<TlsAcceptor, Error> {
+    acceptor_from_pem_alpn_min_version(cert_pem, key_pem, alpns, TlsMinVersion::Tls12)
+}
+
+/// 数据面 TLS 最低版本（按安全预设收紧，见 05 册 §8.4）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsMinVersion {
+    /// TLS 1.2 及以上（`compat` 预设）
+    Tls12,
+    /// 仅 TLS 1.3（`strict` / `balanced` 预设）
+    Tls13,
+}
+
+impl TlsMinVersion {
+    /// 给日志 / JSON 展示用的版本号
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tls12 => "1.2",
+            Self::Tls13 => "1.3",
+        }
+    }
+
+    fn protocol_versions(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        static TLS13_PLUS: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
+        static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        match self {
+            Self::Tls12 => TLS13_PLUS,
+            Self::Tls13 => TLS13_ONLY,
+        }
+    }
+}
+
+/// 构造服务端 TLS 接收器，并指定允许的最低协议版本
+///
+/// 原先用 `ServerConfig::builder()`，rustls 默认同时接受 TLS 1.2/1.3：`balanced`
+/// 与 `strict` 的「加密只走 TLS 1.3」在握手层并未落实，只有承载名约束。这里按
+/// 预设下限显式传协议版本列表，握手阶段直接拒掉低于下限的 ClientHello。
+pub fn acceptor_from_pem_alpn_min_version(
+    cert_pem: &str,
+    key_pem: &str,
+    alpns: &[&[u8]],
+    min_version: TlsMinVersion,
+) -> Result<TlsAcceptor, Error> {
     let certs = certs_from_pem(cert_pem)?;
     let key = key_from_pem(key_pem)?;
 
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let mut config =
+        rustls::ServerConfig::builder_with_protocol_versions(min_version.protocol_versions())
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
     config.alpn_protocols = alpns.iter().map(|alpn| alpn.to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -224,5 +268,97 @@ mod tests {
         assert_eq!(host_of("example.com:443"), "example.com");
         assert_eq!(host_of("[::1]:8024"), "::1");
         assert_eq!(host_of("example.com"), "example.com");
+    }
+
+    #[test]
+    fn tls_min_version_labels() {
+        assert_eq!(TlsMinVersion::Tls12.as_str(), "1.2");
+        assert_eq!(TlsMinVersion::Tls13.as_str(), "1.3");
+    }
+
+    /// 最低版本仅在握手层生效：服务端 TLS1.3-only 必须拒掉 TLS1.2-only 客户端
+    ///
+    /// 用真实回环握手验证（而不是只看配置字段）：rustls 的版本协商失败发生在
+    /// `accept` 阶段，只有走到这一步才证明「按预设收紧」不是纸面配置。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_min_version_gates_handshake() {
+        install_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let pin = spki_sha256_from_pem(&cert_pem).unwrap();
+
+        static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        let client_config =
+            |client_versions: &'static [&'static rustls::SupportedProtocolVersion]| {
+                let verifier = Arc::new(PinVerifier {
+                    expected: pin,
+                    provider: crypto_provider(),
+                });
+                let mut config =
+                    rustls::ClientConfig::builder_with_protocol_versions(client_versions)
+                        .dangerous()
+                        .with_custom_certificate_verifier(verifier)
+                        .with_no_client_auth();
+                config.alpn_protocols = vec![ALPN.to_vec()];
+                config
+            };
+
+        async fn try_connect(
+            acceptor: TlsAcceptor,
+            client: rustls::ClientConfig,
+        ) -> Result<(), String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::time::timeout(Duration::from_secs(3), acceptor.accept(stream))
+                    .await
+                    .map_err(|_| "服务端握手超时".to_string())?
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            });
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(Arc::new(client));
+            let name = ServerName::try_from("localhost").unwrap();
+            let client_res =
+                tokio::time::timeout(Duration::from_secs(3), connector.connect(name, stream))
+                    .await
+                    .map_err(|_| "客户端握手超时".to_string())?
+                    .map(|_| ())
+                    .map_err(|err| err.to_string());
+            let server_res = server.await.unwrap();
+            match (client_res, server_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                _ => Err("握手未完成".to_string()),
+            }
+        }
+
+        // 服务端只允许 TLS 1.3：TLS 1.2-only 客户端被拒；TLS 1.3 客户端通过
+        let only13 =
+            acceptor_from_pem_alpn_min_version(&cert_pem, &key_pem, &[ALPN], TlsMinVersion::Tls13)
+                .unwrap();
+        assert!(
+            try_connect(only13.clone(), client_config(TLS12_ONLY))
+                .await
+                .is_err(),
+            "TLS1.3-only 服务端必须拒绝 TLS1.2-only 客户端"
+        );
+        assert!(
+            try_connect(only13, client_config(TLS13_ONLY)).await.is_ok(),
+            "TLS1.3-only 服务端必须接受 TLS1.3 客户端"
+        );
+
+        // 服务端最低 TLS 1.2（compat）：TLS 1.2-only 客户端可以通过
+        let allow12 =
+            acceptor_from_pem_alpn_min_version(&cert_pem, &key_pem, &[ALPN], TlsMinVersion::Tls12)
+                .unwrap();
+        assert!(
+            try_connect(allow12, client_config(TLS12_ONLY))
+                .await
+                .is_ok(),
+            "最低 TLS1.2 的服务端必须接受 TLS1.2 客户端"
+        );
     }
 }

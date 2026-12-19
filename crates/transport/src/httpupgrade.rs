@@ -35,6 +35,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut io = io;
+    let host = crate::http::authority(host);
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
     );

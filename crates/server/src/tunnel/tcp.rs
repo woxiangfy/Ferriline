@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use crate::store::{ConnLogEntry, now_ms};
+use crate::tunnel::supervise::{Scope, log_summary, supervise};
 
 /// 在会话上开流并写入流头的整体超时
 ///
@@ -178,42 +179,11 @@ impl Drop for AdmitSlot {
     }
 }
 
-/// 公网监听的 accept 队列长度
-///
-/// `TcpListener::bind` 固定用 1024 的 backlog：突发上万条连接时，超出部分会被对端
-/// 直接 reset（Windows 尤其明显）。设计目标是单机万级并发，因此取值要 ≥ 1 万。
-pub(super) const TUNNEL_BACKLOG: u32 = 16_384;
-
-/// 按指定 backlog 绑定 TCP 监听
-pub(super) fn bind_listener(bind: &str) -> std::io::Result<TcpListener> {
-    let addr: SocketAddr = bind.parse().map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{bind}: {err}"))
-    })?;
-    let socket = match addr {
-        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
-    };
-    socket.bind(addr)?;
-    socket.listen(TUNNEL_BACKLOG)
-}
-
-/// 重建监听的退避：首次 200ms，逐次翻倍，上限 30s
-///
-/// 端口被别的进程抢走时（改端口后又被人占了），无限快速重试只会烧 CPU 与刷日志；
-/// 30s 的重试间隔足够短到「别人释放后很快恢复」，也足够长到不再制造噪声。
-const REBIND_BACKOFF_START: Duration = Duration::from_millis(200);
-const REBIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
-
 /// 起一条「崩溃能自愈」的 accept 任务
 ///
-/// 早先直接 `tokio::spawn(accept_loop(..))` 且不持有句柄：任务一旦 panic（数据面
-/// 里一处 `unwrap`、一次越界索引），端口就再也没有人 accept，而 DB 里的 `state`
-/// 仍是 `running`——UI 显示正常、用户连不上，`supervisor` 也只在配置变更时才重建。
-///
-/// 这里把「accept 循环」放在内层任务里，由外层观测它的退出原因：
-/// - 取消（禁用/改端口/进程退出）：正常结束，不计数；
-/// - panic 或「没被取消却自己退出」：按退避重建监听，并累加 `frl_tunnel_restarts_total`；
-/// - 重建时 bind 失败（端口被抢）：按同一退避继续试，只记 `debug`，不算一次重建。
+/// 监管语义与 UDP / 域名端口共用 [`crate::tunnel::supervise::supervise`]：
+/// 取消正常退出不计数；panic 或未取消自行退出按退避重建监听并累加
+/// `frl_tunnel_restarts_total`；重建时 bind 失败继续退避重试、不算重建。
 pub(super) fn spawn_accept(
     ctx: Arc<TunnelCtx>,
     listener: TcpListener,
@@ -222,7 +192,8 @@ pub(super) fn spawn_accept(
         // 第一次用 reconcile 里已经 bind 好的监听，之后的重建自己重新 bind
         let cancel = ctx.shared.cancel.clone();
         let mut pending = Some(listener);
-        let restarts = supervise(&cancel, ctx.shared.tunnel_id, {
+        let scope = Scope::Tunnel(ctx.shared.tunnel_id);
+        let restarts = supervise(&cancel, scope, "隧道 accept 循环", {
             let ctx = Arc::clone(&ctx);
             let cancel = cancel.clone();
             move || {
@@ -231,12 +202,12 @@ pub(super) fn spawn_accept(
                 let bound = match pending.take() {
                     Some(listener) => Some(listener),
                     None => {
-                        let bind = format!("0.0.0.0:{}", ctx.shared.public_port);
-                        match bind_listener(&bind) {
+                        let port = ctx.shared.public_port;
+                        match crate::bind::bind_tunnel_tcp(port) {
                             Ok(listener) => {
                                 tracing::info!(
                                     tunnel_id = ctx.shared.tunnel_id,
-                                    %bind,
+                                    port,
                                     "隧道监听已重建"
                                 );
                                 Some(listener)
@@ -244,7 +215,7 @@ pub(super) fn spawn_accept(
                             Err(err) => {
                                 tracing::debug!(
                                     tunnel_id = ctx.shared.tunnel_id,
-                                    %bind,
+                                    port,
                                     error = %err,
                                     "重建隧道监听失败，退避后重试"
                                 );
@@ -266,60 +237,8 @@ pub(super) fn spawn_accept(
             }
         })
         .await;
-        if restarts > 0 {
-            tracing::warn!(
-                tunnel_id = ctx.shared.tunnel_id,
-                restarts,
-                "隧道 accept 任务曾被重建（查看上方的 panic / 异常退出日志）"
-            );
-        }
+        log_summary(scope, "隧道 accept 循环", restarts);
     })
-}
-
-/// 反复执行 `once()`，直到取消为止；返回因异常退出而重建的次数
-///
-/// 抽成泛型是为了能单测「panic 之后确实重启了」——用真实 listener 造 panic 要么
-/// 依赖平台行为，要么把测试写成压测。
-async fn supervise<F, Fut>(cancel: &CancellationToken, tunnel_id: i64, mut once: F) -> u64
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool> + Send + 'static,
-{
-    let mut restarts = 0u64;
-    let mut backoff = REBIND_BACKOFF_START;
-    loop {
-        let joined = tokio::spawn(once()).await;
-        if cancel.is_cancelled() {
-            break;
-        }
-        match joined {
-            Ok(true) => {
-                restarts += 1;
-                crate::metrics::tunnel_restart_inc();
-                tracing::warn!(
-                    tunnel_id,
-                    "隧道 accept 循环在没有取消的情况下退出，正在重建监听"
-                );
-            }
-            Ok(false) => {}
-            Err(err) if err.is_panic() => {
-                restarts += 1;
-                crate::metrics::tunnel_restart_inc();
-                tracing::error!(tunnel_id, error = %err, "隧道 accept 任务 panic，正在重建监听");
-            }
-            Err(err) => {
-                restarts += 1;
-                crate::metrics::tunnel_restart_inc();
-                tracing::warn!(tunnel_id, error = %err, "隧道 accept 任务被取消，正在重建监听");
-            }
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(REBIND_BACKOFF_MAX);
-    }
-    restarts
 }
 
 pub(super) async fn accept_loop(
@@ -340,6 +259,9 @@ pub(super) async fn accept_loop(
         };
         match accepted {
             Ok((socket, peer)) => {
+                // 双栈监听下 IPv4 访客以 `::ffff:a.b.c.d` 出现：入口归一成 v4，
+                // 连接日志 / PROXY 地址块 / 每 IP 口径与旧的 v4-only 监听保持一致
+                let peer = crate::bind::canonical_peer(peer);
                 // 三条接入闸门（限速 / 来源 / 健康）在 admit 里，分流路径也必须过它
                 let Some(slot) = admit(&ctx, peer) else {
                     continue;
@@ -1042,45 +964,6 @@ mod tests {
         assert_eq!(policy.proxy_mode(), frl_proto::stream::ProxyMode::V1);
     }
 
-    /// S6 回归：accept 任务 panic 之后必须被重建，而且只算一次重建
-    ///
-    /// 早先 `JoinHandle` 不持有、也没人观测：任务 panic 后端口静默死亡，DB 里仍是
-    /// `running`。这里用「第一次 panic、第二次主动取消」的假任务钉住重建行为。
-    #[tokio::test]
-    async fn accept_task_is_rebuilt_after_panic() {
-        use std::sync::Arc as StdArc;
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        let cancel = CancellationToken::new();
-        let attempts = StdArc::new(AtomicUsize::new(0));
-        let before = crate::metrics::tunnel_restart_total();
-
-        let restarts = {
-            let attempts = StdArc::clone(&attempts);
-            let cancel_for_task = cancel.clone();
-            super::supervise(&cancel, 1, move || {
-                let round = attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                let cancel = cancel_for_task.clone();
-                async move {
-                    if round == 0 {
-                        panic!("模拟 accept 任务崩溃");
-                    }
-                    // 第二次：模拟「重建后正常运行，随后随取消停止」
-                    cancel.cancel();
-                    true
-                }
-            })
-            .await
-        };
-
-        assert_eq!(attempts.load(AtomicOrdering::Relaxed), 2, "应重试一次");
-        assert_eq!(restarts, 1, "panic 只算一次重建");
-        assert!(
-            crate::metrics::tunnel_restart_total() > before,
-            "重建必须进指标（否则线上看不见端口死过）"
-        );
-    }
-
     /// 失败提示要答得出「哪一侧、读还是写」
     ///
     /// 现场那句 `远程主机强迫关闭了一个现有的连接。(os error 10054)` 既认不出主语，
@@ -1199,32 +1082,5 @@ mod tests {
         );
         // 0 = 不限：在途再多也放行（per_sec = 0 同时关掉 accept 限速，只看上限）
         assert_eq!(gate(&with(9_999, 0, 0)), None);
-    }
-
-    /// 绑定失败（返回 `false`）不消耗重建计数，但要继续重试
-    #[tokio::test]
-    async fn bind_failure_retries_without_counting_as_restart() {
-        let cancel = CancellationToken::new();
-        let rounds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        let restarts = {
-            let rounds = std::sync::Arc::clone(&rounds);
-            let cancel_for_task = cancel.clone();
-            super::supervise(&cancel, 2, move || {
-                let round = rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let cancel = cancel_for_task.clone();
-                async move {
-                    if round == 2 {
-                        cancel.cancel();
-                    }
-                    // 前两次都「绑定失败」：没有跑过 accept 循环
-                    false
-                }
-            })
-            .await
-        };
-
-        assert_eq!(rounds.load(std::sync::atomic::Ordering::Relaxed), 3);
-        assert_eq!(restarts, 0, "bind 失败不算重建");
     }
 }

@@ -19,7 +19,6 @@ use anyhow::{Context, Result, anyhow};
 use frl_transport::TlsAcceptor;
 use frl_transport::endpoint::Allowed;
 use frl_transport::tls;
-use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -55,8 +54,8 @@ pub struct BridgeCtx {
     /// 隧道监管器：客户端重新接入时复位健康状态（见 `Supervisor::reset_health`）
     tunnels: Arc<crate::tunnel::Supervisor>,
     allow_plaintext_token: bool,
-    /// 接入点上的 TLS 接收器（ALPN 同时列 `frl/1` 与 `http/1.1`）
-    acceptor: TlsAcceptor,
+    /// 接入点上的 TLS 接收器（ALPN 同时列 `frl/1` 与 `http/1.1`；最低版本随预设热更新）
+    acceptor: StdRwLock<TlsAcceptor>,
     limiter: Arc<ConnectionLimiter>,
     /// 数据面证书：新增 udp 接入点时要就地起 quinn 端点
     cert_pem: String,
@@ -96,6 +95,14 @@ impl EndpointPlan {
 }
 
 impl BridgeCtx {
+    /// 新连接握手用的 TLS 接收器快照（热更新后新连接立即按新下限握手）
+    fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     /// 取某个接入点的协商计划（每次 accept 取一次快照，改配置立刻影响新连接）
     fn plan(&self, endpoint: &str) -> Option<Arc<EndpointPlan>> {
         let routing = self.routing.read().unwrap_or_else(|err| err.into_inner());
@@ -171,8 +178,18 @@ pub async fn start(
     // 接入点要同时接受裸 tls 与 HTTP 族，ALPN 必须两个都列上。
     // 无条件建接收器：只开明文承载时它只是用不上，构造代价可忽略，
     // 换来的是「之后在管理面启用加密承载」不需要重启。
-    let acceptor = tls::acceptor_from_pem_alpn(cert_pem, key_pem, &[tls::ALPN, tls::ALPN_HTTP])
-        .context("构造 TLS 接收器失败")?;
+    let min_version = security.current().preset.tls_min_version();
+    let acceptor = tls::acceptor_from_pem_alpn_min_version(
+        cert_pem,
+        key_pem,
+        &[tls::ALPN, tls::ALPN_HTTP],
+        min_version,
+    )
+    .context("构造 TLS 接收器失败")?;
+    tracing::info!(
+        tls_min_version = min_version.as_str(),
+        "数据面 TLS 接收器已建立（最低版本随安全预设）"
+    );
 
     let ctx = Arc::new(BridgeCtx {
         store,
@@ -182,7 +199,7 @@ pub async fn start(
         cancel: cancel.clone(),
         tunnels,
         allow_plaintext_token,
-        acceptor,
+        acceptor: StdRwLock::new(acceptor),
         limiter: ConnectionLimiter::new(),
         cert_pem: cert_pem.to_string(),
         key_pem: key_pem.to_string(),
@@ -239,10 +256,13 @@ impl Bridge {
             rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("测试证书参数");
         let key_pair = rcgen::KeyPair::generate().expect("测试密钥");
         let cert = params.self_signed(&key_pair).expect("测试自签证书");
-        let acceptor = tls::acceptor_from_pem_alpn(
-            &cert.pem(),
-            &key_pair.serialize_pem(),
+        let cert_pem = cert.pem();
+        let key_pem = key_pair.serialize_pem();
+        let acceptor = tls::acceptor_from_pem_alpn_min_version(
+            &cert_pem,
+            &key_pem,
             &[tls::ALPN, tls::ALPN_HTTP],
+            security.current().preset.tls_min_version(),
         )
         .expect("测试 TLS 接收器");
         let ctx = Arc::new(BridgeCtx {
@@ -253,10 +273,10 @@ impl Bridge {
             cancel,
             tunnels,
             allow_plaintext_token: false,
-            acceptor,
+            acceptor: StdRwLock::new(acceptor),
             limiter: ConnectionLimiter::new(),
-            cert_pem: String::new(),
-            key_pem: String::new(),
+            cert_pem,
+            key_pem,
             routing: StdRwLock::new(Arc::new(Routing::default())),
         });
         Arc::new(Bridge {
@@ -281,6 +301,31 @@ impl Bridge {
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
+    }
+
+    /// 按当前安全预设重建数据面 TLS 接收器（最低版本变化热生效，仅影响新连接）
+    ///
+    /// 证书与私钥在进程生命周期内不变，只有 `tls_min_version` 随预设切换；
+    /// 已建立的会话继续用原握手结果，不需要断线。
+    pub async fn refresh_tls(&self) -> Result<()> {
+        let min_version = self.ctx.security.current().preset.tls_min_version();
+        let acceptor = tls::acceptor_from_pem_alpn_min_version(
+            &self.ctx.cert_pem,
+            &self.ctx.key_pem,
+            &[tls::ALPN, tls::ALPN_HTTP],
+            min_version,
+        )
+        .context("构造 TLS 接收器失败")?;
+        *self
+            .ctx
+            .acceptor
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = acceptor;
+        tracing::info!(
+            tls_min_version = min_version.as_str(),
+            "数据面 TLS 最低版本已更新（新连接生效）"
+        );
+        Ok(())
     }
 
     /// 按 DB 差量重建接入点监听
@@ -457,8 +502,7 @@ impl Bridge {
             None
         } else {
             Some(
-                TcpListener::bind(&listen)
-                    .await
+                crate::bind::tcp_listener(addr, crate::bind::SERVICE_BACKLOG)
                     .with_context(|| format!("绑定 {listen}/tcp 失败"))?,
             )
         };

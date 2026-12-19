@@ -518,7 +518,14 @@ impl Store {
     /// 动作非法 / 隧道行缺失（防御路径，见 [`FireOutcome::Errored`]）不回滚不重试：
     /// 标 `last_result = 'error'` 并滚动 `next_run_at`，本次到期就此了结。
     pub async fn fire_schedule(&self, rule_id: i64) -> Result<FireOutcome> {
-        let mut tx = self.pool.begin().await?;
+        // 必须 `BEGIN IMMEDIATE` 先拿写锁：deferred 事务先 SELECT 再 UPDATE，
+        // 若期间有其它写者提交（连接日志批量落盘、配置快照等），升级写锁会立即
+        // 返回 SQLITE_BUSY_SNAPSHOT（busy_timeout 不生效），这一轮到期被推迟
+        // 30s 重试——定时开关迟到半分钟。先拿写锁后等锁走 busy_timeout，不会撞上。
+        let mut tx = self
+            .pool
+            .begin_with(sqlx::AssertSqlSafe("BEGIN IMMEDIATE"))
+            .await?;
         let now = now_ms();
         let Some((tunnel_id, action_text, cron, expected)) =
             sqlx::query_as::<_, (i64, String, String, i64)>(

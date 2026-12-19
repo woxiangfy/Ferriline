@@ -17,10 +17,14 @@ use clap::{Parser, Subcommand};
 use crate::config::{self, ClientConfig};
 use crate::session::{SessionConfig, Target};
 
+/// `--version` 输出：`frlc 0.1.17 (<短 commit>)`，commit 由 `build.rs` 编入
+pub(crate) const VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), " (", env!("FRL_GIT_COMMIT"), ")");
+
 #[derive(Debug, Parser)]
 #[command(
     name = "frlc",
-    version,
+    version = VERSION,
     about = "ferriline 客户端：读 frlc.toml 或命令行参数，出站连接到服务端",
     after_help = "零参数启动：把 frlc.toml 放在 frlc 可执行文件旁边（模板见 frlc.toml.example）。\n临时调试仍可用命令行：frlc --token \"frl1://...\" --server 1.2.3.4:8024"
 )]
@@ -889,5 +893,17 @@ addresses = ["10.0.0.2:8024"]
         assert!(
             Cli::try_parse_from(["frlc", "service", "install", "--start-type", "always"]).is_err()
         );
+    }
+
+    /// `--version` 必须带上包版本与构建时的短 commit（发布现场据此对上提交）
+    #[test]
+    fn version_includes_package_version_and_short_commit() {
+        use clap::CommandFactory;
+        let rendered = Cli::command().render_version();
+        assert!(
+            rendered.starts_with(&format!("frlc {}", env!("CARGO_PKG_VERSION"))),
+            "{rendered}"
+        );
+        assert!(rendered.contains(env!("FRL_GIT_COMMIT")), "{rendered}");
     }
 }

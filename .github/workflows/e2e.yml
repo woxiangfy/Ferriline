@@ -2,7 +2,7 @@ name: E2E
 
 # 三种触发，范围不同（由 plan job 决定，见下）：
 #   - pull_request：最小子集（tls 基础转发 + SNI/ACL/健康检查），只改无关文件时按 paths 跳过；
-#   - schedule：每日全量（4 种常用承载 + 9 个专项场景）；
+#   - schedule：每日全量（4 种常用承载 + 12 个专项场景）；
 #   - workflow_dispatch：手动指定承载，专项场景全跑。
 # 另有一个固定跑在 windows-latest 的最小集 job（tcp-e2e.sh + access-point-e2e.sh），
 # 三种触发都执行，用 Git Bash（shell: bash）验证 Windows 专属路径。
@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           # 与承载无关的专项场景；每条对应 tests/e2e 下的一个脚本
-          ALL='[{"name":"SNI 分流 + ACL + 健康检查","script":"sni-e2e.sh"},{"name":"配置快照与回滚","script":"config-e2e.sh"},{"name":"管理面自签 TLS","script":"admin-tls-e2e.sh"},{"name":"管理面随机入口","script":"admin-path-e2e.sh"},{"name":"Geo 国家黑白名单","script":"geo-e2e.sh"},{"name":"接入点多方式与热重建","script":"access-point-e2e.sh"},{"name":"本机归属隧道","script":"local-e2e.sh"},{"name":"限速 / fail2ban / 客户端策略","script":"guard-e2e.sh"},{"name":"灾备闭环（备份 / 恢复 / 配置导入导出）","script":"recovery-e2e.sh"}]'
+          ALL='[{"name":"SNI 分流 + ACL + 健康检查","script":"sni-e2e.sh"},{"name":"配置快照与回滚","script":"config-e2e.sh"},{"name":"管理面自签 TLS","script":"admin-tls-e2e.sh"},{"name":"管理面随机入口","script":"admin-path-e2e.sh"},{"name":"Geo 国家黑白名单","script":"geo-e2e.sh"},{"name":"接入点多方式与热重建","script":"access-point-e2e.sh"},{"name":"本机归属隧道","script":"local-e2e.sh"},{"name":"限速 / fail2ban / 客户端策略","script":"guard-e2e.sh"},{"name":"灾备闭环（备份 / 恢复 / 配置导入导出）","script":"recovery-e2e.sh"},{"name":"隧道定时开关（cron 规则 / 全局暂停 / 重启跳过 / CLI）","script":"schedule-e2e.sh"},{"name":"版本升级演练（旧 schema 自动迁移 / 未来版本库拒绝）","script":"upgrade-e2e.sh"},{"name":"IPv6 双栈监听与接入（双栈端口 / 客户端 IPv6 接入 / IPv6 目标）","script":"ipv6-e2e.sh"}]'
           SNI='{"name":"SNI 分流 + ACL + 健康检查","script":"sni-e2e.sh"}'
           case "$EVENT" in
             pull_request)

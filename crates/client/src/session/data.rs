@@ -130,7 +130,7 @@ pub(super) async fn handle_data_stream(
             if head.proxy != ProxyMode::None {
                 bail!("隧道 {} 的 UDP 流不允许携带 PROXY 地址", head.tunnel_id);
             }
-            handle_udp_stream(stream, &entry).await
+            handle_udp_stream(stream, &entry, table).await
         }
     }
 }
@@ -270,13 +270,27 @@ pub(super) async fn handle_tcp_stream(
 pub(super) async fn handle_udp_stream(
     stream: frl_transport::BoxStream,
     entry: &TunnelEntry,
+    table: &TunnelTable,
 ) -> Result<()> {
     let target = format!("{}:{}", entry.def.target_host, entry.def.target_port);
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+    // 先解析目标（复用 DNS 缓存）再按地址族绑本地 UDP socket：写死 `0.0.0.0:0` 时连不上 IPv6 目标
+    let addrs = table
+        .resolve_target(&entry.def.target_host, entry.def.target_port)
+        .await
+        .with_context(|| format!("解析目标 {target} 失败"))?;
+    let addr = *addrs
+        .first()
+        .ok_or_else(|| anyhow!("目标 {target} 没有可用地址"))?;
+    let bind = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind)
         .await
         .context("绑定本地 UDP 端口失败")?;
     socket
-        .connect(&target)
+        .connect(addr)
         .await
         .with_context(|| format!("连接目标 {target} 失败"))?;
     let socket = Arc::new(socket);
