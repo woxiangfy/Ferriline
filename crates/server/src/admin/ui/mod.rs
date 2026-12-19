@@ -3,7 +3,7 @@
 //! 四层（见 `docs/implementation-plan/16-ui-sdui.md` §2）：
 //!
 //! ```text
-//! GET /                     shell（约 40 行 HTML，唯一留在页面里的东西）
+//! GET /                     shell（`ui/shell.html`：内联样式、请求适配器与少量宿主扩展，唯一留在页面里的东西）
 //! GET /ui/vendor/*          Budding 产物（编译期嵌入，immutable；外壳引用带 ?v= 版本号）
 //! GET /api/ui/{shell,routes,pages/:key}
 //! GET /api/clients|…        现有 REST，数据照旧

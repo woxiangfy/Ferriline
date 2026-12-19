@@ -59,7 +59,7 @@ impl Store {
         token_expires_at: Option<i64>,
         remark: Option<&str>,
     ) -> Result<(i64, String)> {
-        let token = random_token();
+        let token = crate::auth::random_secret();
         let token_hash = frl_proto::invite::token_hash_hex(&token);
         let id = sqlx::query(
             "INSERT INTO clients (name, kind, token_hash, enroll_expires_at, token_expires_at, remark, created_at)
@@ -272,7 +272,7 @@ impl Store {
     /// `grace_ms > 0` 时把旧哈希留在 `token_prev_hash`，在宽限期内旧接入码仍然可用，
     /// 便于「先发新码、再换客户端」的运维节奏；0 表示旧码立即失效。
     pub async fn reset_client_token(&self, id: i64, grace_ms: i64) -> Result<Option<String>> {
-        let token = random_token();
+        let token = crate::auth::random_secret();
         let hash = frl_proto::invite::token_hash_hex(&token);
         let row =
             sqlx::query_as::<_, (Option<String>,)>("SELECT token_hash FROM clients WHERE id = ?")

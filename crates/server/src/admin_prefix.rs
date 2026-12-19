@@ -44,8 +44,8 @@ pub fn validate_prefix(raw: &str) -> Result<()> {
 ///
 /// `auto` 时读 `data_dir/admin.path`；文件不存在就生成并落盘（0600），之后只读文件。
 /// **读失败就报错**，不静默回落 `/`——静默回落等于加固悄悄失效，是这类能力最坏的失败方式。
-pub fn resolve_prefix(config: &crate::config::Config) -> Result<String> {
-    let raw = config.admin.path.trim();
+pub fn resolve_prefix(data_dir: &std::path::Path, configured_path: &str) -> Result<String> {
+    let raw = configured_path.trim();
     if raw.is_empty() || raw == "/" {
         return Ok(String::new());
     }
@@ -54,7 +54,7 @@ pub fn resolve_prefix(config: &crate::config::Config) -> Result<String> {
         return Ok(format!("/{}", raw.trim_matches('/')));
     }
 
-    let file = config.data_dir.join(ADMIN_PATH_FILE);
+    let file = data_dir.join(ADMIN_PATH_FILE);
     match std::fs::read_to_string(&file) {
         Ok(text) => {
             let token = text.trim();
@@ -69,8 +69,8 @@ pub fn resolve_prefix(config: &crate::config::Config) -> Result<String> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let token = generate_prefix();
-            std::fs::create_dir_all(&config.data_dir)
-                .with_context(|| format!("创建数据目录失败: {}", config.data_dir.display()))?;
+            std::fs::create_dir_all(data_dir)
+                .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
             std::fs::write(&file, &token)
                 .with_context(|| format!("写入入口路径失败: {}", file.display()))?;
             restrict_permissions(&file)?;

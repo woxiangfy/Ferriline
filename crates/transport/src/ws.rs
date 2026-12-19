@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -198,10 +198,7 @@ where
         .to_string();
     let path = request_line.split_whitespace().nth(1).unwrap_or_default();
     if path != expected_path {
-        if let Some(response) = decoy.http_response() {
-            let _ = io.write_all(response.as_bytes()).await;
-            let _ = io.flush().await;
-        }
+        crate::http::write_decoy(&mut io, decoy).await;
         return Err(Error::WebSocket(format!("路径不匹配: {request_line}")));
     }
 

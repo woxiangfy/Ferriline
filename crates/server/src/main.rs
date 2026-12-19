@@ -411,7 +411,7 @@ async fn run_server(
     let admin_fingerprint = admin_tls.as_ref().map(|tls| tls.fingerprint.clone());
 
     // 管理面入口前缀：`[admin] path` 决定，`auto` 时读/生成 data_dir/admin.path
-    let admin_prefix = admin_prefix::resolve_prefix(&config)?;
+    let admin_prefix = admin_prefix::resolve_prefix(&config.data_dir, &config.admin.path)?;
 
     // 接入点监管器必须先于管理面建立：管理面改接入点时直接调它的 `reload`，
     // 而 `reload` 依赖已构造好的会话上下文

@@ -88,7 +88,7 @@ where
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
     if !method.eq_ignore_ascii_case("GET") || path != expected_path {
-        reject(&mut io, decoy).await;
+        crate::http::write_decoy(&mut io, decoy).await;
         return Err(Error::HttpUpgrade(format!("请求不匹配: {request_line}")));
     }
     let upgraded = lines.clone().any(|line| {
@@ -100,7 +100,7 @@ where
             .unwrap_or(false)
     });
     if !upgraded {
-        reject(&mut io, decoy).await;
+        crate::http::write_decoy(&mut io, decoy).await;
         return Err(Error::HttpUpgrade("缺少 Upgrade 头".to_string()));
     }
 
@@ -114,17 +114,6 @@ where
     .await
     .map_err(|_| Error::Timeout)??;
     Ok(io)
-}
-
-/// 请求不合法时按伪装策略回应（`Close` 什么都不写）
-async fn reject<S>(io: &mut S, decoy: crate::Decoy)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if let Some(response) = decoy.http_response() {
-        let _ = io.write_all(response.as_bytes()).await;
-        let _ = io.flush().await;
-    }
 }
 
 #[cfg(test)]
