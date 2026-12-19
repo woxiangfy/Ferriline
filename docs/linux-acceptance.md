@@ -47,3 +47,36 @@
 
 `0.1.17` 在 Linux 下三平台产物可构建、可校验，基础转发与全部专项 e2e 在本轮 CI 中全绿，
 满足对外发布条件；上述缺口作为下一阶段验证项保留，不作为已知缺陷。
+
+## 0.1.18（2026-12-19）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.18`（`Cargo.toml` workspace version 0.1.18，测试基线 503 passed / 6 ignored）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `fa84d06`：fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `50496178102` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `50496178237` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+| E2E 手动全量（`carrier=tls`，提交 `0796032`）：基础转发 + 12 个专项脚本 + 管理面 UI 冒烟 + Windows 最小集 | `50495436278` | 全部通过（首次运行 `50494626370` 暴露出 4 个脚本的 `SO_REUSEADDR` 缺省问题，已在 `0796032` 修复；最终运行中 UI 冒烟一次波动，重跑通过） |
+
+### 覆盖范围增量
+
+- 专项脚本 9 → 12：新增 `schedule-e2e.sh`（定时开关 CLI / cron / 全局暂停）、`upgrade-e2e.sh`（旧 schema
+  自动迁移与未来版本拒绝）、`ipv6-e2e.sh`（双栈接入点 / 双栈隧道端口 / IPv6 目标）。
+- `tls.min_version` 预设收紧、UDP / 域名端口共用崩溃自愈由单测与对应专项覆盖。
+
+### 产物
+
+- `frl-0.1.18-x86_64-unknown-linux-gnu.tar.gz`（15,334,521 B）
+- `frl-0.1.18-x86_64-unknown-linux-musl.tar.gz`（15,538,217 B）
+- `frl-0.1.18-x86_64-pc-windows-msvc.tar.gz`（15,406,377 B）
+- `SHA256SUMS`（326 B）；Release 页面说明已补「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.18` 三平台产物齐备、门禁与全量 e2e 全绿，满足对外发布条件；已知缺口与 `0.1.17` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。

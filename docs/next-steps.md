@@ -1,11 +1,11 @@
-# Ferriline 后续工作清单（`0.1.17` 之后）
+# Ferriline 后续工作清单（`0.1.18` 之后）
 
 > 本文只列**还没做或做得不够硬**的排期项；已完成能力见 `AGENTS.md` 与 `docs/changes/`，
 > 具体设计在 `docs/implementation-plan/` 各分册。性能与稳定性专项（原 S7/S8/S9/S11：
 > fuzz、24h 长稳、性能回归基线、容量基线）见 `docs/performance-and-stability.md`。
 >
-> 当前状态（2026-12-19，`0.1.17` 后第一阶段收尾）：`0.1.17` 已发布，标签 `v0.1.0`–`v0.1.17`
-> 共 18 个；发布配套已补齐（`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、
+> 当前状态（2026-12-19，`0.1.18`）：`0.1.18` 已发布，标签 `v0.1.0`–`v0.1.18`
+> 共 19 个；发布配套已补齐（`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、
 > `--version` 带短 commit、`upgrade-e2e.sh`）；`frl schedule` CLI 与 `schedule-e2e.sh` 已落地；
 > UDP / 域名端口接入共用崩溃自愈；`tls.min_version` 按预设收紧（strict/balanced 1.3、compat 1.2）；
 > IPv6 双栈监听（F3）已落地（接入点/隧道端口双栈、客户端 IPv6 接入与 IPv6 目标、`ipv6-e2e.sh`）。
