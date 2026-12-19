@@ -1,0 +1,200 @@
+# 更新日志
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
+逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
+[`docs/release-checklist.md`](docs/release-checklist.md)。
+
+## [Unreleased]
+
+### 新增
+
+- 发布配套：`docs/release-checklist.md`、`docs/linux-acceptance.md`；`frl` / `frlc` 的
+  `--version` 输出带短 commit（`X.Y.Z (<短 commit>)`，`release.yml` 双端按前缀校验）。
+- `frl schedule list|add|set|rm|run|pause|resume` CLI（与管理面同一份 store 校验，审计 actor=`cli`）。
+- `tests/e2e/upgrade-e2e.sh`（旧 schema 库自动迁移、数据 / 接入码 / 隧道保留、未来版本库被拒）
+  与 `tests/e2e/schedule-e2e.sh`（定时开关全链路），均纳入 `e2e.yml` 每日全量（11 个专项）。
+- IPv6 双栈监听（F3）：隧道公网端口（TCP / UDP / 域名共享端口 / 分配探测）默认绑定 `[::]` 双栈，
+  系统未启用 IPv6 时自动回退 `0.0.0.0`；接入点与管理面填 `[::]:port` 即为双栈监听；双栈入口的
+  IPv4 对端（`::ffff:a.b.c.d`）统一归一成 v4，连接日志 / PROXY 地址块 / 每 IP 计数口径不变；
+  客户端支持经 IPv6 服务器接入（含 QUIC）与 IPv4 / IPv6 内网目标（TCP / UDP）。
+- `tests/e2e/ipv6-e2e.sh`（接入点 `[::]` 双栈 + 客户端经 `[::1]` 接入、同一隧道端口 `[::1]` 与
+  `127.0.0.1` 双向校验、IPv6 内网目标 `::1` 转发），纳入 `e2e.yml` 每日全量（12 个专项）。
+
+### 变更
+
+- `tls.min_version` 随安全预设收紧：`strict` / `balanced` 仅 TLS 1.3，`compat` 允许 TLS 1.2；
+  `GET /api/security` 新增只读字段 `tls_min_version`，切换预设热重建 TLS 接收器（仅影响新连接）。
+- UDP 隧道收包循环与域名端口 accept 循环接入共用崩溃自愈（退避重建 + `frl_tunnel_restarts_total`，
+  与 TCP accept 同一套监管）。
+
+### 修复
+
+- 定时调度 `fire_schedule` 改用 `BEGIN IMMEDIATE` 事务，避免与连接日志批量落盘等并发写
+  撞上 `SQLITE_BUSY_SNAPSHOT` 导致到期动作最多推迟 30s 重试。
+- 客户端 `ws` / `wss` / `httpupgrade` 握手对 IPv6 字面量主机补上方括号（`ws://[::1]/...`、
+  `Host: [::1]`），修复经 IPv6 地址接入时客户端侧握手失败。
+
+### 兼容性
+
+- 无新增迁移、无协议变更；`GET /api/security` 仅新增只读字段 `tls_min_version`；
+  `--version` 文本新增短 commit 后缀（`release.yml` 已同步按前缀校验）。隧道公网端口与接入点
+  默认改为 `[::]` 双栈监听（IPv4 仍可访问，系统无 IPv6 自动回退 `0.0.0.0`）。
+
+## [0.1.17] - 2026-12-19
+
+### 新增
+
+- API 令牌第二阶段：scope 按实体拆为 8 个且严格独立（`health:read`、`metrics:read`、
+  `tunnels:read|write`、`logs:read`、`audit:read`、`security:read|write`）；新增 `/v1` 运维接口：
+  隧道列表/详情/来源名单、隧道启停、连接日志、审计日志、全局国家名单；仅 `GET` / `POST`，
+  错误体统一 `{code, message}`，未定义 `/v1/*` 路径也先经 Bearer 鉴权。
+
+### 变更
+
+- 管理面七个列表页工具栏去掉统计摘要；隧道页「来源限制 / 定时」列的「修改」按钮改为铅笔图标 + tooltip。
+- 入口前缀解析、随机令牌生成、承载伪装响应、令牌日长常量各合并为单一实现（无行为变化）。
+
+### 兼容性
+
+- 无新增迁移、无协议 / 客户端改动。
+- 旧 `read` / `write` scope 不再识别；曾用旧 scope 创建的令牌需按新 scope 重建。
+
+## [0.1.16] - 2026-12-18
+
+### 新增
+
+- 隧道列表「定时」列在全局暂停时显式显示「全局暂停」；`GET /api/tunnels` 新增只读字段 `schedule_paused`。
+
+### 变更
+
+- 管理面页头统一（去重复标题与静态提示，工具栏合并导出 CSV）；新建隧道弹窗去掉限速 / 并发上限
+  （可在编辑抽屉调整）；编辑抽屉去掉启用开关；复制地址 / 接入码 / 令牌在 HTTP 内网环境可用（降级回退）；
+  来源限制抽屉改为整行竖向排布，抽屉表单按钮统一移到图层页脚。
+- 高频路径两把全局锁分片：`Registry` 流配额按 `client_id`、`ConnectionLimiter::per_ip` 按来源 IP 各分 16 片；
+  全局建连名额改 CAS 原子占位并收紧并发越界。
+
+### 兼容性
+
+- 无破坏性变更、无新增迁移、无协议改动；仅新增 `schedule_paused` 字段。
+
+## [0.1.15] - 2026-12-17
+
+### 新增
+
+- API 令牌第一阶段：对外接口命名空间 `<入口前缀>/v1/*`（`/v1/healthz`、`/v1/readyz`、`/v1/metrics`），
+  只接受 `Authorization: Bearer frl_api_...`，与 Web 会话（Cookie + CSRF）完全隔离；管理面「API 令牌」页、
+  `/api/api-tokens*` 与 `frl api-token create|list|revoke`；令牌库中只存 SHA-256；迁移 `0006_api_tokens.sql`。
+- `e2e.yml` 新增 Windows 最小集（`tcp-e2e.sh` + `access-point-e2e.sh`）。
+
+### 变更 / 破坏性变更
+
+- 旧免鉴权端点 `<前缀>/healthz|readyz|metrics` 移除（404），探针 / 监控需改用 `/v1/*` 并携带 Bearer 令牌。
+- 经典单文件管理页移除：`[admin] ui = "classic"` 不再接受（仅接受 `sdui`），`/legacy`、`/sdui` 入口移除。
+- 补齐升级 / 回滚 runbook、Windows 部署与迁移冻结说明；精简超限设计分册。
+
+## [0.1.14] - 2026-12-17
+
+### 变更
+
+- 管理面同步 Budding 1.9.6（图层 `persistent`、资源引用带版本号）与同版本热修（百分比宽度恢复）；
+  适配图层壳的抽屉宽度（`vw`）与确认框用例定位。
+
+## [0.1.13] - 2026-12-16
+
+### 新增
+
+- 性能回归基线 CI（`.github/workflows/perf.yml`）：TCP 大流 / TCP 短连接 / UDP 回显三场景，
+  可选多客户端扩展性场景（`SCALE_CLIENTS`）。
+
+### 变更
+
+- 服务模式通过 tracing 记录线程 panic；暂时关闭 macOS 构建与测试（托管 runner 排队耗时）。
+- 管理面定时规则新建表单与表格对齐修复。
+
+## [0.1.12] - 2026-12-16
+
+### 变更
+
+- 同步 Budding 1.9.5 重建版（`flex` 新增 `noMargin`）；定时规则新增表单改用 `props.initialValues`。
+
+## [0.1.11] - 2026-12-16
+
+### 新增
+
+- 域名隧道（ADR-019）：一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host 命中转发，未命中直接断开；
+  复用 `kind='sni'` + 新增 `protocol`（`tls` / `http` / `both`）；迁移 `0005_tunnel_protocol.sql`。
+- 管理面 UI 第七 / 八轮（隧道页列内修改入口、客户端页列内入口、设置页竖向标签）。
+
+### 修复
+
+- 停用 / 删除隧道时强制关闭在途连接；修复 e2e 会话延迟解析。
+
+## [0.1.10] - 2026-12-15
+
+### 修复
+
+- 令牌轮换宽限期 `grace_ms = 0` 时不再接受轮换前旧哈希（毫秒级竞态）。
+
+## [0.1.9] - 2026-12-15
+
+### 修复
+
+- 管理面国家 / IP 名单初值回显修正；列表页去掉外层 card。
+
+## [0.1.8] - 2026-12-15
+
+### 变更
+
+- 管理面 UI 第四轮：表头筛选、工具栏整理、单国家输入。
+
+## [0.1.7] - 2026-12-14
+
+### 变更
+
+- 管理面 UI 交互对齐轮二：深色主题、外壳、表格可读性、表单说明、配置快照差异与回滚。
+
+## [0.1.6] - 2026-12-14
+
+### 新增
+
+- 隧道定时开关（cron）：迁移 `0004_tunnel_schedules.sql`、调度器与 SDUI 入口。
+- 被闸门拒绝的连接入表（来源 ACL / 国家名单）：迁移 `0003_denied_conn_logs.sql`。
+- 管理面改为 Schema 驱动 SDUI，并完成体验对齐（新建弹窗、接入码确认、补齐旧版能力）。
+
+## [0.1.5] - 2026-12-14
+
+### 新增
+
+- 客户端二进制改名 `frl-client` → `frlc`，支持 `frlc.toml` 配置化（ADR-017）。
+- 服务注册与管理内置到二进制（Windows SCM / Linux systemd）；Linux 发行包拆为 gnu 与 musl 两份。
+- 会话 RTT 展示与客户端 CLI 完善；E2E 脚本补齐。
+
+## [0.1.4] - 2026-12-12
+
+### 变更
+
+- 管理面自签 TLS / 随机入口路径与发布工作流完善（详见 `docs/changes/2026-12-12.md`）。
+
+## [0.1.3] - 2026-12-12
+
+### 变更
+
+- 客户端 CLI、目标白名单校验与管理面接口修订（详见 `docs/changes/2026-12-12.md`）。
+
+## [0.1.2] - 2026-12-12
+
+### 变更
+
+- 客户端监督器重构（地址故障转移与重连退避）；目标健康改为客户端被动判定（协议 v3）；
+  管理面 `[admin] path` 默认 `auto` 随机入口前缀。
+
+## [0.1.1] - 2026-12-11
+
+### 变更
+
+- 统计口径修正、存储边界治理与流量三层聚合（分钟 / 小时 / 日）。
+
+## [0.1.0] - 2026-12-11
+
+首个对外发布版本：TCP / UDP 端口映射、六种接入方式、接入码与地址故障转移、管理面、
+安全策略 / ACL / 限速 / Geo 国家名单、配置快照回滚、备份恢复与服务注册；M0–M9 已通过验收。

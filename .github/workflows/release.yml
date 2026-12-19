@@ -144,13 +144,26 @@ jobs:
           STAGE="frl-${VERSION}-${{ matrix.target }}"
           if [ "$RUNNER_OS" = "Windows" ]; then SUFFIX=".exe"; else SUFFIX=""; fi
 
-          # 二进制自报版本必须等于 Cargo.toml 版本，否则产物名是假的
+          # 二进制自报版本必须等于 Cargo.toml 版本，否则产物名是假的。
+          # 0.1.18 起 `--version` 额外带 ` (<短 commit>)`，前缀仍必须逐字匹配。
           got=$("$BIN/frl${SUFFIX}" --version)
           got=${got%$'\r'}
-          if [ "$got" != "frl ${VERSION}" ]; then
-            echo "::error::二进制版本 '$got' 与 Cargo.toml 版本 '$VERSION' 不一致"
-            exit 1
-          fi
+          case "$got" in
+            "frl ${VERSION}"|"frl ${VERSION} ("*")") ;;
+            *)
+              echo "::error::二进制版本 '$got' 与 Cargo.toml 版本 '${VERSION}' 不一致"
+              exit 1
+              ;;
+          esac
+          gotc=$("$BIN/frlc${SUFFIX}" --version)
+          gotc=${gotc%$'\r'}
+          case "$gotc" in
+            "frlc ${VERSION}"|"frlc ${VERSION} ("*")") ;;
+            *)
+              echo "::error::frlc 版本 '$gotc' 与 Cargo.toml 版本 '${VERSION}' 不一致"
+              exit 1
+              ;;
+          esac
 
           mkdir -p "$STAGE"
           cp "$BIN/frl${SUFFIX}" "$BIN/frlc${SUFFIX}" "$STAGE/"

@@ -1,0 +1,49 @@
+# Linux 验收记录
+
+> 用途：记录 Linux 环境下对外交付版本的自动化验收证据与已知缺口，作为「Linux 可发布」的判据。
+> 发版时在 `docs/release-checklist.md` 中引用本文并在末尾追加新版本记录。
+
+## 0.1.17（2026-12-19）
+
+### 环境
+
+- CI：GitHub Actions `ubuntu-latest`（Linux x86_64，4 vCPU）；性能基线在
+  `Linux 7.0.0-1020-azure x86_64` 同规格 runner 上采集（历史基线见
+  `docs/performance-and-stability.md` §2.1）。
+- 构建目标：`x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`（`musl-gcc`，产物校验为静态链接）、
+  `x86_64-pc-windows-msvc`。
+- 验收版本：`v0.1.17`（`Cargo.toml` workspace version 0.1.17，测试基线 486 passed / 6 ignored）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `50419805149` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `50419813403` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+| E2E 手动全量（`carrier=tls`）：基础转发 + 9 个专项脚本 + 管理面 UI 冒烟 + Windows 最小集 | `50405347400` | 全部通过 |
+| 每日全量 E2E（UTC 18:00 / 北京时间次日 02:00）：4 种常用承载（`tls` / `wss` / `httpupgrade` / `quic`）+ 9 个专项脚本 + UI 冒烟 + Windows 最小集 | 每日调度；修复见 `docs/changes/2026-12-19.md`「修复 UI 用例…」 | 见对应运行记录 |
+| 性能回归基线（每周一 02:30） | 历史运行见 `docs/performance-and-stability.md` §2 | 仅观趋势，不设阈值门禁 |
+
+### 覆盖范围
+
+- **基础转发**：`tcp-e2e.sh` 在 `tls` / `wss` / `httpupgrade` / `quic` 四种承载上校验字节一致；
+  含 `/v1/healthz`、`/v1/readyz`、`/v1/metrics` Bearer 鉴权与旧免鉴权端点 404。
+- **专项场景（9 个）**：`sni-e2e.sh`、`config-e2e.sh`、`admin-tls-e2e.sh`、`admin-path-e2e.sh`、
+  `geo-e2e.sh`、`access-point-e2e.sh`、`local-e2e.sh`、`guard-e2e.sh`、`recovery-e2e.sh`。
+- **管理面 UI**：`tests/ui` Playwright 冒烟（登录、列表、写操作、隧道停用收敛等）。
+- **Windows 最小集**：`tcp-e2e.sh` + `access-point-e2e.sh`（Git Bash）。
+
+### 已知缺口（不阻塞发布，属既有边界）
+
+- 限速 e2e 未覆盖（`rate_kbps` 只有 `relay` 单测）；需较长耗时的满载场景留手工或 Linux 专项验证。
+- Windows 只跑最小集，完整矩阵在 `ubuntu-latest`。
+- macOS 构建 / 测试暂时关闭（托管 runner 长期排队；恢复时把 `macos-latest` 加回 workflow）。
+- 24h 长稳 soak、协议层 fuzz、独立压测机上的端到端容量基线（100 客户端 × 5 隧道 × 20 并发）
+  仍暂缓，见 `docs/performance-and-stability.md` 第 3 节。
+- 多客户端扩展性在共享 CI runner 上无法得出稳定结论（服务端 CPU 与压测进程占满 4 vCPU），
+  自动多会话属待决策产品问题。
+
+### 结论
+
+`0.1.17` 在 Linux 下三平台产物可构建、可校验，基础转发与全部专项 e2e 在本轮 CI 中全绿，
+满足对外发布条件；上述缺口作为下一阶段验证项保留，不作为已知缺陷。
