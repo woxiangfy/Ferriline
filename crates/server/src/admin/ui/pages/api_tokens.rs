@@ -12,7 +12,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, close, code_block, confirm, dialog, dialog_w, dismiss_layers, mono,
-    muted, query_table, refresh_button, row_actions, row_button, status,
+    query_table, refresh_button, row_actions, row_button, status,
 };
 
 /// 新建令牌时表单的默认有效期（天）：与后端默认值一致（20 册 D11）
@@ -69,16 +69,12 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题由顶栏路由 meta 承担；用法与明文警示已在一屏弹窗（创建/展示令牌）里，
-    // 列表页不再放页头警示；工具栏一行：摘要 · 刷新 · 新建
+    // 列表页不再放页头警示；工具栏只留刷新与新建，不再放统计摘要
     let body = vec![
         query_table(
             columns,
             Some("还没有 API 令牌"),
-            vec![
-                Node::from(muted("${apiTokensSummary(items)}")),
-                refresh_button(),
-                create_button(ctx),
-            ],
+            vec![refresh_button(), create_button(ctx)],
         )
         .prop("items", "${items}")
         .prop("rowKey", "id")
@@ -139,15 +135,19 @@ fn create_form(ctx: &UiCtx) -> Node {
                 .prop(
                     "items",
                     json!([
-                        { "label": "health:read — 探活（/v1/healthz、/v1/readyz）", "value": "health:read" },
-                        { "label": "metrics:read — 指标（/v1/metrics）", "value": "metrics:read" },
-                        { "label": "read — 资源只读（第二阶段）", "value": "read" },
-                        { "label": "write — 资源写（第二阶段；近乎管理员，不含令牌管理）", "value": "write" },
+                        { "label": "health:read — 探活（GET /v1/healthz、/v1/readyz）", "value": "health:read" },
+                        { "label": "metrics:read — 指标（GET /v1/metrics）", "value": "metrics:read" },
+                        { "label": "tunnels:read — 隧道只读（列表、详情、来源名单）", "value": "tunnels:read" },
+                        { "label": "tunnels:write — 隧道写（启停、覆盖来源名单）", "value": "tunnels:write" },
+                        { "label": "logs:read — 连接日志只读（GET /v1/logs/connections）", "value": "logs:read" },
+                        { "label": "audit:read — 审计日志只读（GET /v1/audit）", "value": "audit:read" },
+                        { "label": "security:read — 全局安全只读（全局国家名单）", "value": "security:read" },
+                        { "label": "security:write — 全局安全写（覆盖全局国家名单）", "value": "security:write" },
                     ]),
                 )
                 .prop(
                     "hint",
-                    "严格独立、不隐含：需要哪些就选哪些。write 不会自动带 read / health:read / metrics:read；write 可改安全策略与隧道，请谨慎授予",
+                    "按实体严格独立、不隐含：需要哪些就选哪些。同一实体的 write 不会自动带 read（如只勾 tunnels:write 不能读隧道列表）；需要先读后写请同时勾选对应 read 与 write。write 可启停隧道、改隧道来源名单与全局国家名单，请谨慎授予",
                 ),
             Node::new("select")
                 .prop("name", "expires_in_days")
@@ -291,8 +291,9 @@ mod tests {
         assert_eq!(table["type"], "query-table");
         assert!(table["props"].get("title").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 3);
-        assert!(toolbar[0].to_string().contains("apiTokensSummary(items)"));
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建，不要统计摘要");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[1]["props"]["text"], "新建令牌");
         let columns = table["props"]["columns"].as_array().unwrap();
         let keys: Vec<&str> = columns.iter().filter_map(|c| c["key"].as_str()).collect();
         for required in [
@@ -326,7 +327,19 @@ mod tests {
             .iter()
             .filter_map(|item| item["value"].as_str())
             .collect();
-        assert_eq!(values, vec!["health:read", "metrics:read", "read", "write"]);
+        assert_eq!(
+            values,
+            vec![
+                "health:read",
+                "metrics:read",
+                "tunnels:read",
+                "tunnels:write",
+                "logs:read",
+                "audit:read",
+                "security:read",
+                "security:write",
+            ]
+        );
         assert!(
             scopes["props"]["hint"].as_str().unwrap().contains("不隐含"),
             "提示必须写明 scope 严格独立"

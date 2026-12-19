@@ -29,7 +29,7 @@
 | [17-tunnel-schedule.md](implementation-plan/17-tunnel-schedule.md) | 第六梯队：隧道定时开关（cron 规则）——`tunnel_schedules` 表、`on`/`off`/`toggle` 三动作、`next_run_at` 门闩与「错过不补」、全局暂停（默认关）、REST / CLI / SDUI（规则不进 bundle） | 做定时开停、营业时间窗口前读（**第 1–3 步 + 管理面 UI 已落地**，2026-12-14；`frl schedule` CLI 与 `schedule-e2e.sh` 未做，见该册 §7 / §10） |
 | [18-ui-interaction-alignment.md](implementation-plan/18-ui-interaction-alignment.md) | 管理面交互对齐轮（二）：逐页截图对照经典页的退步清单与处理——深色主题、去页签条、页头主操作、行操作抽屉、`query-table` 本地筛选、表格列宽、表单初值（`visibleOn` + `dataExp`）、说明常显、快照差异与回滚，以及本轮新核实的 Budding 1.9.4 行为 | 动管理面交互 / 写 Schema 字段前读（**已实施**） |
 | [19-domain-tunnel.md](implementation-plan/19-domain-tunnel.md) | 第七梯队：**域名隧道**——一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中/非所选协议直接断开；复用 `kind='sni'` + 新增 `protocol`（tls/http/both），80/443 不特殊处理、新建默认 both、不做通配符 | 做「按域名匹配 / 隐藏入口 / 域名白名单」前读（**已实施**，2026-12-15，迁移 0005、bundle v10，ADR-019） |
-| [20-api-token.md](implementation-plan/20-api-token.md) | **API 令牌（F4）**：Web 管理端（Cookie+CSRF，`/api/*`）与对外接口（仅 Bearer，`<prefix>/v1/*`）路径与鉴权完全隔离；`api_tokens` 表（只存 SHA-256）、scope、过期/吊销、审计；`/healthz`、`/readyz`、`/metrics` 三个免鉴权端点迁入 `/v1/*`；接受明文、不绑 IP | 动管理面鉴权 / 新增对外 API / 发布管理面公网访问前读（**已实施**：第一阶段 2026-12-17，迁移 0006；第二阶段只读资源接口未做） |
+| [20-api-token.md](implementation-plan/20-api-token.md) | **API 令牌（F4）**：Web 管理端（Cookie+CSRF，`/api/*`）与对外接口（仅 Bearer，`<prefix>/v1/*`）路径与鉴权完全隔离；`api_tokens` 表（只存 SHA-256）、scope、过期/吊销、审计；`/healthz`、`/readyz`、`/metrics` 三个免鉴权端点迁入 `/v1/*`；接受明文、不绑 IP | 动管理面鉴权 / 新增对外 API / 发布管理面公网访问前读（**已实施**：第一阶段 2026-12-17，迁移 0006；第二阶段运维接口 2026-12-19 落地，含隧道读/启停/来源名单、连接与审计日志、全局国家名单） |
 
 > 03 / 13 / 15 / 16 / 17 / 18 册因超过 30KB / 500 行红线已拆为同名目录，原 `.md` 为导航索引（含分册表与阅读顺序）；其余分册为单文件。
 

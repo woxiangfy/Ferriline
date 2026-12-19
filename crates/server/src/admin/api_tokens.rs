@@ -13,7 +13,7 @@ use axum::http::HeaderMap;
 use axum::http::header::HeaderValue;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::{Json, Router, middleware};
 use serde_json::{Value, json};
 
@@ -39,23 +39,36 @@ impl V1Principal {
     fn has(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
     }
+
+    /// 审计与配置快照使用的身份（与访问日志一致，不含任何凭据原文）
+    pub(super) fn actor(&self) -> String {
+        format!("token:{}#{}", self.name, self.id)
+    }
 }
 
-/// v1 接口错误：401（缺失/无效/过期/吊销）、403（scope 不足）、404、500
+/// v1 接口错误：400/401/403/404/409/422/429/500
 ///
 /// 与 Web 端 [`ApiError`] 分开，确保 v1 响应始终 `Cache-Control: no-store` 且 401 带
-/// `WWW-Authenticate: Bearer`。
+/// `WWW-Authenticate: Bearer`。鉴权失败统一用 [`V1Error::Unauthorized`]，scope 不足用
+/// [`V1Error::InsufficientScope`]；其余业务错误经 `From<ApiError>` 转换保持与 Web 相同的
+/// `{code, message}` 约定。
 #[derive(Debug)]
 pub(super) enum V1Error {
+    BadRequest(String),
     Unauthorized,
     InsufficientScope(Scope),
-    NotFound,
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+    Unprocessable(String),
+    TooManyAttempts(String),
     Internal,
 }
 
 impl IntoResponse for V1Error {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -66,7 +79,15 @@ impl IntoResponse for V1Error {
                 "insufficient_scope",
                 format!("令牌权限不足：需要 {}", scope.as_str()),
             ),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".to_string()),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, "forbidden", message),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
+            Self::Unprocessable(message) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", message)
+            }
+            Self::TooManyAttempts(message) => {
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", message)
+            }
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -90,20 +111,69 @@ impl IntoResponse for V1Error {
     }
 }
 
+impl From<ApiError> for V1Error {
+    fn from(err: ApiError) -> Self {
+        match err {
+            ApiError::BadRequest(message) => Self::BadRequest(message),
+            ApiError::Unauthorized(_) => Self::Unauthorized,
+            ApiError::Forbidden(message) => Self::Forbidden(message),
+            ApiError::NotFound(message) => Self::NotFound(message),
+            ApiError::Conflict(message) => Self::Conflict(message),
+            ApiError::Unprocessable(message) => Self::Unprocessable(message),
+            ApiError::TooManyAttempts(message) => Self::TooManyAttempts(message),
+            ApiError::Internal(message) => {
+                tracing::error!(error = %message, "v1 接口内部错误");
+                Self::Internal
+            }
+        }
+    }
+}
+
+impl From<anyhow::Error> for V1Error {
+    fn from(err: anyhow::Error) -> Self {
+        if let Some(conflict) = err.downcast_ref::<TunnelConflict>() {
+            return Self::Conflict(conflict.0.clone());
+        }
+        if let Some(port) = err.downcast_ref::<crate::allocator::PortUnavailable>() {
+            return Self::Conflict(port.0.clone());
+        }
+        if let Some(conflict) = err.downcast_ref::<ColumnConflict>() {
+            return Self::Conflict(conflict.0.clone());
+        }
+        if let Some(invalid) = err.downcast_ref::<TunnelInvalid>() {
+            return Self::Unprocessable(invalid.0.clone());
+        }
+        tracing::error!(error = %err, "v1 接口内部错误");
+        Self::Internal
+    }
+}
+
 /// 路由所需 scope 的编译期声明：handler 必须显式提取对应标记，漏写 scope 过不了编译
 pub(super) trait RequiredScope {
     const SCOPE: Scope;
 }
 
-pub(super) struct HealthRead;
-impl RequiredScope for HealthRead {
-    const SCOPE: Scope = Scope::HealthRead;
+macro_rules! required_scopes {
+    ($($marker:ident => $scope:ident),+ $(,)?) => {
+        $(
+            pub(super) struct $marker;
+            impl RequiredScope for $marker {
+                const SCOPE: Scope = Scope::$scope;
+            }
+        )+
+    };
 }
 
-pub(super) struct MetricsRead;
-impl RequiredScope for MetricsRead {
-    const SCOPE: Scope = Scope::MetricsRead;
-}
+required_scopes!(
+    HealthRead => HealthRead,
+    MetricsRead => MetricsRead,
+    TunnelsRead => TunnelsRead,
+    TunnelsWrite => TunnelsWrite,
+    LogsRead => LogsRead,
+    AuditRead => AuditRead,
+    SecurityRead => SecurityRead,
+    SecurityWrite => SecurityWrite,
+);
 
 /// 已鉴权且具备 `S` 权限的证明；handler 参数里出现它即声明了所需 scope
 pub(super) struct Scoped<S> {
@@ -195,18 +265,42 @@ pub(super) async fn require_bearer(
     response
 }
 
-/// v1 未匹配路径：也要经过 Bearer 中间件（`layer` 覆盖 fallback）
+/// v1 未匹配路径（含 `/v1` 本身）：也要经过 Bearer 中间件
+///
+/// 必须做成路由表里的兜底路由，不能用 `Router::fallback`：`admin.rs` 顶层还会
+/// `.fallback(not_found)`，它会覆盖 `merge` 进来的 v1 fallback——那样未带令牌探测
+/// `/v1/<任意>` 会直接落到全局 404，既绕过 Bearer 也让「路径是否存在」可被枚举
+/// （有效路径 401 / 未定义路径 404；20 册 §2.3）。
 async fn v1_not_found() -> V1Error {
-    V1Error::NotFound
+    V1Error::NotFound("not found".to_string())
 }
 
-/// 对外接口 Router：全部路由都在 Bearer 中间件之后，包括 fallback
+/// 对外接口 Router：全部路由与兜底路由都在 Bearer 中间件之后
+///
+/// 只用 `GET`（读）与 `POST`（修改/动作）；定义路径上的其它方法由 axum 返回 405。
 pub(super) fn v1_router(state: &AdminState) -> Router<AdminState> {
     Router::new()
         .route("/v1/healthz", get(super::health::healthz))
         .route("/v1/readyz", get(super::health::readyz))
         .route("/v1/metrics", get(super::health::metrics))
-        .fallback(v1_not_found)
+        .route("/v1/tunnels", get(super::v1::list_tunnels))
+        .route("/v1/tunnels/{id}", get(super::v1::get_tunnel))
+        .route(
+            "/v1/tunnels/{id}/acl",
+            get(super::v1::get_tunnel_acl).post(super::v1::set_tunnel_acl),
+        )
+        .route("/v1/tunnels/{id}/enable", post(super::v1::enable_tunnel))
+        .route("/v1/tunnels/{id}/disable", post(super::v1::disable_tunnel))
+        .route("/v1/logs/connections", get(super::v1::connection_logs))
+        .route("/v1/audit", get(super::v1::audit_logs))
+        .route(
+            "/v1/security/countries",
+            get(super::v1::get_countries).post(super::v1::set_countries),
+        )
+        // 兜底必须留在路由表里（随 `.layer(require_bearer)` 一起包裹），见 `v1_not_found`
+        .route("/v1", any(v1_not_found))
+        .route("/v1/", any(v1_not_found))
+        .route("/v1/{*rest}", any(v1_not_found))
         .layer(middleware::from_fn_with_state(
             state.store.clone(),
             require_bearer,
@@ -276,7 +370,6 @@ fn parse_expiry(obj: &serde_json::Map<String, Value>, now: i64) -> Result<Option
             "expires_in_days 与 expires_at 只能传一个".to_string(),
         ));
     }
-    const DAY_MS: i64 = 86_400_000;
     if has_days {
         let days = obj
             .get("expires_in_days")
@@ -287,10 +380,12 @@ fn parse_expiry(obj: &serde_json::Map<String, Value>, now: i64) -> Result<Option
                 "expires_in_days 不能为负数（0 = 长期有效）".to_string(),
             ));
         }
-        return Ok((days > 0).then(|| now + days.saturating_mul(DAY_MS)));
+        return Ok((days > 0).then(|| now + days.saturating_mul(api_token::DAY_MS)));
     }
     match obj.get("expires_at") {
-        None => Ok(Some(now + api_token::DEFAULT_EXPIRES_DAYS * DAY_MS)),
+        None => Ok(Some(
+            now + api_token::DEFAULT_EXPIRES_DAYS * api_token::DAY_MS,
+        )),
         Some(Value::Null) => Ok(None),
         Some(value) => match value.as_i64() {
             Some(ms) if ms > now => Ok(Some(ms)),
@@ -448,10 +543,12 @@ mod tests {
             )
             .route(
                 "/v1/tunnels",
-                get(|_scope: Scoped<Read>| async { "ok-read" })
-                    .post(|_scope: Scoped<Write>| async { "ok-write" }),
+                get(|_scope: Scoped<TunnelsRead>| async { "ok-read" })
+                    .post(|_scope: Scoped<TunnelsWrite>| async { "ok-write" }),
             )
-            .fallback(v1_not_found)
+            .route("/v1", any(v1_not_found))
+            .route("/v1/", any(v1_not_found))
+            .route("/v1/{*rest}", any(v1_not_found))
             .layer(middleware::from_fn_with_state(store, require_bearer))
     }
 
@@ -494,22 +591,13 @@ mod tests {
         (status, headers, String::from_utf8_lossy(&bytes).to_string())
     }
 
-    /// 参考实现的 `Read`/`Write` 标记（生产里第二阶段才用；这里验证提取器泛型与严格独立）
-    struct Read;
-    impl RequiredScope for Read {
-        const SCOPE: Scope = Scope::Read;
-    }
-    struct Write;
-    impl RequiredScope for Write {
-        const SCOPE: Scope = Scope::Write;
-    }
-
     #[tokio::test]
     async fn bearer_endpoints_require_token_and_enforce_scopes_strictly() {
         let (store, dir) = temp_store().await;
         let health = create_token(&store, "health", &["health:read"]).await;
         let metrics = create_token(&store, "metrics", &["metrics:read"]).await;
-        let write_only = create_token(&store, "write-only", &["write"]).await;
+        let write_only = create_token(&store, "write-only", &["tunnels:write"]).await;
+        let read_only = create_token(&store, "read-only", &["tunnels:read"]).await;
         let router = bearer_router(store.clone());
 
         // 缺失 / 错误方案 / 假令牌 → 401 + WWW-Authenticate + no-store
@@ -538,7 +626,8 @@ mod tests {
         let (status, _, _) = send(&router, bearer_req("GET", "/v1/metrics", &metrics)).await;
         assert_eq!(status, StatusCode::OK);
 
-        // scope 严格独立：health 令牌不能抓 metrics，write 令牌不能读/探活
+        // scope 按实体严格独立：health 令牌不能抓 metrics，tunnels:write 令牌不能读同实体资源，
+        // read 令牌不能写同实体资源，tunnels 令牌不能探活
         let (status, _, body) = send(&router, bearer_req("GET", "/v1/metrics", &health)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("insufficient_scope"), "{body}");
@@ -546,7 +635,11 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _, _) = send(&router, bearer_req("GET", "/v1/tunnels", &write_only)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = send(&router, bearer_req("POST", "/v1/tunnels", &read_only)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _, _) = send(&router, bearer_req("POST", "/v1/tunnels", &write_only)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(&router, bearer_req("GET", "/v1/tunnels", &read_only)).await;
         assert_eq!(status, StatusCode::OK);
 
         // fallback 也要先鉴权：无令牌 401、有令牌 404
@@ -665,8 +758,8 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Cookie + 有效 Bearer 同发到 v1：按 Bearer 路径处理（Cookie 被忽略）；
-        // 用无 health scope 的 write 令牌验证 cookie 没有把权限带进来
-        let write_only = create_token(&store, "write-only", &["write"]).await;
+        // 用无 health scope 的 tunnels:write 令牌验证 cookie 没有把权限带进来
+        let write_only = create_token(&store, "write-only", &["tunnels:write"]).await;
         let req = Request::builder()
             .uri("/v1/healthz")
             .header(header::COOKIE, &cookie)
@@ -729,7 +822,7 @@ mod tests {
         let empty = serde_json::Map::new();
         assert_eq!(
             parse_expiry(&empty, now).unwrap(),
-            Some(now + api_token::DEFAULT_EXPIRES_DAYS * 86_400_000)
+            Some(now + api_token::DEFAULT_EXPIRES_DAYS * api_token::DAY_MS)
         );
         let mut null = serde_json::Map::new();
         null.insert("expires_at".into(), Value::Null);

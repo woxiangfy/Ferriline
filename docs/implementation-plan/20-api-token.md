@@ -1,17 +1,20 @@
 # 自动化 API 令牌（F4）与受鉴权运维接口
 
-> 状态：**已实现**（2026-12-17 定稿并落地第一阶段；第二阶段只读资源接口未做）。
+> 状态：**已实现**（2026-12-17 定稿并落地第一阶段；2026-12-19 第二阶段运维接口按实体 scope 落地）。
 > 替代原 `docs/next-steps.md` F4「自动化 API Token」
 > 条目，并吸收 S2 中「`/metrics` 免鉴权」的问题：管理面的 `/healthz`、`/readyz`、`/metrics`
 > 三个免鉴权端点**移除**，改为令牌鉴权的对外接口。
 >
-> 实现记录见 `docs/changes/2026-12-17.md`「API 令牌与受鉴权运维接口（F4 第一阶段）」。
+> 实现记录见 `docs/changes/2026-12-17.md`「API 令牌与受鉴权运维接口（F4 第一阶段）」与
+> `docs/changes/2026-12-19.md`「API 令牌第二阶段：按实体 scope 的运维接口」。
 >
 > 不改 wire、不升 `PROTO_VER`、不改客户端；配置 bundle 版本不变（令牌不进 bundle）。
 > 新增迁移 `0006_api_tokens.sql`（`0001`–`0005` 不动）。
 >
-> 相关代码：`crates/server/src/admin.rs`（路由与中间件）、`crates/server/src/auth.rs`
-> （`random_secret`、会话与 CSRF）、`crates/server/src/admin/health.rs`（三个端点）、
+> 相关代码：`crates/server/src/admin.rs`（路由与中间件）、`crates/server/src/api_token.rs`
+> （scope 定义与规范化）、`crates/server/src/admin/api_tokens.rs`（Bearer 鉴权与 v1 路由装配）、
+> `crates/server/src/admin/v1.rs`（v1 资源 handler）、`crates/server/src/admin/health.rs`
+> （探针与指标）、`crates/server/src/auth.rs`（`random_secret`、会话与 CSRF）、
 > `crates/server/src/commands/`（CLI 子命令）、`crates/server/src/store/`（仓储）、
 > `migrations/`。
 
@@ -30,8 +33,8 @@
 | D9 | 前缀定位 | 入口前缀（`[admin] path`）保留，仅用于「扫不到」，不再承担任何鉴权语义 |
 | D10 | 命名空间路径 | 对外接口固定为 `<prefix>/v1/*`（与 `/api/*` 完全分开），发布即冻结 |
 | D11 | 令牌默认有效期 | 创建时默认 90 天；允许显式选「长期有效」，界面/命令均给出风险提示 |
-| D12 | 第二阶段首批范围 | 先只开只读资源 `overview`、`clients`、`tunnels` 三组，写操作与其余资源后置 |
-| D13 | scope 关系 | **严格独立、不隐含**：每个 scope 只覆盖自己的接口，`write` 不自动带 `read`，健康/指标与资源权限互不附带 |
+| D12 | 第二阶段范围 | 2026-12-19 按运维需求收敛：只开隧道读/启停/来源名单、连接日志、审计日志、全局国家名单；只使用 `GET`（读）与 `POST`（修改/动作），其余资源后置 |
+| D13 | scope 关系 | 按实体分类、**严格独立、不隐含**：`health:read`、`metrics:read`、`tunnels:read`、`tunnels:write`、`logs:read`、`audit:read`、`security:read`、`security:write`；同一实体的 write 不自动带 read，各实体互不附带 |
 
 ## 1. 背景
 
@@ -84,28 +87,45 @@
 旧路径处理：`<prefix>/healthz`、`<prefix>/readyz`、`<prefix>/metrics` 路由直接删除，
 落到前缀内 fallback（JSON 404），不再回任何数据；前缀外行为不变（断连）。
 
-第二阶段（F4 完整形态，同一令牌体系与路径命名空间，按资源逐步开放）：
+第二阶段（2026-12-19 落地）：只使用 `GET`（读）与 `POST`（修改/动作），不使用 PATCH / PUT / DELETE：
 
-| 路径（均在 `<prefix>/v1` 下） | 语义 | 所需 scope |
+| 方法与路径（均在 `<prefix>/v1` 下） | 所需 scope | 语义 |
 | --- | --- | --- |
-| `GET /v1/overview` | 概览 | `read` |
-| `GET /v1/clients`、`GET /v1/clients/{id}` | 客户端只读 | `read` |
-| `POST /v1/clients`、`PATCH/DELETE /v1/clients/{id}`、`POST /v1/clients/{id}/kick` 等 | 客户端写操作 | `write` |
-| `GET /v1/tunnels`、`GET /v1/tunnels/{id}` 等 | 隧道只读 | `read` |
-| `POST /v1/tunnels`、`PATCH/DELETE /v1/tunnels/{id}` 等 | 隧道写操作 | `write` |
-| `GET /v1/audit`、`GET /v1/logs/connections` 等 | 审计/日志只读 | `read` |
+| `GET /v1/tunnels` | `tunnels:read` | 隧道列表（`{items:[...]}`，与详情同构） |
+| `GET /v1/tunnels/{id}` | `tunnels:read` | 单隧道资源 |
+| `GET /v1/tunnels/{id}/acl` | `tunnels:read` | 读取来源名单（IP / 国家黑白名单） |
+| `POST /v1/tunnels/{id}/enable` | `tunnels:write` | 启用/启动隧道（幂等，返回更新后的隧道） |
+| `POST /v1/tunnels/{id}/disable` | `tunnels:write` | 停用/停止隧道（幂等，返回更新后的隧道） |
+| `POST /v1/tunnels/{id}/acl` | `tunnels:write` | 全量覆盖来源名单（四字段必填，`""` 清空） |
+| `GET /v1/logs/connections` | `logs:read` | 连接日志（`limit/stage/tunnel_id/errors`） |
+| `GET /v1/audit` | `audit:read` | 审计日志（`limit`） |
+| `GET /v1/security/countries` | `security:read` | 全局来源国家名单 |
+| `POST /v1/security/countries` | `security:write` | 全量覆盖全局来源国家名单（两字段必填，`""` 清空） |
 
-约束：第二阶段只暴露「已有对应能力的运维资源」，handler 与 Web 端共用同一业务实现，
-但不复用认证/CSRF 层；`/api/auth/*`（登录、改密、登出）**永不进入 v1**；
-令牌管理接口**永不进入 v1**（D8）。第二阶段首期只开只读资源 `overview`、`clients`、`tunnels`，写操作与其余资源后置（D12）。
+约束：
+- handler 与 Web 端共用同一业务实现（隧道读/写复用 `TunnelWriter::update` 与来源策略校验，
+  全局国家名单复用 `persist_security_patch`），但不复用认证/CSRF 层；`/api/auth/*`（登录、改密、
+  登出）与令牌管理**永不进入 v1**（D8）。
+- `POST .../acl` 只填来源名单四个字段（其它 `TunnelPatch` 字段为 `None`），未知字段 / 缺字段 400，
+  非法 CIDR / 国家码与 GeoIP 库不可用 422；源码不会顺手改动目标、端口或启停。
+- `security:write` 当前只覆盖 `/v1/security/countries`，不改其它安全策略字段。
+- v1 写操作的审计与配置快照 actor 为 `token:<name>#<id>`，来源 IP 只取对端地址（不信任
+  `X-Forwarded-For`）；`POST .../enable|disable` 已是目标状态时不重复写库与审计。
+- 后续隧道新能力一律新增 `/v1/tunnels/{id}/<capability>` 子路径，不再加通用 PATCH。
 
 ### 2.3 对外接口未匹配路径也要先鉴权
 
 Axum 的 `route_layer` 只作用于已匹配路由，fallback 不经过它。为避免未带令牌也能探测
-`<prefix>/v1/*` 下的路径形状，`v1` 子路由自带 fallback 并包在 `require_bearer` 之内：
+`<prefix>/v1/*` 下的路径形状，`v1` 子路由用路由表内的兜底路由（`/v1`、`/v1/`、
+`/v1/{*rest}`，`any`）承接未匹配路径，并与业务路由一起包在 `.layer(require_bearer)` 之内：
 
 - 未带有效令牌访问任意 `<prefix>/v1/...` → 401（JSON 错误体）；
 - 带有效令牌访问未定义路径 → 404（JSON 错误体）。
+
+**不能**把兜底写成 `Router::fallback`：`admin.rs` 顶层还会调用 `app.fallback(not_found)`，
+它会覆盖 `merge` 进来的 v1 fallback，未带令牌探测 `/v1/<任意>` 会落到全局 404（绕过
+Bearer 且可按 401/404 枚举有效路径）。路由表内兜底不受顶层 fallback 影响，路由单测按
+`serve` 同样的 `merge(v1)` + 顶层 fallback 顺序装配并钉住该行为。
 
 ## 3. 令牌模型与存储
 
@@ -148,18 +168,27 @@ CREATE UNIQUE INDEX idx_api_tokens_token_hash ON api_tokens(token_hash);
 
 | scope | 覆盖 |
 | --- | --- |
-| `health:read` | `/v1/healthz`、`/v1/readyz` |
-| `metrics:read` | `/v1/metrics` |
-| `read` | 第二阶段资源只读接口 |
-| `write` | 第二阶段资源写接口 |
+| `health:read` | `GET /v1/healthz`、`GET /v1/readyz` |
+| `metrics:read` | `GET /v1/metrics` |
+| `tunnels:read` | `GET /v1/tunnels`、`GET /v1/tunnels/{id}`、`GET /v1/tunnels/{id}/acl` |
+| `tunnels:write` | `POST /v1/tunnels/{id}/enable`、`/disable`、`/acl` |
+| `logs:read` | `GET /v1/logs/connections` |
+| `audit:read` | `GET /v1/audit` |
+| `security:read` | `GET /v1/security/countries` |
+| `security:write` | `POST /v1/security/countries` |
 
 - 默认拒绝：每个 v1 路由必须通过类型化提取器声明所需 scope（如 `Scoped<HealthRead>`），
   handler 不声明 scope 就无法通过编译；**不允许**仅靠一张「路径 → scope」配置表（漏配即
   静默放行）。认证通过但 scope 不足返回 403（`insufficient_scope`）。
-- 说明：`write` 等价于除「令牌管理」外的管理权限（可改安全预设、改隧道/客户端）。
-  这是有意为之；创建令牌时的 UI/CLI 文案必须明确提示这一点。
+- scope 按实体分类、**严格独立不隐含**：`tunnels:write` 不含 `tunnels:read`，`security:write`
+  不含 `security:read`，各实体之间互不附带；需要「先读后写」时同时勾选对应 read 与 write。
+- 旧的通用 `read` / `write` 已取消且不保留兼容（对外 API 上线前即调整）：库里旧令牌的
+  `scopes` JSON 若仍含旧值，按「无权限」处理（默认拒绝），重新创建令牌即可。
 - 校验顺序：解析 Bearer → 查哈希 → 判吊销/过期 → 判路由所需 scope。无效令牌一律 401，
   有效令牌缺权限才 403。
+- 修改类接口只用 `POST`；定义路径上的其它方法由 axum 返回 405。错误体沿用
+  `{code, message}` 并统一 `Cache-Control: no-store`；状态码 400 / 401 / 403 / 404 /
+  409 / 422 / 500。
 
 ## 4. 令牌管理与使用记录
 
@@ -191,16 +220,21 @@ CLI 与运行中的服务端共享同一数据库文件（WAL）；因为鉴权*
 - `last_used_at` / `last_used_ip`：鉴权成功时更新；进程内按令牌节流（同一令牌最多每
   60 秒写一次库），写失败不影响请求；来源 IP 取连接对端地址（`ConnectInfo`），**不信任
   `X-Forwarded-For`**。
-- 审计（`audit` 表）：只记生命周期动作 `api_token.create`（名称、scope、过期策略）、
-  `api_token.revoke`；逐请求使用不写审计（量太大）。
+- 审计（`audit` 表）：记录令牌生命周期动作 `api_token.create`（名称、scope、过期策略）、
+  `api_token.revoke`；v1 写操作同样入审计（`tunnel.enable` / `tunnel.disable` /
+  `tunnel.update` / `security.update`，actor 为 `token:<name>#<id>`，IP 为对端地址）；
+  逐请求使用不写审计（量太大）。
 - 访问日志：记录认证身份 `token:<name>#<id>`（与 `admin` 区分），**任何日志不得出现
   `Authorization` 头或令牌原文**；认证失败只记状态码与对端 IP。
 - 令牌吊销后：下一次请求立即 401；不做「长连接已建立即放行」。
 
 ## 5. 错误与响应约定
 
-- v1 错误体沿用 `{ "code": "...", "message": "..." }`，状态码：401（缺失/无效/过期/吊销）、
-  403（`insufficient_scope`）、404、405、500；401 带 `WWW-Authenticate: Bearer`。
+- v1 错误体沿用 `{ "code": "...", "message": "..." }`，状态码：400（JSON/字段/查询参数非法、
+  未知字段、路径 `{id}` 非整数）、401（缺失/无效/过期/吊销）、403（`insufficient_scope` /
+  `forbidden`）、404、405（方法不允许，仅允许 GET/POST；由 axum 直接返回，带 `Allow`、无
+  JSON 体）、409（冲突）、422（语义校验失败，如非法 CIDR / 国家码、GeoIP 库不可用）、500；
+  401 带 `WWW-Authenticate: Bearer`。
 - `GET /v1/metrics` 的 `Content-Type` 沿用 Prometheus 文本类型（`text/plain; version=0.0.4`），
   其余 JSON。
 - v1 响应统一 `Cache-Control: no-store`；不设置 Cookie。
@@ -229,7 +263,9 @@ CLI 与运行中的服务端共享同一数据库文件（WAL）；因为鉴权*
 1. **明文 HTTP 接受 Bearer**（D5）：网络路径可被窃听；用户可自行启用 `[admin] tls = true`
    或在反代终止 TLS。服务端不做拦截，仅告警与文档提示。
 2. **无 IP 绑定**（D6）：令牌被窃后可从任意来源使用；依靠 scope、过期、吊销与使用记录缓解。
-3. **`write` 令牌近乎管理员**：可改安全策略与隧道；创建时必须让操作者明确选择 scope。
+3. **`tunnels:write` / `security:write` 令牌可改来源策略**：可启停隧道、改隧道来源名单
+   或全局国家名单（全局只允许某国 / 拒绝某国会影响全部公网连接）；创建时必须让操作者
+   明确选择 scope，UI 提示与 CLI 帮助逐项列出能力。
 4. **公网管理面自身的连接洪泛 / 登录爆破**：登录已有账号级失败锁定；按 IP 的管理面
    fail2ban 不在本次范围（需另行决策）。
 5. **`/metrics` 仍会显示隧道名等业务标签**：授权后可见，属于预期；无权限者 401。
@@ -268,9 +304,14 @@ CLI 与运行中的服务端共享同一数据库文件（WAL）；因为鉴权*
 | 令牌创建 | 明文只在创建响应出现；库中仅有 SHA-256；名称重复 400；未知 scope 400 |
 | 鉴权矩阵 | Web `/api/overview` 无 Cookie + 有效 Bearer → 401；Web 写接口有 Cookie 无 CSRF → 403（不受 Bearer 影响） |
 | 鉴权矩阵 | `/v1/metrics` 仅 Cookie 无 Bearer → 401；有效 Bearer 无 CSRF → 200 |
-| 鉴权矩阵 | `/v1/healthz` 用 `health:read` 令牌 → 200；用 `metrics:read` 令牌 → 403；用不含 `health:read` 的 `write` 令牌 → 403（scope 不隐含，见 §10） |
+| 鉴权矩阵 | `/v1/healthz` 用 `health:read` 令牌 → 200；用 `metrics:read` 令牌 → 403；用 `tunnels:write` 令牌 → 403（scope 不隐含） |
+| 实体 scope | `tunnels:read` 不能调用 `POST .../enable|disable|acl` → 403；`tunnels:write` 不能 `GET /v1/tunnels*` → 403；`logs:read` 与 `audit:read` 互不可读对方接口；`security:read` / `security:write` 互不可用对方方法 |
+| 隧道接口 | enable/disable 幂等、写库并记审计（actor `token:<name>#<id>`）；ACL 四字段必填、未知/缺字段 400、非法 CIDR/国家码 422、GeoIP 缺库 422（空名单清空不受缺库影响）；`PATCH` → 405 |
+| 路径参数 | `/v1/tunnels/abc` → 400 JSON（`code = bad_request`）且 `Cache-Control: no-store`，不是 axum 默认纯文本 400 |
+| 日志/审计接口 | 连接日志筛选与 stage 校验（非法 422）；审计返回写入记录；查询参数解析失败 400 |
+| 全局国家名单 | GET/POST 往返、归一化、冲突 `warnings`、空串清空、未知/缺字段 400、非法国家码 422 |
 | 失效令牌 | 不存在 / 格式错 / 已吊销 / 已过期 → 均 401，带 `WWW-Authenticate`，错误体不区分原因 |
-| fallback | 无令牌访问 `/v1/anything` → 401；有令牌 → 404 |
+| fallback | 完整装配（`merge(v1)` 后再挂顶层 `fallback`）下，无令牌访问 `/v1/anything`、`/v1`、`/v1/` → 401；有令牌 → v1 404 JSON（不被全局 fallback 覆盖） |
 | 旧端点 | `<prefix>/healthz`、`/readyz`、`/metrics` → 404，且不泄露任何状态数据 |
 | 吊销即时性 | 吊销后下一次请求立即 401，无需重启 |
 | 日志与审计 | 访问日志/审计中不出现令牌原文与 `Authorization`；创建/吊销审计 actor 正确 |
@@ -289,7 +330,8 @@ CLI 与运行中的服务端共享同一数据库文件（WAL）；因为鉴权*
 4. Web 管理接口 `/api/api-tokens*` + SDUI 页面 + 审计；
 5. CLI `frl api-token …`；
 6. 更新 e2e / perf / UI 测试 / CI 冒烟 / 文档；
-7. 第二阶段资源接口另开迭代实现，不在本次一并塞入。
+7. 第二阶段运维接口于 2026-12-19 按修订范围实现（`admin/v1.rs`，8 个按实体 scope，仅 GET/POST）；
+   其余资源（overview / clients 等）暂不开放，需要时按实体新增 scope 与路由。
 
 ## 10. 评审结论
 

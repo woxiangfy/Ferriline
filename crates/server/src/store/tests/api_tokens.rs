@@ -40,7 +40,7 @@ async fn token_rows_store_hash_and_enforce_unique_name() {
 
     // 重名：错误可下转为 ApiTokenNameTaken（接口据此 400）
     let err = store
-        .create_api_token("probe", "otherhash", r#"["write"]"#, "cli", None)
+        .create_api_token("probe", "otherhash", r#"["tunnels:write"]"#, "cli", None)
         .await
         .expect_err("同名必须失败");
     assert!(err.downcast_ref::<ApiTokenNameTaken>().is_some(), "{err}");

@@ -18,26 +18,36 @@ pub const TOKEN_LEN: usize = TOKEN_PREFIX.len() + SECRET_LEN;
 
 /// 默认有效期：90 天（20 册 D11）
 pub const DEFAULT_EXPIRES_DAYS: i64 = 90;
+/// 一天的毫秒数（过期时间换算共用）
+pub const DAY_MS: i64 = 86_400_000;
 
-/// 权限标签：**严格独立、不隐含**（20 册 D13）
+/// 权限标签：按实体分类、**严格独立、不隐含**（20 册 D13）
 ///
-/// 每个 scope 只覆盖自己的接口；`write` 不自动包含 `read`，健康/指标与资源权限
-/// 之间也互不附带。枚举顺序即规范化顺序。
+/// 每个实体只覆盖自己的接口；`tunnels:write` 不自动包含 `tunnels:read`，健康/指标与
+/// 各实体权限之间也互不附带。枚举顺序即规范化顺序。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     HealthRead,
     MetricsRead,
-    Read,
-    Write,
+    TunnelsRead,
+    TunnelsWrite,
+    LogsRead,
+    AuditRead,
+    SecurityRead,
+    SecurityWrite,
 }
 
 impl Scope {
     /// 全部合法 scope（按规范化顺序）
-    pub const ALL: [Scope; 4] = [
+    pub const ALL: [Scope; 8] = [
         Scope::HealthRead,
         Scope::MetricsRead,
-        Scope::Read,
-        Scope::Write,
+        Scope::TunnelsRead,
+        Scope::TunnelsWrite,
+        Scope::LogsRead,
+        Scope::AuditRead,
+        Scope::SecurityRead,
+        Scope::SecurityWrite,
     ];
 
     /// 对外/存储里的规范名
@@ -45,8 +55,12 @@ impl Scope {
         match self {
             Self::HealthRead => "health:read",
             Self::MetricsRead => "metrics:read",
-            Self::Read => "read",
-            Self::Write => "write",
+            Self::TunnelsRead => "tunnels:read",
+            Self::TunnelsWrite => "tunnels:write",
+            Self::LogsRead => "logs:read",
+            Self::AuditRead => "audit:read",
+            Self::SecurityRead => "security:read",
+            Self::SecurityWrite => "security:write",
         }
     }
 
@@ -55,8 +69,12 @@ impl Scope {
         match raw {
             "health:read" => Some(Self::HealthRead),
             "metrics:read" => Some(Self::MetricsRead),
-            "read" => Some(Self::Read),
-            "write" => Some(Self::Write),
+            "tunnels:read" => Some(Self::TunnelsRead),
+            "tunnels:write" => Some(Self::TunnelsWrite),
+            "logs:read" => Some(Self::LogsRead),
+            "audit:read" => Some(Self::AuditRead),
+            "security:read" => Some(Self::SecurityRead),
+            "security:write" => Some(Self::SecurityWrite),
             _ => None,
         }
     }
@@ -164,20 +182,26 @@ mod tests {
 
     #[test]
     fn scopes_are_strictly_independent_and_normalized() {
-        // 未知 scope 与空集合都拒绝
+        // 未知 scope（含已取消的旧 read/write）与空集合都拒绝
         assert!(normalize_scopes(&[]).is_err());
         assert!(normalize_scopes(&["admin".to_string()]).is_err());
+        assert!(normalize_scopes(&["read".to_string()]).is_err());
+        assert!(normalize_scopes(&["write".to_string()]).is_err());
         // 去重 + 规范顺序（与 Scope::ALL 一致）
         let got = normalize_scopes(&[
-            "write".to_string(),
+            "security:write".to_string(),
+            "tunnels:write".to_string(),
             "health:read".to_string(),
-            "write".to_string(),
+            "tunnels:write".to_string(),
         ])
         .unwrap();
-        assert_eq!(got, vec!["health:read", "write"]);
-        // write 不隐含 read / health:read（只回显显式给的）
-        assert!(!scopes_from_json(r#"["write"]"#).contains(&Scope::Read));
+        assert_eq!(got, vec!["health:read", "tunnels:write", "security:write"]);
+        // 同一实体的 write 不隐含 read，跨实体也互不附带（只回显显式给的）
+        assert!(!scopes_from_json(r#"["tunnels:write"]"#).contains(&Scope::TunnelsRead));
+        assert!(!scopes_from_json(r#"["tunnels:read"]"#).contains(&Scope::TunnelsWrite));
+        assert!(!scopes_from_json(r#"["security:write"]"#).contains(&Scope::TunnelsWrite));
         // 损坏数据按无权限处理（默认拒绝）
         assert!(scopes_from_json("not json").is_empty());
+        assert!(scopes_from_json(r#"["read","write"]"#).is_empty());
     }
 }

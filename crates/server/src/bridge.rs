@@ -224,6 +224,48 @@ pub async fn start(
     Ok(bridge)
 }
 
+#[cfg(test)]
+impl Bridge {
+    /// 单测用空监管器：不绑定任何接入点，只满足 `AdminState` 的构造（v1 路由测试不触碰接入点）
+    pub(crate) fn for_test(
+        store: Store,
+        registry: Registry,
+        stats: StatsHub,
+        security: Arc<Security>,
+        tunnels: Arc<crate::tunnel::Supervisor>,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
+        let params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("测试证书参数");
+        let key_pair = rcgen::KeyPair::generate().expect("测试密钥");
+        let cert = params.self_signed(&key_pair).expect("测试自签证书");
+        let acceptor = tls::acceptor_from_pem_alpn(
+            &cert.pem(),
+            &key_pair.serialize_pem(),
+            &[tls::ALPN, tls::ALPN_HTTP],
+        )
+        .expect("测试 TLS 接收器");
+        let ctx = Arc::new(BridgeCtx {
+            store,
+            registry,
+            stats,
+            security,
+            cancel,
+            tunnels,
+            allow_plaintext_token: false,
+            acceptor,
+            limiter: ConnectionLimiter::new(),
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            routing: StdRwLock::new(Arc::new(Routing::default())),
+        });
+        Arc::new(Bridge {
+            ctx,
+            running: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
 impl Bridge {
     /// 运行中的接入点，管理面展示「实际在听什么」用
     pub async fn running(&self) -> Vec<LiveEndpoint> {

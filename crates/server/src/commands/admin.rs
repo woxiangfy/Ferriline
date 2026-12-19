@@ -56,7 +56,7 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
         }
     }
 
-    let prefix = crate::admin_prefix::resolve_prefix(config)?;
+    let prefix = crate::admin_prefix::resolve_prefix(&config.data_dir, &config.admin.path)?;
     let scheme = if config.admin.tls { "https" } else { "http" };
     let port = config
         .admin
@@ -78,7 +78,10 @@ fn admin_path_command(config: &Config, reset: bool, hint: Option<&str>) -> Resul
          {prefix}/v1/metrics，并带 Bearer 令牌（Bearer 与 Web Cookie 会话完全独立）"
     );
     println!(
-        "  创建令牌：frl api-token create --name <名称> --scope health:read（探活）/ --scope metrics:read（指标）"
+        "  创建令牌：frl api-token create --name <名称> --scope <scope>（可重复）\n  \
+         可选：health:read 探活 / metrics:read 指标 / tunnels:read 读隧道 / \
+         tunnels:write 启停与来源名单 / logs:read 连接日志 / audit:read 审计日志 / \
+         security:read 全局安全只读 / security:write 全局国家名单写入"
     );
     if explicit == "auto" {
         println!("  重置：frl admin path --reset（旧链接立即失效，需同步改探针/监控/反代）");

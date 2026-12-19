@@ -207,7 +207,8 @@ pub(super) enum ApiTokenAction {
         /// 令牌名称（唯一，1–64 字符）
         #[arg(long)]
         name: String,
-        /// 权限范围，可重复指定：health:read / metrics:read / read / write（严格独立、不隐含）
+        /// 权限范围，可重复指定：health:read / metrics:read / tunnels:read / tunnels:write /
+        /// logs:read / audit:read / security:read / security:write（按实体严格独立、不隐含）
         #[arg(long = "scope", required = true)]
         scope: Vec<String>,
         /// 有效天数；省略 = 90 天，0 = 长期有效（风险自担）

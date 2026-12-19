@@ -16,6 +16,7 @@
 | B9 | 剩余 19 个依赖仍内联版本（`quinn` / `yamux` / `sqlx` / `axum` / `windows-*` 等） | 迁到 `[workspace.dependencies]`。**不动**：均只有一个使用方，无版本漂移，出现第二使用方再迁 |
 | B10 | 设计文档 `01-architecture.md` / `16-ui-sdui.md` 保留当时的「约 40 行 shell」「锁 1.9.4」描述 | **保持原文**（不篡改设计史；AGENTS.md 已作为现状入口），必要时只在 16 册补注 |
 | C3 | `admin/*.rs`（10 个）与 `client/session/*.rs` 子模块统一 `use super::*;`，隐式依赖父模块全部导入 | **旧文件不动**；新文件写显式导入，避免父模块 import 变动产生隐形耦合 |
+| D2 | 崩溃自愈只覆盖 TCP 隧道（`tunnel/tcp.rs::spawn_accept` / `supervise` → `frl_tunnel_restarts_total`）；UDP（`udp::run`）与域名端口（`sni::accept_loop`）直接 `tokio::spawn`，panic 后端口静默失联、无计数且 DB 仍为 `running` | ① 把 `supervise` 提到共用位置，UDP 与域名端口接入同一套重建与计数（**推荐**，需补重建单测）；② 维持现状并在 19 册记录为已知边界 |
 
 ## 2. P2 遗留与已知限制
 
@@ -32,7 +33,7 @@
 
 | 项 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于 AGENTS.md 基线（2026-12-16：454 passed / 6 ignored） |
+| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于 AGENTS.md 基线（2026-12-19：481 passed / 6 ignored） |
 | F6 高并发停滞（低频观测） | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 干净跑完；再出现先看看门狗日志与 `relay` 的 60s 兜底 `warn`（§4） |
 | 安全策略整体 | `GET /api/security` 的 `effective` 与 `baseline` 对比；单测 `strict_scope_applies_when_preset_omitted` | strict 下 `ip_allowlist_enabled` 恒为 true；省略 `preset` 只提交放宽字段返回 422 |
 | SNI / UDP ACL | `tests/e2e/sni-e2e.sh` | 命中 ACL 的计数保持 0、未建流；不带 ACL 的 UDP 隧道回包 0 丢失 |

@@ -82,10 +82,14 @@ export FRL_TOKEN="frl1://…" && ./frlc --server 1.2.3.4:8024
 
 脚本与监控不要模拟浏览器登录：在管理面「API 令牌」页（或本机 CLI `frl api-token create|list|revoke`）
 创建令牌，用于 `<入口前缀>/v1/*` 对外接口，只认 `Authorization: Bearer frl_api_...`，与管理端 Cookie 会话
-**完全独立**（互不接受对方凭据，路径也不混用）。当前开放 `GET /v1/healthz`、`GET /v1/readyz`
-（scope `health:read`）与 `GET /v1/metrics`（scope `metrics:read`）；scope 严格独立、不隐含，默认有效期 90 天，
-可显式选长期有效。令牌只存 SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer 按明文传输
-（不强制 HTTPS），公网部署请自行评估链路风险。设计见 [docs/implementation-plan/20-api-token.md](docs/implementation-plan/20-api-token.md)。
+**完全独立**（互不接受对方凭据，路径也不混用）。全部接口只用 `GET`（读）与 `POST`（修改/动作），scope 按实体分类、严格独立不隐含：
+`health:read`（`GET /v1/healthz`、`GET /v1/readyz`）、`metrics:read`（`GET /v1/metrics`）、
+`tunnels:read`（`GET /v1/tunnels`、`GET /v1/tunnels/{id}`、`GET /v1/tunnels/{id}/acl`）、
+`tunnels:write`（`POST /v1/tunnels/{id}/enable|disable|acl`）、`logs:read`（`GET /v1/logs/connections`）、
+`audit:read`（`GET /v1/audit`）、`security:read`（`GET /v1/security/countries`）、
+`security:write`（`POST /v1/security/countries`）；默认有效期 90 天，可显式选长期有效。令牌只存
+SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer 按明文传输（不强制 HTTPS），公网部署
+请自行评估链路风险。设计见 [docs/implementation-plan/20-api-token.md](docs/implementation-plan/20-api-token.md)。
 
 ## 配置边界
 

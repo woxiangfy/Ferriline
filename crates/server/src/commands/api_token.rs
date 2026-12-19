@@ -10,8 +10,6 @@ use crate::cli::ApiTokenAction;
 use crate::store::{ApiTokenRow, AuditEntry, Store, now_ms};
 use crate::timefmt::format_ms;
 
-const DAY_MS: i64 = 86_400_000;
-
 pub(crate) async fn api_token_command(store: &Store, action: ApiTokenAction) -> Result<()> {
     match action {
         ApiTokenAction::Create {
@@ -37,9 +35,9 @@ async fn create(
     let scopes = api_token::normalize_scopes(scope).map_err(|msg| anyhow::anyhow!(msg))?;
     let now = now_ms();
     let expires_at = match expires_days {
-        None => Some(now + api_token::DEFAULT_EXPIRES_DAYS * DAY_MS),
+        None => Some(now + api_token::DEFAULT_EXPIRES_DAYS * api_token::DAY_MS),
         Some(0) => None,
-        Some(days) if days > 0 => Some(now + days.saturating_mul(DAY_MS)),
+        Some(days) if days > 0 => Some(now + days.saturating_mul(api_token::DAY_MS)),
         Some(_) => bail!("--expires-days 不能为负数（0 = 长期有效）"),
     };
 

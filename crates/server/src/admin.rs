@@ -614,6 +614,7 @@ mod snapshots;
 mod traffic;
 mod tunnels;
 mod ui;
+mod v1;
 
 use self::api_tokens::*;
 use self::audit::*;

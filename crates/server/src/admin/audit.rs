@@ -44,13 +44,17 @@ pub(super) async fn audit_op(
 #[derive(Debug, Deserialize)]
 pub(super) struct AuditQuery {
     #[serde(default)]
-    limit: Option<i64>,
+    pub(super) limit: Option<i64>,
+}
+
+pub(super) async fn audit_json(state: &AdminState, query: &AuditQuery) -> Result<Value, ApiError> {
+    let items = state.store.recent_audit(query.limit.unwrap_or(100)).await?;
+    Ok(json!({ "items": items }))
 }
 
 pub(super) async fn list_audit(
     State(state): State<AdminState>,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let items = state.store.recent_audit(query.limit.unwrap_or(100)).await?;
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(audit_json(&state, &query).await?))
 }

@@ -226,10 +226,14 @@ tls_key = "/etc/letsencrypt/live/ferriline.example.com/privkey.pem"
 `frl admin path --reset` 重来。要从根路径访问就显式写 `path = "/"`——那等于放弃这层加固，别在公网部署上这么做。
 
 **对外接口与 API 令牌**：Web 管理端只走 Cookie 会话；脚本 / 监控调 `<前缀>/v1/*` 只认
-`Authorization: Bearer frl_api_...`（`/v1/healthz`、`/v1/readyz` 需 `health:read`，`/v1/metrics` 需
-`metrics:read`），与管理端登录**完全独立**。令牌在管理面「API 令牌」页或本机
+`Authorization: Bearer frl_api_...`，与管理端登录**完全独立**。接口只用 `GET`（读）与
+`POST`（修改/动作），scope 按实体分类、严格独立不隐含：`health:read`（`/v1/healthz`、`/v1/readyz`）、
+`metrics:read`（`/v1/metrics`）、`tunnels:read` / `tunnels:write`（隧道列表/详情/来源名单、
+启停与来源名单覆盖）、`logs:read`（`/v1/logs/connections`）、`audit:read`（`/v1/audit`）、
+`security:read` / `security:write`（`/v1/security/countries`）。令牌在管理面「API 令牌」页或本机
 `frl api-token create --name <名称> --scope health:read --scope metrics:read` 创建
 （默认 90 天，`--expires-days 0` 长期有效），明文只显示一次、库里只存 SHA-256，吊销立即生效。
+`tunnels:write` / `security:write` 可改来源名单（全局国家名单可影响全部公网连接），请按最小权限授予。
 旧的免鉴权 `<前缀>/healthz`、`<前缀>/readyz`、`<前缀>/metrics` 已移除（前缀内 404）。
 Bearer 按明文传输（不强制 HTTPS），公网直连时按链路风险决定是否加反代 / TLS；
 `frl admin path --hint docker|k8s|prometheus` 会给出带 Bearer 的探针与抓取片段。

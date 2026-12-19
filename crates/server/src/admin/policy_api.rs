@@ -111,6 +111,57 @@ pub(super) async fn patch_security(
         merged_patch.clear(key);
     }
 
+    let (loaded, warnings) = persist_security_patch(&state, merged_patch, preset).await?;
+
+    audit_op(
+        &state,
+        &session,
+        &peer,
+        "security.update",
+        Some(format!("preset:{}", preset.as_str())),
+        Some(format!(
+            "max_streams_per_client={} fail_threshold={} decoy={} allow_countries={} deny_countries={}{}",
+            loaded.settings.max_streams_per_client,
+            loaded.settings.fail_threshold,
+            loaded.settings.decoy_response.as_str(),
+            if loaded.settings.allow_countries.is_empty() {
+                "-"
+            } else {
+                &loaded.settings.allow_countries
+            },
+            if loaded.settings.deny_countries.is_empty() {
+                "-"
+            } else {
+                &loaded.settings.deny_countries
+            },
+            if reset_keys.is_empty() {
+                String::new()
+            } else {
+                format!(" reset={}", reset_keys.join(","))
+            }
+        )),
+    )
+    .await;
+
+    let mut body = loaded.to_json();
+    if !warnings.is_empty()
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("warnings".to_string(), serde_json::json!(warnings));
+    }
+    Ok(Json(body))
+}
+
+/// 校验并持久化合并后的安全策略补丁，再热重载；返回生效快照与冲突告警
+///
+/// Web 端完整策略 PATCH 与 v1 的全局国家名单接口共用这一份写入链路，保证两边在
+/// strict 收紧校验、国家名单归一化、GeoIP 库就绪检查、冲突告警与热重载上完全一致。
+pub(super) async fn persist_security_patch(
+    state: &AdminState,
+    mut merged_patch: security::Patch,
+    preset: security::Preset,
+) -> Result<(std::sync::Arc<security::Loaded>, Vec<String>), ApiError> {
+    merged_patch.preset = Some(preset);
     // strict 的收紧校验必须针对「合并后的生效值」：只看本次提交的 patch 会让历史上
     // 显式放宽的字段（如已存的 ip_allowlist_enabled=false）在切换 strict 后继续生效。
     security::check_strict_tightening(&merged_patch, preset)
@@ -188,44 +239,7 @@ pub(super) async fn patch_security(
         .set_setting(security::SECURITY_KEY, &text)
         .await?;
     let loaded = state.security.reload(&state.store).await?;
-
-    audit_op(
-        &state,
-        &session,
-        &peer,
-        "security.update",
-        Some(format!("preset:{}", preset.as_str())),
-        Some(format!(
-            "max_streams_per_client={} fail_threshold={} decoy={} allow_countries={} deny_countries={}{}",
-            loaded.settings.max_streams_per_client,
-            loaded.settings.fail_threshold,
-            loaded.settings.decoy_response.as_str(),
-            if loaded.settings.allow_countries.is_empty() {
-                "-"
-            } else {
-                &loaded.settings.allow_countries
-            },
-            if loaded.settings.deny_countries.is_empty() {
-                "-"
-            } else {
-                &loaded.settings.deny_countries
-            },
-            if reset_keys.is_empty() {
-                String::new()
-            } else {
-                format!(" reset={}", reset_keys.join(","))
-            }
-        )),
-    )
-    .await;
-
-    let mut body = loaded.to_json();
-    if !warnings.is_empty()
-        && let Some(map) = body.as_object_mut()
-    {
-        map.insert("warnings".to_string(), serde_json::json!(warnings));
-    }
-    Ok(Json(body))
+    Ok((loaded, warnings))
 }
 
 pub(super) async fn get_client_policy(

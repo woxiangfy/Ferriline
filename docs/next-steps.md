@@ -67,7 +67,7 @@ S6 accept 自愈、S12 管理面访问日志。
 | **F1** | **同隧道多客户端主备（1:N）** | 设计完成未实现（`10-tier2-design.md` §1）；当前单客户端挂 = 整条隧道不可用 | 4–5 天 |
 | **F2** | **命令通道（ADR-018）** | 协议定稿未实现（`14-command-channel.md`）；缺它无法远程诊断/重启/拉日志；`caps` 可先行为后续协商打底 | caps 0.5 天；Command 3–4 天 |
 | **F3** | IPv6 双栈监听 | `0.0.0.0` 硬编码，纯 v6 环境不可用 | 2 天 |
-| **F4** | 自动化 API Token | 第一阶段已落地（2026-12-17）：独立 `<prefix>/v1/*` 命名空间 + Bearer/scope（`health:read` / `metrics:read`），接管 `/healthz`、`/readyz`、`/metrics` 并删除旧免鉴权端点；管理面「API 令牌」页 + `frl api-token` CLI；第二阶段只读资源 `overview`/`clients`/`tunnels` 待做（设计见 `20-api-token.md` §2.2） | 1.5 天（第一阶段已完成） |
+| **F4** | 自动化 API Token | 已落地（2026-12-17 第一阶段；2026-12-19 第二阶段）：独立 `<prefix>/v1/*` 命名空间 + Bearer；按实体 8 个 scope（`health:read`、`metrics:read`、`tunnels:read|write`、`logs:read`、`audit:read`、`security:read|write`），接口仅 GET/POST；覆盖探针/指标、隧道读/启停/来源名单、连接与审计日志、全局国家名单；管理面「API 令牌」页 + `frl api-token` CLI；其余资源（overview/clients 等）暂不开，需要时按实体加 scope 与路由（设计见 `20-api-token.md` §2.2） | 已完成（2026-12-19） |
 | **F5** | 流量配额与自动禁用 | 只有连接数/流数限额，缺「每月 N GB 超额自动停」；复用流量聚合表 | 2 天 |
 | **F6** | UDP 限速 | 目前显式拒绝（限速只在 `relay`）；需按会话令牌桶并先定「丢包 vs 背压」语义 | 2 天 |
 | **F7** | 本地诊断命令 | 无 `frl status/doctor` 与 `frlc status`；现场排障只能翻日志或看面板 | `doctor` 1 天；`frlc status` 1.5 天 |
@@ -92,7 +92,7 @@ S6 accept 自愈、S12 管理面访问日志。
 | 迭代 | 内容 | 出口条件 |
 | --- | --- | --- |
 | **0.1.x 收尾**（约 1 周） | P0-1 / P0-2 / P0-3 / P0-5、S2、S10、F9 | 升级演练通过；告警可真实发出；Windows e2e job 绿；CHANGELOG 与发布清单就绪 |
-| **0.2.0**（约 3 周） | F1 主备 → F3 IPv6 → F4 第二阶段（`/v1` 只读资源）→ F2 `caps` | 主备 e2e 绿；v6-only 可跑；脚本用 API 令牌读写不再模拟登录 |
+| **0.2.0**（约 3 周） | F1 主备 → F3 IPv6 → F2 `caps`（F4 第二阶段已于 2026-12-19 提前完成） | 主备 e2e 绿；v6-only 可跑；脚本用 API 令牌读写已不再模拟登录 |
 | **0.3.0**（视需求） | F5–F10、F2 完整命令通道、17 册余项（`frl schedule` CLI、`schedule-e2e.sh`） | 按用户反馈排序，不预先承诺 |
 
 ## 7. 统一验收口径（每条都必须过）
