@@ -38,8 +38,8 @@
 说明与警示从列表页移除（审计明文说明、连接日志节流口径、快照两条说明、接入点 / API 令牌 /
 安全策略 / 设置页说明），必要的操作后果收进弹窗、抽屉或字段 hint；`exportable` 的
 `.bud-table-toolbar` 导出行由外壳 CSS 收起，审计 / 连接日志页在 `query-table` 工具栏加
-「导出 CSV」按钮（`parts::export_button` → 宿主动作 `frl:exportCsv` 触发内核原按钮），
-工具栏保持「摘要 · 刷新 · 导出 CSV / 新建」一行。
+「导出 CSV」按钮（`parts::export_button` → 宿主动作 `frl:exportCsv` 触发内核原按钮）。
+（2026-12-19 起工具栏的统计摘要也已全部移除，只留「刷新 · 导出 CSV / 新建」，见 §19。）
 
 ## 11. 第七轮：隧道页列内修改入口（2026-12-15）
 
@@ -300,3 +300,19 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
 - 单测：`tunnels` 的创建（排除 `rate_kbps` / `max_conns`）、编辑（排除 `enabled`、保留限额与页脚按钮）、来源限制（无 grid、无 span、页脚取消 / 保存）断言；`endpoints`、`clients::policy_form_submits_all_fields_via_event_mode` 补页脚断言；`admin::ui::tests::shell_provides_clipboard_fallback_for_http_admin` 锚定剪贴板回退。
 - 门禁：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`cargo test --all` = frl 322 + frl-proto 62 + frl-service 14 + frl-transport 32（6 ignored）+ frlc 46 全过；外壳内联脚本 `node` 语法校验通过。
 - 未做浏览器实测（Playwright 按约定不自动安装）；既有 `tests/ui/sdui.spec.ts` 隧道用例按按钮文案定位，不受按钮移至页脚影响。
+
+## 19. 2026-12-19：列表工具栏去统计摘要 + 隧道列修改按钮改图标
+
+用户反馈：列表表格工具栏里「共 N 条 / 在线统计 / 最近 N 条」这类摘要提示不需要，位置也显得错位；
+隧道页「来源限制」「定时」两列的「修改」文字按钮应改成图标。
+
+- **去统计摘要**：移除全部列表页工具栏的摘要节点（客户端 `clientsSummary`、隧道 `tunnelsSummary`、
+  接入点 `endpointsSummary`、连接日志 `logsSummary`、审计 `auditSummary`、API 令牌 `apiTokensSummary`、
+  配置快照的 `N 条 · 当前 #X`），`ui/shell.html` 同步删除六个 summary helper 及注册；工具栏只留
+  「刷新 · 导出 CSV / 新建」等动作按钮（`margin-inline-start: auto` 仍贴右）。
+- **修改按钮改图标**：`pages/tunnels.rs::cell_with_edit` 改用 `row_button(...).prop("icon", "mdi-pencil")`
+  （`text` 保留为 `aria-label`，不再显示「修改」文字），外层包 `tooltip` 说明具体动作
+  （「修改来源限制」/「修改定时规则」）；省出的宽度分给摘要（来源限制截断 120→140px、定时列 156→172px），
+  列宽不变。`testId`（`tunnels-policy-edit` / `tunnels-schedule-edit`）保留，Playwright 定位不受影响。
+- 单测：各页工具栏长度与索引断言改为「刷新 + 创建/导出」；`tunnels` 的 `cell_edit_layer` 改从
+  `tooltip.content.body[0]` 取图标按钮并断言 `icon == "mdi-pencil"` 与 tooltip 文案。

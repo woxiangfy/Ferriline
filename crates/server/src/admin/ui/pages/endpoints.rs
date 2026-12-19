@@ -13,8 +13,8 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer,
-    footer_cancel_save, half, muted, persistent, query_table, refresh_button, row_actions,
-    row_button, search_field, search_panel, stack_w, status,
+    footer_cancel_save, half, persistent, query_table, refresh_button, row_actions, row_button,
+    search_field, search_panel, stack_w, status,
 };
 
 /// 接入点变化由管理面写接口触发，页面不再定时自刷新
@@ -62,16 +62,13 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题由顶栏路由 meta 承担；原页头警示里的「改动会断开在线会话」移到编辑抽屉的
-    // 监听地址字段 hint（改动场景就在抽屉里看得到），不再在列表页占一大段
+    // 监听地址字段 hint（改动场景就在抽屉里看得到），不再在列表页占一大段；
+    // 工具栏只留刷新与新增，不再放统计摘要
     let body = vec![
         query_table(
             columns,
             Some("还没有接入点，服务端不会接受任何客户端接入"),
-            vec![
-                Node::from(muted("${endpointsSummary(items)}")),
-                refresh_button(),
-                create_button(ctx),
-            ],
+            vec![refresh_button(), create_button(ctx)],
         )
         // 监听地址列的筛选在列定义的 `searchable` 里
         .prop("items", "${items}")
@@ -375,7 +372,7 @@ mod tests {
             .clone()
     }
 
-    /// 新增按钮：表格工具栏里文案为「新增接入点」的那个（前面还有摘要与「刷新」）
+    /// 新增按钮：表格工具栏里文案为「新增接入点」的那个（前面只有「刷新」）
     fn create_button(schema: &Value) -> &Value {
         table_node(schema)["content"]["toolbar"]
             .as_array()
@@ -509,11 +506,10 @@ mod tests {
             "列表不自刷新"
         );
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        // 工具栏 = 摘要文字 + 刷新 + 新增（卡片已去掉，摘要改挂这里）
-        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新增");
-        assert_eq!(toolbar[0]["type"], "text");
-        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
-        assert_eq!(toolbar[2]["props"]["text"], "新增接入点");
+        // 工具栏 = 刷新 + 新增（不再放统计摘要）
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新增");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[1]["props"]["text"], "新增接入点");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
         assert_eq!(by_key("status")["filterable"], true);

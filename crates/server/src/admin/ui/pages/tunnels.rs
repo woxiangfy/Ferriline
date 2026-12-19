@@ -16,7 +16,7 @@ use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
     country_options, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono,
-    muted, muted_if, persistent, property, query_table, refresh_button, row_actions, row_button,
+    muted_if, persistent, property, query_table, refresh_button, row_actions, row_button,
     search_field, search_panel, stack, stack_w, status, tile_actions, tile_button,
 };
 
@@ -92,7 +92,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "policy",
             "label": "来源限制",
             "width": 210,
-            // 摘要（几条规则）贴左、修改按钮贴右；单元格只收一个节点，用横向 flex 排
+            // 摘要（几条规则）贴左、铅笔图标贴右；单元格只收一个节点，用横向 flex 排
             "body": cell_with_edit(
                 // 规则摘要常常比列宽长：截断 + 悬停看全文
                 Node::new("tooltip")
@@ -100,11 +100,12 @@ pub fn schema(ctx: &UiCtx) -> Value {
                     .prop("maxWidth", 360)
                     .content(
                         "body",
-                        [Node::from(clip("${tunnelPolicyBrief(record) || '不限'}", 120))],
+                        [Node::from(clip("${tunnelPolicyBrief(record) || '不限'}", 140))],
                     )
                     .build(),
                 policy_action(ctx),
                 "tunnels-policy-edit",
+                "修改来源限制",
             ),
         },
         {
@@ -115,39 +116,36 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "width": 230,
             "body": cell_with_edit(
                 stack_w(vec![
-                    clip_muted("${scheduleHead(record)}", 156),
+                    clip_muted("${scheduleHead(record)}", 172),
                     // 全局暂停优先展示：暂停期间 next_run_at 仍会被滚动到未来，只显示
                     // 「下次…」会让人误以为规则会到点执行
                     text("全局暂停")
                         .prop("size", "small")
                         .prop("color", "warning")
-                        .style(json!({ "maxWidth": "156px" }))
+                        .style(json!({ "maxWidth": "172px" }))
                         .visible_on("${record.schedule_paused && record.schedule_count}")
                         .build(),
                     text("${scheduleNextText(record)}")
                         .prop("size", "small")
                         .prop("truncate", true)
-                        .style(json!({ "maxWidth": "156px", "opacity": 0.7 }))
+                        .style(json!({ "maxWidth": "172px", "opacity": 0.7 }))
                         .visible_on("${!record.schedule_paused && scheduleNextText(record)}")
                         .build(),
-                ], 156),
+                ], 172),
                 super::tunnel_schedules::drawer_action(ctx),
                 "tunnels-schedule-edit",
+                "修改定时规则",
             ),
         },
     ]);
 
     Node::new("page")
         .source(ctx.url("/api/tunnels"))
-        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏一行放摘要与动作
+        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏只留刷新与新建
         .body([query_table(
             columns,
             Some("还没有隧道"),
-            vec![
-                Node::from(muted("${tunnelsSummary(items)}")),
-                refresh_button(),
-                create_button(ctx),
-            ],
+            vec![refresh_button(), create_button(ctx)],
         )
         .prop("items", "${items}")
         .prop("rowKey", "id")
@@ -168,11 +166,20 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 单元格右侧的「修改」小按钮（用户要求：摘要旁边直接给入口）
+/// 单元格右侧的铅笔图标按钮（用户要求：摘要旁边直接给入口，图标不占文字宽度）
 ///
-/// 表格列的 `body` 只收一个节点，摘要 + 按钮用横向 flex 排；
+/// 表格列的 `body` 只收一个节点，摘要 + 按钮用横向 flex 排；按钮是图标按钮
+/// （`text` 只作 `aria-label`，不显示文案），悬停 tooltip 说明具体动作。
 /// `action` 是动作对象（抽屉），按钮的动作链里只有它一步。
-fn cell_with_edit(body: Value, action: Value, test_id: &str) -> Value {
+fn cell_with_edit(body: Value, action: Value, test_id: &str, tip: &str) -> Value {
+    let button = row_button("修改", json!([action]))
+        .prop("icon", "mdi-pencil")
+        .test_id(test_id);
+    let edit = Node::new("tooltip")
+        .prop("text", tip)
+        .prop("location", "top")
+        .content("body", [button])
+        .build();
     Node::new("flex")
         .prop("gap", 4)
         .prop("align", "center")
@@ -181,10 +188,7 @@ fn cell_with_edit(body: Value, action: Value, test_id: &str) -> Value {
         // 单元格里的 Flex 默认带 `mb-4`（16px），会把内容整体上顶、行高变大；
         // 用 1.9.5 的 `noMargin` 关掉
         .prop("noMargin", true)
-        .body([
-            Node::from(body),
-            row_button("修改", json!([action])).test_id(test_id),
-        ])
+        .body([Node::from(body), Node::from(edit)])
         .build()
 }
 
@@ -867,7 +871,7 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：表格工具栏里文案为「新建隧道」的那个（前面还有摘要文字与「刷新」）
+    /// 新建按钮：表格工具栏里文案为「新建隧道」的那个（前面只有「刷新」）
     ///
     /// 页头不放新建（用户要求：工具按钮贴表格右上），所以这条断言守着「不在页头」。
     fn create_button(schema: &Value) -> &Value {
@@ -902,14 +906,21 @@ mod tests {
             .clone()
     }
 
-    /// 列单元格里的「修改」按钮打开的图层（列 body = flex 节点，`body[1]` 是按钮）
+    /// 列单元格里的铅笔图标按钮打开的图层（列 body = flex，`body[1]` 是 tooltip 包着图标按钮）
     fn cell_edit_layer(schema: &Value, key: &str) -> Value {
         let columns = table_node(schema)["props"]["columns"].as_array().unwrap();
         let cell = &columns
             .iter()
             .find(|c| c["key"] == key)
             .unwrap_or_else(|| panic!("缺列 {key}"))["body"];
-        let edit = &chain(&cell["body"][1])[0];
+        // 图标按钮外有 tooltip 包装：tooltip.content.body[0]
+        let edit_btn = &cell["body"][1]["content"]["body"][0];
+        assert_eq!(
+            edit_btn["props"]["icon"], "mdi-pencil",
+            "{key} 列用铅笔图标"
+        );
+        assert_eq!(edit_btn["props"]["text"], "修改", "图标按钮的无障碍名称");
+        let edit = &chain(edit_btn)[0];
         assert_eq!(edit["type"], "drawer", "{key} 列的修改按钮要开抽屉");
         edit.clone()
     }
@@ -1221,12 +1232,11 @@ mod tests {
         // 列表不自刷新（用户要求），刷新按钮在工具栏里
         assert!(schema["source"].get("autoRefresh").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        // 工具栏 = 摘要文字 + 刷新 + 新建（卡片已去掉，摘要改挂这里）
-        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新建");
-        assert_eq!(toolbar[0]["type"], "text");
-        assert_eq!(toolbar[1]["props"]["text"], "刷新");
-        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
-        assert_eq!(toolbar[2]["props"]["text"], "新建隧道");
+        // 工具栏 = 刷新 + 新建（不再放统计摘要）
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[1]["props"]["text"], "新建隧道");
 
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
@@ -1393,7 +1403,7 @@ mod tests {
         assert_eq!(delete[2]["type"], "parallel");
     }
 
-    /// 来源限制 / 定时两列：摘要在左、「修改」按钮在右；名称列不再有定时摘要副行
+    /// 来源限制 / 定时两列：摘要在左、铅笔图标按钮在右；名称列不再有定时摘要副行
     #[test]
     fn policy_and_schedule_columns_have_inline_edit_buttons() {
         let schema = schema();
@@ -1410,6 +1420,14 @@ mod tests {
         let policy_col = columns.iter().find(|c| c["key"] == "policy").unwrap();
         assert_eq!(policy_col["body"]["props"]["noMargin"], true);
         assert!(policy_col["body"]["style"].get("marginBottom").is_none());
+        // 图标按钮 + tooltip 说明（不显示「修改」文字，省出宽度给摘要）
+        let policy_edit = &policy_col["body"]["body"][1];
+        assert_eq!(policy_edit["type"], "tooltip");
+        assert_eq!(policy_edit["props"]["text"], "修改来源限制");
+        assert_eq!(
+            policy_edit["content"]["body"][0]["props"]["icon"],
+            "mdi-pencil"
+        );
         // 定时列：摘要 + 修改按钮打开 80vw 宽的规则抽屉
         let schedule_col = columns.iter().find(|c| c["key"] == "schedule").unwrap();
         let drawer = schedule_drawer(&schema);
@@ -1436,7 +1454,14 @@ mod tests {
         assert!(text_of(&lines[2]).contains("scheduleNextText(record)"));
         // 列宽与截断宽度：完整「下次 12-15 18:00:00 关」不被截断
         assert_eq!(schedule_col["width"], 230);
-        assert!(serde_json::to_string(&lines).unwrap().contains("156px"));
+        assert!(serde_json::to_string(&lines).unwrap().contains("172px"));
+        let schedule_edit = &schedule_col["body"]["body"][1];
+        assert_eq!(schedule_edit["type"], "tooltip");
+        assert_eq!(schedule_edit["props"]["text"], "修改定时规则");
+        assert_eq!(
+            schedule_edit["content"]["body"][0]["props"]["icon"],
+            "mdi-pencil"
+        );
         // 壳子 helper：全局暂停与紧凑时间都在、且已注册
         let shell = include_str!("../../../ui/shell.html");
         for needle in [

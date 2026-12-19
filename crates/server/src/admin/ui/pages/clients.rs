@@ -22,7 +22,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
     button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono, muted, muted_if,
+    dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono, muted_if,
     persistent, property, query_table, refresh_button, row_actions, row_button, search_field,
     search_panel, stack_w, status, tile_actions, tile_button,
 };
@@ -120,15 +120,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
     Node::new("page")
         // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
         .source(ctx.url("/api/clients"))
-        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏一行放摘要与动作
+        // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏只留刷新与新建
         .body([query_table(
             columns,
             Some("还没有登记任何客户端"),
-            vec![
-                Node::from(muted("${clientsSummary(items)}")),
-                refresh_button(),
-                create_button(ctx),
-            ],
+            vec![refresh_button(), create_button(ctx)],
         )
         // IP 列的表头弹窗在列定义里（`searchable`）
         .prop("items", "${items}")
@@ -796,7 +792,7 @@ mod tests {
             .clone()
     }
 
-    /// 新建按钮：表格工具栏里文案为「新建客户端」的那个（前面还有摘要文字与「刷新」）
+    /// 新建按钮：表格工具栏里文案为「新建客户端」的那个（前面只有「刷新」）
     fn create_button(schema: &Value) -> &Value {
         assert!(
             schema["content"].get("actions").is_none(),
@@ -938,11 +934,10 @@ mod tests {
             "列表不自刷新"
         );
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        // 工具栏 = 摘要文字 + 刷新 + 新建（卡片已去掉，摘要改挂这里）
-        assert_eq!(toolbar.len(), 3, "工具栏 = 摘要 + 刷新 + 新建");
-        assert_eq!(toolbar[0]["type"], "text");
-        assert_eq!(toolbar[1]["action"]["type"], "refreshPage");
-        assert_eq!(toolbar[2]["props"]["text"], "新建客户端");
+        // 工具栏 = 刷新 + 新建（不再放统计摘要）
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新建");
+        assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
+        assert_eq!(toolbar[1]["props"]["text"], "新建客户端");
 
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();

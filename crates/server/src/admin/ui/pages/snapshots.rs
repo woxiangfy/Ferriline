@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, clip, clip_mono, clip_muted_if, confirm, dismiss_layers, drawer_w, mono, muted,
+    chain_button, clip, clip_mono, clip_muted_if, confirm, dismiss_layers, drawer_w, mono,
     query_table, refresh_button, row_actions, row_button, stack_w, status, table,
 };
 
@@ -66,21 +66,14 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题由顶栏路由 meta 承担；快照保留口径与回滚注意事项不再作为页头长提示
-    // （回滚的破坏性后果写在确认框里），工具栏一行：摘要 · 刷新
+    // （回滚的破坏性后果写在确认框里），工具栏只留刷新，不再放统计摘要
     let body = vec![
-        query_table(
-            columns,
-            Some("还没有配置快照"),
-            vec![
-                Node::from(muted("${items.length + ' 条 · 当前 #' + current}")),
-                refresh_button(),
-            ],
-        )
-        // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
-        .prop("filters", json!({ "revision": "number-range" }))
-        .prop("items", "${items}")
-        .content("rowActions", [row_actions_cell(ctx)])
-        .test_id("snapshots-table"),
+        query_table(columns, Some("还没有配置快照"), vec![refresh_button()])
+            // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
+            .prop("filters", json!({ "revision": "number-range" }))
+            .prop("items", "${items}")
+            .content("rowActions", [row_actions_cell(ctx)])
+            .test_id("snapshots-table"),
     ];
 
     Node::new("page")

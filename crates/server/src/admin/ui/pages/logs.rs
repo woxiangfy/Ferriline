@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chip, clip_mono, clip_muted_if, export_button, mono, muted, query_table, refresh_button,
-    stack_w,
+    chip, clip_mono, clip_muted_if, export_button, mono, query_table, refresh_button, stack_w,
 };
 
 /// 一次取多少条（旧页 200，前端分页 25）
@@ -107,16 +106,12 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题与口径说明不再挂在页头（标题由顶栏路由 meta 承担，口径见 15 册文档）；
-    // 工具栏一行：摘要 · 刷新 · 导出 CSV
+    // 工具栏只留刷新与导出 CSV，不再放统计摘要
     let body = vec![
         query_table(
             columns,
             Some("还没有连接记录"),
-            vec![
-                Node::from(muted("${logsSummary(items)}")),
-                refresh_button(),
-                export_button(),
-            ],
+            vec![refresh_button(), export_button()],
         )
         .prop("items", "${items}")
         .prop("pagination", true)
@@ -188,8 +183,8 @@ mod tests {
         assert_eq!(table["props"]["exportable"], true);
         assert!(table["props"].get("title").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 3);
-        let export = serde_json::to_string(&toolbar[2]).unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 导出，不要统计摘要");
+        let export = serde_json::to_string(&toolbar[1]).unwrap();
         assert!(export.contains("导出 CSV"), "{export}");
         assert!(export.contains("frl:exportCsv"), "{export}");
     }

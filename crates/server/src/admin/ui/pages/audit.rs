@@ -7,9 +7,7 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{
-    clip, clip_mono, export_button, mono, muted, query_table, refresh_button,
-};
+use super::super::parts::{clip, clip_mono, export_button, mono, query_table, refresh_button};
 
 /// 旧页 300 条、前端分页 25
 const LIMIT: i64 = 300;
@@ -76,16 +74,12 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题与说明由顶栏（路由 meta）承担，页内不再重复标题与静态提示；
-    // 工具栏一行：摘要 · 刷新 · 导出 CSV
+    // 工具栏只留刷新与导出 CSV，不再放统计摘要
     let body = vec![
         query_table(
             columns,
             Some("还没有审计记录"),
-            vec![
-                Node::from(muted("${auditSummary(items)}")),
-                refresh_button(),
-                export_button(),
-            ],
+            vec![refresh_button(), export_button()],
         )
         .prop("items", "${items}")
         .prop("pagination", true)
@@ -121,10 +115,10 @@ mod tests {
             "表格自带标题会与顶栏重复"
         );
         assert!(!schema.to_string().contains("明文不会写入审计记录"));
-        // 工具栏一行：摘要 + 刷新 + 导出（内核单独的导出行已收起）
+        // 工具栏：刷新 + 导出（内核单独的导出行已收起，不再放统计摘要）
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 3);
-        let export = serde_json::to_string(&toolbar[2]).unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 导出");
+        let export = serde_json::to_string(&toolbar[1]).unwrap();
         assert!(export.contains("导出 CSV"), "{export}");
         assert!(export.contains("frl:exportCsv"), "{export}");
         assert!(table["content"].get("filter").is_none(), "筛选条已移除");

@@ -232,33 +232,6 @@
     return map[reason] || reason || "-";
   }
 
-  function clientsSummary(list) {
-    var real = (list || []).filter(function (c) { return !c.local; });
-    var online = real.filter(function (c) { return c.online; }).length;
-    return online + " 在线 / " + real.length + " 总计";
-  }
-  function tunnelsSummary(list) {
-    var arr = list || [];
-    var running = arr.filter(function (t) { return t.state === "running"; }).length;
-    return running + " 运行中 / " + arr.length + " 总计";
-  }
-  function endpointsSummary(list) {
-    var arr = list || [];
-    var running = arr.filter(function (p) { return p.running; }).length;
-    return running + " / " + arr.length + " 监听中";
-  }
-  function logsSummary(list) {
-    return "最近 " + ((list || []).length) + " 条";
-  }
-  function auditSummary(list) {
-    return "最近 " + ((list || []).length) + " 条";
-  }
-  function apiTokensSummary(list) {
-    var arr = list || [];
-    var active = arr.filter(function (t) { return t.status === "active"; }).length;
-    return "共 " + arr.length + " 条" + (active ? " · 有效 " + active : "");
-  }
-
   function splitList(value) {
     return String(value || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
   }
@@ -486,12 +459,6 @@
     methodList: methodList,
     peerIp: peerIp,
     reasonText: reasonText,
-    clientsSummary: clientsSummary,
-    tunnelsSummary: tunnelsSummary,
-    endpointsSummary: endpointsSummary,
-    logsSummary: logsSummary,
-    auditSummary: auditSummary,
-    apiTokensSummary: apiTokensSummary,
     tunnelSub: tunnelSub,
     tunnelHint: tunnelHint,
     trafficPair: trafficPair,

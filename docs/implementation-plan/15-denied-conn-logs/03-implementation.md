@@ -132,7 +132,7 @@
 
 | 文件 | 落点 |
 | --- | --- |
-| `admin/ui/pages/logs.rs` | 筛选全部在表头弹窗（四态结果 + 搜索）；页头不再放节流口径长提示（2026-12-18 移除，口径见本文与设置页字段 hint），工具栏「摘要 · 刷新 · 导出 CSV」一行；source 的 URL 是表达式，筛选下推给 SQL，不在前端 200 条里捞 |
+| `admin/ui/pages/logs.rs` | 筛选全部在表头弹窗（四态结果 + 搜索）；页头不再放节流口径长提示（2026-12-18 移除，口径见本文与设置页字段 hint），工具栏只留「刷新 · 导出 CSV」（统计摘要 2026-12-19 移除）；source 的 URL 是表达式，筛选下推给 SQL，不在前端 200 条里捞 |
 | `crates/server/src/ui/shell.html` | `logFilterQuery()` helper：四态 → 参数的映射（正常/失败 = `stage=conn&errors=<bool>`，拒绝 = `stage=denied`，全部 = 不带参数） |
 | `admin/ui/pages/tunnels.rs` | 行操作加「连接」抽屉（`?tunnel_id=${record.id}&limit=200`，**不带 stage**；结果列 chip + 完整原因副行）；新建与编辑表单各加 `log_denied` 三态下拉（跟随全局 `-1` / 记录 `1` / 不记录 `0`，值是数字，PATCH 按 i64 校验） |
 | `admin/ui/pages/settings.rs` | 「日志与 UDP」卡加 `log_denied_connections` select（字符串 `"0"`/`"1"`，与 `tunnel_schedule_enabled` 同型；提示写明节流口径） |
