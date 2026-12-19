@@ -3,9 +3,8 @@
 //! 结果三档（正常 / 失败 / 拒绝）由服务端给的 `result` 单值字段驱动：
 //! `stage` 与 `error` 两个字段拼不出可筛选的列。
 //!
-//! 筛选与搜索走 `query-table` 的**表头弹窗**（用户要求）：结果 / 隧道 / 客户端是单值列，
-//! 表头漏斗点开是多选；来源列点开是搜索框（`keywords` 对整行字符串做包含匹配）。
-//! 不再在表格上方放一个独立筛选条——那一行会吃掉首屏高度，而日志是高频页面。
+//! 筛选与搜索走 `query-table` 的**表头弹窗**：结果 / 隧道 / 客户端是单值列（多选漏斗），
+//! 来源列是搜索框（`keywords` 对整行字符串做包含匹配）；表格上方不放独立筛选条。
 
 use serde_json::{Value, json};
 
@@ -15,7 +14,7 @@ use super::super::parts::{
     chip, clip_mono, clip_muted_if, export_button, mono, query_table, refresh_button, stack_w,
 };
 
-/// 一次取多少条（旧页 200，前端分页 25）
+/// 单次返回上限（前端分页 25）
 const LIMIT: i64 = 200;
 
 pub fn schema(ctx: &UiCtx) -> Value {
@@ -99,7 +98,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "mapping": { "ok": "正常", "error": "失败", "denied": "拒绝" },
             "body": stack_w(vec![
                 chip("${logResultText(record)}", "${logResultColor(record)}"),
-                // 失败 / 拒绝的原因放副行（旧版结果列里就是原因文本本身）
+                // 失败 / 拒绝的原因放副行（结果列只展示原因文本）
                 clip_muted_if("${record.error || ''}", 184, "${record.error}"),
             ], 184),
         }
@@ -124,7 +123,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ];
 
     Node::new("page")
-        // 不自刷新（用户要求）：手动点表格工具栏的「刷新」
+        // 不自刷新：手动点表格工具栏的「刷新」
         .source(ctx.url(&format!("/api/logs/connections?limit={LIMIT}")))
         .body(body)
         .build()
@@ -176,10 +175,10 @@ mod tests {
             .find(|c| c["key"] == "result")
             .expect("结果列存在");
         assert_eq!(result["mapping"]["denied"], "拒绝");
-        // 失败 / 拒绝的原因在结果列的副行里（与旧版一致）
+        // 失败 / 拒绝的原因在结果列的副行里
         let stack = result["body"]["body"].as_array().unwrap();
         assert_eq!(stack.len(), 2, "结果列要有原因副行");
-        // 表格要可导出（旧页口径：CSV 与页面同列）；标题由顶栏承担，工具栏一行含导出
+        // 表格要可导出（CSV 与页面同列）；工具栏一行含导出
         assert_eq!(table["props"]["exportable"], true);
         assert!(table["props"].get("title").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();

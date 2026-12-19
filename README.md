@@ -5,7 +5,7 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 
 - **零配置客户端**：客户端只吃一条接入码（`frl1://…`），其余配置全部由服务端下发。
 - **一条连接多流**：yamux 多路复用，万级并发只需一条长连接。
-- **六种接入方式**：`tls` / `wss` / `httpupgrade` / `quic` 默认勾选，`tcp` / `ws` 明文默认关闭、需显式勾选；同一端口按握手内容协商。
+- **六种接入方式**：`wss` / `httpupgrade` / `quic` 默认勾选；裸 `tls`（调试用，不进接入码）与明文 `ws` / `tcp` 需显式勾选；同一端口按握手内容协商。
 - **TCP / UDP / SNI**：普通端口映射之外，`sni` 隧道可在同一个 443 上按域名分流；只读 ClientHello，不终结 TLS（证书与密钥仍在客户端）。不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
 - **能上生产的细节**：隧道级来源 ACL、每方向限速、目标健康检查、配置快照与回滚；管理面可选自签 TLS 与随机入口路径。
 - **单二进制**：服务端 `frl` 内含管理面 UI、自签证书、echo/bench 自测工具；客户端 `frlc`。
@@ -32,7 +32,7 @@ cp frl.toml.example frl.toml
 或随时 `frl admin path` 取回；确实要根路径就显式写 `path = "/"`。要 HTTPS 用 `[admin] tls = true`。
 默认一个**接入点** `default`（ADR-015：端口归接入点，方式勾选挂在端点上）：
 
-- `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `tls` / `wss` / `httpupgrade`（`ws` / `tcp` 需显式勾选），UDP 面只有 `quic`
+- `0.0.0.0:8024` — 同一端口号同时监听 TCP 与 UDP；TCP 面默认勾选 `wss` / `httpupgrade`（裸 `tls` 与明文 `ws` / `tcp` 需显式勾选），UDP 面只有 `quic`
 
 ### 2. 建客户端，拿接入码
 
@@ -95,7 +95,7 @@ SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer
 
 | 位置 | 能放什么 |
 | --- | --- |
-| `frl.toml` | 仅 `data_dir`、`[admin] bind/tls/tls_cert/tls_key/path`、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
+| `frl.toml` | 仅 `data_dir`、`[admin] bind/tls/tls_cert/tls_key/path`（另兼容 `ui = "sdui"`）、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
 | SQLite（`data/frl.db`） | 接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期、数据面选路等一切可热改的配置 |
 
 配置文件多写一个键会直接启动失败（`deny_unknown_fields`）——DB 是唯一真相，避免第二配置来源。
@@ -140,7 +140,7 @@ tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接
 ```
 
 CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
-`ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `/v1/healthz`（Bearer）冒烟；`e2e.yml` 在 PR 上跑最小子集
+`ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `<前缀>/v1/healthz`（Bearer）冒烟；`e2e.yml` 在 PR 上跑最小子集
 （`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 9 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
 打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 3 份压缩包与 `SHA256SUMS`：

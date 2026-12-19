@@ -15,7 +15,7 @@
 
 | 维度 | 选型 | 备注 |
 | --- | --- | --- |
-| 承载 | **可插拔：`tls`(默认) / `wss` / `httpupgrade` / `quic` / `ws` / `tcp`** | 取自 nps、frp、sing-box 已验证的形态；`kcp` 砍掉（见 2.3） |
+| 承载 | **可插拔：`wss`(默认) / `httpupgrade` / `quic` / 调试用 `tls` / `ws` / `tcp`** | 取自 nps、frp、sing-box 已验证的形态；`kcp` 砍掉（见 2.3） |
 | 多路复用 | **yamux**；`quic` 用原生多流不套 mux | sing-box 同样提供 smux/yamux/h2mux，yamux 跨语言生态最好 |
 | 代理能力（MVP） | **TCP / UDP 端口映射 + SNI 分流** | HTTP/HTTPS 域名代理不在 MVP 内；SNI 只按域名选隧道，不终结 TLS |
 | 客户端配置 | **一条接入码 + 一组有序 `--server` 地址（token + 服务器级路径 + 方式并集 + 指纹，不含地址）** | 可再给 `--log-level`，其余全部服务端下发；地址按优先级作为故障切换候选 |
@@ -38,7 +38,7 @@
 
 ### 1.1 目标
 
-- 客户端（客户端 ）主动出网连接服务端，天然穿透 NAT/防火墙，服务端无需访问内网。
+- 客户端 `frlc` 主动出网连接服务端，天然穿透 NAT/防火墙，服务端无需访问内网。
 - **客户端最小配置上线**：拿到一条接入码和服务端地址即可运行，不需要编辑任何配置文件（地址不进码，NAT 场景由部署者给）。
 - **接入码生命周期可控**：可设「首次接入截止时间」与「凭据有效期」两个维度，默认都不限。
 - 服务端集中定义「公网端口 → 客户端 → 内网目标地址」映射，一个服务端并发管理数十到数百客户端。
@@ -51,13 +51,13 @@
 
 ### 1.2 非目标（明确不做）
 
-- 域名/SNI 路由（80/443 反代）、HTTP 代理、SOCKS5、P2P 直连、内网文件服务、SNMP。
+- 七层 HTTP 反代与 ACME（域名隧道已实现按域名分流：HTTPS 按 SNI、HTTP 按 Host 原样转发，不终结 TLS，见 [19-domain-tunnel.md](19-domain-tunnel.md)）、HTTP 代理、SOCKS5、P2P 直连、内网文件服务、SNMP。
 - 客户端自升级、插件加载、远程命令下发：**后置能力，不进 MVP**。命令通道已有设计稿（未实施：能力协商 + argv 执行 + 最多一次语义 + 仅加密承载），见 [14-command-channel.md](14-command-channel.md)（ADR-018）；客户端配置文件已随 ADR-017 落地，见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
 - 多租户、多用户与 RBAC、计费与配额、服务端集群与集中式控制面。
 - 七层内容审计 / DPI / WAF；策略只在连接与流这一层生效。
 - 自研加密与自研混淆协议（ADR-009）。
 - `kcp` 承载、REALITY / uTLS 指纹 / ECH、gRPC 承载、mTLS（均见 2.3 与 8.11 的理由）。
-- 管理面 TLS（远程运维走反代或 SSH 隧道）。
+- 管理面默认不启用 TLS（远程运维走反代或 SSH 隧道；可选 `[admin] tls = true`，见 10 册 D 节）。
 - 证书生命周期管理（自定义证书、续期、吊销、mTLS）：MVP 用自签自动生成 + pin，其余后置。
 - Shadowsocks / VMess / Trojan 等代理协议作为承载（理由见 2.3）。
 

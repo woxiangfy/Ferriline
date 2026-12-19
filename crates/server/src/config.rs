@@ -1,9 +1,9 @@
 //! 最小化 TOML 配置（ADR-004）。
 //!
-//! 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、
-//! `[security]` 两个硬开关、`[log]`（`level` / `format`）；接入点、端口区间、策略、
-//! 限额等一律存 DB。`data_dir` / `admin.bind` / `log.*` / `allow_plaintext_token`
-//! 可用 `FRL_*` 环境变量覆盖。
+//! 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`，
+//! 另兼容 `ui` 且仅接受 `sdui`）、`[security]` 两个硬开关、`[log]`（`level` / `format`）；
+//! 接入点、端口区间、策略、限额等一律存 DB。`data_dir` / `admin.bind` / `log.*` /
+//! `allow_plaintext_token` 可用 `FRL_*` 环境变量覆盖。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

@@ -25,7 +25,7 @@ pub fn country_options() -> Value {
 pub fn table(columns: Value, empty: Option<&str>) -> Node {
     let mut node = Node::new("table").props(json!({
         "columns": columns,
-        // 经典页的表格是密排的；comfortable 的行高在 1440 宽下会把十列挤到横向滚动
+        // 表格取密排：comfortable 的行高在 1440 宽下会把十列挤到横向滚动
         "density": "compact",
         "pagination": false,
     }));
@@ -49,7 +49,7 @@ pub fn table(columns: Value, empty: Option<&str>) -> Node {
 pub fn query_table(columns: Value, empty: Option<&str>, toolbar: Vec<Node>) -> Node {
     let mut node = Node::new("query-table").props(json!({
         "columns": columns,
-        // 经典页的表格是密排的；comfortable 的行高在 1440 宽下会把十列挤到横向滚动
+        // 表格取密排：comfortable 的行高在 1440 宽下会把十列挤到横向滚动
         "density": "compact",
         "pagination": false,
     }));
@@ -64,7 +64,7 @@ pub fn query_table(columns: Value, empty: Option<&str>, toolbar: Vec<Node>) -> N
 
 /// 表格工具栏的「刷新」按钮
 ///
-/// 列表页不再定时自刷新（用户要求：定时刷新会把正在看的行换掉），改为手动刷新。
+/// 列表页不自刷新（避免定时刷新换掉正在看的行），改为手动刷新。
 /// 图标只能用 vendor 子集里有的字形（`budding-icons.css` 只带 83 个）。
 pub fn refresh_button() -> Node {
     Node::new("button")
@@ -191,7 +191,7 @@ pub fn stack_w(items: Vec<Value>, max_px: u32) -> Value {
         .build()
 }
 
-/// 状态色点 + 文案（经典页的 `tag` 样式，比整块 chip 安静）
+/// 状态色点 + 文案（比整块 chip 安静）
 pub fn status(value_expr: &str, mapping: Value) -> Value {
     Node::new("status")
         .prop("text", value_expr)
@@ -310,7 +310,7 @@ pub fn row_actions(items: Vec<Node>) -> Node {
 /// 抽屉里的操作按钮：描边小按钮，一行放得下多个
 ///
 /// 行内按钮一旦超过三个，表格的「操作」列就会把数据列挤扁——所以超过三个的一律收进
-/// 「管理」抽屉，在抽屉里用这个按钮排开（与经典页 `openClientActions` 同构）。
+/// 「管理」抽屉，在抽屉里用这个按钮排开。
 pub fn tile_button(text_expr: &str, chain: Value) -> Node {
     Node::new("button")
         .prop("text", text_expr)
@@ -421,7 +421,7 @@ fn layer(
 
 /// 抽屉页脚的「取消 / 保存」按钮（图层 `content.footer`）
 ///
-/// 抽屉表单的提交与取消按钮统一放页脚（用户要求），不再塞进表单 `content.actions`；
+/// 抽屉表单的提交与取消按钮统一放页脚，不再塞进表单 `content.actions`；
 /// 页脚本身右对齐。提交动作由内核按「本图层唯一表单」解析，表单留在正文即可。
 pub fn footer_cancel_save(save_text: &str) -> Vec<Node> {
     vec![
@@ -488,7 +488,7 @@ pub fn dismiss_layers(layers: usize) -> Value {
 /// 把所有带 `hint` 的字段的 `persistentHint` 打开
 ///
 /// 1.9.4 的文本族字段（input-text / number / select / textarea）只在**聚焦**时显示 hint，
-/// 而经典页的 `field-hint` 是常显的。说明文字藏着等于没写（「留空 = 不限」「0 = 不限速」
+/// 说明文字藏着等于没写（「留空 = 不限」「0 = 不限速」
 /// 这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
 /// 各写一遍。只认带 `type` 的节点：表格列、`property` 条目这类非节点对象不会有 `hint`。
 pub fn show_hints(value: &mut Value) {

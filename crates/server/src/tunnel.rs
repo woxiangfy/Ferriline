@@ -10,8 +10,8 @@
 //! 收敛慢十几秒无妨——每轮要读全表隧道与客户端，高频扫描反而白烧 CPU 与 DB 连接。
 //!
 //! 子模块：`counters`（逐隧道计数与 accept 限速）、`policy`（来源策略
-//! [`SourcePolicy`]）、`tcp`（公网监听与单连接转发）、`sni`（按域名共享端口）、
-//! `health`（客户端上报的目标健康）。
+//! [`SourcePolicy`]）、`reject`（拒绝入表节流）、`tcp`（公网监听与单连接转发）、
+//! `sni`（按域名共享端口）、`local`（本机归属直连）、`health`（客户端上报的目标健康）。
 
 use std::collections::HashMap;
 use std::sync::Arc;

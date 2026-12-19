@@ -73,7 +73,7 @@
 
   /**
    * 聚合结果是稀疏的（只有产生流量的桶才落库），直接连线会把「没流量」画成斜坡。
-   * 按 step 补零后曲线才与事实一致——与旧页 trafficSeries 同一口径。
+   * 按 step 补零后曲线才与事实一致。
    */
   function fillSeries(points, from, to, step) {
     var pts = points || [];
@@ -179,7 +179,7 @@
     return { totalIn: totalIn, totalOut: totalOut, peak: peak, empty: totalIn + totalOut === 0 };
   }
 
-  /** 图下脚注：曲线只能看形状，量级看这一行（旧页同口径） */
+  /** 图下脚注：曲线只能看形状，量级看这一行 */
   function trafficFoot(points) {
     var t = trafficTotals(points);
     return "入向合计 " + fmtBytes(t.totalIn) + " · 出向合计 " + fmtBytes(t.totalOut) +
@@ -188,7 +188,7 @@
 
   // ---- 展示层格式化（只做「把已有字段拼成人话」，不取数、不做业务判断） ----
   //
-  // 这些原本散在旧页的 render* 里。搬到这里的好处是 Schema 里每条表达式只剩一行，
+  // 集中放在这里，Schema 里每条表达式只剩一行，
   // 单元格逻辑不再靠嵌套三元表达（那既难读，也没法单测）。
   function fmtTime(ms) {
     if (!ms) return "-";
@@ -277,7 +277,7 @@
     var parts = [];
     if (!t.enabled) parts.push("已禁用");
     // 健康只有 up / down 两态值得展示：unknown 是默认态（客户端零流量时判定不了），
-    // 每个「没流量」的隧道都顶着一行「目标 未知」只有噪音（用户反馈）
+    // 每个「没流量」的隧道都顶着一行「目标 未知」只有噪音
     var health = t.stats && t.stats.health;
     if (health === "up") parts.push("目标 可达");
     if (health === "down") parts.push("目标 不可达");
@@ -306,7 +306,7 @@
     }).join(" · ");
   }
   /**
-   * 来源限制列的摘要：只数 IP 与国家两类规则（条数口径，用户要求「简单的话」）。
+   * 来源限制列的摘要：只数 IP 与国家两类规则（条数口径）。
    * 空串表示没配规则，表格列显示「不限」；限速 / 并发 / PROXY 在 tunnelLimits 里，
    * 只进「管理」抽屉，不占列表列。
    */
@@ -618,8 +618,8 @@
       routerMode: "hash",
       routerBase: base,
       documentTitle: "{title} · Ferriline",
-      // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧版本的
-      // immutable 缓存）；显式传带版本号的地址，换版本后样式一定跟着换
+      // 内核默认按脚本所在目录自动加载 budding.css（不带查询串，会命中旧缓存）；
+      // 显式传带版本号的地址，换版本后样式一定跟着换
       css: base + "/ui/vendor/budding.css?v=__FRL_VENDOR_CACHE_KEY__",
       theme: theme,
       data: data,

@@ -118,8 +118,8 @@ impl ClientPolicy {
 /// 管理面表单直出的宽容归一化（`PUT /api/clients/{id}/policy` 专用）。
 ///
 /// SDUI 策略表单的名单字段是文本域：初值是数组（GET 给的），用户一编辑就变成
-/// 「逗号连接的字符串」；`max_streams` 数字框也可能交出字符串。经典界面恒发
-/// 数组与数字，两种形状都收，行为不变——真正的格式校验仍由 [`ClientPolicy::validate`]
+/// 「逗号连接的字符串」；`max_streams` 数字框也可能交出字符串。数组与数字两种
+/// 形状都收，行为不变——真正的格式校验仍由 [`ClientPolicy::validate`]
 /// 负责，这里只做形状转换，不做语义判断。
 pub fn normalize_form_json(mut body: Value) -> Value {
     const LIST_KEYS: [&str; 4] = [
@@ -194,7 +194,7 @@ mod tests {
     }
 
     /// SDUI 表单直出的形状：编辑过的名单变逗号字符串、数字框交字符串——归一化后
-    /// 与经典界面发的形状完全一致
+    /// 归一化结果与直接传数组 / 数字一致
     #[test]
     fn form_json_normalizes_strings_to_arrays_and_numbers() {
         let body = normalize_form_json(serde_json::json!({
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(policy.max_streams, 128);
     }
 
-    /// 经典界面的形状（数组 + 数字）必须原样通过，归一化对它是恒等变换
+    /// 数组 + 数字的形状必须原样通过，归一化对它是恒等变换
     #[test]
     fn form_json_keeps_arrays_and_numbers_untouched() {
         let body = normalize_form_json(serde_json::json!({

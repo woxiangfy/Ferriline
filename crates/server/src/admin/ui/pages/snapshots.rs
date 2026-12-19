@@ -1,8 +1,7 @@
 //! 配置快照页：变更历史 + 差异预览 + 回滚。
 //!
-//! 上一版只有列表（差异与回滚留到「P2」），但页面副标题写着「精确回滚」——承诺了却做不到。
-//! 现在补齐：差异由服务端算好给行（`GET /api/config/snapshots/{revision}/diff`，与旧页
-//! `diffBundle` 同口径），页面只负责展示与二次确认；回滚走既有的 `POST /api/config/rollback`。
+//! 差异由服务端算好给行（`GET /api/config/snapshots/{revision}/diff`），页面只负责展示与
+//! 二次确认；回滚走既有的 `POST /api/config/rollback`。
 
 use serde_json::{Value, json};
 

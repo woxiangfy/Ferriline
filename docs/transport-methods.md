@@ -45,7 +45,7 @@ flowchart TD
 | `ws` | 明文 WS | TCP + 明文 WebSocket | 否 | 否 | 否 | 8 |
 | `tcp` | 明文 TCP | TCP | 否 | 否 | 否 | 9 |
 
-> 默认勾选按 `default_methods()`（`wss` / `httpupgrade` / `quic`）。首次播种的 `default` 接入点额外勾了 `tls`，方便直连排障；新建其它接入点时不会自动带上 `tls`。
+> 默认勾选按 `default_methods()`（`wss` / `httpupgrade` / `quic`）：首次播种的 `default` 接入点与新建接入点一致，裸 `tls` 需显式勾选。
 > 排序用于客户端在同一传输族内的尝试顺序；`quic` 独立成族，与 TCP 族**并行**持有会话，不是串行 fallback。
 
 ## 3. 逐个说明
@@ -61,7 +61,7 @@ flowchart TD
 - **典型代价**：本机实测相对裸 TCP 约 88–95%；历史 Windows 单连接基线约 55 MiB/s（见第 8 节）。
 
 **适合**：公网默认、只开放 443、域名 + CDN/反代前置、需要「看起来像正常网站」的场景。
-**不适合**：追求极致吞吐的大流量直连（用 HTTP 升级）；需要 UDP 弱网优势時（加 QUIC）。
+**不适合**：追求极致吞吐的大流量直连（用 HTTP 升级）；需要 UDP 弱网优势时（加 QUIC）。
 
 ### 3.2 TLS：最快的加密方式，也是最容易被认出的
 

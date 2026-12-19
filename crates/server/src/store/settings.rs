@@ -194,7 +194,7 @@ mod tests {
         );
     }
 
-    /// 空串 / 纯空白是「恢复默认」的写法：写侧不能拦（经典页清空公网主机名就是提交
+    /// 空串 / 纯空白是「恢复默认」的写法：写侧不能拦（清空公网主机名即提交
     /// `public_host: ""`，读侧归一为未设置后回落 `127.0.0.1`，与 `admin_username` 同套路）
     #[test]
     fn public_host_allows_blank_to_reset_default() {

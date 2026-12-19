@@ -1,6 +1,6 @@
 //! 接入点页：监听端口与它允许的接入方式，含增删改与手动重载。
 //!
-//! 两条与旧页一致的原则：
+//! 两条原则：
 //!
 //! 1. **保存即重建监听**，不需要重启进程（ADR-014）；重载失败的接入点在「状态」列显示
 //!    「未监听」，实际监听的地址以监管器为准（`active_listen`）——期望态与运行态不一致
@@ -78,7 +78,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ];
 
     Node::new("page")
-        // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
+        // 列表不自刷新：刷新按钮在表格工具栏里
         .source(ctx.url("/api/endpoints"))
         .body(body)
         // 页头只留页面级动作（重载 / 换握手路径）；新增在表格工具栏里。
@@ -224,7 +224,7 @@ fn create_form(ctx: &UiCtx) -> Node {
         .prop("onSuccess", json!([dismiss()]))
 }
 
-/// 编辑：监听地址、方式与启停都在同一张卡里（与旧页的「一行一条」一致）
+/// 编辑：监听地址、方式与启停都在同一张卡里（一行一条）
 ///
 /// 走 `api` 模式：`PATCH /api/endpoints/{id}` 只认 `listen` / `methods` / `enabled`，
 /// `initialValues: ${record}` 多带的 `id` / `status` 之类会被服务端忽略。
@@ -271,7 +271,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
     ))
 }
 
-/// 接入方式多选：选项固定（协议名是代码里的事实），不勾选则由服务端填安全默认
+/// 接入方式多选：选项固定（协议名是代码里的事实），空白由服务端填安全默认
 fn methods_field() -> Node {
     Node::new("select")
         .prop("name", "methods")
@@ -292,7 +292,7 @@ fn methods_field() -> Node {
         )
         .prop(
             "hint",
-            "新建时留空 = 按安全默认勾选全部加密方式；明文方式必须显式勾选",
+            "新建时留空 = 按安全默认勾选 wss / httpupgrade / quic；裸 tls 与明文方式需显式勾选",
         )
 }
 

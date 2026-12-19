@@ -136,7 +136,7 @@ test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」
   await expect(table).not.toContainText("主机 / 版本");
   await expect(table).not.toContainText("凭据到期");
 
-  // 筛选全在表头弹窗里（用户要求）：状态列漏斗 → 选「离线」→ 搜索；不再有表格上方的筛选条
+  // 筛选全在表头弹窗里：状态列漏斗 → 选「离线」→ 搜索；不再有表格上方的筛选条
   await expect(table.locator(".bud-query-table-filter")).toHaveCount(0);
   await table.locator("th", { hasText: "状态" }).locator(".bud-table-filter-trigger").click();
   const overlay = page.locator(".bud-table-filter-popover").last();
@@ -531,7 +531,7 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const row = () => table.locator("tbody tr", { hasText: "e2e-ssh" });
   await expect(row()).toContainText("127.0.0.1:22");
   // 监听器由 supervisor 异步绑定：新建响应里的 state 仍可能是 stopped，
-  // 且列表按用户要求不自动轮询。先等后端状态变成 running，再点工具栏「刷新」。
+  // 且列表不自动轮询。先等后端状态变成 running，再点工具栏「刷新」。
   await expect
     .poll(async () => {
       const list = (await (

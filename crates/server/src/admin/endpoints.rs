@@ -119,7 +119,7 @@ pub(super) async fn reload_endpoints(
 pub(super) struct EndpointCreate {
     name: String,
     listen: String,
-    /// 省略时按安全默认勾选全部加密方式（明文必须显式勾）
+    /// 省略时用安全默认（`default_methods()`：`wss` / `httpupgrade` / `quic`；其余方式显式勾选）
     #[serde(default)]
     methods: Vec<String>,
 }

@@ -101,7 +101,8 @@ sequenceDiagram
 
 ## 4. 关键设计决策（ADR）
 
-**ADR-001 承载可插拔，默认 `tls`，连接时可选**
+**ADR-001 承载可插拔，默认 `wss` / `httpupgrade` / `quic`，连接时可选**
+（原设计默认 `tls`；ADR-016 起裸 `tls` 与明文 `ws` / `tcp` 降为调试方式，不默认勾选、不进接入码。）
 两个 trait：`Carrier`（拨号/监听，产出双向字节通道）与 `Session`（`open_stream`/`accept_stream`）。字节通道（tcp/tls/ws/wss/httpupgrade）上跑 yamux；`quic` 直接以 `quinn::Connection` 实现 `Session`，避免双重 mux。
 理由：不同环境放行不同形态（只放 80/443、屏蔽 UDP、禁止自定义端口），部署方按环境选。
 代价：多一套适配层与测试矩阵。控制：适配层 ≤ 300 行、只做通道转换；统一一致性契约（5.10）+ 矩阵测试；承载可 feature 裁剪。
@@ -112,7 +113,7 @@ sequenceDiagram
 **ADR-003 端口归服务端所有**：`public_port` 可空，空则分配器在区间内分配；显式指定需校验区间、保留端口、冲突（同协议同端口唯一）。
 
 **ADR-004 DB 为唯一真相，服务端配置最小化**
-TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security]`（`allow_insecure` / `allow_plaintext_token`）、`[log]`（`level` / `format`）；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
+TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`，另兼容 `ui` 且仅接受 `sdui`）、`[security]`（`allow_insecure` / `allow_plaintext_token`）、`[log]`（`level` / `format`）；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
 理由：nps 的双来源与「配置改了没生效」是主要运维事故来源；DB 可审计、可回滚、可远程改。
 代价：引导顺序固定（读 TOML → 打开 DB → 建管理员 → 读接入点 → 建监听）；DB 损坏时只能靠备份恢复（`frl db restore` 或 `frl config import`）。
 
@@ -190,7 +191,7 @@ ADR-014 的「传输族接入点」仍然把 tcp/udp 建成两行（`default-tcp
 wire 影响：接入码 payload 多了 `m` / `p` 字段（ADR-016 后为顶层扁平 `p` / `m`）；`carriers` 相关的 REST（`/api/carriers`）与 CLI（`frl carrier *`）删除。流头、帧、`Hello` / `HelloAck` 语义不变（`HelloAck.carriers` 只承诺**本端点**勾选的方式）。
 代价：`bridge` 的协商集合按端点聚合（`EndpointPlan`），reload 的 signature = `listen|methods`（路径为服务器级设置，不触发重绑）。控制：`access-point-e2e.sh` 覆盖「同端口 TCP 三方式 + UDP quic + 未勾选方式被拒 + 热重建」。
 
-**落地状态（ADR-015，2026-12-10）**：迁移 0010 合并 tcp/udp 端点并删除 `carriers`；`bridge_endpoints` 加 `path` / `methods`；播种改为单端点 `0.0.0.0:8024`（勾 tls+wss+httpupgrade+quic，同端口双族）；管理面接入点页支持自定义增删改与方式勾选；`frl endpoint add/listen/methods/rotate-path`；导出快照升 v3（`carriers` → `endpoints`，ADR-016 后为 v4，端点不带 `path`）。注：`path` 列已由 ADR-016 移除，`rotate-path` 改为轮换服务器级路径。
+**落地状态（ADR-015，2026-12-10）**：迁移 0010 合并 tcp/udp 端点并删除 `carriers`；`bridge_endpoints` 加 `path` / `methods`；播种改为单端点 `0.0.0.0:8024`（默认勾 `wss`+`httpupgrade`+`quic`，同端口双族；裸 `tls` 与明文方式仅调试、需显式勾选）；管理面接入点页支持自定义增删改与方式勾选；`frl endpoint add/listen/methods/rotate-path`；导出快照升 v3（`carriers` → `endpoints`，ADR-016 后为 v4，端点不带 `path`）。注：`path` 列已由 ADR-016 移除，`rotate-path` 改为轮换服务器级路径。
 
 **ADR-016 握手路径服务器级、地址有序故障转移、TCP 接入面统一 ALPN**
 

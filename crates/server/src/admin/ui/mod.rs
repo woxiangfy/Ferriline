@@ -60,8 +60,8 @@ pub(super) fn asset_router() -> Router<AdminState> {
 
 /// 外壳：admin 壳 + 品牌 + 出口。菜单 / 面包屑都由路由表投影，壳里不写第二份。
 ///
-/// 与经典页对齐的只剩顶栏「刷新 / 当前用户 / 退出」与无页签条；侧栏底部的「版本 + 入口」
-/// 已按用户要求移除（导航区之外的信息不再占位）。
+/// 外壳只有顶栏（刷新 / 当前用户 / 退出）与 `outlet`；侧栏底部不放版本与入口，
+/// 也不渲染页签条。
 fn shell_schema_value() -> Value {
     Node::new("page")
         .body([Node::new("admin")
@@ -69,7 +69,7 @@ fn shell_schema_value() -> Value {
             .prop("minHeight", "100vh")
             .prop("breadcrumbs", true)
             .prop("tabsMode", "single")
-            // 壳子树用经典页的色板（宿主主题已是深色，这里只把侧栏 / 顶栏底色压到同一档）
+            // 暗色侧栏 / 顶栏色板（宿主主题已是深色，这里只把底色压到同一档）
             .prop(
                 "theme",
                 json!({
@@ -288,7 +288,7 @@ mod tests {
         // 页签条整块不渲染（侧栏已经是完整导航）
         assert_eq!(admin["props"]["tabsMode"], "single");
         assert!(admin["content"].get("tabs").is_none());
-        // 侧栏底部不再放版本 / 入口（用户要求去掉）
+        // 侧栏底部不放版本 / 入口
         assert!(admin["content"].get("footer").is_none());
         // 顶栏：刷新 / 用户 / 退出
         assert_eq!(admin["content"]["actions"][0]["testId"], "refresh");
@@ -449,8 +449,8 @@ mod tests {
 
     /// 带 `hint` 的字段必须常显说明（内核默认只在聚焦时显示）
     ///
-    /// 经典页的 `field-hint` 是常显的；藏起来的说明等于没写——「留空 = 不限」「0 = 不限速」
-    /// 这类约束不看说明就一定会填错，所以用测试盯住出口那一层 `show_hints`。
+    /// `field-hint` 必须常显（内核默认只在聚焦时显示）；藏起来的说明等于没写——
+    /// 「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错，所以用测试盯住出口 `show_hints`。
     #[test]
     fn every_hint_is_persistent() {
         let ctx = UiCtx::new("");

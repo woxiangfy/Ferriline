@@ -253,7 +253,7 @@ pub async fn serve(
         )
         .route("/api/config/snapshots", get(list_snapshots))
         .route("/api/config/snapshots/{revision}", get(get_snapshot))
-        // 回滚预览：旧页的「查看差异」是前端算的，SDUI 这边改成服务端算好给行
+        // 回滚预览：服务端算好差异行（`target` = 快照、`current` = 当前）
         .route("/api/config/snapshots/{revision}/diff", get(snapshot_diff))
         .route("/api/config/current", get(current_config))
         .route("/api/config/rollback", post(rollback))

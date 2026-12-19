@@ -1,42 +1,30 @@
 # 部署手册（简化版）
 
-面向**单机自托管**的最小可用部署：一台有公网 IP 的服务器跑服务端，若干内网机器跑客户端。  
-不覆盖高可用、多节点、集群调度——那需要外部负载均衡与会话粘滞，不在当前范围。
+面向**单机自托管**：一台公网服务器跑服务端，若干内网机器跑客户端；不覆盖高可用与集群调度。
 
-全流程约 10 分钟。只想知道命令的看第 1 节，想知道为什么的看后面。
-
-> **Windows 请看 [`deployment-windows.md`](deployment-windows.md)。** 本文命令全部是 Linux 的
-> （systemd / `/etc` / `ufw`），在 Windows 上一条都不能直接照抄——路径、防火墙、服务注册
-> 三处完全不同；协议、配置、DB 一致。
-
-> **命令约定**：第 1 节给的是可直接复制的完整命令（都带 `--config /etc/frl/frl.toml`）；  
-> 后面各节为了简洁省略了这个参数。**实际执行时别省**——`--config` 默认值是相对路径  
-> `frl.toml`，与 systemd unit 用的 `/etc/frl/frl.toml` 不是一个文件，省了就会读到空配置。
-
-
+> **Windows 见 [`deployment-windows.md`](deployment-windows.md)**：命令（systemd / `/etc` / `ufw`）一条都不能照抄，协议、配置、DB 一致。
+>
+> **命令约定**：第 1 节给完整命令（带 `--config /etc/frl/frl.toml`），后文为简洁省略；**实际执行别省**——`--config` 默认读可执行文件旁的 `frl.toml`，与 unit 用的 `/etc/frl/frl.toml` 不是一个文件，省了会读到空配置。
 
 ---
 
 ## 0. 先选对包（gnu / musl）
 
-发版页有 3 份压缩包（Linux 两份 + Windows 一份；macOS 构建暂时关闭）。Linux 两份的区别只在「二进制链接哪套 C 运行时」：
+发版页 3 份包（Linux gnu / musl + Windows；macOS 构建暂时关闭）。Linux 两份只差链接的 C 运行时：
 
 | 产物 | 链接方式 | 适用 |
 | --- | --- | --- |
 | `frl-<版本>-x86_64-unknown-linux-gnu.tar.gz` | 动态链接宿主 **glibc** | 现代发行版（Debian 13 / Ubuntu 24.04 / RHEL 9 及以上）。体积最小、运行最快 |
 | `frl-<版本>-x86_64-unknown-linux-musl.tar.gz` | **全静态**（自带 musl libc，不用宿主任何 .so） | 任意 x86_64 Linux：CentOS 7（glibc 2.17）、Debian 11/12、Ubuntu 20.04/22.04、Alpine、容器基础镜像 |
 
-判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）上构建，目标机低于该版本直接报 `GLIBC_2.39 not found`——这不是缺依赖，是包选错了。
-**拿不准就用 musl 包。**
+判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）上构建，目标机更低会报 `GLIBC_2.39 not found`——不是缺依赖，是包选错了。**拿不准就用 musl 包。**
 
-musl 包的两点差异，选之前先确认能接受：
+musl 包的两点差异：
 
-- **DNS 走 musl 内置解析器**：只读 `/etc/resolv.conf` 与 `/etc/hosts`，不加载 `nsswitch.conf`
-  里的模块——`nss-mdns`（`.local`）、LDAP / sssd、自定义 NSS 插件都不生效。
-  客户端 `--server` 填域名正常可解析；内网若靠 mDNS 或 sssd 找服务端，就改用 gnu 包。
-- 静态二进制体积大 2–3 MB，且 `LD_PRELOAD` 之类注入对它无效。
+- **DNS 走 musl 内置解析器**：只读 `/etc/resolv.conf` 与 `/etc/hosts`，不加载 `nsswitch.conf` 模块（`nss-mdns` / LDAP / sssd / 自定义 NSS 插件不生效）；靠 mDNS 或 sssd 找服务端时改用 gnu 包。
+- 静态二进制大 2–3 MB，且 `LD_PRELOAD` 之类注入对它无效。
 
-本文下面所有命令对两份包**完全一样**（都假定已解压到当前目录）。
+下面所有命令对两份包**完全一样**（假定已解压到当前目录）。
 
 ---
 
@@ -149,13 +137,13 @@ addresses = ["203.0.113.5:8024", "203.0.113.5:8443"]   # 有序故障切换：�
 
 | 端口            | 用途                                                                              | 默认监听        | 谁能访问            |
 | ------------- | ------------------------------------------------------------------------------- | ----------- | --------------- |
-| `8024/tcp`    | **接入点 `default`**（TCP 面：默认勾选 `tls` / `wss` / `httpupgrade`，同一端口按握手内容区分；`ws` / `tcp` 需显式勾选） | `0.0.0.0`   | 公网，客户端来连        |
+| `8024/tcp`    | **接入点 `default`**（TCP 面：默认勾选 `wss` / `httpupgrade`，同一端口按握手内容区分；裸 `tls` 与明文 `ws` / `tcp` 需显式勾选） | `0.0.0.0`   | 公网，客户端来连        |
 | `8024/udp`    | **同一个接入点的 UDP 面**（`quic`，与 TCP 同端口号，ADR-015：勾了 `quic` 就自动多绑一个 UDP socket）         | `0.0.0.0`   | 公网，客户端来连        |
 | `10000–20000` | 隧道对外端口（自动分配区间）                                                                  | 按隧道定义临时绑    | 公网，**最终用户**来连   |
 | `8080`        | 管理面 REST + UI                                                                   | `127.0.0.1` | 只本机（靠 SSH 隧道访问） |
 
 ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上。默认播种**一个**接入点  
-`default`（`0.0.0.0:8024`，同时勾 `tls` + `wss` + `httpupgrade` + `quic`），由 `bridge_endpoints`  
+`default`（`0.0.0.0:8024`，默认勾 `wss` + `httpupgrade` + `quic`，裸 `tls` 与明文方式需显式勾选），由 `bridge_endpoints`  
 表持有，只在表为空时播种。所以：
 
 - 不需要为 `wss`、`httpupgrade`、`quic` 各开一个端口——TCP 三种方式在 8024 上按握手内容区分，`quic` 用同端口号的 UDP。
@@ -170,25 +158,24 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 
 ### 3.1 `frl.toml` 能写什么
 
-只接受这四组键（多写一个键直接启动失败，`deny_unknown_fields` 是刻意的）。完整的带注释模板（全部可用键与默认值）在仓库根 `frl.toml.example`，`cp` 成 `frl.toml` 后改 `data_dir` 即可：
+只接受这四组键（多写一个直接启动失败，`deny_unknown_fields` 是刻意的）；完整注释模板见仓库根 `frl.toml.example`：
 
 | 键                                                        | 说明                                                                  |
 | -------------------------------------------------------- | ------------------------------------------------------------------- |
 | `data_dir`                                               | 数据目录：`frl.db`、`tls/`、`backups/`，以及按需出现的 `admin_tls/` 与 `admin.path` |
-| `[admin] bind` / `tls` / `tls_cert` / `tls_key` / `path` | 怎么到达管理面（bootstrap 层，不能放 DB）                                         |
+| `[admin] bind` / `tls` / `tls_cert` / `tls_key` / `path` | 怎么到达管理面（bootstrap 层，不能放 DB）；另保留 `ui` 兼容项，只接受 `"sdui"` |
 | `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
 | `[log] level` / `format`                                 | 日志                                                                  |
 
-其余（接入点与方式勾选、端口区间 10000–20000、保留端口、策略、限额、日志保留期与行数上限、流量聚合保留期、数据面选路）**全在 DB**，由 UI / CLI 修改后热生效。这是「DB 是唯一真相」的落地，不是遗漏。
+其余（接入点与方式勾选、端口区间、保留端口、策略、限额、日志与流量聚合保留期、数据面选路）**全在 DB**，UI / CLI 修改后热生效——这是「DB 是唯一真相」，不是遗漏。
 
-容器化时可以用环境变量覆盖，免去改文件：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、  
-`FRL_LOG_FORMAT`、`FRL_ALLOW_PLAINTEXT_TOKEN`。
+容器可用环境变量覆盖：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、`FRL_LOG_FORMAT`、`FRL_ALLOW_PLAINTEXT_TOKEN`。
 
 ### 3.2 首次启动会做什么
 
 1. 建库并跑迁移（迁移**编译期内嵌**，二进制换了就自动升级 schema）。
 2. `data_dir/tls/` 下生成自签证书（ECDSA P-256，有效期到 4096 年）。**这个证书决定了接入码里的 `pin`**。
-3. 播种默认接入点 `default`：`0.0.0.0:8024`，同时勾 `tls` + `wss` + `httpupgrade` + `quic`（TCP 与 UDP 同端口号，仅当表为空），并生成随机握手路径。
+3. 播种默认接入点 `default`：`0.0.0.0:8024`，默认勾 `wss` + `httpupgrade` + `quic`（TCP 与 UDP 同端口号，仅当表为空），并生成随机握手路径。
 4. 校验数据库完整性，损坏则**拒绝启动**（从 `data_dir/backups/` 恢复）。
 
 首次部署时先跑一次 `admin set-password`；没设口令时管理面拒绝登录。它直接写库，所以服务端在跑也能设，但**已登录的会话仍然有效**，要强制下线得重启。
@@ -248,9 +235,7 @@ Bearer 按明文传输（不强制 HTTPS），公网直连时按链路风险决�
 它内含 token（身份）、pin（服务端公钥指纹）、握手路径与允许方式，**不含地址**；客户端在 `frlc.toml` 的 `addresses`（或命令行 `--server`）里给出实际可达的 `ip:端口`（接入码绑定一台服务器，多台服务器各一条码、各一个 `[[server]]` 块）。它与 token 等同凭据：
 
 - 走加密 IM / 密码管理器传递，别贴群里、别进工单。
-- 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；  
-  怀疑泄露就用「轮换 token」（`POST /api/clients/{id}/token`，换 token 并踢下线）。  
-  CLI 只保留 `client list`，登记、发码与重发都必须走管理面。
+- 丢了在管理面「客户端 → 重发接入码」（`POST /api/clients/{id}/enroll`，token 不变）；怀疑泄露用「轮换 token」（`POST /api/clients/{id}/token`，换 token 并踢下线）。CLI 只保留 `client list`。
 - 换服务端证书后**所有旧接入码失效**，必须重发（pin 变了）。
 
 ### 4.2 别把 token 写进命令行
@@ -270,16 +255,11 @@ addresses = ["1.2.3.4:8024"]
 
 ### 4.3 Windows
 
-完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。这里只提示三条最容易踩的：
+完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。三条最容易踩的：
 
-- **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用内置的
-  `frl service install` / `frlc service install`（进程内 service dispatcher）；
-  只有需要外部 stdout 轮转或旧版本二进制没有 `--run-as-service` 时，才用
-  `packaging/windows-service.ps1`（NSSM 兜底）。
-- **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，
-  相对路径会在那儿建库，不报错但找不回来。
-- **防火墙要手工放行**——SYSTEM 身份运行没有「是否允许访问网络」弹窗，`8024/tcp`、`8024/udp`、
-  隧道端口段全部要建入站规则。
+- **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用 `frl service install` / `frlc service install`（进程内 service dispatcher）；只有需要外部 stdout 轮转或旧二进制没有 `--run-as-service` 时，才用 `packaging/windows-service.ps1`（NSSM 兜底）。
+- **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，相对路径会在那儿建库，不报错但找不回来。
+- **防火墙要手工放行**——SYSTEM 身份运行没有联网弹窗，`8024/tcp`、`8024/udp` 与隧道端口段都要建入站规则。
 
 ```powershell
 # 连接信息在 C:\frlc\frlc.toml（token_file 指向 client.token），服务参数只留 --config
@@ -349,12 +329,9 @@ frl db backup                                  # VACUUM INTO，不需停服，�
 frl db check                                   # 完整性 + schema 版本
 ```
 
-服务端每天自动备份一次、保留 7 份，但**异地备份要自己做**（`backups/` 在同一块盘上，  
-盘挂了备份也挂）。
+服务端每天自动备份一次、保留 7 份，但**异地备份要自己做**（`backups/` 在同一块盘上，盘挂了备份也挂）。
 
-数据库体积由三部分决定：连接日志（`log_retention_days` / `log_max_rows`）、流量聚合的  
-分钟层（`traffic_minute_days`）与小时层（`traffic_hour_days`）。日层按设计**不自动清理**，  
-按需手动维护（操作会写审计）：
+数据库体积由连接日志（`log_retention_days` / `log_max_rows`）与流量聚合的分钟层（`traffic_minute_days`）、小时层（`traffic_hour_days`）决定。日层按设计**不自动清理**，按需手动维护（写审计）：
 
 ```bash
 frl stats purge --keep-days 730                # 只保留最近两年日层（0 = 全部删除）
@@ -371,7 +348,7 @@ systemctl start frl                            # 启动时自动跑未应用的�
 
 迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动；降级必须连库一起恢复到升级前的备份（见下节「回滚」）。
 
-**迁移冻结约定**（`migrations/`，详见 `AGENTS.md` 4.2）：`0001_init.sql` 已冻结、**一个字节都不能改**（sqlx 校验 checksum，改过的库直接起不来），后续 schema 改动一律新增 `000N_*.sql`；升级只走 `sqlx::migrate!` 自动跑未应用版本，已跑版本记在 `_sqlx_migrations`。
+**迁移冻结约定**（`AGENTS.md` 4.2）：`0001_init.sql` 一个字节都不能改（sqlx 校验 checksum），后续 schema 改动一律新增 `000N_*.sql`；升级由 `sqlx::migrate!` 自动跑未应用版本。
 
 - 启动时若报「由合并前的拆分迁移创建」：该库是 0.1.0 合并迁移之前的拆分母库（`_sqlx_migrations` 里有当前二进制不认识的版本号），**不支持跨这条线升级**——复制整个 `data_dir` 留档，删掉其中 `frl.db`（连同 `-wal` / `-shm`）重新初始化。正常 `0.1.x` 库不会命中（每个已执行版本号都认识）。
 - `frl db restore` 先校验备份完整性与 schema 版本（高于本二进制则拒绝）再动现网库；回滚先停服、恢复备份，再换回旧二进制。

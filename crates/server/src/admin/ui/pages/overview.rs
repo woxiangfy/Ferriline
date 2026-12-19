@@ -1,8 +1,6 @@
-//! 总览页 Schema。
-//!
-//! 对应旧页 `renderOverview`：四张主指标卡 + 四张次指标卡 + 近 24 小时流量曲线 +
-//! 接入点表 + 最近操作表。数据全部指向现有 REST（`/api/overview`、`/api/stats/traffic`、
-//! `/api/audit`），**Schema 里没有一个数字**（16 册硬规则 2）。
+//! 总览页 Schema：四张主指标卡 + 四张次指标卡 + 近 24 小时流量曲线 + 接入点表 + 最近操作表。
+//! 数据全部指向现有 REST（`/api/overview`、`/api/stats/traffic`、`/api/audit`），
+//! **Schema 里没有一个数字**（16 册硬规则 2）。
 
 use serde_json::{Value, json};
 
@@ -10,14 +8,14 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{mono, table};
 
-/// 页面级数据源：5 秒刷新一次，与旧页 `autoRefresh(5000, renderOverview)` 同频
+/// 页面级数据源：5 秒刷新一次
 const REFRESH_MS: u64 = 5_000;
 
 pub fn schema(ctx: &UiCtx) -> Value {
     let mut body: Vec<Node> = Vec::new();
 
     // 有「已启用但没在监听」的隧道时先报警：这一条比任何指标都值得先看
-    // （旧页是把卡片边框标红，这里用一条 alert，说明能写全）
+    // （用一条 alert 而不是把卡片边框标红，说明能写全）
     body.push(
         Node::new("alert")
             .prop("type", "warning")
@@ -89,7 +87,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                     .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
                     .prop("option", "${trafficOption(items, from, to, step)}")
                     .test_id("overview-traffic"),
-                // 合计与峰值：曲线只能看形状，具体量级看这一行（与旧页图下脚注同口径）
+                // 合计与峰值：曲线只能看形状，具体量级看这一行
                 Node::new("text")
                     .prop("text", "${trafficFoot(items)}")
                     .prop("size", "small")
@@ -124,7 +122,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             )
             .prop("items", "${endpoints}")
             .test_id("overview-endpoints")])
-            // 卡片动作区在卡片底部：旧页的「管理 →」在标题行右侧，这里只能落在底部
+            // 卡片动作区在底部
             .content("actions", [more_link("管理接入点", "/endpoints")]),
     );
 
@@ -167,7 +165,7 @@ fn stat(title: &str, value: &str, desc: &str) -> Node {
     ])
 }
 
-/// 卡片底部的「去处理」链接（旧页在标题行右侧；卡片的动作区只能放底部）
+/// 卡片底部的「去处理」链接（卡片动作区只能放底部）
 fn more_link(label: &str, path: &str) -> Node {
     Node::new("button")
         .prop("text", label)

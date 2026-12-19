@@ -1,13 +1,10 @@
 //! 隧道页：公网端口、目标与来源限制，含增删改。
 //!
-//! 列的信息量与旧页对齐（归属、公网地址、目标、状态与失败原因、流量与会话、来源限制摘要）；
-//! 写操作走同一套 REST（`POST /api/tunnels`、`PATCH|DELETE /api/tunnels/{id}`），不新增接口，
-//! 所以两套界面的行为不会分叉。
+//! 列覆盖归属、公网地址、目标、状态与失败原因、流量与会话、来源限制摘要；写操作走同一套
+//! REST（`POST /api/tunnels`、`PATCH|DELETE /api/tunnels/{id}`），不新增接口。
 //!
-//! 有一处与旧页不同的取舍：**新建与编辑分开**。旧页的新建是一个六字段大表单、编辑是另一个
-//! 抽屉，两者字段并不相同（新建要选客户端与类型，编辑不能改类型与 SNI 主机名；域名隧道的
-//! `protocol` 可改，只影响路由过滤）。这里照这个边界拆成两张表单，而不是硬塞进一张再靠
-//! `disabledOn` 打补丁。
+//! **新建与编辑分开**：新建要选客户端与类型，编辑不能改类型与 SNI 主机名（域名隧道的
+//! `protocol` 可改，只影响路由过滤）。两张表单各自成卡，而不是硬塞进一张再靠 `disabledOn` 打补丁。
 
 use serde_json::{Value, json};
 
@@ -56,7 +53,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 search_field("public_addr", "公网地址包含"),
                 search_field("target", "目标包含"),
             ]),
-            // 上下结构：上行公网地址、下行内网目标（用户要求合并成一列）
+            // 上下结构：上行公网地址、下行内网目标（合并成一列）
             "body": stack_w(vec![
                 clip_mono("${record.public_addr}", 160),
                 clip_mono("${record.target}", 160),
@@ -151,14 +148,13 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("tunnels-table")])
-        // 新建移进表格工具栏（用户要求）：页头只留页面级动作，这里已经没有别的动作
+        // 新建在表格工具栏里：页头只留页面级动作
         .build()
 }
 
 /// 行操作：连接记录 / 管理
 ///
-/// 「定时」与「来源限制」的修改入口提到了各自的列里（用户要求：摘要旁边就是修改按钮），
-/// 行内按钮回到两个。
+/// 「定时」与「来源限制」的修改入口在各列摘要旁，行内按钮只保留两个。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
     row_actions(vec![
         row_button("连接", json!([connections_action(ctx)])),
@@ -166,7 +162,7 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
     ])
 }
 
-/// 单元格右侧的铅笔图标按钮（用户要求：摘要旁边直接给入口，图标不占文字宽度）
+/// 单元格右侧的铅笔图标按钮（摘要旁直接给入口，图标不占文字宽度）
 ///
 /// 表格列的 `body` 只收一个节点，摘要 + 按钮用横向 flex 排；按钮是图标按钮
 /// （`text` 只作 `aria-label`，不显示文案），悬停 tooltip 说明具体动作。
@@ -244,7 +240,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                         "props": { "text": "${record.public_addr}", "message": "公网地址已复制" },
                     }]),
                 ),
-                // 定时规则已提为行内「定时」按钮（用户要求），管理抽屉里不再重复
+                // 定时规则由行内「定时」按钮维护，管理抽屉里不重复
                 tile_button("停用", disable_chain(ctx)).visible_on("${record.enabled}"),
                 tile_button("启用", enable_chain(ctx)).visible_on("${!record.enabled}"),
                 tile_button("删除", delete_chain(ctx)).prop("color", "error"),
@@ -334,7 +330,7 @@ fn create_dialog(ctx: &UiCtx) -> Value {
 /// 新建表单：公网端口留空自动分配；SNI 在同一张表单里
 ///
 /// 新建只保留必填项与 PROXY 协议：限速 / 并发上限隐藏（后端缺省 0 = 不限）、
-/// 来源 IP / 国家限制与拒绝入表也不出现（用户要求），要配置时走「来源限制」列与「管理」
+/// 来源 IP / 国家限制与拒绝入表也不出现，要配置时走「来源限制」列与「管理」
 /// 抽屉里的编辑入口。
 fn create_form(ctx: &UiCtx) -> Node {
     Node::new("form")
@@ -391,9 +387,9 @@ fn create_form(ctx: &UiCtx) -> Node {
 ///
 /// 类型与 SNI 主机名不可改（`PATCH /api/tunnels/{id}` 不接受，改它们要重建隧道）；
 /// 域名隧道的 `protocol` 可改（D5-B：只影响路由条目的协议过滤，不重建监听）。
-/// 来源 IP / 国家规则与拒绝入表不再这里改（用户要求）：它们改由「来源限制」列的
-/// 修改按钮维护，编辑抽屉只管这条隧道本身；启停也不在表单里（「管理」抽屉已有
-/// 停用 / 启用操作，用户要求去掉这里的重复开关）。保存 / 取消落在图层页脚。
+/// 来源 IP / 国家规则与拒绝入表不在这里改：由「来源限制」列的修改按钮维护，
+/// 编辑抽屉只管这条隧道本身；启停也不在表单里（「管理」抽屉已有停用 / 启用
+/// 按钮，不重复）。保存 / 取消落在图层页脚。
 fn edit_action(ctx: &UiCtx) -> Value {
     persistent(drawer_w(
         "编辑隧道",
@@ -444,7 +440,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
 /// 与编辑抽屉同用一张 `PATCH /api/tunnels/{id}`（`submitData` 只覆盖四列折算 + 常规
 /// 字段照常提交），行为与旧表单完全一致，只是入口从「管理 → 编辑」挪到列表列里。
 /// 初值三件套沿用 18 册 §9 的结论：`data` 整块 `${record}` + `dataExp` 派生三态键。
-/// 表单项整行竖向排布（不做两列栅格，用户要求：初始只显示 IP 三态 / 国家三态 / 拒绝入表
+/// 表单项整行竖向排布（不做两列栅格：初始只显示 IP 三态 / 国家三态 / 拒绝入表
 /// 三项，两列会把第三项挤成半宽孤行）；保存 / 取消放图层页脚。
 fn policy_action(ctx: &UiCtx) -> Value {
     persistent(drawer_w(
@@ -718,14 +714,13 @@ fn proxy_proto_field() -> Node {
     )
 }
 
-/// 来源 IP / 国家限制：三态（不启用 / 白名单 / 黑名单）+ 输入框（旧版 ruleEditor 口径）
+/// 来源 IP / 国家限制：三态（不启用 / 白名单 / 黑名单）+ 输入框
 ///
 /// 后端只认 `allow_cidrs` / `deny_cidrs` / `allow_countries` / `deny_countries` 四列；
 /// 三态是 UI 的互斥表达，提交时由 [`rule_submit_data`] 折算成「只写选中的那一列，
 /// 另一列显式发空串」——切到「不启用」必须能清空旧名单。
 ///
-/// 国家只给**一个**输入框（自动补全多选，候选是全部 ISO 码）：上一版的「常用国家多选 +
-/// 补充文本域」是两个输入表达同一个值，用户明确要求合并。
+/// 国家只给**一个**输入框（自动补全多选，候选是全部 ISO 码），避免两个输入表达同一个值。
 fn rule_fields() -> Vec<Node> {
     vec![
         Node::new("radio")
@@ -873,7 +868,7 @@ mod tests {
 
     /// 新建按钮：表格工具栏里文案为「新建隧道」的那个（前面只有「刷新」）
     ///
-    /// 页头不放新建（用户要求：工具按钮贴表格右上），所以这条断言守着「不在页头」。
+    /// 页头不放新建（工具按钮贴表格右上），这条断言守着「不在页头」。
     fn create_button(schema: &Value) -> &Value {
         assert!(
             schema["content"].get("actions").is_none(),
@@ -986,9 +981,9 @@ mod tests {
                 "缺字段 {required}：{names:?}"
             );
         }
-        // 来源 IP / 国家规则与拒绝入表已从新建表单移除（用户要求）：新建默认
+        // 来源 IP / 国家规则与拒绝入表不在新建表单里：新建默认
         // 「不启用 / 跟随全局」（后端缺省），要配置走「来源限制」列的修改按钮。
-        // 限速 / 并发上限也不出现在新建弹窗（用户要求：新建要填的内容最小化），
+        // 限速 / 并发上限也不出现在新建弹窗（表单只保留最小字段），
         // 隐藏时按默认 0 = 不限创建（后端 `unwrap_or(0)`）。
         for removed in [
             "ip_mode",
@@ -1229,7 +1224,7 @@ mod tests {
             table["content"].get("filter").is_none(),
             "表格上方不再有筛选条"
         );
-        // 列表不自刷新（用户要求），刷新按钮在工具栏里
+        // 列表不自刷新，刷新按钮在工具栏里
         assert!(schema["source"].get("autoRefresh").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
         // 工具栏 = 刷新 + 新建（不再放统计摘要）
@@ -1281,7 +1276,7 @@ mod tests {
             names.contains(&"protocol".to_string()),
             "编辑表单要能改域名协议"
         );
-        // 启停不在编辑表单里（「管理」抽屉已有停用 / 启用按钮，用户要求去重）
+        // 启停不在编辑表单里（「管理」抽屉已有停用 / 启用按钮，不重复）
         assert!(
             !names.contains(&"enabled".to_string()),
             "编辑表单不该再有 enabled 开关"
@@ -1300,7 +1295,7 @@ mod tests {
         assert_eq!(labels, vec!["取消", "保存"]);
         assert_eq!(footer[0]["action"]["type"], "close");
         assert_eq!(footer[1]["action"]["type"], "submit");
-        // 来源 IP / 国家规则与拒绝入表改由「来源限制」列的修改按钮维护（用户要求）：
+        // 来源 IP / 国家规则与拒绝入表由「来源限制」列的修改按钮维护：
         // 编辑抽屉里不该再有它们，也没有对应的折算提交
         for moved in [
             "ip_mode",
@@ -1376,7 +1371,7 @@ mod tests {
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(button["props"].get("action").is_none(), "action 不进 props");
         }
-        // 「复制地址」是单步 copy 动作（旧版公网地址旁的复制按钮）
+        // 「复制地址」是单步 copy 动作
         let copy = chain(&manage_button(&schema, "复制地址"));
         assert_eq!(copy[0]["type"], "copy");
         assert_eq!(copy[0]["props"]["text"], "${record.public_addr}");

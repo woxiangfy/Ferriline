@@ -63,7 +63,7 @@
 - CI：`.github/workflows/gate.yml` 是可复用门禁（fmt / clippy / **ubuntu + windows** 双平台 `cargo test --all --locked` / MSRV `cargo check` / `bash -n` 校验 e2e 脚本），`ci.yml` 在 push / PR 上调用它，另跑双平台 release 构建（ubuntu + windows；macOS 暂时关闭）、`x86_64-unknown-linux-musl` 静态构建（断言 `file` 报 `statically linked`）与容器镜像冒烟（`docker build` + 起容器用 CLI 建 API 令牌后带 Bearer 打 `/v1/healthz`），`release.yml` 在 `v*` 标签时先过同一门禁再出 3 份包——Linux 出 gnu（动态 glibc）与 musl（全静态）两份，Windows 一份（macOS 暂时关闭）——并生成 `SHA256SUMS`；musl 需 `musl-tools` + `CC_x86_64_unknown_linux_musl=musl-gcc`（bundled SQLite 与 ring 要编 C 代码）。选包口径见 `docs/deployment.md` 第 0 节。`geoip.yml` 每周校验 DB-IP Lite 抓取（体积与署名文件）。
 - MSRV：`[workspace.package] rust-version = 1.94`（下限来自 `sqlx 0.9.1`），各 crate 用 `rust-version.workspace = true` 继承；CI 用 1.94 toolchain 跑 `cargo check --all --locked`，避免「声明与实际语法脱节」。
 - 合并门禁：PR 上跑 `tcp-e2e.sh`（`tls`）、`sni-e2e.sh` 与管理面 Playwright 冒烟（`tests/ui`）；`e2e.yml` 每日 UTC 18:00 跑全量（tls/wss/httpupgrade/quic 四种承载 + 9 个专项场景各自独立 job，含限速 / fail2ban / 客户端策略与灾备闭环），手动触发可指定承载与并发数。
-- 端口约定：管理面 8080；接入点 8024（ADR-015：单端点默认同时勾 TCP 族 tls/wss/httpupgrade 与 quic，同端口号 TCP+UDP 双 socket）；e2e 统一用 18xxx 段。
+- 端口约定：管理面 8080；接入点 8024（ADR-015：单端点默认勾 TCP 族 `wss`/`httpupgrade` 与 `quic`，同端口号 TCP+UDP 双 socket；裸 `tls` 与明文方式需显式勾选）；e2e 统一用 18xxx 段。
   ADR-014 把端口归到接入点，ADR-015 进一步把方式勾选挂到端点上（`carriers` 表删除，8025/8026/8027/8028/8029 成为历史值）。
   接入点可增删改且**热生效**（`Bridge::reload`）；改端口会断开该接入点上的会话，故运维顺序是「先加新接入点 → 客户端重连上来 → 再停旧的」。
 

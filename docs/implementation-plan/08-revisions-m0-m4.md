@@ -141,7 +141,7 @@ Windows 端到端验收（实测）：
 | `transport/quic.rs`（新） | `quic`：quinn 端点（ALPN `frl/1`），证书校验复用同一套 SPKI pin；`QuicStream` 用 `futures-io` 兼容层包成 tokio 流；`QuicClientSession` 持有端点避免被 drop；客户端 3s 握手超时用于 UDP 受限场景快速失败 |
 | `transport/tls.rs` | 抽出 `certs_from_pem`/`key_from_pem`/`client_config_with_pin`，TLS 与 QUIC 共用 pin 校验器 |
 | `server/bridge.rs` | 按承载名分派：`tcp/tls/ws/wss/httpupgrade` 走 TCP（可选 TLS + 可选应用层握手）再套 yamux；`quic` 用原生双向流；新增 QUIC accept 循环与统一的 `carrier_secure` 表 |
-| `server/store.rs` | 默认承载改为 6 个并幂等补齐（`INSERT OR IGNORE`）：`tls:8024`、`wss:8026/__frl/bridge`、`httpupgrade:8028/__frl/bridge`、`quic:8027/udp` 默认开启，`tcp:8025`、`ws:8029` 默认关闭。**ADR-015 后改为只播种一个接入点 `0.0.0.0:8024`（勾 `tls`+`wss`+`httpupgrade`+`quic`），仅当表为空** |
+| `server/store.rs` | 默认承载改为 6 个并幂等补齐（`INSERT OR IGNORE`）：`tls:8024`、`wss:8026/__frl/bridge`、`httpupgrade:8028/__frl/bridge`、`quic:8027/udp` 默认开启，`tcp:8025`、`ws:8029` 默认关闭。**ADR-015 后改为只播种一个接入点 `0.0.0.0:8024`（勾 `tls`+`wss`+`httpupgrade`+`quic`）；ADR-016 后默认改为 `wss`+`httpupgrade`+`quic`（裸 `tls` 仅调试）** |
 | `server/enroll.rs` | 接入码端点排序改为 wss → tls → httpupgrade → quic → ws → tcp（减少 UDP 受限网络的试错） |
 | `client/src/session.rs` | 按端点 `carrier` 逐种拨号；不支持的承载明确报错；QUIC 单独 3s 超时 |
 

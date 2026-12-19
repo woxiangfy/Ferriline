@@ -1,14 +1,14 @@
 //! 客户端页：接入身份、凭据与单机策略。
 //!
-//! 与旧版（经典页）逐项对齐后的形态：
+//! 交互约定：
 //!
-//! - **所有新增都是弹窗**：新建客户端走页头按钮 → `dialog` 表单 → 创建成功后在弹窗上叠
-//!   接入码弹窗（`dismiss_layers(2)` 一次关两层并刷新，见 `parts::dismiss_layers`）；
+//! - **新增与编辑走弹窗**：新建走页头按钮 → `dialog` 表单 → 创建成功后在弹窗上叠接入码
+//!   弹窗（`dismiss_layers(2)` 一次关两层并刷新，见 `parts::dismiss_layers`）；改名与备注
+//!   由名称列点击打开；
 //! - **重新签发接入码必须先确认**：服务端只存 token 哈希，取码 = 轮换，旧码进入宽限期——
-//!   直接点击就换码曾被用户当成「查看接入码」，误操作成本太高，确认框写清后果；
-//! - 补齐旧版能力：首次接入时限 / 凭据有效期、踢下线、单机策略（接入方式 / 隧道类型 /
-//!   IP 白名单 / 目标白名单 / 并发流）、该客户端的隧道（用表头漏斗按客户端筛选，
-//!   不给 `/api/tunnels` 加参数）。
+//!   直接点击就换码曾被当成「查看接入码」，误操作成本太高，确认框写清后果；
+//! - 首次接入时限 / 凭据有效期、踢下线、单机策略（接入方式 / 隧道类型 / IP 白名单 /
+//!   目标白名单 / 并发流）、该客户端的隧道（用表头漏斗按客户端筛选，不给 `/api/tunnels` 加参数）。
 //!
 //! 写操作的三条约定（16 册 §15）仍然成立：
 //!
@@ -45,12 +45,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 search_field("remark", "备注包含"),
             ]),
             "body": stack_w(vec![
-                // 名称即编辑入口（用户要求）：点击弹出改名与备注的弹窗；
+                // 名称即编辑入口：点击弹出改名与备注的弹窗；
                 // 内置归属不能改名，只显示纯文本
                 name_cell(ctx),
                 text("服务端自身").visible_on("${record.local}").build(),
-                // 内置归属不显示备注：名称 + 「服务端直连目标」已说清楚（与经典界面同口径）。
-                // 这一条是用户明确要求过的，别「顺手」加回来。
+                // 内置归属不显示备注：名称 + 「服务端直连目标」已说清楚。
                 clip_muted_if("${record.remark}", 154, "${!record.local && record.remark}"),
             ], 154),
         },
@@ -73,7 +72,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "label": "隧道",
             "width": 96,
             "align": "end",
-            // 数量即入口（用户要求）：点数量弹出这台客户端名下的全部隧道；
+            // 数量即入口：点数量弹出这台客户端名下的全部隧道；
             // 操作列的「隧道」按钮随之取消
             "body": Node::new("button")
                 .prop("text", "${fmtNum(record.tunnels)} 条")
@@ -97,7 +96,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "client_version",
             "label": "版本",
             "width": 96,
-            // 主机名不展示（用户要求）：列表只留版本，主机名仍在「管理」抽屉里
+            // 主机名不展示：列表只留版本，主机名仍在「管理」抽屉里
             "body": clip("${record.client_version || '-'}", 80),
         },
         {
@@ -118,7 +117,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     Node::new("page")
-        // 列表不自刷新（用户要求）：刷新按钮在表格工具栏里
+        // 列表不自刷新：刷新按钮在表格工具栏里
         .source(ctx.url("/api/clients"))
         // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏只留刷新与新建
         .body([query_table(
@@ -158,7 +157,7 @@ fn create_dialog(ctx: &UiCtx) -> Value {
     )
 }
 
-/// 新建表单：名称 + 两个时效 + 备注（与旧版字段对齐）
+/// 新建表单：名称 + 两个时效 + 备注
 ///
 /// 事件模式：提交交给我们编排，才能把响应里的接入码拿出来展示。
 fn create_form(ctx: &UiCtx) -> Node {
@@ -255,7 +254,7 @@ fn name_cell(ctx: &UiCtx) -> Value {
 
 /// 「管理」抽屉：键值表（这是什么）+ 一排操作按钮（能对它做什么）
 ///
-/// 改名称与备注已提到名称列（点名称弹窗修改，用户要求），这里不再有「编辑」；
+/// 改名称与备注已提到名称列（点名称弹窗修改），这里不再有「编辑」；
 /// 动作按钮的收尾一律是 [`dismiss`]（关掉本抽屉并刷新）；会再叠一层的动作（策略 /
 /// 重新签发）在**那一层**收尾时关两层（[`dismiss_layers`]）——图层栈空了多关一层是无害的。
 fn manage_action(ctx: &UiCtx) -> Value {
@@ -430,7 +429,7 @@ fn delete_chain(ctx: &UiCtx) -> Value {
     ])
 }
 
-/// 改名称与备注：名称列点击名称打开的弹窗（用户要求），只改这两个字段
+/// 改名称与备注：名称列点击名称打开的弹窗，只改这两个字段
 ///
 /// 启停走「管理」抽屉里的按钮（两件事分开，误点成本不同）。弹窗从表格单元格里打开、
 /// 不叠层，所以成功后 [`dismiss`] 关一层即可；判重清单（`taken`）与原名（`original`）
@@ -481,7 +480,7 @@ fn edit_action(ctx: &UiCtx) -> Value {
     )
 }
 
-/// 单机策略：接入方式 / 隧道类型 / IP 白名单 / 目标白名单 / 并发流（与旧版同字段）
+/// 单机策略：接入方式 / 隧道类型 / IP 白名单 / 目标白名单 / 并发流
 ///
 /// `PUT /api/clients/{id}/policy` 是**整体替换**语义：缺的字段按空值落库（空 = 不限制，
 /// 等于放宽）。内核的 api 模式只发 dirty values（16 册 §16.2-9），会让没动过的白名单
@@ -604,7 +603,7 @@ fn policy_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 该客户端的隧道：名称列的修改入口（用户要求），由「隧道」列的数量点击打开
+/// 该客户端的隧道：「隧道」列数量点击打开的抽屉，也是修改隧道名称的入口
 ///
 /// `/api/tunnels` 没有 client_id 过滤参数（本轮拍板不加）：抽屉里给全量列表，用表格的
 /// 初始筛选（`props.data`）把「客户端」预填成这台机器——与表头筛选是同一个内核能力，
@@ -869,7 +868,7 @@ mod tests {
         );
     }
 
-    /// 时效字段与旧版对齐：首次接入时限 / 凭据有效期，缺省 0 = 不限
+    /// 时效字段：首次接入时限 / 凭据有效期，缺省 0 = 不限
     #[test]
     fn create_form_has_the_legacy_ttl_fields() {
         let schema = schema();
@@ -983,7 +982,7 @@ mod tests {
         let manage = &chain(&buttons[0])[0];
         assert_eq!(manage["type"], "drawer");
         let text = serde_json::to_string(manage).unwrap();
-        // 「编辑」已提到名称列（用户要求），管理抽屉里不再有它
+        // 「编辑」已提到名称列，管理抽屉里不再有它
         for label in ["策略", "重新签发", "踢下线", "停用", "启用", "删除"] {
             assert!(
                 text.contains(&format!("\"text\":\"{label}\"")),
@@ -1234,7 +1233,7 @@ mod tests {
     /// 隧道抽屉：全量隧道表 + 预填「客户端」筛选（本轮拍板：不加 client_id 查询参数）
     #[test]
     fn detail_drawer_prefills_the_client_filter_instead_of_a_query_param() {
-        // 入口在「隧道」列的数量上（用户要求），不再占用操作列
+        // 入口在「隧道」列的数量上，不占用操作列
         let schema = schema();
         let action = cell_action(&schema, "tunnels", 0);
         assert_eq!(action["type"], "drawer");

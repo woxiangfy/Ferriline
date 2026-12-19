@@ -95,8 +95,7 @@ pub(super) async fn current_config(
 
 /// 回滚预览：把「回滚到 revision」会发生的变更算成行
 ///
-/// 旧页的「查看差异」是浏览器里 `diffBundle` 算的；SDUI 侧改成服务端算好给行
-/// （`target` = 快照、`current` = 当前），页面只需要一张表。与旧页同口径：
+/// 服务端算好差异行（`target` = 快照、`current` = 当前），页面只需要一张表：
 /// 快照里有而当前没有的隧道会被**加回**（`added`），当前有而快照里没有的会被**删除**
 /// （`removed`），两边都有但字段不同的逐字段列出「当前 → 快照」；客户端只 upsert
 /// 不删除，所以只报启用状态变化。
@@ -163,7 +162,7 @@ fn tunnel_detail(tunnel: &Value) -> String {
     )
 }
 
-/// 接入方式的展示文案（与旧页 `METHOD_LABELS` 一致）
+/// 接入方式的展示文案
 fn methods_text(raw: &str) -> String {
     let Ok(Value::Array(methods)) = serde_json::from_str::<Value>(raw) else {
         return if raw.is_empty() {

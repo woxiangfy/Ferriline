@@ -44,7 +44,7 @@
 - **长稳压测**：见 `docs/stress-test-m8.txt` 的命令段（`stress_soak_short_lived_real_sockets`，`#[ignore]`）
 - **管理面 UI 冒烟**：`cd tests/ui && npm ci && npx playwright install --with-deps chromium && npx playwright test`（需先构建；用例自行拉起 `target/debug/frl`）
 - **容器构建**：`docker build -f packaging/Dockerfile -t frl:dev .`
-- **运维子命令**：`frl client list`、`frl tunnel list|enable|disable`（建客户端与建隧道只走管理面）、`frl endpoint …`、`frl setting list|set`、`frl admin …`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge`、`frl geoip status|reload`、`frl service install|uninstall|start|stop|restart|status`（`frlc` 同名，安装只写 `--config`）；内置自测 `frl echo` / `bench` / `udp-bench`。细节见 `README.md` 与 `--help`
+- **运维子命令**：`frl client list`、`frl tunnel list|enable|disable`（建客户端与建隧道只走管理面）、`frl endpoint …`、`frl setting list|set`、`frl admin …`、`frl api-token create|list|revoke`、`frl config export|import`、`frl db backup|restore|check`、`frl stats purge`、`frl geoip status|reload`、`frl service install|uninstall|start|stop|restart|status`（`frlc` 同名，安装只写 `--config`）；内置自测 `frl echo` / `bench` / `udp-bench`。细节见 `README.md` 与 `--help`
 
 > 迁移通过 `sqlx::migrate!` 编译期内嵌，改 `migrations/*.sql` 后必须重新编译才生效。
 
@@ -57,7 +57,7 @@
   2. **控制面**（Bridge 会话）只传心跳、配置同步、统计与错误码，**严禁**夹带业务字节；
   3. **数据面**每条公网连接在会话上开独立流，流上**零编码透传**，与控制通道彻底解耦。
 - **承载与协议解耦**：新增承载只实现 `Carrier` / `Session`（拨号/监听 + 双向字节通道），帧、鉴权、配置同步、流语义不得感知承载；适配层保持薄（承载协议适配 ≤ 300 行，不含 `yamux_session` / `relay` 等会话与转发基础设施，注释与测试不计），优先用现成 crate。
-- **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin]`（`bind`/`tls`/`tls_cert`/`tls_key`/`path`）、`[security] allow_insecure`/`allow_plaintext_token`、`[log] level`/`format`（环境变量覆盖见 `config.rs`）。判断标准：**「决定如何到达系统」的键属 bootstrap 层，只能在 TOML；其余一律进 DB**（UI/CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
+- **DB 是唯一真相**：TOML 只允许 `data_dir`、`[admin]`（`bind`/`tls`/`tls_cert`/`tls_key`/`path`，另兼容 `ui` 且仅接受 `sdui`）、`[security] allow_insecure`/`allow_plaintext_token`、`[log] level`/`format`（环境变量覆盖见 `config.rs`）。判断标准：**「决定如何到达系统」的键属 bootstrap 层，只能在 TOML；其余一律进 DB**（UI/CLI 改、热生效）。**禁止**新增第二配置来源或「客户端本地定义映射」。
 - **客户端最小输入**：只接受「接入码 + 有序服务器地址（`[[server]]` / 命令行 `--server`）」（+ 日志级别）；地址按序做故障切换，同一时刻只用一个；地址不进接入码（公网 IP / NAT 映射只有运维知道），多台独立服务器各持一条码。
 - **本机归属隧道**：`clients` 的 `kind='local'` 内置行（名称 `server-self`，开库幂等补齐，部分唯一索引保证唯一）；挂其名下的隧道目标在服务端本机/本网段，数据面直连（`tunnel/local.rs`），不经客户端、无接入码，不受客户端侧 `target_allowlist` / `allowed_kinds` 约束；内置行拒绝改名/启停/删除/重置接入码/踢下线，`client_count` 与 `config export` 排除它。
 - **协议兼容**：wire 变更（消息字段、错误码、`frl1://`、ALPN、`/__frl/*` 路径、指标前缀等冻结标识见 4.4）必须**两端同次修改**并在变更记录显式标注；未发布也不豁免（两端版本不一致时排障成本极高）。
@@ -105,7 +105,7 @@
 - **命名规范**：文档文件与目录统一**小写英文 + 中划线**（如 `docs/milestone-acceptance.md`），中文标题写在正文 H1。
 - **精简原则**：内容高密度、易读；发现过期或冗余信息主动清理，不留「历史版本说明」式僵尸段落。
 - **体积红线（触发即拆分）**：单份 Markdown **≤ 30KB 且 ≤ 500 行**（`docs/changes/` 例外）。
-- **拆分方式**：触及红线时建同名目录存子文档，原文件降级为导航索引（含分册表格与阅读顺序）。`docs/implementation-plan.md` + `docs/implementation-plan/`（19 册）与 `docs/milestone-acceptance.md` + `docs/milestone-acceptance/` 均按此拆分；新增内容追加到对应分册，不塞回索引。
+- **拆分方式**：触及红线时建同名目录存子文档，原文件降级为导航索引（含分册表格与阅读顺序）。`docs/implementation-plan.md` + `docs/implementation-plan/`（21 册）与 `docs/milestone-acceptance.md` + `docs/milestone-acceptance/` 均按此拆分；新增内容追加到对应分册，不塞回索引。
 
 ## 六、文档索引
 

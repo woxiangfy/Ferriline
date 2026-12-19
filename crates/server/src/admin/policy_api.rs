@@ -54,7 +54,7 @@ pub(super) async fn patch_security(
     // SDUI 预设卡的「同时清除全部覆盖」随 dirty values 上送 `clear_overrides: true`。
     // 内核 api.data 的表达式作用域够不着表单 values，reset 清单只能由服务端展开
     // （16-ui-sdui.md §16.3）：摘掉指令字段，reset 扩充为**本次提交前**存储的全部覆盖键
-    // （与「清除全部覆盖」按钮的 reset 同源）。经典界面不发这个字段，恒等。
+    // （与「清除全部覆盖」按钮的 reset 同源）；未带该字段时视为 false。
     let clear_overrides = rest
         .as_object_mut()
         .and_then(|map| map.remove("clear_overrides"))
@@ -63,7 +63,7 @@ pub(super) async fn patch_security(
 
     // SDUI 全量提交的归一化（16-ui-sdui.md §16）：字符串数字转回数字、
     // 等于基线的值并入 reset（「改回基线值 = 回到继承」）。
-    // 经典界面发的是「改动过的项」的数字/布尔，两处归一对它都是恒等变换。
+    // 直接提交改动项（数字/布尔）的请求经这两处归一是恒等变换。
     reset_keys =
         security::normalize_ui_patch(&mut rest, state.security.current().preset, reset_keys);
 
@@ -278,8 +278,8 @@ pub(super) async fn put_client_policy(
     // 本机归属不经过客户端，策略里的 target_allowlist / allowed_kinds / 并发上限
     // 一项都不会生效；写入只会让管理员以为生效了，所以直接拒绝
     super::clients::reject_local(&client, "设置客户端策略")?;
-    // SDUI 表单直出的形状归一化（字符串名单 / 字符串数字）；经典界面发数组与数字，
-    // 归一化对它是恒等变换
+    // SDUI 表单直出的形状归一化（字符串名单 / 字符串数字）；直接以数组 / 数字提交
+    // 的请求经归一化是恒等变换
     let policy: ClientPolicy =
         serde_json::from_value(crate::client_policy::normalize_form_json(body))
             .map_err(|err| ApiError::Unprocessable(format!("策略 JSON 非法: {err}")))?;

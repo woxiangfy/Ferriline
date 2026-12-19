@@ -1,7 +1,6 @@
 //! 审计页：管理面操作留痕（只读 + 导出）。
 //!
-//! 筛选与搜索走 `query-table` 的**表头弹窗**（用户要求）：操作者 / 动作是多选漏斗，
-//! 对象 / 详情 / 来源 IP 是表头搜索框，不再占用表格上方一整行。
+//! 筛选与搜索走 `query-table` 的**表头弹窗**：操作者 / 动作是多选漏斗，对象 / 详情 / 来源 IP 是表头搜索框。
 
 use serde_json::{Value, json};
 
@@ -9,7 +8,7 @@ use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{clip, clip_mono, export_button, mono, query_table, refresh_button};
 
-/// 旧页 300 条、前端分页 25
+/// 单次返回上限（前端分页 25）
 const LIMIT: i64 = 300;
 
 /// 表头弹窗里的搜索框（字段名按行字段做包含匹配）

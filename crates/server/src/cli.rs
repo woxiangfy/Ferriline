@@ -147,7 +147,7 @@ pub(super) enum ClientAction {
 pub(super) enum EndpointAction {
     /// 列出接入点
     List,
-    /// 新增接入点（默认勾选全部加密方式；明文要显式指定）
+    /// 新增接入点（默认勾选 wss / httpupgrade / quic；其余方式显式指定）
     Add {
         #[arg(long)]
         name: String,
