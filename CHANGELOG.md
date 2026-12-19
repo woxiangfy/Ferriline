@@ -33,6 +33,8 @@
   撞上 `SQLITE_BUSY_SNAPSHOT` 导致到期动作最多推迟 30s 重试。
 - 客户端 `ws` / `wss` / `httpupgrade` 握手对 IPv6 字面量主机补上方括号（`ws://[::1]/...`、
   `Host: [::1]`），修复经 IPv6 地址接入时客户端侧握手失败。
+- 自建监听 socket 在 Unix 上恢复 `SO_REUSEADDR`（与 tokio 默认一致），修复重启 / 重载监听时
+  旧连接尚在 `TIME_WAIT` 导致 `Address already in use` 无法重绑同一端口（Linux E2E 发现）。
 
 ### 兼容性
 

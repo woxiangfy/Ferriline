@@ -46,6 +46,11 @@ fn domain_of(addr: SocketAddr) -> Domain {
 /// 新建非阻塞 socket 并完成 bind；通配 `[::]` 打开双栈
 fn bind_socket(addr: SocketAddr, ty: Type, protocol: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(domain_of(addr), ty, Some(protocol))?;
+    // 与 tokio / mio 的 `bind` 对齐：Unix 上监听 socket 打开 SO_REUSEADDR，重启服务
+    // （旧连接还在 TIME_WAIT / 优雅退出后立即重绑）才能立刻重新绑定同一端口；
+    // Windows 不设（其 SO_REUSEADDR 语义是允许抢占端口，反而危险）。
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
     if let SocketAddr::V6(v6) = addr
         && v6.ip().is_unspecified()
     {
@@ -173,6 +178,26 @@ mod tests {
             canonical_peer(peer).is_ipv4(),
             "IPv4 访客的 peer 必须归一成 v4"
         );
+    }
+
+    /// 旧监听关闭但已接受的连接仍存活时，同端口必须能立刻重绑（Unix 上靠 SO_REUSEADDR）
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_rebind_same_port_while_old_connection_alive() {
+        let listener =
+            tcp_listener("127.0.0.1:0".parse().unwrap(), SERVICE_BACKLOG).expect("首次绑定应成功");
+        let port = listener.local_addr().unwrap().port();
+        let client =
+            tokio::spawn(async move { tokio::net::TcpStream::connect(("127.0.0.1", port)).await });
+        let (stream, _peer) = listener.accept().await.expect("应接受连接");
+        drop(listener);
+        // 已接受连接仍占本地端口：没有 SO_REUSEADDR 时这里在 Linux 上会 EADDRINUSE
+        let rebound = tcp_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SERVICE_BACKLOG,
+        )
+        .expect("关闭旧监听后应立即能重绑同一端口");
+        drop((rebound, stream, client.await.unwrap()));
     }
 
     #[tokio::test]
