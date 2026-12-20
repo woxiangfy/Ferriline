@@ -4,6 +4,32 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.19] - 2026-12-20
+
+### 变更
+
+- 热路径运行时消耗优化（仅内部实现，不改变功能行为）：
+  - 转发缓冲改为自适应：起始 4 KiB，连续读满倍增到 32 KiB；取消检查移出逐块读写路径；
+    服务端 / 客户端的 `TcpStream` 侧改用 `into_split()` 拆半转发，去掉每连接 4 个锁。
+  - yamux 单帧上限 `split_send_size` 16 KiB → 32 KiB；承载层写合并落地——`WsStream`
+    内建待发缓冲（帧头内联、帧体整块交底层），TCP / TLS / httpupgrade 通过 `WriteCoalesce`
+    以 `poll_write_vectored` 将帧头与帧体合并为一次写出；`WsStream` 读侧直接按偏移切片
+    `Bytes`，去掉每消息整包拷贝。同机 A/B（单流 512 MiB，release）：raw TCP 吞吐
+    +10%（Windows）/ +19.4%（Linux 固定 VM），WS +9.7% / +6.2%。
+  - 每连接 / 每包开销：建连准入的 ACL 与国家名单合并为一次策略快照；`StreamHead` 流头
+    改栈缓冲编码（`encode_into`），连接日志远端地址延后到写库时格式化；UDP 会话句柄合并为
+    单 `Arc`，写侧按 ≤64 KiB 合并待发帧一次写出，客户端 UDP 下行同样排空已就绪回包合并写；
+    `AbuseGuard` 无活跃封禁时走原子快路径，建流选路与会话表查询减少临时分配。
+- 性能基准口径调整：`tests/perf/perf-ci.sh` 短连接 2000 → 6000 连接、UDP 5000 → 10000 包/会话，
+  开跑前自动 `ulimit -n 65536`，支持 `BIN_DIR` / `OUT_DIR`；新增 `tests/perf/ab-bench.sh`
+  同机 A/B 工具（两套 release 二进制交替运行，输出吞吐与单位 CPU 中位对比）。
+
+### 兼容性
+
+- 无新增迁移、无协议 / 配置 / REST / CLI 契约变更；转发行为与功能保持不变，仅内部热路径
+  与性能测试脚本调整。测试基线：516 passed / 6 ignored（Windows；Linux 固定 VM 518，
+  多 2 条 Unix 专属用例）。
+
 ## [0.1.18] - 2026-12-19
 
 ### 新增
