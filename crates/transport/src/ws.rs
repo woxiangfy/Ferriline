@@ -36,12 +36,86 @@ fn ws_error(err: tokio_tungstenite::tungstenite::Error) -> io::Error {
     }
 }
 
+/// 帧头内联上限：yamux 每帧先写 12B 帧头、再写帧体，帧头不进堆
+const INLINE_HEADER: usize = 12;
+
+/// 写合并待发载荷
+///
+/// 单次 `poll_write` 只追加不落盘；帧头先落内联数组（零分配），帧体到达时按「头+体」
+/// 总长一次性分配 `Vec` 并拼接，`flush` / 达到单条消息上限时 `mem::take` 整块交给
+/// tungstenite（`Bytes::from(Vec)` 零拷贝）。相比旧链路（外部 `BufWriter` 一次拷贝 +
+/// 这里 `to_vec` 一次拷贝 + tungstenite 入队一次拷贝）少一次整包拷贝与每帧一次分配。
+enum Pending {
+    Empty,
+    Inline {
+        buf: [u8; INLINE_HEADER],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl Pending {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 追加数据；调用方保证 `self.len() + data.len() <= MAX_FRAME`
+    fn append(&mut self, data: &[u8]) {
+        match self {
+            Self::Empty => {
+                if data.len() <= INLINE_HEADER {
+                    let mut buf = [0u8; INLINE_HEADER];
+                    buf[..data.len()].copy_from_slice(data);
+                    *self = Self::Inline {
+                        buf,
+                        len: data.len(),
+                    };
+                } else {
+                    *self = Self::Heap(data.to_vec());
+                }
+            }
+            Self::Inline { buf, len } => {
+                let total = *len + data.len();
+                if total <= INLINE_HEADER {
+                    buf[*len..total].copy_from_slice(data);
+                    *len = total;
+                } else {
+                    let mut v = Vec::with_capacity(total);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.extend_from_slice(data);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(data),
+        }
+    }
+
+    /// 取走整块待发数据（`Heap` 为所有权转移，零拷贝）
+    fn take(&mut self) -> Bytes {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Bytes::new(),
+            Self::Inline { buf, len } => Bytes::copy_from_slice(&buf[..len]),
+            Self::Heap(v) => Bytes::from(v),
+        }
+    }
+}
+
 /// 把 WebSocket 消息流适配成 tokio 双向字节流
 pub struct WsStream<S> {
     inner: WebSocketStream<S>,
     /// 已收到但还没被读走的消息载荷（直接持有 `Bytes`，不再逐消息拷成 `Vec`）
     buffer: Bytes,
     offset: usize,
+    /// 写合并待发载荷（见 [`Pending`]），`poll_flush` / `poll_shutdown` 时交出
+    pending: Pending,
 }
 
 impl<S> WsStream<S> {
@@ -50,6 +124,33 @@ impl<S> WsStream<S> {
             inner,
             buffer: Bytes::new(),
             offset: 0,
+            pending: Pending::Empty,
+        }
+    }
+}
+
+impl<S> WsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// 把待发载荷作为一条 binary 消息交给 sink
+    ///
+    /// 先等 `poll_ready`，未就绪时保留 pending 并返回 `Pending`（不能先 `take` 丢状态），
+    /// 就绪后整块移交。单块不超过 `MAX_FRAME`，与 tungstenite 的 `max_message_size` 一致。
+    fn handoff(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let mut inner = Pin::new(&mut self.inner);
+        match inner.as_mut().poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(ws_error(err))),
+            Poll::Pending => return Poll::Pending,
+        }
+        let payload = self.pending.take();
+        match inner.as_mut().start_send(Message::binary(payload)) {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(err) => Poll::Ready(Err(ws_error(err))),
         }
     }
 }
@@ -103,24 +204,39 @@ where
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut inner = Pin::new(&mut this.inner);
-        match inner.as_mut().poll_ready(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(ws_error(err))),
-            Poll::Pending => return Poll::Pending,
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        if let Err(err) = inner.as_mut().start_send(Message::binary(data.to_vec())) {
-            return Poll::Ready(Err(ws_error(err)));
+        let mut accepted = 0;
+        while accepted < data.len() {
+            // 缓冲已满且还有数据：先把满块交出去；未就绪就返回已接收部分（不能报 0）
+            if this.pending.len() == MAX_FRAME {
+                match this.handoff(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        return if accepted > 0 {
+                            Poll::Ready(Ok(accepted))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
+                }
+            }
+            let take = (MAX_FRAME - this.pending.len()).min(data.len() - accepted);
+            this.pending.append(&data[accepted..accepted + take]);
+            accepted += take;
         }
-        // 数据已进入 sink 队列；flush 未完成不算错误，下次 poll_ready/flush 会继续推进
-        if let Poll::Ready(Err(err)) = inner.as_mut().poll_flush(cx) {
-            return Poll::Ready(Err(ws_error(err)));
-        }
-        Poll::Ready(Ok(data.len()))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        match this.handoff(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
         match Pin::new(&mut this.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(err)) => Poll::Ready(Err(ws_error(err))),
@@ -130,6 +246,17 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // yamux 的 `poll_close` 不经过 `poll_flush`：这里必须先把待发载荷排空并刷出
+        match this.handoff(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(ws_error(err))),
+            Poll::Pending => return Poll::Pending,
+        }
         match Pin::new(&mut this.inner).poll_close(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(err)) => Poll::Ready(Err(ws_error(err))),
@@ -276,6 +403,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
@@ -301,9 +440,96 @@ fn fake_response(status: u16, reason: &str) -> ErrorResponse {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    /// 写合并：12B 帧头 + 32 KiB 帧体在 flush 时合成**一条** WS 消息，
+    /// 超过 64 KiB 的单次写入拆成多条不超过上限的消息，字节与顺序不变。
+    #[tokio::test]
+    async fn ws_write_coalesces_header_and_body_into_one_message() {
+        const HEADER_LEN: usize = 12;
+        const BODY_LEN: usize = 32 * 1024;
+        let (client_io, server_io) = duplex(512 * 1024);
+        let server = tokio::spawn(async move {
+            let mut peer =
+                tokio_tungstenite::accept_async_with_config(server_io, Some(ws_config()))
+                    .await
+                    .unwrap();
+            let first = peer.next().await.unwrap().unwrap();
+            let bytes = match first {
+                Message::Binary(b) => b,
+                other => panic!("期望 binary 消息，实际 {other:?}"),
+            };
+            let mut sizes = vec![bytes.len()];
+            let mut content = bytes.to_vec();
+            let mut got = 0usize;
+            while got < 100 * 1024 {
+                match peer.next().await.unwrap().unwrap() {
+                    Message::Binary(b) => {
+                        assert!(b.len() <= MAX_FRAME, "单条 WS 消息不得超上限: {}", b.len());
+                        sizes.push(b.len());
+                        got += b.len();
+                        content.extend_from_slice(&b);
+                    }
+                    other => panic!("期望 binary 消息，实际 {other:?}"),
+                }
+            }
+            (sizes, content)
+        });
+
+        let mut io = client(client_io, "localhost", "/__frl/bridge")
+            .await
+            .unwrap();
+        let header = vec![0x11u8; HEADER_LEN];
+        let body: Vec<u8> = (0..BODY_LEN).map(|i| (i % 251) as u8).collect();
+        io.write_all(&header).await.unwrap();
+        io.write_all(&body).await.unwrap();
+        io.flush().await.unwrap();
+
+        let large: Vec<u8> = (0..100 * 1024).map(|i| (i * 7 % 251) as u8).collect();
+        io.write_all(&large).await.unwrap();
+        io.flush().await.unwrap();
+        io.shutdown().await.unwrap();
+
+        let (sizes, content) = server.await.unwrap();
+        assert_eq!(
+            sizes[0],
+            HEADER_LEN + BODY_LEN,
+            "header+body 应合并为一条 WS 消息，实际消息长度: {sizes:?}"
+        );
+        assert_eq!(&content[..HEADER_LEN], &header[..]);
+        assert_eq!(&content[HEADER_LEN..HEADER_LEN + BODY_LEN], &body[..]);
+        assert_eq!(&content[HEADER_LEN + BODY_LEN..], &large[..]);
+        assert!(
+            sizes.len() >= 3,
+            "100 KiB 单次写应拆成多条 ≤64 KiB 消息: {sizes:?}"
+        );
+    }
+
+    /// 小写入先内联合并；只调 `shutdown`（不显式 flush）也必须把待发载荷完整写出
+    #[tokio::test]
+    async fn ws_small_writes_merge_and_shutdown_flushes_pending() {
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut peer =
+                tokio_tungstenite::accept_async_with_config(server_io, Some(ws_config()))
+                    .await
+                    .unwrap();
+            match peer.next().await.unwrap().unwrap() {
+                Message::Binary(b) => b.to_vec(),
+                other => panic!("期望 binary 消息，实际 {other:?}"),
+            }
+        });
+        let mut io = client(client_io, "localhost", "/__frl/bridge")
+            .await
+            .unwrap();
+        io.write_all(b"hello").await.unwrap();
+        io.write_all(b" wor!).").await.unwrap();
+        io.shutdown().await.unwrap();
+        assert_eq!(server.await.unwrap(), b"hello wor!).");
+    }
 
     #[tokio::test]
     async fn ws_carries_bytes_both_ways() {

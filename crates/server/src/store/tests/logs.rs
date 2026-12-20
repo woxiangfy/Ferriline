@@ -16,7 +16,7 @@ async fn prune_connection_logs_deletes_in_batches() {
         .map(|i| ConnLogEntry {
             tunnel_id: 1,
             client_id: 1,
-            remote: format!("127.0.0.1:9{i:04}"),
+            remote: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
             started_at: old,
             ended_at: old,
             bytes_in: 0,
@@ -30,7 +30,7 @@ async fn prune_connection_logs_deletes_in_batches() {
     let fresh = ConnLogEntry {
         tunnel_id: 2,
         client_id: 1,
-        remote: "127.0.0.1:19999".into(),
+        remote: "127.0.0.1:19999".parse().unwrap(),
         started_at: now,
         ended_at: now,
         bytes_in: 1,
@@ -70,7 +70,7 @@ async fn trim_connection_logs_keeps_newest_rows() {
         .map(|i| ConnLogEntry {
             tunnel_id: 1,
             client_id: 1,
-            remote: format!("10.0.0.{i}"),
+            remote: format!("10.0.0.{i}:1").parse().unwrap(),
             started_at: now + i as i64,
             ended_at: now + i as i64,
             bytes_in: 0,
@@ -96,13 +96,13 @@ async fn trim_connection_logs_keeps_newest_rows() {
         .await
         .unwrap();
     let remotes: Vec<&str> = rows.iter().map(|row| row.remote.as_str()).collect();
-    for newest in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+    for newest in ["10.0.0.2:1", "10.0.0.3:1", "10.0.0.4:1"] {
         assert!(
             remotes.contains(&newest),
             "应保留最新行 {newest}: {remotes:?}"
         );
     }
-    assert!(!remotes.contains(&"10.0.0.0"), "最旧行应被删掉");
+    assert!(!remotes.contains(&"10.0.0.0:1"), "最旧行应被删掉");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -114,7 +114,7 @@ async fn connection_logs_filter_by_stage_tunnel_and_error() {
     let conn_ok = ConnLogEntry {
         tunnel_id: 1,
         client_id: 1,
-        remote: "127.0.0.1:1001".into(),
+        remote: "127.0.0.1:1001".parse().unwrap(),
         started_at: now,
         ended_at: now,
         bytes_in: 8,

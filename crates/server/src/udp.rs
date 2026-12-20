@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use frl_proto::stream::{
-    StreamHead, StreamKind, UDP_FRAME_LEN, UDP_MAX_PAYLOAD, append_udp_frame, decode_udp_len,
+    STREAM_HEAD_MAX_LEN, StreamHead, StreamKind, UDP_FRAME_LEN, UDP_MAX_PAYLOAD, append_udp_frame,
+    decode_udp_len,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -516,9 +517,11 @@ async fn create_session(
         return None;
     };
     // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条会话重试一次（与 TCP 共用）
-    let head = StreamHead::new(tunnel_id, StreamKind::Udp).encode();
+    let mut head_buf = [0u8; STREAM_HEAD_MAX_LEN];
+    let head_len = StreamHead::new(tunnel_id, StreamKind::Udp).encode_into(&mut head_buf);
+    let head = &head_buf[..head_len];
     let (stream, stream_slot) =
-        match open_tunnel_stream(&shared.registry, shared.client_id, &head).await {
+        match open_tunnel_stream(&shared.registry, shared.client_id, head).await {
             Ok(opened) => opened,
             Err(OpenError::Offline) => {
                 shared.counters.drop_inc(DropReason::Offline);
@@ -909,7 +912,7 @@ fn finish_session(
         shared.connlog.record(ConnLogEntry {
             tunnel_id: shared.tunnel_id,
             client_id: shared.client_id,
-            remote: shown.to_string(),
+            remote: shown,
             started_at: session.started_at,
             ended_at: now_ms(),
             bytes_in: session.inner.stats.bytes_in.load(Ordering::Relaxed) as i64,

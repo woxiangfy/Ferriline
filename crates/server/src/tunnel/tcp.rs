@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use frl_proto::stream::StreamHead;
+use frl_proto::stream::{STREAM_HEAD_MAX_LEN, StreamHead};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -371,18 +371,18 @@ fn policy_gate(
     security: &Security,
     peer: SocketAddr,
 ) -> Option<Gate> {
-    // 来源白/黑名单：不匹配就直接断开。判定结果带出「命中哪一条规则」，
-    // 拒绝入表要用它写文案。
-    if let Some(verdict) = policy.acl_verdict(peer.ip())
+    // 来源白/黑名单与国家名单共用一份快照（每连接一次读锁）：ACL 先判，拒绝直接返回；
+    // 判定结果带出「命中哪一条规则」，拒绝入表要用它写文案。
+    let (acl, geo_verdict) = policy.gate_verdict(peer.ip(), geo, security.global_geo());
+    if let Some(verdict) = acl
         && verdict != crate::acl::AclVerdict::Allow
     {
         // 直接丢弃即可：不写流头，客户端侧不会为此建流
         return Some(Gate::Acl(verdict));
     }
     // 国家名单（全局 ∧ 隧道）：两级都空时两次原子读就返回，不查库
-    let verdict = policy.country_gate(peer.ip(), geo, security.global_geo());
-    if verdict != super::policy::CountryGate::Allow {
-        return Some(Gate::Geo(verdict));
+    if geo_verdict != super::policy::CountryGate::Allow {
+        return Some(Gate::Geo(geo_verdict));
     }
     // 目标已被客户端判定不可达：握手照收再立刻断开，用户侧表现为「秒失败」
     // 而不是等到超时。这里读的是最近一次上报的聚合值，过期会自动回到 unknown。
@@ -566,11 +566,13 @@ pub(super) async fn forward(
                 .local_addr()
                 .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)))
         };
-        let head = StreamHead::tcp(tunnel_id, proxy, peer, local).encode();
+        let mut head_buf = [0u8; STREAM_HEAD_MAX_LEN];
+        let head_len = StreamHead::tcp(tunnel_id, proxy, peer, local).encode_into(&mut head_buf);
+        let head = &head_buf[..head_len];
         // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条重试一次。
         // 此处失败都还没写出任何业务字节，因此能安全重试；对应原因计入 dropped。
         let (tunnel, _slot) =
-            match open_tunnel_stream(&ctx.shared.registry, ctx.shared.client_id, &head).await {
+            match open_tunnel_stream(&ctx.shared.registry, ctx.shared.client_id, head).await {
                 Ok(opened) => opened,
                 Err(OpenError::Offline) => {
                     ctx.shared.counters.drop_inc(DropReason::Offline);
@@ -601,9 +603,15 @@ pub(super) async fn forward(
         // 实际吞吐只剩一半，所以只作用于搬运字节的那一侧。
         // 取消令牌负责「隧道停用 / 删除时立刻收尾在途连接」：只停监听的话，这条
         // 连接会一直传到对端关闭（用户看到「隧道已经关了，老连接还在传」）。
-        let copied = frl_transport::relay_limited_with_cancel(
-            tunnel,
-            public,
+        // 拆半由调用点按具体类型完成：公网侧 TcpStream 用 into_split()（无每块读写
+        // 互斥锁），yamux 流仍走 tokio::io::split。
+        let (tunnel_r, tunnel_w) = tokio::io::split(tunnel);
+        let (public_r, public_w) = public.into_split();
+        let copied = frl_transport::relay_halves_limited_with_cancel(
+            tunnel_r,
+            tunnel_w,
+            public_r,
+            public_w,
             frl_transport::HALF_CLOSE_IDLE,
             ctx.shared.policy.rate_bps(),
             ctx.shared.cancel.clone(),
@@ -655,7 +663,7 @@ pub(super) async fn forward(
         ctx.shared.connlog.record(ConnLogEntry {
             tunnel_id: ctx.shared.tunnel_id,
             client_id: ctx.shared.client_id,
-            remote: peer.to_string(),
+            remote: peer,
             started_at,
             ended_at: now_ms(),
             bytes_in: bytes_in as i64,

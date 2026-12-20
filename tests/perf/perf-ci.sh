@@ -12,7 +12,15 @@
 #   cargo build --release --all
 #   bash tests/perf/perf-ci.sh
 #   SCALE_CLIENTS="2 4" bash tests/perf/perf-ci.sh   # 含多客户端扩展性场景
+#
+# 环境变量覆盖（供 ab-bench.sh 做同机 A/B）：
+#   BIN_DIR  release 二进制所在目录（默认 target/release，内置 frl / frlc）
+#   OUT_DIR  结果输出目录（默认 tests/perf/out）
 set -euo pipefail
+
+# 短连接场景并发 20000：bench / frlc / frl 各自都要上万 fd。内核默认软上限常见 1024，
+# 不抬会直接撞 "Too many open files"；抬不到 65536 就尽量抬到硬上限（场景失败时日志会写明原因）。
+ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn 2>/dev/null || echo 1024)" 2>/dev/null || true
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -30,25 +38,28 @@ ROUNDS=3
 TP_BYTES=134217728   # TCP 大流：128 MiB / 连接
 TP_CONNS=8
 SC_BYTES=1024        # TCP 短连接：1 KiB / 连接
-SC_CONNS=2000
-UDP_COUNT=5000       # UDP 回显：每会话包数（udp-bench 耗时两位小数，需拉长到 ~1s 才有分辨率）
+# 短连接整轮耗时不能只靠拉并发：本机回环临时端口约 2.8 万个，3 轮累计建连数必须明显小于它，
+# 否则第 2/3 轮会因 TIME_WAIT 端口耗尽而越跑越慢（20000×3 实测 1.6s → 3.9s → 5.0s）。
+# 6000×3 = 1.8 万留足余量，整轮约 0.4–0.6s，时间精度 ~2–3%（耗时两位小数）。
+SC_CONNS=6000
+UDP_COUNT=10000      # UDP 回显：每会话包数（udp-bench 耗时两位小数，整轮 ~1–3s 才有分辨率）
 UDP_SIZE=512         # 单包字节（含 8 字节序号）
 UDP_SESSIONS=4
 # 可选多客户端扩展性场景：空格分隔的客户端数档位（如 "2 4"）；空则跳过
 SCALE_CLIENTS=${SCALE_CLIENTS:-}
 PORT_SCALE_BASE=${PORT_SCALE_BASE:-10120}
 
-BIN="$ROOT/target/release"
+BIN="${BIN_DIR:-$ROOT/target/release}"
 if [ -x "$BIN/frl" ]; then
   FRL="$BIN/frl"; FRLC="$BIN/frlc"
 elif [ -x "$BIN/frl.exe" ]; then
   FRL="$BIN/frl.exe"; FRLC="$BIN/frlc.exe"
 else
-  echo "未找到 release 构建（先 cargo build --release --all）" >&2
+  echo "未找到 release 构建（先 cargo build --release --all）: $BIN" >&2
   exit 2
 fi
 
-OUT="$ROOT/tests/perf/out"
+OUT="${OUT_DIR:-$ROOT/tests/perf/out}"
 RUN="$OUT/run-$$"
 LOGS="$RUN/logs"
 mkdir -p "$LOGS"

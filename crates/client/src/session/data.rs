@@ -231,7 +231,17 @@ pub(super) async fn handle_tcp_stream(
     // `a_to_b` 是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
     // 它比 `copy_bidirectional` 多一层兜底：一侧半关闭后另一侧静默超时，
     // 由我们主动收尾，不让连接永久挂住。
-    let copied = frl_transport::relay(stream, upstream, frl_transport::HALF_CLOSE_IDLE).await;
+    // 目标侧是 TcpStream，用 into_split()（无每块读写互斥锁）；会话流仍走 tokio::io::split
+    let (stream_r, stream_w) = tokio::io::split(stream);
+    let (upstream_r, upstream_w) = upstream.into_split();
+    let copied = frl_transport::relay_halves(
+        stream_r,
+        stream_w,
+        upstream_r,
+        upstream_w,
+        frl_transport::HALF_CLOSE_IDLE,
+    )
+    .await;
     let (from_server, to_server) = match &copied {
         Ok(report) => (report.a_to_b, report.b_to_a),
         // 出错也要结算已传字节：RST / 会话中断前搬运的数据真实发生过，

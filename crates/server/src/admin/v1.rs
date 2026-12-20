@@ -871,7 +871,7 @@ mod tests {
             .insert_connection_logs(&[ConnLogEntry {
                 tunnel_id: 7,
                 client_id: 3,
-                remote: "198.51.100.2:1234".to_string(),
+                remote: "198.51.100.2:1234".parse().unwrap(),
                 started_at: 1_000,
                 ended_at: 1_050,
                 bytes_in: 10,

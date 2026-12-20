@@ -225,20 +225,32 @@ impl SourcePolicy {
             self.rebuild(global);
         }
         let snapshot = self.snapshot();
-        if snapshot.gate_open {
-            return CountryGate::Allow;
+        decide_country(&snapshot, ip, geo, global)
+    }
+
+    /// 一次快照同时给出 ACL 与国家级判定（TCP 每连接准入只取一次读锁）
+    ///
+    /// 顺序与分两次调用完全一致：ACL 先判，被 ACL 拒绝时不再查国家规则（此时返回
+    /// 的 `CountryGate` 恒为 `Allow`，调用方按 ACL 结论处理）；ACL 放行或未配置时
+    /// 再按代际/快照判国家。返回值里的 `acl` 与 [`acl_verdict`](Self::acl_verdict)
+    /// 同义（`None` = 没配来源规则），保留 `Some(Allow)` 以便调用方区分。
+    pub(crate) fn gate_verdict(
+        &self,
+        ip: IpAddr,
+        geo: &GeoStore,
+        global: &GlobalGeo,
+    ) -> (Option<crate::acl::AclVerdict>, CountryGate) {
+        if self.stamp.load(Ordering::Acquire) != global.generation() {
+            self.rebuild(global);
         }
-        let class = geo.classify(ip);
-        if snapshot.effective.decide(class) {
-            return CountryGate::Allow;
+        let snapshot = self.snapshot();
+        let acl = snapshot.acl.as_ref().map(|acl| acl.check(ip));
+        if let Some(verdict) = acl
+            && verdict != crate::acl::AclVerdict::Allow
+        {
+            return (Some(verdict), CountryGate::Allow);
         }
-        // 归属只在拒绝路径上再求一次全局规则：位测试纳秒级，拒绝洪水也不成瓶颈
-        let scope = if global.rule().decide(class) {
-            DenyScope::Tunnel
-        } else {
-            DenyScope::Global
-        };
-        CountryGate::Deny { scope, class }
+        (acl, decide_country(&snapshot, ip, geo, global))
     }
 
     /// 记一次国家拒绝：指标 + 节流日志（TCP 与 UDP 共用，口径一致）
@@ -412,6 +424,29 @@ impl SourcePolicy {
     }
 }
 
+/// 在给定快照上判国家名单（调用方负责代际检查与取快照）
+fn decide_country(
+    snapshot: &PolicySnapshot,
+    ip: IpAddr,
+    geo: &GeoStore,
+    global: &GlobalGeo,
+) -> CountryGate {
+    if snapshot.gate_open {
+        return CountryGate::Allow;
+    }
+    let class = geo.classify(ip);
+    if snapshot.effective.decide(class) {
+        return CountryGate::Allow;
+    }
+    // 归属只在拒绝路径上再求一次全局规则：位测试纳秒级，拒绝洪水也不成瓶颈
+    let scope = if global.rule().decide(class) {
+        DenyScope::Tunnel
+    } else {
+        DenyScope::Global
+    };
+    CountryGate::Deny { scope, class }
+}
+
 /// 先读全局代际、再读全局规则，合成出隧道生效规则
 fn compose(global: &GlobalGeo, own: &Arc<CompiledRule>) -> (Arc<CompiledRule>, u64) {
     let generation = global.generation();
@@ -550,6 +585,38 @@ mod tests {
         assert_eq!(
             policy.country_gate("192.168.1.9".parse().unwrap(), &geo, &global),
             CountryGate::Allow
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 合并判定与分两次调用等价：ACL 拒绝优先且不再查国家规则，ACL 放行时带出国家结论
+    #[test]
+    fn gate_verdict_checks_acl_before_country() {
+        let (geo, dir) = temp_geo("merged", "203.0.113.0,203.0.113.255,XK\n");
+        let global = GlobalGeo::configured("", "");
+        let policy = SourcePolicy::new(&global, "203.0.113.0/24", "", "", "XK", 0, "none");
+
+        // ACL 放行 → 继续按隧道国家名单判拒
+        let (acl, country) = policy.gate_verdict("203.0.113.9".parse().unwrap(), &geo, &global);
+        assert_eq!(acl, Some(crate::acl::AclVerdict::Allow));
+        assert!(matches!(
+            country,
+            CountryGate::Deny {
+                scope: DenyScope::Tunnel,
+                ..
+            }
+        ));
+
+        // 不在白名单 → ACL 拒绝，国家结论不参与（恒 Allow）
+        let (acl, country) = policy.gate_verdict("198.51.100.1".parse().unwrap(), &geo, &global);
+        assert!(matches!(acl, Some(crate::acl::AclVerdict::NotAllowed)));
+        assert_eq!(country, CountryGate::Allow);
+        // 与分两次调用的结论一致
+        assert_eq!(
+            policy.country_gate("203.0.113.9".parse().unwrap(), &geo, &global),
+            policy
+                .gate_verdict("203.0.113.9".parse().unwrap(), &geo, &global)
+                .1
         );
         let _ = std::fs::remove_dir_all(dir);
     }

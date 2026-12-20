@@ -15,6 +15,9 @@ pub const STREAM_HEAD_LEN: usize = 6;
 /// 地址块最大长度：源与目的都是 IPv6 时 `16 + 16 + 2 + 2`
 pub const STREAM_ADDR_MAX_LEN: usize = 36;
 
+/// 流头编码缓冲的最大容量（固定部分 + 最大地址块）
+pub const STREAM_HEAD_MAX_LEN: usize = STREAM_HEAD_LEN + STREAM_ADDR_MAX_LEN;
+
 /// PROXY protocol 模式（**线格式**）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -218,6 +221,15 @@ impl StreamHead {
     /// 模式非 0 却没有地址时退化为 `None`：宁可少注入一段头，也不能写出一段
     /// 声称有地址却没有内容的流头（对端会把它当成业务字节）。
     pub fn encode(self) -> Vec<u8> {
+        let mut buf = [0u8; STREAM_HEAD_MAX_LEN];
+        let len = self.encode_into(&mut buf);
+        buf[..len].to_vec()
+    }
+
+    /// 编码到调用方提供的栈缓冲，返回有效长度（≤ [`STREAM_HEAD_MAX_LEN`]）
+    ///
+    /// 每条连接一次流头：走这里可省掉 [`encode`](Self::encode) 的整块堆分配。
+    pub fn encode_into(self, out: &mut [u8; STREAM_HEAD_MAX_LEN]) -> usize {
         let with_addr = self.proxy != ProxyMode::None && self.addr.is_some();
         let mode = if with_addr {
             self.proxy
@@ -233,17 +245,19 @@ impl StreamHead {
                 flags |= 0b1000;
             }
         }
-        let mut out = Vec::with_capacity(STREAM_HEAD_LEN + STREAM_ADDR_MAX_LEN);
-        out.extend_from_slice(&self.tunnel_id.to_be_bytes());
-        out.push(self.kind.as_u8());
-        out.push(flags);
+        out[..4].copy_from_slice(&self.tunnel_id.to_be_bytes());
+        out[4] = self.kind.as_u8();
+        out[5] = flags;
+        let mut pos = STREAM_HEAD_LEN;
         if let Some(addrs) = self.addr.filter(|_| with_addr) {
-            push_addr(&mut out, addrs.src.ip());
-            push_addr(&mut out, addrs.dst.ip());
-            out.extend_from_slice(&addrs.src.port().to_be_bytes());
-            out.extend_from_slice(&addrs.dst.port().to_be_bytes());
+            pos = write_addr(out, pos, addrs.src.ip());
+            pos = write_addr(out, pos, addrs.dst.ip());
+            out[pos..pos + 2].copy_from_slice(&addrs.src.port().to_be_bytes());
+            pos += 2;
+            out[pos..pos + 2].copy_from_slice(&addrs.dst.port().to_be_bytes());
+            pos += 2;
         }
-        out
+        pos
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, StreamHeadError> {
@@ -294,6 +308,21 @@ fn push_addr(out: &mut Vec<u8>, ip: IpAddr) {
     match ip {
         IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
         IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+    }
+}
+
+fn write_addr(out: &mut [u8; STREAM_HEAD_MAX_LEN], pos: usize, ip: IpAddr) -> usize {
+    match ip {
+        IpAddr::V4(v4) => {
+            let bytes = v4.octets();
+            out[pos..pos + bytes.len()].copy_from_slice(&bytes);
+            pos + bytes.len()
+        }
+        IpAddr::V6(v6) => {
+            let bytes = v6.octets();
+            out[pos..pos + bytes.len()].copy_from_slice(&bytes);
+            pos + bytes.len()
+        }
     }
 }
 
@@ -455,6 +484,47 @@ mod tests {
             let bytes = head.encode();
             assert_eq!(bytes.len(), STREAM_HEAD_LEN);
             assert_eq!(StreamHead::decode(&bytes).unwrap(), head);
+        }
+    }
+
+    /// 栈缓冲编码与堆分配版本逐字节一致（数据面每连接走 `encode_into`）
+    #[test]
+    fn encode_into_matches_encode() {
+        let heads = [
+            StreamHead::new(7, StreamKind::Udp),
+            StreamHead::tcp(
+                9,
+                ProxyMode::None,
+                "1.2.3.4:51234".parse().unwrap(),
+                "5.6.7.8:443".parse().unwrap(),
+            ),
+            StreamHead::tcp(
+                9,
+                ProxyMode::V1,
+                "1.2.3.4:51234".parse().unwrap(),
+                "5.6.7.8:443".parse().unwrap(),
+            ),
+            StreamHead::tcp(
+                9,
+                ProxyMode::V2,
+                "[2001:db8::1]:51234".parse().unwrap(),
+                "[2001:db8::2]:443".parse().unwrap(),
+            ),
+            StreamHead::tcp(
+                9,
+                ProxyMode::V1,
+                "[2001:db8::1]:51234".parse().unwrap(),
+                "5.6.7.8:443".parse().unwrap(),
+            ),
+        ];
+        for head in heads {
+            let mut buf = [0u8; STREAM_HEAD_MAX_LEN];
+            let len = head.encode_into(&mut buf);
+            assert_eq!(&buf[..len], head.encode().as_slice());
+            if head.proxy != ProxyMode::None {
+                assert_eq!(StreamHead::decode(&buf[..len]).unwrap(), head);
+            }
+            assert_eq!(len, STREAM_HEAD_LEN + StreamHead::extra_len(&buf[..len]));
         }
     }
 

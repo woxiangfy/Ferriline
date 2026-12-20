@@ -219,7 +219,8 @@ pub const STAGE_DENIED: &str = "denied";
 pub struct ConnLogEntry {
     pub tunnel_id: i64,
     pub client_id: i64,
-    pub remote: String,
+    /// 来源地址：数据面带 `SocketAddr` 进来，写库时再格式化（每连接省一次字符串分配）
+    pub remote: std::net::SocketAddr,
     pub started_at: i64,
     pub ended_at: i64,
     pub bytes_in: i64,
@@ -244,7 +245,7 @@ impl ConnLogEntry {
         Self {
             tunnel_id,
             client_id,
-            remote: peer.to_string(),
+            remote: peer,
             started_at: at,
             ended_at: at,
             bytes_in: 0,

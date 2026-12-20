@@ -32,7 +32,7 @@ impl Store {
         builder.push_values(entries, |mut row, entry| {
             row.push_bind(entry.tunnel_id)
                 .push_bind(entry.client_id)
-                .push_bind(&entry.remote)
+                .push_bind(entry.remote.to_string())
                 .push_bind(entry.started_at)
                 .push_bind(entry.ended_at)
                 .push_bind(entry.bytes_in)

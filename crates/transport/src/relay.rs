@@ -42,12 +42,13 @@ pub const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
 /// 单方向转发缓冲的起始大小
 ///
 /// 每个数据流两条泵各持一块，也就是每条连接 2 × [`RELAY_BUF`]（服务端与客户端
-/// 各一份）。取 8 KiB 而不是 16 KiB：16 KiB 已远超常见 BDP 所需的单次搬运量，
-/// 而这块内存随并发线性增长——1k 连接省 16 MB、10k 连接省 160 MB。
+/// 各一份）。取 4 KiB：短连接通常只传几 KiB 就断开，起始越小每连接的清零与
+/// 内存越省——1k 连接省 16 MB、10k 连接省 160 MB（相对 8 KiB 起始）。
 ///
-/// 大流量流会在连续读满后按倍增策略涨到 [`RELAY_BUF_MAX`]，把每字节的 yamux 帧、
-/// TLS 记录与系统调用数摊薄；只读不快的流始终停在起始大小，内存上限不随并发失控。
-const RELAY_BUF: usize = 8 * 1024;
+/// 大流量流会在连续读满后按倍增策略涨到 [`RELAY_BUF_MAX`]，多 1–2 轮读就回到
+/// 32 KiB，把每字节的 yamux 帧、TLS 记录与系统调用数摊薄；只读不快的流始终停在
+/// 起始大小，内存上限不随并发失控。
+const RELAY_BUF: usize = 4 * 1024;
 
 /// 单方向转发缓冲的上限（连续读满 [`RELAY_GROW_AFTER`] 次后倍增，直到这里）
 const RELAY_BUF_MAX: usize = 32 * 1024;
@@ -244,6 +245,49 @@ where
     relay_with_cancel(a, b, idle, rate_bps, Some(cancel)).await
 }
 
+/// 双向转发「已拆分两半」的版本：调用方自己按具体类型拆好读/写半再传进来
+///
+/// 与 [`relay`] 语义完全一致，只是省掉了内部 `tokio::io::split`：`TcpStream` 的
+/// 读/写半可用 `into_split()`（`Arc` 共享，无每块读写的互斥锁），而通用
+/// `AsyncRead + AsyncWrite` 流仍可用 `tokio::io::split` 在调用点拆好。
+pub async fn relay_halves<AR, AW, BR, BW>(
+    ar: AR,
+    aw: AW,
+    br: BR,
+    bw: BW,
+    idle: Duration,
+) -> Result<RelayReport, RelayError>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
+    relay_halves_with_cancel(ar, aw, br, bw, idle, None, None).await
+}
+
+/// 带限速与取消、且接收已拆分两半的版本（服务端数据面用）
+///
+/// 语义与 [`relay_limited_with_cancel`] 完全相同；拆半由调用点按具体类型完成，
+/// 让 `TcpStream` 走 `into_split()` 而不是每块读写加一次锁。
+pub async fn relay_halves_limited_with_cancel<AR, AW, BR, BW>(
+    ar: AR,
+    aw: AW,
+    br: BR,
+    bw: BW,
+    idle: Duration,
+    rate_bps: Option<u64>,
+    cancel: CancellationToken,
+) -> Result<RelayReport, RelayError>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
+    relay_halves_with_cancel(ar, aw, br, bw, idle, rate_bps, Some(cancel)).await
+}
+
 /// 两个公开入口的共同实现；`cancel` 为 `None` 时泵内不挂任何取消分支
 async fn relay_with_cancel<A, B>(
     a: A,
@@ -258,7 +302,25 @@ where
 {
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
+    relay_halves_with_cancel(ar, aw, br, bw, idle, rate_bps, cancel).await
+}
 
+/// 双向转发的核心：接收已拆分的两对读/写半，`cancel` 为 `None` 时不挂取消分支
+async fn relay_halves_with_cancel<AR, AW, BR, BW>(
+    ar: AR,
+    aw: AW,
+    br: BR,
+    bw: BW,
+    idle: Duration,
+    rate_bps: Option<u64>,
+    cancel: Option<CancellationToken>,
+) -> Result<RelayReport, RelayError>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
     // 任一侧读到 EOF 后通知另一侧：你从现在起只有 idle 的静默预算
     let (a_done_tx, a_done_rx) = watch::channel(false);
     let (b_done_tx, b_done_rx) = watch::channel(false);
@@ -607,6 +669,37 @@ mod tests {
     use tokio::io::ReadBuf;
 
     use super::*;
+
+    /// `relay_halves` 直接吃已拆分两半：TcpStream 用 into_split() 同样正确传数据与半关闭
+    #[tokio::test]
+    async fn relay_halves_relays_over_tcp_into_split() {
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            (client, server)
+        }
+
+        let (mut a_client, a_server) = tcp_pair().await;
+        let (b_client, b_server) = tcp_pair().await;
+        let (ar, aw) = a_server.into_split();
+        let (br, bw) = b_server.into_split();
+        let relay_task = tokio::spawn(relay_halves(ar, aw, br, bw, HALF_CLOSE_IDLE));
+
+        a_client.write_all(&[7u8; 4096]).await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut reader = b_client;
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 4096);
+        drop(reader);
+
+        let report = relay_task.await.unwrap().unwrap();
+        assert_eq!(report.a_to_b, 4096);
+        assert!(!report.stalled);
+    }
 
     /// 正常半关闭：一侧写完就半关闭，另一侧必须读到全部数据 + EOF
     #[tokio::test]

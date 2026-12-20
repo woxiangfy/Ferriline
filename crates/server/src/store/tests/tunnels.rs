@@ -89,7 +89,7 @@ async fn used_ports_and_connection_logs() {
     let entry = ConnLogEntry {
         tunnel_id: 1,
         client_id: id,
-        remote: "127.0.0.1:5555".to_string(),
+        remote: "127.0.0.1:5555".parse().unwrap(),
         started_at: now_ms(),
         ended_at: now_ms(),
         bytes_in: 10,

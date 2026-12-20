@@ -258,7 +258,7 @@ mod tests {
         ConnLogEntry {
             tunnel_id: 1,
             client_id: 1,
-            remote: "127.0.0.1:12345".into(),
+            remote: "127.0.0.1:12345".parse().unwrap(),
             started_at: now_ms(),
             ended_at: now_ms(),
             bytes_in: 0,

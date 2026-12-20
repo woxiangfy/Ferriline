@@ -10,7 +10,8 @@
 > UDP / 域名端口接入共用崩溃自愈；`tls.min_version` 按预设收紧（strict/balanced 1.3、compat 1.2）；
 > IPv6 双栈监听（F3）已落地（接入点/隧道端口双栈、客户端 IPv6 接入与 IPv6 目标、`ipv6-e2e.sh`）。
 > CI 门禁与每日全量 e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿；
-> 测试基线 503 passed / 6 ignored（frl 343、frl-proto 62、frl-service 14、frl-transport 37、frlc 47）。
+> 测试基线 516 passed / 6 ignored（Windows；Linux 固定 VM 518，多 2 条 Unix 专属用例：
+> frl 345、frl-proto 64、frl-service 14、frl-transport 46、frlc 47）。
 
 ## 0. 级别与结论
 

@@ -162,9 +162,14 @@ pub(super) async fn forward(
 
     // a = 公网连接，b = 目标：`a_to_b` 是用户上传，`b_to_a` 是回给用户的字节
     // 取消令牌与远端路径同一语义：隧道停用 / 删除时立刻收尾在途连接
-    let copied = frl_transport::relay_limited_with_cancel(
-        public,
-        upstream,
+    // 两侧都是 TcpStream：都走 into_split()，避免 tokio::io::split 的每块读写锁
+    let (public_r, public_w) = public.into_split();
+    let (upstream_r, upstream_w) = upstream.into_split();
+    let copied = frl_transport::relay_halves_limited_with_cancel(
+        public_r,
+        public_w,
+        upstream_r,
+        upstream_w,
         frl_transport::HALF_CLOSE_IDLE,
         ctx.shared.policy.rate_bps(),
         ctx.shared.cancel.clone(),
