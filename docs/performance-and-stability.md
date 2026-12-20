@@ -155,7 +155,44 @@
 
 - 没有基线数据前的大重构（替换 yamux、重写转发层、替换加密库）；
 - 引入 C/CGO 依赖或新内存分配器（与仓库红线冲突，收益未验证）；
-- 重复优化已落地的保护（8 KiB 缓冲、日志限流与拒绝汇总、合并锁、准入顺序）。
+- 重复优化已落地的保护（自适应转发缓冲、日志限流与拒绝汇总、合并锁、准入顺序）。
+
+### 4.1 2026-12-20 运行时消耗排查（已处理 / 待评估）
+
+- **背景与口径**：从降低运行时消耗（CPU、内存、系统调用）角度只读复核热路径——TCP 逐字节、
+  UDP 逐包、建连准入与常驻内存——结合 §2.1 已有基线（TCP 大流单客户端服务端/客户端各约
+  1.1–1.2 核、UDP 回显两端各约 0.95 核，4 vCPU 未占满）判断瓶颈在**每字节 / 每包 / 每连接的
+  固定开销**，而不是缺少并发。本轮按「低风险快赢先行」处理，中等收益项一并落地；Linux 端到端
+  基线交给 GitHub Actions `perf.yml`（共享 runner 波动大，只做趋势对照，不单独归因）。
+- **已处理（2026-12-20）**：
+  - **TCP 逐字节**：`relay` 的取消分支从每块读/写的 `select!` 移到外层（泵 future 被 drop 时
+    `Progress::drop` 照常写回已传字节，取消语义不变）；转发缓冲改为自适应（起始 8 KiB，连续
+    读满 2 次翻倍，上限 32 KiB，空闲/小流不涨内存）；yamux `split_send_size` 16 KiB → 32 KiB
+    （对齐缓冲上限，仍低于 WS 单消息 64 KiB 上限）；WS 读侧直接持有 `Bytes` 切片，去掉每消息
+    `to_vec` 拷贝。
+  - **每连接固定分配**：`Registry::pick_session_and_acquire` 不再为候选会话分配 `Vec`；
+    `local_addr()` 仅在 PROXY 模式非 `none` 时调用（`tcp.rs` / `local.rs`）；客户端隧道表条目
+    改存 `Arc<TunnelEntry>`，逐流取表不再克隆 `TunnelDef` 的字符串。
+  - **建连准入**：`AbuseGuard::is_blocked` 增加 `AtomicBool` 快路径（无活跃封禁时零锁；
+    `record_failure` / `prune` / `clear` 维护标志，补单测）。
+  - **UDP 逐包**：会话热路径句柄收进单个 `Arc<SessionInner>`（每包 5 次引用计数克隆 → 1 次）；
+    服务端 UDP 写任务与客户端下行用 `try_recv` 排空已就绪包，按 ≤64 KiB 合并成一段连续
+    `[len][payload]` 一次写出（新增 `frl_proto::stream::append_udp_frame` 及单测）；
+    流上格式与逐包写完全一致，不增加等待延迟。
+- **待处理 / 暂缓**：
+  - **UDP 65 KiB 预置缓冲**（客户端下行、服务端本机会话）：`recv` 截断是静默的，需先统计实际
+    包长分布或提供可配上限，再改按需/分档缓冲；按 8192 会话上限估算最坏仍约 512 MiB/隧道。
+  - **本机归属隧道 DNS 缓存**：`local.rs` 每连接仍 `lookup_host`，客户端侧已有 `DnsCache`，
+    服务端需要一份带 TTL 的共享缓存（改动跨 `TunnelCtx`），单独做。
+  - **策略快照合并**：TCP 每连接仍分别取 `acl_verdict` / `country_gate` 两次快照读锁；
+    UDP 每包仍读 3 个代际原子（policy/global/geo）。合并收益小于上面已做项，留待 profiler 确认。
+  - **承载层写合并**：yamux header(12B) + body 仍分两次 `poll_write`，WSS 下各成一条 WS 消息与
+    TLS 记录；在承载层缓冲合并可再减半帧数与系统调用，但延迟与复杂度风险高，按「放最后」。
+  - **`relay` 双侧 `tokio::io::split` 的 `Mutex`**：泛型入口无法对具体 `TcpStream` 走
+    `into_split`，需在调用点区分具体类型，改动面较大，暂缓。
+  - **UDP `last_active` 每包写时间**：janitor 粒度 1s，可合并到秒级时钟，收益小，暂缓。
+- **验证**：本地只跑 fmt / clippy / test（`docs/changes/2026-12-20.md` 有计数）；Linux 端到端
+  基线由 GitHub Actions `perf.yml` 手动触发，不在本地起服务或跑压测。
 
 ## 5. 记录格式约定
 

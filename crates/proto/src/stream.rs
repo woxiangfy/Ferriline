@@ -397,17 +397,36 @@ pub fn encode_udp_frame(payload: &[u8]) -> Result<Vec<u8>, UdpFrameError> {
 /// UDP 数据面每个包都要发一帧，逐包新建 `Vec` 等于给高 pps 场景平白加一次分配 +
 /// 一次拷贝；调用方持有一个 scratch 反复用，只付拷贝这一次。
 pub fn encode_udp_frame_into(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), UdpFrameError> {
+    check_udp_payload(payload)?;
+    out.clear();
+    push_udp_frame(out, payload);
+    Ok(())
+}
+
+/// 把 `[len u16 BE][payload]` 追加到缓冲末尾（不清空）
+///
+/// 供写合并使用：一帧一帧追加后一次写出，流上仍是连续排列的 `[len][payload]`，
+/// 与逐包写完全兼容；校验口径与 [`encode_udp_frame_into`] 一致。
+pub fn append_udp_frame(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), UdpFrameError> {
+    check_udp_payload(payload)?;
+    push_udp_frame(out, payload);
+    Ok(())
+}
+
+fn check_udp_payload(payload: &[u8]) -> Result<(), UdpFrameError> {
     if payload.is_empty() {
         return Err(UdpFrameError::Empty);
     }
     if payload.len() > UDP_MAX_PAYLOAD {
         return Err(UdpFrameError::TooLarge);
     }
-    out.clear();
+    Ok(())
+}
+
+fn push_udp_frame(out: &mut Vec<u8>, payload: &[u8]) {
     out.reserve(UDP_FRAME_LEN + payload.len());
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(payload);
-    Ok(())
 }
 
 /// 解析 UDP 分帧头，返回载荷长度
@@ -587,6 +606,35 @@ mod tests {
             Err(UdpFrameError::Empty)
         );
         assert_eq!(scratch, encode_udp_frame(b"hi").unwrap());
+    }
+
+    /// 写合并：多帧追加到同一缓冲后仍按顺序逐帧可解，非法载荷不污染已有缓冲
+    #[test]
+    fn append_udp_frame_keeps_order_and_rejects_bad_payload() {
+        let mut scratch = Vec::new();
+        append_udp_frame(&mut scratch, b"one").unwrap();
+        append_udp_frame(&mut scratch, b"two!").unwrap();
+        assert_eq!(
+            scratch,
+            [
+                encode_udp_frame(b"one").unwrap(),
+                encode_udp_frame(b"two!").unwrap()
+            ]
+            .concat()
+        );
+        assert_eq!(
+            append_udp_frame(&mut scratch, &[]),
+            Err(UdpFrameError::Empty)
+        );
+        assert_eq!(
+            append_udp_frame(&mut scratch, &vec![0u8; UDP_MAX_PAYLOAD + 1]),
+            Err(UdpFrameError::TooLarge)
+        );
+        // 非法追加失败后不得留下半截帧字节
+        assert_eq!(
+            scratch.len(),
+            encode_udp_frame(b"one").unwrap().len() + encode_udp_frame(b"two!").unwrap().len()
+        );
     }
 
     #[test]

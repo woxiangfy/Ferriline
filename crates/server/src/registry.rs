@@ -428,20 +428,31 @@ impl Registry {
         let (session_id, session, limit, routed) = {
             let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
             let slots = map.get(&client_id).ok_or(PickError::Offline)?;
-            let candidates: Vec<&SessionSlot> = slots
-                .iter()
-                .filter(|slot| !exclude.contains(&slot.info.session_id))
-                .collect();
-            if candidates.is_empty() {
+            // 不分配候选 Vec：先数可用数，再按选路策略直接取第 k 个（排除列表通常为空）
+            let available = if exclude.is_empty() {
+                slots.len()
+            } else {
+                slots
+                    .iter()
+                    .filter(|slot| !exclude.contains(&slot.info.session_id))
+                    .count()
+            };
+            if available == 0 {
                 return Err(PickError::Offline);
             }
-            let picked = match self.selection() {
+            let index = match self.selection() {
                 Selection::PrimaryBackup => 0,
-                Selection::RoundRobin => {
-                    self.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len()
-                }
+                Selection::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed) % available,
             };
-            let slot = candidates.get(picked).ok_or(PickError::Offline)?;
+            let slot = if exclude.is_empty() {
+                slots.get(index)
+            } else {
+                slots
+                    .iter()
+                    .filter(|slot| !exclude.contains(&slot.info.session_id))
+                    .nth(index)
+            }
+            .ok_or(PickError::Offline)?;
             (
                 slot.info.session_id,
                 Arc::clone(&slot.session),

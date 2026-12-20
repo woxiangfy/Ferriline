@@ -211,7 +211,8 @@ pub(super) struct TunnelEntry {
 /// 替换时按 id 保留计数句柄，避免每次配置推送都把累计字节清零。
 #[derive(Clone)]
 pub(super) struct TunnelTable {
-    pub(super) inner: Arc<StdRwLock<HashMap<u32, TunnelEntry>>>,
+    /// 条目以 `Arc` 持有：逐流 `get` 只加一次引用计数，不逐个克隆 `TunnelDef` 的字符串
+    pub(super) inner: Arc<StdRwLock<HashMap<u32, Arc<TunnelEntry>>>>,
     /// 服务端下发的策略（目标白名单 / 允许的类型），数据面强制执行；
     /// 以编译后的 `Arc` 快照供数据面热路径读取（单次读锁 + 指针克隆）
     policy: Arc<StdRwLock<Arc<CompiledPolicy>>>,
@@ -296,10 +297,10 @@ impl TunnelTable {
                     }
                     next.insert(
                         id,
-                        TunnelEntry {
+                        Arc::new(TunnelEntry {
                             def: def.clone(),
                             counters,
-                        },
+                        }),
                     );
                 }
                 Err(_) => tracing::warn!(tunnel_id = def.id, "隧道 id 超出 u32 范围，已忽略"),
@@ -314,7 +315,7 @@ impl TunnelTable {
         }
     }
 
-    pub(super) async fn get(&self, tunnel_id: u32) -> Option<TunnelEntry> {
+    pub(super) async fn get(&self, tunnel_id: u32) -> Option<Arc<TunnelEntry>> {
         self.inner
             .read()
             .unwrap_or_else(|err| err.into_inner())

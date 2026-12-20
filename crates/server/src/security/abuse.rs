@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::Settings;
@@ -14,6 +15,9 @@ use super::Settings;
 #[derive(Debug)]
 pub struct AbuseGuard {
     inner: Mutex<HashMap<IpAddr, Window>>,
+    /// 是否存在尚未过期的封禁：为 `false` 时 `is_blocked` 直接返回，不取全局锁。
+    /// 没有封禁的常态下（绝大多数准入）这就是整个判定成本。
+    has_active_block: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +34,7 @@ impl AbuseGuard {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            has_active_block: AtomicBool::new(false),
         }
     }
 
@@ -39,12 +44,16 @@ impl AbuseGuard {
 
     /// 是否处于封禁期
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
+        if !self.has_active_block.load(Ordering::Acquire) {
+            return false;
+        }
         let mut map = self.lock();
         let Some(window) = map.get_mut(&ip) else {
             return false;
         };
+        let now = Instant::now();
         match window.blocked_until {
-            Some(until) if until > Instant::now() => true,
+            Some(until) if until > now => true,
             Some(_) => {
                 window.blocked_until = None;
                 false
@@ -73,6 +82,7 @@ impl AbuseGuard {
         if window.fails.len() >= settings.fail_threshold as usize {
             window.fails.clear();
             window.blocked_until = Some(now + Duration::from_secs(settings.block_secs as u64));
+            self.has_active_block.store(true, Ordering::Release);
             return true;
         }
         false
@@ -118,6 +128,10 @@ impl AbuseGuard {
                 .any(|at| now.duration_since(*at) <= Duration::from_secs(60));
             blocked || recent_fails || recent_probes
         });
+        let any_blocked = map
+            .values()
+            .any(|window| window.blocked_until.is_some_and(|until| until > now));
+        self.has_active_block.store(any_blocked, Ordering::Release);
     }
 
     /// 已封禁 IP 数
@@ -132,6 +146,7 @@ impl AbuseGuard {
     /// 清空全部状态（策略热更新后调用）
     pub fn clear(&self) {
         self.lock().clear();
+        self.has_active_block.store(false, Ordering::Release);
     }
 }
 
@@ -172,6 +187,31 @@ mod tests {
         for _ in 0..10 {
             assert!(!guard.record_failure(ip, &settings));
         }
+        assert!(!guard.is_blocked(ip));
+    }
+
+    /// 封禁状态与快路径标志必须同源：clear / prune 之后无封禁，is_blocked 直接放行
+    #[test]
+    fn block_fast_path_resets_on_clear_and_prune() {
+        let guard = AbuseGuard::new();
+        let mut settings = Preset::Balanced.baseline();
+        settings.fail_threshold = 1;
+        settings.block_secs = 600;
+        let ip: IpAddr = "203.0.113.12".parse().unwrap();
+        // 无封禁时直接走快路径
+        assert!(!guard.is_blocked(ip));
+        assert!(guard.record_failure(ip, &settings));
+        assert!(guard.is_blocked(ip));
+        guard.clear();
+        assert!(!guard.is_blocked(ip));
+        assert_eq!(guard.blocked_count(), 0);
+
+        // 过期封禁在 prune 时被清掉，快路径标志随之复位
+        let mut zero = settings;
+        zero.block_secs = 0;
+        assert!(guard.record_failure(ip, &zero));
+        assert!(!guard.is_blocked(ip), "0 秒封禁应立即过期");
+        guard.prune(&zero);
         assert!(!guard.is_blocked(ip));
     }
 

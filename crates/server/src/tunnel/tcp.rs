@@ -557,10 +557,16 @@ pub(super) async fn forward(
         let tunnel_id = u32::try_from(ctx.shared.tunnel_id).context("隧道 id 超出 u32 范围")?;
         // 真实来源地址随流头下发：客户端据此在连上内网目标后写一段 PROXY 前缀。
         // `local_addr` 是访客实际连到的地址（NAT 后也准确），失败时退回监听端口。
-        let local = public
-            .local_addr()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)));
-        let head = StreamHead::tcp(tunnel_id, ctx.shared.policy.proxy_mode(), peer, local).encode();
+        // PROXY 关闭时流头不带地址，省掉这次系统调用。
+        let proxy = ctx.shared.policy.proxy_mode();
+        let local = if proxy == frl_proto::stream::ProxyMode::None {
+            SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port))
+        } else {
+            public
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)))
+        };
+        let head = StreamHead::tcp(tunnel_id, proxy, peer, local).encode();
         // 选路 + 配额 + 开流 + 写流头：失败会摘除坏会话并换另一条重试一次。
         // 此处失败都还没写出任何业务字节，因此能安全重试；对应原因计入 dropped。
         let (tunnel, _slot) =

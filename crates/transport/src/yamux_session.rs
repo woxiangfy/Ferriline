@@ -428,6 +428,13 @@ const MAX_NUM_STREAMS: usize = 16_384;
 /// yamux 单流初始接收窗口（库内 `DEFAULT_CREDIT`）
 const STREAM_CREDIT: usize = 256 * 1024;
 
+/// 单帧发送切分大小：对齐 relay 的自适应缓冲上限（库默认 16 KiB）
+///
+/// yamux 每个数据帧按 header(12B) + body 两次 `poll_write` 写出，body 超过该值会再切。
+/// 取 32 KiB 让大流每 32 KiB 只产生一组帧/WS 消息/TLS 记录，同时仍小于 WS 单消息
+/// 64 KiB 上限（`ws::MAX_FRAME`），不会把承载打爆。
+const SPLIT_SEND_SIZE: usize = 32 * 1024;
+
 /// 默认 yamux 配置：连接级接收窗口上限留出 2× 余量
 ///
 /// 一条公网连接 = 一条 yamux 流，所以流上限直接决定「单客户端能同时承载多少连接」。
@@ -444,6 +451,7 @@ pub fn default_config() -> Config {
     let mut config = Config::default();
     config.set_max_connection_receive_window(Some(MAX_NUM_STREAMS * STREAM_CREDIT * 2));
     config.set_max_num_streams(MAX_NUM_STREAMS);
+    config.set_split_send_size(SPLIT_SEND_SIZE);
     config
 }
 

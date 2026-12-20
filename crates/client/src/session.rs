@@ -11,7 +11,7 @@ use frl_proto::msg::{
 };
 use frl_proto::stream::{
     ProxyMode, STREAM_ADDR_MAX_LEN, STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN,
-    UDP_MAX_PAYLOAD, decode_udp_len, encode_udp_frame_into,
+    UDP_MAX_PAYLOAD, append_udp_frame, decode_udp_len,
 };
 use frl_proto::{DEAD_AFTER_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
 use frl_transport::{Mode, YamuxSession, frameio, tls};

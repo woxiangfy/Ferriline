@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -38,8 +39,8 @@ fn ws_error(err: tokio_tungstenite::tungstenite::Error) -> io::Error {
 /// 把 WebSocket 消息流适配成 tokio 双向字节流
 pub struct WsStream<S> {
     inner: WebSocketStream<S>,
-    /// 已收到但还没被读走的消息载荷
-    buffer: Vec<u8>,
+    /// 已收到但还没被读走的消息载荷（直接持有 `Bytes`，不再逐消息拷成 `Vec`）
+    buffer: Bytes,
     offset: usize,
 }
 
@@ -47,7 +48,7 @@ impl<S> WsStream<S> {
     fn new(inner: WebSocketStream<S>) -> Self {
         Self {
             inner,
-            buffer: Vec::new(),
+            buffer: Bytes::new(),
             offset: 0,
         }
     }
@@ -70,12 +71,12 @@ where
                 this.offset += take;
                 return Poll::Ready(Ok(()));
             }
-            this.buffer.clear();
+            this.buffer = Bytes::new();
             this.offset = 0;
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => {
-                    // 0.30 起 binary 载荷是 `Bytes`，这里转成 `Vec<u8>` 便于按偏移切分
-                    this.buffer = data.to_vec();
+                    // 0.30 起 binary 载荷是 `Bytes`，直接按引用零拷贝切片消费
+                    this.buffer = data;
                 }
                 // 协议只走 binary；文本帧视为噪声跳过，控制帧由库处理
                 Poll::Ready(Some(Ok(Message::Text(_))))

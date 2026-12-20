@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use frl_proto::stream::{
-    StreamHead, StreamKind, UDP_FRAME_LEN, UDP_MAX_PAYLOAD, decode_udp_len, encode_udp_frame_into,
+    StreamHead, StreamKind, UDP_FRAME_LEN, UDP_MAX_PAYLOAD, append_udp_frame, decode_udp_len,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -30,6 +30,11 @@ use crate::tunnel::{
 const JANITOR_INTERVAL: Duration = Duration::from_secs(1);
 /// 单会话发送队列长度，满即丢包（UDP 没有重传语义，积压只会放大延迟）
 const SESSION_QUEUE: usize = 256;
+/// UDP 写合并阈值：一次 `write_all` 最多攒这么多成帧字节
+///
+/// 队列里已经就绪的包并成一段连续 `[len][payload]` 写出，流格式与逐包写一致，
+/// 只是减少 yamux 帧、TLS 记录与系统调用次数；不等待、不延时。
+const UDP_WRITE_BATCH: usize = 64 * 1024;
 /// 每会话复用的空闲载荷缓冲个数
 const POOL_SPARE_MAX: usize = 8;
 /// 超过这个容量（约 16 KiB）的缓冲不再回池，避免大包把每会话内存钉在高位
@@ -132,43 +137,32 @@ impl VecPool {
     }
 }
 
+/// 每包快路径要用的会话句柄（收进一份 `Arc`：每包只做一次引用计数）
+///
+/// 早先每包为 tx / stats / last_active / verdict / pool 各克隆一次 `Arc`（5 次原子加），
+/// 现在统一挂在 `SessionInner` 下，热路径取句柄只克隆一个 `Arc`。
+struct SessionInner {
+    tx: mpsc::Sender<Vec<u8>>,
+    stats: UdpStats,
+    last_active: AtomicU64,
+    /// 来源判定缓存（随策略/库代际校验）
+    verdict: VerdictCache,
+    /// 发送载荷缓冲池
+    pool: VecPool,
+}
+
+type SessionHandle = Arc<SessionInner>;
+
 /// 会话表条目
 struct Session {
     /// 区分同一源地址的先后会话，避免旧任务把新会话删掉
     epoch: u64,
-    tx: mpsc::Sender<Vec<u8>>,
-    last_active: Arc<AtomicU64>,
-    stats: Arc<UdpStats>,
+    inner: SessionHandle,
     started_at: i64,
-    /// 来源判定缓存（随策略/库代际校验）
-    verdict: Arc<VerdictCache>,
-    /// 发送载荷缓冲池
-    pool: Arc<VecPool>,
     /// 在途会话计数：随条目移除自动减一
     _guard: ActiveGuard,
     /// 并发流配额：随条目移除自动归还（本机归属没有客户端会话，因此没有配额）
     _stream_slot: Option<StreamSlot>,
-}
-
-/// 每包快路径从会话表取出的一组句柄（拿到即释放会话表读锁）
-struct SessionHandle {
-    tx: mpsc::Sender<Vec<u8>>,
-    stats: Arc<UdpStats>,
-    last_active: Arc<AtomicU64>,
-    verdict: Arc<VerdictCache>,
-    pool: Arc<VecPool>,
-}
-
-impl SessionHandle {
-    fn of(session: &Session) -> Self {
-        Self {
-            tx: session.tx.clone(),
-            stats: Arc::clone(&session.stats),
-            last_active: Arc::clone(&session.last_active),
-            verdict: Arc::clone(&session.verdict),
-            pool: Arc::clone(&session.pool),
-        }
-    }
 }
 
 /// 起一条「崩溃能自愈」的 UDP 收包任务
@@ -382,10 +376,10 @@ fn lookup_session(
 ) -> Option<SessionHandle> {
     let map = sessions.read().unwrap_or_else(|err| err.into_inner());
     let session = map.get(&peer)?;
-    if session.tx.is_closed() {
+    if session.inner.tx.is_closed() {
         return None;
     }
-    Some(SessionHandle::of(session))
+    Some(Arc::clone(&session.inner))
 }
 
 /// 当前来源判定的缓存键（三次原子读）
@@ -495,8 +489,8 @@ async fn create_session(
     {
         let mut map = run.sessions.write().unwrap_or_else(|err| err.into_inner());
         if let Some(session) = map.get(&peer) {
-            if !session.tx.is_closed() {
-                let handle = SessionHandle::of(session);
+            if !session.inner.tx.is_closed() {
+                let handle = Arc::clone(&session.inner);
                 // 预检窗口内别人刚登记了会话：首包转交给它，别静默丢掉
                 if let Some(packet) = first_packet {
                     let _ = handle.tx.try_send(packet);
@@ -512,13 +506,10 @@ async fn create_session(
         }
     }
 
-    let cache = Arc::new(StdRwLock::new(CachedVerdict { key, verdict }));
-    let pool = Arc::new(VecPool::default());
-
     // 以下建流全部在锁外：单会话建流慢（客户端离目标远、目标不可达）不再拖住
     // 整条隧道的收包与 janitor —— 这是 F4 的修复点。
     if shared.local {
-        return local_session(run, peer, cache, pool, first_packet).await;
+        return local_session(run, peer, key, verdict, first_packet).await;
     }
     let Ok(tunnel_id) = u32::try_from(shared.tunnel_id) else {
         tracing::warn!(tunnel_id = shared.tunnel_id, "隧道 id 超出 u32 范围");
@@ -558,19 +549,10 @@ async fn create_session(
 
     let session_id = shared.tunnel_id;
     let NewSession {
-        tx,
+        inner,
         mut rx,
-        stats,
-        last_active,
         epoch: session_epoch,
-    } = match insert_session(
-        run,
-        peer,
-        Some(stream_slot),
-        Arc::clone(&cache),
-        Arc::clone(&pool),
-        first_packet,
-    ) {
+    } = match insert_session(run, peer, Some(stream_slot), key, verdict, first_packet) {
         Some(Inserted::New(session)) => session,
         // 并发建流时别人已经插好一条：复用它，自己这条流直接丢弃（对端会看到 FIN）
         Some(Inserted::Existing(handle)) => {
@@ -593,23 +575,47 @@ async fn create_session(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // 写：公网包 → 隧道流
-    let writer_pool = Arc::clone(&pool);
+    // 写：公网包 → 隧道流（队列里已就绪的包合并成一段连续帧一次写出）
+    let writer_inner = Arc::clone(&inner);
     tokio::spawn(async move {
         // 复用一块成帧缓冲；载荷缓冲编码完即回池，避免每包一次分配
-        let mut frame = Vec::new();
-        while let Some(payload) = rx.recv().await {
-            let encoded = encode_udp_frame_into(&mut frame, &payload);
-            writer_pool.put(payload);
-            match encoded {
-                Ok(()) => {
-                    if writer.write_all(&frame).await.is_err() {
+        let mut frame = Vec::with_capacity(UDP_WRITE_BATCH);
+        while let Some(first) = rx.recv().await {
+            frame.clear();
+            if let Err(err) = append_udp_frame(&mut frame, &first) {
+                writer_inner.pool.put(first);
+                tracing::debug!(tunnel_id = session_id, error = %err, "UDP 包编码失败，已丢弃");
+                continue;
+            }
+            writer_inner.pool.put(first);
+            // 写合并：只排空已入队的包，不等待、不增加延迟；流上仍是连续的
+            // `[len][payload]`，与逐包写协议兼容
+            let mut closed = false;
+            while frame.len() < UDP_WRITE_BATCH {
+                match rx.try_recv() {
+                    Ok(payload) => {
+                        let encoded = append_udp_frame(&mut frame, &payload);
+                        writer_inner.pool.put(payload);
+                        if let Err(err) = encoded {
+                            tracing::debug!(
+                                tunnel_id = session_id,
+                                error = %err,
+                                "UDP 包编码失败，已丢弃"
+                            );
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closed = true;
                         break;
                     }
                 }
-                Err(err) => {
-                    tracing::debug!(tunnel_id = session_id, error = %err, "UDP 包编码失败，已丢弃");
-                }
+            }
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+            if closed {
+                break;
             }
         }
         let _ = writer.shutdown().await;
@@ -618,7 +624,7 @@ async fn create_session(
     // 读：目标回包 → 公网源地址；结束时回收会话
     {
         let socket = Arc::clone(&run.socket);
-        let stats = Arc::clone(&stats);
+        let reader_inner = Arc::clone(&inner);
         let sessions = Arc::clone(&run.sessions);
         let ctx = Arc::clone(ctx);
         tokio::spawn(async move {
@@ -643,20 +649,17 @@ async fn create_session(
                     break;
                 }
                 // 发送成功才结算：口径与收包侧、TCP 侧一致
-                stats.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                reader_inner
+                    .stats
+                    .bytes_out
+                    .fetch_add(len as u64, Ordering::Relaxed);
                 ctx.shared.counters.add_out(len as u64);
             }
             finish_session(&ctx.shared, &sessions, peer, session_epoch);
         });
     }
 
-    Some(SessionHandle {
-        tx,
-        stats,
-        last_active,
-        verdict: cache,
-        pool,
-    })
+    Some(inner)
 }
 
 /// 本机归属的会话：上游换成 connected UDP socket，其余与会话表口径完全一致
@@ -668,8 +671,8 @@ async fn create_session(
 async fn local_session(
     run: &Arc<UdpRuntime>,
     peer: SocketAddr,
-    cache: Arc<VerdictCache>,
-    pool: Arc<VecPool>,
+    key: VerdictKey,
+    verdict: SourceVerdict,
     first_packet: Option<Vec<u8>>,
 ) -> Option<SessionHandle> {
     let ctx = &run.ctx;
@@ -692,19 +695,10 @@ async fn local_session(
         return None;
     }
     let NewSession {
-        tx,
+        inner,
         mut rx,
-        stats,
-        last_active,
         epoch: session_epoch,
-    } = match insert_session(
-        run,
-        peer,
-        None,
-        Arc::clone(&cache),
-        Arc::clone(&pool),
-        first_packet,
-    ) {
+    } = match insert_session(run, peer, None, key, verdict, first_packet) {
         Some(Inserted::New(session)) => session,
         // 并发建连时别人已经插好一条：复用它，自己这条到目标的连接随作用域丢弃
         Some(Inserted::Existing(handle)) => return Some(handle),
@@ -725,11 +719,11 @@ async fn local_session(
     {
         let target = Arc::clone(&target);
         let stop = stop.clone();
-        let pool = Arc::clone(&pool);
+        let inner = Arc::clone(&inner);
         tokio::spawn(async move {
             while let Some(payload) = rx.recv().await {
                 let sent = target.send(&payload).await.is_ok();
-                pool.put(payload);
+                inner.pool.put(payload);
                 if !sent {
                     break;
                 }
@@ -743,7 +737,7 @@ async fn local_session(
         let socket = Arc::clone(&run.socket);
         let sessions = Arc::clone(&run.sessions);
         let ctx = Arc::clone(ctx);
-        let stats = Arc::clone(&stats);
+        let stats = Arc::clone(&inner);
         tokio::spawn(async move {
             // 回包缓冲按 UDP 单包上限预置：`recv` 截断是静默的，不能靠按需增长发现
             let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
@@ -758,7 +752,10 @@ async fn local_session(
                 if socket.send_to(&reply[..len], peer).await.is_err() {
                     break;
                 }
-                stats.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                stats
+                    .stats
+                    .bytes_out
+                    .fetch_add(len as u64, Ordering::Relaxed);
                 ctx.shared.counters.add_out(len as u64);
             }
             stop.cancel();
@@ -766,21 +763,13 @@ async fn local_session(
         });
     }
 
-    Some(SessionHandle {
-        tx,
-        stats,
-        last_active,
-        verdict: cache,
-        pool,
-    })
+    Some(inner)
 }
 
-/// 一条刚登记进会话表的新会话：通道与计数交给调用方去接上下游
+/// 一条刚登记进会话表的新会话：共享句柄与上行接收端交给调用方去接上下游
 struct NewSession {
-    tx: mpsc::Sender<Vec<u8>>,
+    inner: SessionHandle,
     rx: mpsc::Receiver<Vec<u8>>,
-    stats: Arc<UdpStats>,
-    last_active: Arc<AtomicU64>,
     epoch: u64,
 }
 
@@ -801,21 +790,19 @@ fn insert_session(
     run: &Arc<UdpRuntime>,
     peer: SocketAddr,
     stream_slot: Option<StreamSlot>,
-    verdict: Arc<VerdictCache>,
-    pool: Arc<VecPool>,
+    key: VerdictKey,
+    verdict: SourceVerdict,
     first_packet: Option<Vec<u8>>,
 ) -> Option<Inserted> {
     let ctx = &run.ctx;
     let shared: &TunnelShared = &ctx.shared;
     let (tx, rx) = mpsc::channel::<Vec<u8>>(SESSION_QUEUE);
-    let stats = Arc::new(UdpStats::default());
-    let last_active = Arc::new(AtomicU64::new(now_ms() as u64));
     let session_epoch = run.epoch.fetch_add(1, Ordering::Relaxed) + 1;
     let max_conns = shared.max_conns.load(Ordering::Relaxed);
     let mut map = run.sessions.write().unwrap_or_else(|err| err.into_inner());
     if let Some(existing) = map.get(&peer) {
-        if !existing.tx.is_closed() {
-            let handle = SessionHandle::of(existing);
+        if !existing.inner.tx.is_closed() {
+            let handle = Arc::clone(&existing.inner);
             // 并发建会话时别人先登记成功：把首包转交给已有会话，避免丢掉首个包
             if let Some(packet) = first_packet {
                 let _ = handle.tx.try_send(packet);
@@ -844,26 +831,27 @@ fn insert_session(
     if let Some(packet) = first_packet {
         let _ = tx.try_send(packet);
     }
+    let inner = Arc::new(SessionInner {
+        tx: tx.clone(),
+        stats: UdpStats::default(),
+        last_active: AtomicU64::new(now_ms() as u64),
+        verdict: StdRwLock::new(CachedVerdict { key, verdict }),
+        pool: VecPool::default(),
+    });
     map.insert(
         peer,
         Session {
             epoch: session_epoch,
-            tx: tx.clone(),
-            last_active: Arc::clone(&last_active),
-            stats: Arc::clone(&stats),
+            inner: Arc::clone(&inner),
             started_at: now_ms(),
-            verdict,
-            pool,
             _guard: slot.into_active(),
             _stream_slot: stream_slot,
         },
     );
     drop(map);
     Some(Inserted::New(NewSession {
-        tx,
+        inner,
         rx,
-        stats,
-        last_active,
         epoch: session_epoch,
     }))
 }
@@ -889,8 +877,9 @@ async fn janitor_loop(run: Arc<UdpRuntime>) {
             let map = run.sessions.read().unwrap_or_else(|err| err.into_inner());
             map.iter()
                 .filter(|(_, session)| {
-                    session.tx.is_closed()
-                        || now.saturating_sub(session.last_active.load(Ordering::Relaxed)) > idle_ms
+                    session.inner.tx.is_closed()
+                        || now.saturating_sub(session.inner.last_active.load(Ordering::Relaxed))
+                            > idle_ms
                 })
                 .map(|(peer, session)| (*peer, session.epoch))
                 .collect()
@@ -923,8 +912,8 @@ fn finish_session(
             remote: shown.to_string(),
             started_at: session.started_at,
             ended_at: now_ms(),
-            bytes_in: session.stats.bytes_in.load(Ordering::Relaxed) as i64,
-            bytes_out: session.stats.bytes_out.load(Ordering::Relaxed) as i64,
+            bytes_in: session.inner.stats.bytes_in.load(Ordering::Relaxed) as i64,
+            bytes_out: session.inner.stats.bytes_out.load(Ordering::Relaxed) as i64,
             error: None,
             stage: crate::store::STAGE_CONN,
         });

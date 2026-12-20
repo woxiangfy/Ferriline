@@ -139,12 +139,17 @@ pub(super) async fn forward(
     let Ok(tunnel_id) = u32::try_from(ctx.shared.tunnel_id) else {
         return (0, 0, false, Err(anyhow!("隧道 id 超出 u32 范围")));
     };
-    // 与远端路径同一套地址：访客实际连到的地址（NAT 后也准确），失败时退回监听端口
-    let local = public
-        .local_addr()
-        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)));
-    let prefix =
-        StreamHead::tcp(tunnel_id, ctx.shared.policy.proxy_mode(), peer, local).proxy_prefix();
+    // 与远端路径同一套地址：访客实际连到的地址（NAT 后也准确），失败时退回监听端口；
+    // PROXY 关闭时不取 `local_addr`（前缀本就不含地址）
+    let proxy = ctx.shared.policy.proxy_mode();
+    let local = if proxy == frl_proto::stream::ProxyMode::None {
+        SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port))
+    } else {
+        public
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], ctx.shared.public_port)))
+    };
+    let prefix = StreamHead::tcp(tunnel_id, proxy, peer, local).proxy_prefix();
     if let Some(prefix) = prefix
         && let Err(err) = upstream.write_all(&prefix).await
     {

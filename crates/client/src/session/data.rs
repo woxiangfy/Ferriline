@@ -14,6 +14,11 @@ static STREAM_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 上次输出失败 warn 的墙上时间（ms）；0 = 尚未输出
 static LAST_STREAM_FAIL_WARN_MS: AtomicI64 = AtomicI64::new(0);
 
+/// UDP 写合并阈值：一次 `write_all` 最多攒这么多成帧字节
+///
+/// 达到阈值后先写出，再继续下一批；单批超过阈值的最后一个包照常并入（不拆包）。
+const UDP_WRITE_BATCH: usize = 64 * 1024;
+
 /// 记录一条数据流失败：同窗口只打首条 warn（带累计条数），其余降为 debug
 ///
 /// 早先每条失败流都 `warn!`（目标不可达 / 白名单拒绝 / PROXY 模式不符都会走到），
@@ -335,17 +340,38 @@ pub(super) async fn handle_udp_stream(
             // 回包缓冲按 UDP 单包上限预置（`recv` 截断是静默的，不能靠按需增长发现超长包），
             // 但成帧缓冲复用一块，避免每个包一次分配 + 一次拷贝
             let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
-            let mut frame = Vec::new();
+            let mut frame = Vec::with_capacity(UDP_WRITE_BATCH);
             loop {
                 let len = match socket.recv(&mut reply).await {
                     Ok(len) => len,
                     Err(_) => return,
                 };
-                let Ok(()) = encode_udp_frame_into(&mut frame, &reply[..len]) else {
-                    continue;
-                };
-                counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
-                if writer.write_all(&frame).await.is_err() {
+                frame.clear();
+                if append_udp_frame(&mut frame, &reply[..len]).is_ok() {
+                    counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                }
+                // 写合并：把 socket 接收缓冲里已经就绪的回包并进同一段连续帧再写一次，
+                // 流上格式仍是 `[len][payload]` 连续排列，减少帧/TLS 记录/系统调用次数。
+                // `try_recv` 只排空已就绪数据，不额外等待，不增加延迟。
+                let mut failed = false;
+                while frame.len() < UDP_WRITE_BATCH {
+                    match socket.try_recv(&mut reply) {
+                        Ok(len) => {
+                            if append_udp_frame(&mut frame, &reply[..len]).is_ok() {
+                                counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if !frame.is_empty() && writer.write_all(&frame).await.is_err() {
+                    return;
+                }
+                if failed {
                     return;
                 }
             }
