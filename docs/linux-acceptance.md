@@ -80,3 +80,38 @@
 
 `0.1.18` 三平台产物齐备、门禁与全量 e2e 全绿，满足对外发布条件；已知缺口与 `0.1.17` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.19（2026-12-20）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.19`（`Cargo.toml` workspace version 0.1.19，测试基线 516 passed / 6 ignored）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `78801d0`：fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `50634639884` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `50634639664` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+| Linux 侧转发与承载复核（固定 VM：fmt / clippy / test 518 passed，`tcp-e2e.sh` 的 `tls` / `wss` / `httpupgrade` 各 4 MiB × 4 连接校验一致） | 见 `docs/changes/2026-12-20.md` | 通过 |
+
+### 覆盖范围增量
+
+- 本版无功能新增，仅热路径运行时消耗优化、承载层写合并、短连接固定开销与基准脚本口径调整；
+  无新增迁移、无协议 / 配置 / REST / CLI 契约变更，因此未单独触发手动全量 E2E（由每日全量
+  与固定 VM 三承载 `tcp-e2e.sh` 覆盖）。写合并与短连接改造的收益同机 A/B 数据见
+  `docs/performance-and-stability.md` §4.1。
+
+### 产物
+
+- `frl-0.1.19-x86_64-unknown-linux-gnu.tar.gz`（15,413,462 B）
+- `frl-0.1.19-x86_64-unknown-linux-musl.tar.gz`（15,612,568 B）
+- `frl-0.1.19-x86_64-pc-windows-msvc.tar.gz`（15,446,418 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.19` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.18` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
