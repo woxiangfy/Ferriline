@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use crate::Error;
 
 /// 单帧/单消息上限（5.10 契约：WS 用 binary 帧，单帧 ≤ 64 KiB）
-const MAX_FRAME: usize = 64 * 1024;
+pub(crate) const MAX_FRAME: usize = 64 * 1024;
 
 fn ws_config() -> WebSocketConfig {
     // 0.30 起 `WebSocketConfig` 为 `#[non_exhaustive]`，只能走 builder

@@ -308,7 +308,12 @@ impl YamuxSession {
         let activity = Arc::new(AtomicU64::new(mono_ms()));
         let conn = Connection::new(
             Activity {
-                inner: io,
+                // 写合并：yamux 每写一帧把 header(12B) 与 body 拆成两次 `poll_write`，
+                // 且每帧末尾都会调 `poll_flush`。BufWriter 只在 `poll_flush`（或缓冲满）时
+                // 真正写出，于是 header+body 合成一次底层写——WS 只发一条消息、TLS 少一条
+                // 小记录、底层少一次 write syscall。控制帧（ping/pong/窗口更新/FIN）与关闭
+                // 路径照常在同一轮 flush，不增加等待；`poll_shutdown` 也先 flush 再关闭。
+                inner: tokio::io::BufWriter::with_capacity(WRITE_COALESCE_CAPACITY, io),
                 last_read: Arc::clone(&activity),
             }
             .compat(),
@@ -430,10 +435,19 @@ const STREAM_CREDIT: usize = 256 * 1024;
 
 /// 单帧发送切分大小：对齐 relay 的自适应缓冲上限（库默认 16 KiB）
 ///
-/// yamux 每个数据帧按 header(12B) + body 两次 `poll_write` 写出，body 超过该值会再切。
-/// 取 32 KiB 让大流每 32 KiB 只产生一组帧/WS 消息/TLS 记录，同时仍小于 WS 单消息
-/// 64 KiB 上限（`ws::MAX_FRAME`），不会把承载打爆。
+/// yamux 每个数据帧按 header(12B) + body 两次 `poll_write` 写出，body 超过该值会再切；
+/// 经 [`WRITE_COALESCE_CAPACITY`] 写合并后，一帧在底层承载上只产生一次写出（WS 一条消息）。
+/// 取 32 KiB 让大流每 32 KiB 只产生一组帧，同时仍小于 WS 单消息 64 KiB 上限
+/// （`ws::MAX_FRAME`），不会把承载打爆。
 const SPLIT_SEND_SIZE: usize = 32 * 1024;
+
+/// 写合并缓冲容量：必须容纳一帧 `header(12B) + body(≤ SPLIT_SEND_SIZE)`
+///
+/// 下限：大于 `SPLIT_SEND_SIZE + 12`，否则一帧仍会拆成两次底层写；
+/// 上限：小于 WS 单消息上限 [`crate::ws::MAX_FRAME`]（64 KiB），保证一次 flush 写出的
+/// 字节数能被 WS 承载整条装进一条 binary 消息。`BufWriter` 遇到超过容量的单次写会绕过
+/// 缓冲直写，而 yamux 单次 `poll_write` 最多 `SPLIT_SEND_SIZE`，不会触发绕过。
+const WRITE_COALESCE_CAPACITY: usize = SPLIT_SEND_SIZE + 8 * 1024;
 
 /// 默认 yamux 配置：连接级接收窗口上限留出 2× 余量
 ///
@@ -1514,6 +1528,123 @@ mod tests {
             tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
         let (server, _) = listener.accept().await.unwrap();
         (client.await.unwrap(), server)
+    }
+
+    /// 记录底层 `poll_write` 长度与 `poll_flush` 次数的包装，用于断言写合并生效
+    struct CountingWrite<S> {
+        inner: S,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        flushes: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for CountingWrite<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for CountingWrite<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &poll {
+                self.writes.lock().unwrap().push(*n);
+            }
+            poll
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// 写合并：一帧 yamux 数据的 12B 头与 32 KiB 体必须合成一次底层 `poll_write`
+    ///
+    /// 改动前 yamux 把 header 与 body 分两次 `poll_write`（WS 上两条消息、TLS 多一条小记录）；
+    /// 写合并缓冲应让一帧只产生一次底层写，且缓冲容量必须落在「装得下一帧、低于 WS 单消息上限」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn yamux_frame_header_and_body_are_coalesced() {
+        const {
+            assert!(
+                SPLIT_SEND_SIZE + 12 <= WRITE_COALESCE_CAPACITY,
+                "写合并缓冲必须装得下一帧 header+body"
+            );
+            assert!(
+                WRITE_COALESCE_CAPACITY < crate::ws::MAX_FRAME,
+                "一次 flush 不能让 WS 单条消息超过上限"
+            );
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = std::sync::Arc::new(AtomicUsize::new(0));
+        let client_io = CountingWrite {
+            inner: client_io,
+            writes: std::sync::Arc::clone(&writes),
+            flushes: std::sync::Arc::clone(&flushes),
+        };
+        let client = YamuxSession::new(client_io, Mode::Client, default_config());
+        let server = YamuxSession::new(server_io, Mode::Server, default_config());
+
+        let payload: Vec<u8> = (0..SPLIT_SEND_SIZE).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            let mut stream = client.open_stream().await.expect("建流失败");
+            stream.write_all(&payload).await.expect("写失败");
+            stream.flush().await.expect("flush 失败");
+            // 保持流与会话存活，避免 FIN/RST 控制帧混进本次断言的写记录
+            let _ = release_rx.await;
+            drop(stream);
+            drop(client);
+        });
+
+        let mut inbound = tokio::time::timeout(Duration::from_secs(3), server.accept_stream())
+            .await
+            .expect("accept 超时")
+            .expect("accept 失败");
+        let mut got = vec![0u8; SPLIT_SEND_SIZE];
+        tokio::time::timeout(Duration::from_secs(3), inbound.read_exact(&mut got))
+            .await
+            .expect("读超时")
+            .expect("读失败");
+        assert_eq!(got, expected);
+
+        let recorded = writes.lock().unwrap().clone();
+        assert!(
+            recorded.contains(&(SPLIT_SEND_SIZE + 12)),
+            "header(12B)+body({SPLIT_SEND_SIZE}B) 应合并为一次底层写，实际写长度: {recorded:?}"
+        );
+        // 12B 的独立写出是 yamux 的 Ping/Pong 等控制帧，属正常；关键是数据帧不能只有 body
+        assert!(
+            !recorded.contains(&SPLIT_SEND_SIZE),
+            "不应出现单独的 body 写出（header 未合并），实际写长度: {recorded:?}"
+        );
+        assert!(
+            flushes.load(Ordering::Relaxed) > 0,
+            "合并后的数据必须经由 flush 真正写出"
+        );
+
+        let _ = release_tx.send(());
+        writer.await.unwrap();
     }
 
     /// 回归测试：只建流不写数据时，对端不应收到任何东西（SYN 随首帧发出）

@@ -187,13 +187,18 @@
     服务端 UDP 写任务与客户端下行用 `try_recv` 排空已就绪包，按 ≤64 KiB 合并成一段连续
     `[len][payload]` 一次写出（新增 `frl_proto::stream::append_udp_frame` 及单测）；
     流上格式与逐包写完全一致，不增加等待延迟。
+  - **承载层写合并**：`YamuxSession` 的字节通道加 40 KiB `tokio::io::BufWriter` 写合并缓冲
+    （`WRITE_COALESCE_CAPACITY = SPLIT_SEND_SIZE + 8 KiB`：要装得下一帧 `12B header +
+    32 KiB body`，又必须低于 `ws::MAX_FRAME` 64 KiB）。yamux 每帧把 header/body 拆两次
+    `poll_write`、并在帧末调 `poll_flush`；缓冲只在 `poll_flush`（或缓冲满）时真正写出，
+    于是 header+body 合成一次底层写。口径修正：未合并时 32 KiB 帧在 WSS 上是 **2 条 WS 消息、
+    4 条 TLS 记录**（12B 头 1 条 + 32778B 体按 rustls 16 KiB 单记录上限拆 3 条）、2 次
+    `to_vec` 分配与立即 `poll_flush`；合并后是 1 条 WS 消息、**3 条 TLS 记录**
+    （32790B → 16384+16384+22）、1 次分配与 flush。控制帧（ping/pong/窗口更新/FIN）与
+    关闭路径照常当轮 flush，不增等待；覆盖 `tcp`/`tls`/`ws`/`wss`/`httpupgrade`
+    （`quic` 不经 yamux，无影响）。新增单测 `yamux_frame_header_and_body_are_coalesced`
+    断言数据帧为一次 `32780B` 写出且无单独 body 写出。
 - **待处理项（按当前基线重排，2026-12-20 复盘）**：
-  - **P0 承载层写合并**：yamux 写一帧把 header(12B) 与 body 拆成两次 `poll_write`，
-    `WsStream::poll_write` 每次 `to_vec()` + `start_send` + 立即 `poll_flush`——一个 32 KiB 帧
-    在 WSS 上产生 2 条 WS 消息、2 次掩码 XOR（客户端）、2 条 TLS 记录、2 次分配与 flush。
-    在承载层与 yamux 之间加有上限的写合并缓冲（建议 64–128 KiB），`poll_write` 只入缓冲，
-    由 yamux 每轮末尾的 `poll_flush` 触发真正写出；小控制帧与关闭路径照常 flush，不增等待。
-    原列「放最后」，按当前 WSS 基线改为后续第一项。
   - **P1 短连接固定成本**（当前约 0.12 ms/连接，两端合计）：
     - `relay.rs` 无条件对两侧 `tokio::io::split`（每连接 4 个 `Arc<Mutex<T>>` + 每块读写一次
       加锁）；`TcpStream` 侧可走 `into_split()`，需在调用点区分具体类型，提供接受已拆分两半的
@@ -222,8 +227,9 @@
     （由 §2.1 该行服务端+客户端 CPU 中位数换算）。
   - **不再补旧版本 A/B 对照**；每个改动在当前分支复跑 `perf.yml`，以单位 CPU 成本判断效果，
     吞吐仅作参考（共享 runner 宿主差异足以让墙钟吞吐变动数倍）。一次只验一项，避免混在一起。
-  - 覆盖缺口：本轮只有 `wss` 承载，`tls` / `ws` / `quic` / `tcp` 未测；WSS 写合并对
-    `tls`/`ws` 同样有意义，对 `quic` 无效。另 `SC_CONNS=2000` 整轮仅 0.11s、UDP 0.80s 也
+  - 覆盖缺口：本轮只有 `wss` 承载，`tls` / `ws` / `quic` / `tcp` 未测；写合并加在 yamux 通用
+    字节通道上，对 `tcp`/`tls`/`ws`/`wss`/`httpupgrade` 同样生效，对 `quic` 无效。
+    另 `SC_CONNS=2000` 整轮仅 0.11s、UDP 0.80s 也
     低于脚本注释的「~1s」分辨率目标，调整 `SC_CONNS` / `UDP_COUNT` 属口径变更，需同步脚本
     与本文后再改。
 - **验证**：本地只跑 fmt / clippy / test（`docs/changes/2026-12-20.md` 有计数）；Linux 端到端
