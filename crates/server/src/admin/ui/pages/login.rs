@@ -2,7 +2,7 @@
 //!
 //! 未登录时外壳（`ui/shell.html`）发现 `/api/auth/me` 401，就取 `/api/ui/login` 并用
 //! 同一个 Budding 运行时渲染这份 Schema：页面结构同样只来自服务端，不在外壳里手写表单。
-//! 登录成功后由宿主动作 `frl:reload` 整页重载，回到正常管理界面。
+//! 登录成功后由 Schema 里的内置 `refreshPage {reload:true}` 整页重载，回到正常管理界面。
 
 use serde_json::{Value, json};
 
@@ -30,10 +30,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                     .prop("actionsAlign", "end")
                     .prop(
                         "onSuccess",
-                        json!([{
-                            "type": "custom",
-                            "props": { "name": "frl:reload" }
-                        }]),
+                        json!([{ "type": "refreshPage", "props": { "reload": true } }]),
                     )
                     .body([
                         Node::new("input-text")
@@ -76,7 +73,8 @@ mod tests {
         assert_eq!(form["type"], "form");
         assert_eq!(form["props"]["api"]["method"], "POST");
         assert_eq!(form["props"]["api"]["url"], "/abc/api/auth/login");
-        assert_eq!(form["props"]["onSuccess"][0]["props"]["name"], "frl:reload");
+        assert_eq!(form["props"]["onSuccess"][0]["type"], "refreshPage");
+        assert_eq!(form["props"]["onSuccess"][0]["props"]["reload"], true);
 
         let fields = form["body"].as_array().expect("表单字段是数组");
         let names: Vec<&str> = fields

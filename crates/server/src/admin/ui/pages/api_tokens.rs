@@ -76,7 +76,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             Some("还没有 API 令牌"),
             vec![refresh_button(), create_button(ctx)],
         )
-        .prop("items", "${items}")
+        .data_exp_items("${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("api-tokens-table"),
@@ -132,9 +132,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                         "messages": { "validator": "至少选择一个 scope" },
                     }),
                 )
-                .prop(
-                    "items",
-                    json!([
+                .data_items(json!([
                         { "label": "health:read — 探活（GET /v1/healthz、/v1/readyz）", "value": "health:read" },
                         { "label": "metrics:read — 指标（GET /v1/metrics）", "value": "metrics:read" },
                         { "label": "tunnels:read — 隧道只读（列表、详情、来源名单）", "value": "tunnels:read" },
@@ -143,8 +141,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                         { "label": "audit:read — 审计日志只读（GET /v1/audit）", "value": "audit:read" },
                         { "label": "security:read — 全局安全只读（全局国家名单）", "value": "security:read" },
                         { "label": "security:write — 全局安全写（覆盖全局国家名单）", "value": "security:write" },
-                    ]),
-                )
+                    ]))
                 .prop(
                     "hint",
                     "按实体严格独立、不隐含：需要哪些就选哪些。同一实体的 write 不会自动带 read（如只勾 tunnels:write 不能读隧道列表）；需要先读后写请同时勾选对应 read 与 write。write 可启停隧道、改隧道来源名单与全局国家名单，请谨慎授予",
@@ -153,16 +150,13 @@ fn create_form(ctx: &UiCtx) -> Node {
                 .prop("name", "expires_in_days")
                 .prop("label", "有效期")
                 .prop("defaultValue", DEFAULT_EXPIRES_DAYS)
-                .prop(
-                    "items",
-                    json!([
+                .data_items(json!([
                         { "label": "90 天（默认）", "value": 90 },
                         { "label": "30 天", "value": 30 },
                         { "label": "180 天", "value": 180 },
                         { "label": "365 天", "value": 365 },
                         { "label": "长期有效（风险自担）", "value": 0 },
-                    ]),
-                )
+                    ]))
                 .prop("hint", "到期后令牌自动失效（401）；长期有效泄露后不会过期，只能手动吊销"),
         ])
         .content(
@@ -321,7 +315,7 @@ mod tests {
             .expect("scopes 字段");
         assert_eq!(scopes["type"], "select");
         assert_eq!(scopes["props"]["multiple"], true);
-        let values: Vec<&str> = scopes["props"]["items"]
+        let values: Vec<&str> = scopes["data"]["items"]
             .as_array()
             .unwrap()
             .iter()

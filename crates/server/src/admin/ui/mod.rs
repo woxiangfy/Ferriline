@@ -31,12 +31,12 @@ use super::{AdminState, ApiError};
 use ctx::UiCtx;
 use node::Node;
 
-/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.6/`）：外壳 `?v=` 与 ETag 都用它。
+/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.7/`）：外壳 `?v=` 与 ETag 都用它。
 ///
 /// 与目录名解耦：换版本时换目录并把这里改成新版本号；上游未发新版、同版本热修了
-/// 产物时（2026-12-17 builtAt `07:38:26Z` 修了图层百分数宽度与 `pointer-events`），
-/// 目录不动，只改这里（`<版本>-<日期>`），即可破掉浏览器 `immutable` 长缓存。
-pub const VENDOR_CACHE_KEY: &str = "1.9.6-20261217";
+/// 产物时（如 2026-12-17 的 1.9.6 热修），目录不动，只改这里（`<版本>-<日期>`），
+/// 即可破掉浏览器 `immutable` 长缓存。
+pub const VENDOR_CACHE_KEY: &str = "1.9.7";
 
 /// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
 pub(super) fn public_router() -> Router<AdminState> {
@@ -62,7 +62,7 @@ pub(super) fn asset_router() -> Router<AdminState> {
 ///
 /// 外壳只有顶栏（刷新 / 当前用户 / 退出）与 `outlet`；侧栏底部不放版本与入口，
 /// 也不渲染页签条。
-fn shell_schema_value() -> Value {
+fn shell_schema_value(ctx: &UiCtx) -> Value {
     Node::new("page")
         .body([Node::new("admin")
             .prop("brandTitle", "Ferriline")
@@ -96,7 +96,18 @@ fn shell_schema_value() -> Value {
                         .prop("size", "small")
                         .on(
                             "click",
-                            json!([{ "type": "custom", "props": { "name": "frl:logout" } }]),
+                            json!([
+                                {
+                                    "type": "request",
+                                    "props": {
+                                        "api": {
+                                            "method": "POST",
+                                            "url": ctx.url("/api/auth/logout")
+                                        }
+                                    }
+                                },
+                                { "type": "refreshPage", "props": { "reload": true } },
+                            ]),
                         )
                         .test_id("logout"),
                 ],
@@ -111,20 +122,12 @@ fn ctx_of(state: &AdminState) -> UiCtx {
 
 async fn shell_schema(State(state): State<AdminState>, headers: HeaderMap) -> Response {
     let ctx = ctx_of(&state);
-    let etag = ctx.etag("shell");
-    if not_modified(&headers, &etag) {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-    }
-    json_response(etag, shell_schema_value())
+    schema_response(&headers, shell_schema_value(&ctx))
 }
 
 async fn routes_json(State(state): State<AdminState>, headers: HeaderMap) -> Response {
     let ctx = ctx_of(&state);
-    let etag = ctx.etag("routes");
-    if not_modified(&headers, &etag) {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-    }
-    json_response(etag, routes::routes(&ctx))
+    schema_response(&headers, routes::routes(&ctx))
 }
 
 /// 登录页 Schema：不含任何数据，只描述用户名 / 口令表单
@@ -154,20 +157,26 @@ async fn page_schema(
         "生成页面 Schema"
     );
 
-    let etag = ctx.etag(&key);
-    if not_modified(&headers, &etag) {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
-    }
-    Ok(json_response(etag, schema))
+    Ok(schema_response(&headers, schema))
 }
 
-fn json_response(etag: String, body: Value) -> Response {
+/// 下发 Schema（外壳 / 路由表 / 页面）：`ETag` 取实际响应体的摘要
+///
+/// 摘要看内容而不是「版本 + key」，这样同版本号下的结构改动也能让浏览器缓存失效
+/// （见 `ctx::schema_etag`）；命中 `If-None-Match` 返回 304。
+fn schema_response(headers: &HeaderMap, body: Value) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"null".to_vec());
+    let etag = ctx::schema_etag(&bytes);
+    if not_modified(headers, &etag) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+    }
     (
         [
+            (header::CONTENT_TYPE, "application/json".to_string()),
             (header::CACHE_CONTROL, "no-cache".to_string()),
             (header::ETAG, etag),
         ],
-        Json(body),
+        bytes,
     )
         .into_response()
 }
@@ -219,27 +228,27 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: "budding.js",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding.js"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding.js"),
     },
     Asset {
         path: "budding.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding.css"),
     },
     Asset {
         path: "budding-icons.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding-icons.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding-icons.css"),
     },
     Asset {
         path: "budding-icons.woff2",
         mime: "font/woff2",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/budding-icons.woff2"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding-icons.woff2"),
     },
     Asset {
         path: "packs/echarts.mjs",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.6/packs/echarts.mjs"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/packs/echarts.mjs"),
     },
 ];
 
@@ -280,7 +289,7 @@ mod tests {
 
     #[test]
     fn shell_has_admin_shell_and_outlet() {
-        let shell = shell_schema_value();
+        let shell = shell_schema_value(&UiCtx::new("/p"));
         let admin = &shell["body"][0];
         assert_eq!(admin["type"], "admin");
         assert_eq!(admin["props"]["brandTitle"], "Ferriline");
@@ -293,27 +302,77 @@ mod tests {
         // 顶栏：刷新 / 用户 / 退出
         assert_eq!(admin["content"]["actions"][0]["testId"], "refresh");
         assert_eq!(admin["content"]["actions"][2]["testId"], "logout");
+        // 退出登录走内核内置动作：POST 登出后整页重载（回入口重登）
+        let logout = &admin["content"]["actions"][2]["onEvent"]["click"];
+        assert_eq!(logout[0]["type"], "request");
+        assert_eq!(logout[0]["props"]["api"]["method"], "POST");
+        assert_eq!(logout[0]["props"]["api"]["url"], "/p/api/auth/logout");
+        assert_eq!(logout[1]["type"], "refreshPage");
+        assert_eq!(logout[1]["props"]["reload"], true);
     }
 
-    /// 壳子承载「表格导出收进工具栏」：CSS 收起内核导出行 + 宿主动作触发原按钮
+    /// Budding 1.9.7 已把导出按钮并入 query-table 头部工具条、内置剪贴板 HTTP 回退，
+    /// 外壳不再保留旧版补丁（导出行 CSS / `frl:exportCsv` / 自定义 clipboard）；
+    /// 仅保留请求错误文案适配（把服务端 `{message}` 作为 `Error.message`，并拆开 `${`）
     #[test]
-    fn shell_moves_table_export_into_the_toolbar_row() {
+    fn shell_keeps_only_the_request_message_adapter() {
         let html = include_str!("../../ui/shell.html");
-        assert!(html.contains(".bud-query-table .bud-table-toolbar { display: none !important; }"));
-        assert!(html.contains("\"frl:exportCsv\": function ()"));
-        assert!(html.contains(".bud-query-table .bud-table-export"));
+        assert!(!html.contains("bud-table-toolbar"));
+        assert!(!html.contains("frl:exportCsv"));
+        assert!(!html.contains("copyText"));
+        assert!(!html.contains("clipboard:"));
+        assert!(html.contains("request: requestWithMessage"));
+        assert!(html.contains(r#"replace(/\$\{/g"#));
     }
 
-    /// 外壳提供带回退的剪贴板实现：HTTP（非安全上下文）下 `navigator.clipboard`
-    /// 不可用 / 拒绝时改走 textarea + execCommand，复制动作不再弹「操作失败」
+    /// 1.9.7 起 `table / query-table / list / record-list / virtual-list / each /
+    /// select / radio / checkbox / autocomplete / transfer` 不再接受 `props.items`
+    /// （lint 报 `ITEMS_PROP_LEGACY`）：本地数据进节点数据域 `data.items` 或
+    /// `dataExp.items`，远程用顶层 `source`。遍历全部页面 Schema 钉住迁移结果。
     #[test]
-    fn shell_provides_clipboard_fallback_for_http_admin() {
-        let html = include_str!("../../ui/shell.html");
-        assert!(html.contains("clipboard: { writeText: copyText }"));
-        assert!(html.contains("function copyText(text)"));
-        assert!(html.contains("function legacyCopyText(text)"));
-        assert!(html.contains("document.execCommand(\"copy\")"));
-        assert!(html.contains("navigator.clipboard.writeText(value)"));
+    fn page_schemas_do_not_use_legacy_props_items() {
+        fn walk(value: &Value, key: &str) {
+            match value {
+                Value::Object(map) => {
+                    let legacy = matches!(
+                        map.get("type").and_then(Value::as_str),
+                        Some(
+                            "table"
+                                | "query-table"
+                                | "list"
+                                | "record-list"
+                                | "virtual-list"
+                                | "each"
+                                | "select"
+                                | "radio"
+                                | "checkbox"
+                                | "autocomplete"
+                                | "transfer"
+                        )
+                    );
+                    if legacy {
+                        assert!(
+                            map.get("props")
+                                .and_then(Value::as_object)
+                                .is_none_or(|props| props.get("items").is_none()),
+                            "{key} 的 {} 仍在使用 props.items",
+                            map["type"]
+                        );
+                    }
+                    for child in map.values() {
+                        walk(child, key);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| walk(item, key)),
+                _ => {}
+            }
+        }
+        let ctx = UiCtx::new("");
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).expect("页面 Schema 可生成");
+            walk(&schema, key);
+        }
+        walk(&pages::login::schema(&ctx), "login");
     }
 
     /// 统一页头约定：页面标题只在顶栏路由 meta 展示（表格不再写 title）；

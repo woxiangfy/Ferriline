@@ -7,11 +7,6 @@
 <link rel="icon" href="__FRL_BASE__/favicon.ico">
 <!-- 图标字形来自内置子集（约 4 KB）；不引则图标空白，其余功能正常 -->
 <link rel="stylesheet" href="__FRL_BASE__/ui/vendor/budding-icons.css?v=__FRL_VENDOR_CACHE_KEY__">
-<style>
-/* 内核把表格导出按钮渲染在 .bud-table-toolbar 独立一行（与 query-table 工具栏分开）；
-   统一改由 query-table 工具栏的「导出 CSV」按钮触发，这里只收起那一行，避免多占一行 */
-.bud-query-table .bud-table-toolbar { display: none !important; }
-</style>
 </head>
 <body>
 <div id="root"></div>
@@ -21,7 +16,7 @@
  * 管理面外壳：唯一留在页面里的东西。
  *
  * 页面结构一律来自服务端（`/api/ui/shell` + `/api/ui/routes` + `/api/ui/pages/*`），
- * 这里只做三件事：会话前置检查、注册宿主能力（helpers / actions）、一次 embed。
+ * 这里只做三件事：会话前置检查、注册宿主能力（helpers / platform）、一次 embed。
  * 改 Schema 不会动到这个文件（见 docs/implementation-plan/16-ui-sdui.md §2.1）。
  */
 (function () {
@@ -34,10 +29,6 @@
   }
 
   // ---- 宿主能力：格式化（Schema 里直接 ${fmtBytes(x)}） ----
-  function fmtNum(value) {
-    var n = Number(value || 0);
-    return n.toLocaleString("zh-CN");
-  }
   function fmtBytes(value) {
     var n = Number(value || 0);
     if (!n) return "0 B";
@@ -236,30 +227,6 @@
     return String(value || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
   }
   /**
-   * 逗号 / 空白分隔的国家码串 → 数组（大写、去重）。
-   *
-   * 三态编辑器里国家名单是单个多选字段（`country_list`），初值来自库里的一列字符串，
-   * 表单的 `data` 求值后要直接喂给 `autocomplete` 的 `multiple` 值，所以必须是数组。
-   */
-  function splitCodes(value) {
-    var parts = String(value || "").split(/[\s,，;；]+/);
-    var seen = {};
-    var out = [];
-    parts.forEach(function (part) {
-      var code = String(part || "").trim().toUpperCase();
-      if (code && !seen[code]) { seen[code] = true; out.push(code); }
-    });
-    return out;
-  }
-  /**
-   * 国家多选（数组）→ 逗号名单（去重、大写）。
-   *
-   * 服务端仍会再归一化一次（这里只做展示层去重）。
-   */
-  function joinCountries(picks) {
-    return splitCodes((Array.isArray(picks) ? picks : []).join(",")).join(",");
-  }
-  /**
    * 客户端「隧道」抽屉：只看某一台客户端名下的隧道（本地过滤）。
    * `/api/tunnels` 没有 client_id 查询参数（拍板不加）；这里也不能用 query-table 的
    * 表头筛选做预填——抽屉里带 filterable / searchable 列会让图层的 Esc 关闭失效
@@ -387,12 +354,6 @@
     return { ok: "success", error: "error", denied: "warning" }[r.result] || "success";
   }
 
-  /** 管理面入口的绝对地址（侧栏「复制入口」用）：base 是相对前缀，这里补上站点源 */
-  function entryUrl(path) {
-    var suffix = path === undefined || path === null ? "" : String(path);
-    return location.origin + base + suffix;
-  }
-
   /**
    * 深色主题（沿用原深色色板）。
    *
@@ -428,25 +389,7 @@
     }
   };
 
-  /**
-   * 四态筛选 + 隧道筛选 → 服务端查询参数（15 册 §5.3）。
-   *
-   * 「正常 / 失败」是 stage=conn 下 error 的有无，「拒绝」才是 stage=denied——
-   * 只传 stage 的话「失败」仍然是最近 200 条里前端再筛，筛选等于没下推。
-   * logFilter 未定义（首屏）与 ok 同为「正常」；tunnelFilter 未定义/清空 = 全部隧道。
-   */
-  function logFilterQuery(f, tunnelId) {
-    var query = "";
-    if (f === "denied") query = "&stage=denied";
-    else if (f !== "all") query = "&stage=conn&errors=" + (f === "error");
-    if (tunnelId !== undefined && tunnelId !== null && tunnelId !== "") {
-      query += "&tunnel_id=" + tunnelId;
-    }
-    return query;
-  }
-
   var helpers = {
-    fmtNum: fmtNum,
     fmtBytes: fmtBytes,
     fmtDuration: fmtDuration,
     ago: ago,
@@ -454,8 +397,6 @@
     trafficCaption: trafficCaption,
     trafficTotals: trafficTotals,
     trafficFoot: trafficFoot,
-    fmtTime: fmtTime,
-    methodLabel: methodLabel,
     methodList: methodList,
     peerIp: peerIp,
     reasonText: reasonText,
@@ -467,18 +408,13 @@
     tunnelPolicyBrief: tunnelPolicyBrief,
     tunnelLimits: tunnelLimits,
     clientTunnels: clientTunnels,
-    scheduleActionLabel: scheduleActionLabel,
     fmtScheduleTime: fmtScheduleTime,
     scheduleHead: scheduleHead,
     scheduleNextText: scheduleNextText,
     scheduleSummary: scheduleSummary,
     nextRunsText: nextRunsText,
     logResultText: logResultText,
-    logResultColor: logResultColor,
-    logFilterQuery: logFilterQuery,
-    joinCountries: joinCountries,
-    splitCodes: splitCodes,
-    entryUrl: entryUrl
+    logResultColor: logResultColor
   };
 
   /**
@@ -543,75 +479,6 @@
     });
   }
 
-  // 剪贴板（`platform.clipboard`）：内核默认只用 `navigator.clipboard`，它仅在
-  // HTTPS / localhost 可用；内网 HTTP 地址访问时它是 undefined 或拒绝，复制动作
-  // 只会显示「操作失败，请稍后重试」。这里优先用现代 API，失败 / 不可用时回退到
-  // 隐藏 textarea + execCommand('copy')，保证管理面的复制地址 / 接入码 / 令牌可用。
-  function legacyCopyText(text) {
-    return new Promise(function (resolve, reject) {
-      var area = document.createElement("textarea");
-      area.value = text;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.top = "0";
-      area.style.left = "0";
-      area.style.width = "1px";
-      area.style.height = "1px";
-      area.style.opacity = "0";
-      var previous = document.activeElement;
-      document.body.appendChild(area);
-      area.focus();
-      area.select();
-      area.setSelectionRange(0, area.value.length);
-      var ok = false;
-      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-      document.body.removeChild(area);
-      if (previous && typeof previous.focus === "function") {
-        try { previous.focus(); } catch (e) { /* 忽略恢复焦点失败 */ }
-      }
-      if (ok) resolve();
-      else reject(new Error("当前环境不支持剪贴板"));
-    });
-  }
-
-  function copyText(text) {
-    var value = text == null ? "" : String(text);
-    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      return navigator.clipboard.writeText(value).catch(function () {
-        return legacyCopyText(value);
-      });
-    }
-    return legacyCopyText(value);
-  }
-
-  var actions = {
-    // 退出登录：服务端已放宽为「头缺失时比对同值 Cookie」，所以这里不必再取 CSRF
-    "frl:logout": function () {
-      return fetch(base + "/api/auth/logout", {
-        method: "POST",
-        credentials: "same-origin"
-      }).then(function () {
-        // 回到入口重载：会话已清，外壳会再取 `/api/ui/login` 显示登录表单
-        location.replace(base + "/");
-      });
-    },
-    // 登录成功后整页重载：换成已登录会话再渲染正常管理界面
-    "frl:reload": function () {
-      location.reload();
-    },
-    // 导出当前表格 CSV：内核导出按钮被 CSS 收起，这里触发同一个按钮（沿用内核的列与筛选口径）
-    "frl:exportCsv": function () {
-      var buttons = document.querySelectorAll(".bud-query-table .bud-table-export");
-      for (var i = 0; i < buttons.length; i++) {
-        if (buttons[i].offsetParent !== null) {
-          buttons[i].click();
-          return;
-        }
-      }
-      if (buttons.length) buttons[0].click();
-    }
-  };
-
   // 一次 embed：外壳与登录页共用宿主能力、主题与产物地址
   function embed(schema, data, routesUrl) {
     var options = {
@@ -632,20 +499,18 @@
         }
       },
       helpers: helpers,
-      actions: actions,
       // 自定义请求适配器：把服务端 4xx 的 {message} 透出到表单提示（见函数注释）；
-      // 剪贴板带 HTTP 回退（见 copyText 注释）
+      // 剪贴板 HTTP 回退与表格导出按钮 1.9.7 已由内核提供，外壳不再接管
       platform: {
-        request: requestWithMessage,
-        clipboard: { writeText: copyText }
+        request: requestWithMessage
       }
     };
     if (routesUrl) options.routesUrl = routesUrl;
     return BuddingSDK.embed("#root", schema, options);
   }
 
-  // 未登录：取登录页 Schema（结构同样来自服务端）渲染表单，登录成功后由
-  // `frl:reload` 重载页面回到正常管理界面
+  // 未登录：取登录页 Schema（结构同样来自服务端）渲染表单，登录成功后由 Schema 里的
+  // 内置 `refreshPage {reload:true}` 重载页面回到正常管理界面
   function showLogin() {
     return fetch(base + "/api/ui/login", { credentials: "same-origin", cache: "no-store" })
       .then(function (response) {

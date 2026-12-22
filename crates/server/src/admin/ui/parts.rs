@@ -75,22 +75,6 @@ pub fn refresh_button() -> Node {
         .action(json!({ "type": "refreshPage" }))
 }
 
-/// 表格工具栏的「导出 CSV」按钮
-///
-/// 内核把 `exportable` 的导出按钮渲染在表格自己的 `.bud-table-toolbar` 行（与
-/// `query-table` 工具栏分属两行）；外壳已用 CSS 收起那一行，页面在工具栏里放这个按钮，
-/// 点击时由宿主动作触发内核原按钮，导出逻辑与列/筛选口径保持不变。
-pub fn export_button() -> Node {
-    Node::new("button")
-        .prop("text", "导出 CSV")
-        .prop("variant", "tonal")
-        .prop("size", "small")
-        .on(
-            "click",
-            json!([{ "type": "custom", "props": { "name": "frl:exportCsv" } }]),
-        )
-}
-
 /// 表头弹窗里的搜索框（列级 `searchable` 的字段）
 ///
 /// **字段名必须是行字段**：内核把弹窗里的每个字段都当查询条件，在本地模式下按键名取行值

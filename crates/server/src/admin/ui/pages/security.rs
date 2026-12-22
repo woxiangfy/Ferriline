@@ -111,14 +111,11 @@ fn preset_dialog(ctx: &UiCtx) -> Value {
                         .prop("name", "preset")
                         .prop("label", "预设")
                         .prop("inline", true)
-                        .prop(
-                            "items",
-                            json!([
-                                { "label": "strict — 只放行加密接入，白名单强制", "value": "strict" },
-                                { "label": "balanced — 加密与明文都可用（推荐）", "value": "balanced" },
-                                { "label": "compat — 放宽限流，迁移期临时用", "value": "compat" },
-                            ]),
-                        ),
+                        .data_items(json!([
+                            { "label": "strict — 只放行加密接入，白名单强制", "value": "strict" },
+                            { "label": "balanced — 加密与明文都可用（推荐）", "value": "balanced" },
+                            { "label": "compat — 放宽限流，迁移期临时用", "value": "compat" },
+                        ])),
                     // 有显式覆盖才出现；strict 的收紧校验针对「合并后的生效值」
                     Node::new("checkbox")
                         .prop("name", "clear_overrides")
@@ -263,14 +260,11 @@ fn access_card(ctx: &UiCtx) -> Node {
                 Node::new("select")
                     .prop("name", "decoy_response")
                     .prop("label", "探测伪装")
-                    .prop(
-                        "items",
-                        json!([
-                            { "label": "nginx 404（像普通站点）", "value": "nginx404" },
-                            { "label": "401 未授权", "value": "unauthorized" },
-                            { "label": "直接断开连接", "value": "close" },
-                        ]),
-                    )
+                    .data_items(json!([
+                        { "label": "nginx 404（像普通站点）", "value": "nginx404" },
+                        { "label": "401 未授权", "value": "unauthorized" },
+                        { "label": "直接断开连接", "value": "close" },
+                    ]))
                     .prop(
                         "hint",
                         "未通过鉴权的探测得到什么响应；看起来像普通站点最难被扫出来",
@@ -379,7 +373,7 @@ fn geo_card(ctx: &UiCtx) -> Node {
             // 走默认分支，字段按「数据域同名标识符」实时回退。
             .data_exp(json!({
                 "country_mode": "${effective ? (effective.allow_countries ? 'allow' : (effective.deny_countries ? 'deny' : 'none')) : 'none'}",
-                "country_list": "${splitCodes(effective ? (effective.allow_countries || effective.deny_countries || '') : '')}",
+                "country_list": "${effective && (effective.allow_countries || effective.deny_countries) ? ARRAY_UNIQ(SPLIT(UPPER(effective.allow_countries || effective.deny_countries), ',')) : []}",
             }))
             .prop("submitMode", "event")
             .prop("actionsAlign", "end")
@@ -389,14 +383,11 @@ fn geo_card(ctx: &UiCtx) -> Node {
                         .prop("name", "country_mode")
                         .prop("label", "国家 / 地区限制")
                         .prop("inline", true)
-                        .prop(
-                            "items",
-                            json!([
+                        .data_items(json!([
                                 { "label": "不启用", "value": "none" },
                                 { "label": "黑名单", "value": "deny" },
                                 { "label": "白名单", "value": "allow" },
-                            ]),
-                        )
+                            ]))
                         .prop(
                             "hint",
                             "白名单只放行名单内国家；黑名单拒绝名单内国家，其余放行",
@@ -411,7 +402,7 @@ fn geo_card(ctx: &UiCtx) -> Node {
                     .prop("multiple", true)
                     .prop("chips", true)
                     .prop("clearable", true)
-                    .prop("items", country_options())
+                    .data_items(country_options())
                     .prop(
                         "hint",
                         "ISO 3166-1 两位码，输入即筛；点选或回车加入，可逐个移除",
@@ -444,7 +435,7 @@ fn geo_card(ctx: &UiCtx) -> Node {
                                     // 三态折算：只写选中的一列，另一列显式清空。
                                     // `values` 只有用户动过的字段，没动的回退到 dataExp
                                     // 的初值——否则「只点保存」会把两条名单一起清掉。
-                                    "data": "${ {allow_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'allow') ? joinCountries(values.country_list === undefined ? country_list : values.country_list) : '', deny_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'deny') ? joinCountries(values.country_list === undefined ? country_list : values.country_list) : ''} }",
+                                    "data": "${ {allow_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'allow') ? ARRAY_JOIN(values.country_list === undefined ? country_list : values.country_list, ',') : '', deny_countries: ((values.country_mode === undefined ? country_mode : values.country_mode) === 'deny') ? ARRAY_JOIN(values.country_list === undefined ? country_list : values.country_list, ',') : ''} }",
                                 },
                                 "messages": {
                                     "success": "策略已保存（已清空 fail2ban 状态）",
@@ -563,7 +554,7 @@ mod tests {
         assert_eq!(form["props"]["api"]["url"], "/api/security");
         let radio = &form["body"][0];
         assert_eq!(radio["type"], "radio");
-        assert_eq!(radio["props"]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(radio["data"]["items"].as_array().unwrap().len(), 3);
         // 成功后关弹窗 + 刷新页面（parallel 避免 close 截断动作链）
         assert_eq!(form["props"]["onSuccess"][0]["type"], "parallel");
         let close = form["props"]["onSuccess"][0]["props"]["actions"]
@@ -605,7 +596,7 @@ mod tests {
         let radio = &form["body"][0];
         assert_eq!(radio["type"], "radio");
         assert_eq!(radio["props"]["name"], "country_mode");
-        let values: Vec<&str> = radio["props"]["items"]
+        let values: Vec<&str> = radio["data"]["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -616,7 +607,7 @@ mod tests {
         assert_eq!(countries["type"], "autocomplete");
         assert_eq!(countries["props"]["name"], "country_list");
         assert_eq!(countries["props"]["multiple"], true);
-        let items = countries["props"]["items"].as_array().unwrap();
+        let items = countries["data"]["items"].as_array().unwrap();
         assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
         // 初值必须走节点级 `dataExp`（逐键求值、随 source 响应式更新）：`data` 是原样
         // 键值对，对象里的 `${}` 不会被求值，页面表单 setup 又早于 source 到达
@@ -631,7 +622,12 @@ mod tests {
             let value = exp[key].as_str().unwrap_or_else(|| panic!("{key} 缺失"));
             assert!(value.contains("effective"), "{key}: {value}");
         }
-        assert!(exp["country_list"].as_str().unwrap().contains("splitCodes"));
+        assert!(
+            exp["country_list"]
+                .as_str()
+                .unwrap()
+                .contains("SPLIT(UPPER(")
+        );
         // 上一版的两个输入必须彻底消失
         let text = serde_json::to_string(&form).unwrap();
         assert!(!text.contains("country_picks"), "{text}");

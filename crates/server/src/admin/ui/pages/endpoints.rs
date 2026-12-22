@@ -63,15 +63,21 @@ pub fn schema(ctx: &UiCtx) -> Value {
 
     // 页面标题由顶栏路由 meta 承担；原页头警示里的「改动会断开在线会话」移到编辑抽屉的
     // 监听地址字段 hint（改动场景就在抽屉里看得到），不再在列表页占一大段；
-    // 工具栏只留刷新与新增，不再放统计摘要
+    // 页级动作（重载监听 / 换握手路径）与列表工具（刷新 / 新增）并进表格工具栏同一行，
+    // 不再挂 `page.content.actions` 多占一整行；不再放统计摘要
     let body = vec![
         query_table(
             columns,
             Some("还没有接入点，服务端不会接受任何客户端接入"),
-            vec![refresh_button(), create_button(ctx)],
+            vec![
+                refresh_button(),
+                reload_button(ctx),
+                rotate_path_button(ctx),
+                create_button(ctx),
+            ],
         )
         // 监听地址列的筛选在列定义的 `searchable` 里
-        .prop("items", "${items}")
+        .data_exp_items("${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("endpoints-table"),
@@ -81,9 +87,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
         // 列表不自刷新：刷新按钮在表格工具栏里
         .source(ctx.url("/api/endpoints"))
         .body(body)
-        // 页头只留页面级动作（重载 / 换握手路径）；新增在表格工具栏里。
-        // 必须挂在 `page` 的 `content.actions` 上——挂在卡片的同名插槽会落到卡片底部。
-        .content("actions", [reload_button(ctx), rotate_path_button(ctx)])
         .build()
 }
 
@@ -279,17 +282,14 @@ fn methods_field() -> Node {
         .prop("multiple", true)
         .prop("chips", true)
         .prop("closableChips", true)
-        .prop(
-            "items",
-            json!([
-                { "label": "WSS（TLS 上的 WebSocket）", "value": "wss" },
-                { "label": "TLS（裸 TLS，开销最小）", "value": "tls" },
-                { "label": "HTTP 升级", "value": "httpupgrade" },
-                { "label": "QUIC", "value": "quic" },
-                { "label": "明文 WS", "value": "ws" },
-                { "label": "明文 TCP", "value": "tcp" },
-            ]),
-        )
+        .data_items(json!([
+            { "label": "WSS（TLS 上的 WebSocket）", "value": "wss" },
+            { "label": "TLS（裸 TLS，开销最小）", "value": "tls" },
+            { "label": "HTTP 升级", "value": "httpupgrade" },
+            { "label": "QUIC", "value": "quic" },
+            { "label": "明文 WS", "value": "ws" },
+            { "label": "明文 TCP", "value": "tcp" },
+        ]))
         .prop(
             "hint",
             "新建时留空 = 按安全默认勾选 wss / httpupgrade / quic；裸 tls 与明文方式需显式勾选",
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(methods["props"]["name"], "methods");
         assert_eq!(methods["props"]["multiple"], true);
         // 选项是静态数组（协议名是代码里的事实），不是接口地址
-        assert!(methods["props"]["items"].is_array());
+        assert!(methods["data"]["items"].is_array());
     }
 
     #[test]
@@ -472,22 +472,37 @@ mod tests {
     #[test]
     fn rotate_path_is_confirmed_because_invites_die() {
         let schema = schema();
-        // 页头动作挂在 `page` 上（`content.actions`）：重载 / 换握手路径（新增在工具栏）
-        let actions = schema["content"]["actions"].as_array().expect("页头有动作");
-        assert_eq!(actions.len(), 2);
+        // 页级动作不再挂 `page.content.actions`（会多占一整行），并入表格工具栏同一行
+        assert!(
+            schema["content"].get("actions").is_none(),
+            "页头不再有动作行"
+        );
+        let toolbar = table_node(&schema)["content"]["toolbar"]
+            .as_array()
+            .expect("表格有工具栏");
+        let button = |text: &str| {
+            toolbar
+                .iter()
+                .find(|node| node["props"]["text"] == text)
+                .unwrap_or_else(|| panic!("工具栏里缺少「{text}」"))
+        };
         // 重载：直接请求 + 刷新，不需要确认
-        assert_eq!(actions[0]["props"]["text"], "重载监听");
-        assert_eq!(chain(&actions[0])[0]["type"], "request");
-        // 换握手路径会让旧接入码失效，必须先确认
-        assert_eq!(actions[1]["props"]["text"], "换握手路径");
-        assert_eq!(chain(&actions[1])[0]["type"], "confirm");
+        let reload = button("重载监听");
+        assert_eq!(chain(reload)[0]["type"], "request");
         assert_eq!(
-            chain(&actions[1])[1]["props"]["api"]["url"],
+            chain(reload)[0]["props"]["api"]["url"],
+            "/api/endpoints/reload"
+        );
+        // 换握手路径会让旧接入码失效，必须先确认
+        let rotate = button("换握手路径");
+        assert_eq!(chain(rotate)[0]["type"], "confirm");
+        assert_eq!(
+            chain(rotate)[1]["props"]["api"]["url"],
             "/api/endpoints/rotate-path"
         );
     }
 
-    /// 列表筛选在表头弹窗里；工具栏 = 刷新 + 新增；页面不自刷新
+    /// 列表筛选在表头弹窗里；工具栏一行 = 刷新 + 重载监听 + 换握手路径 + 新增；页面不自刷新
     #[test]
     fn list_filters_live_in_header_popups_with_a_toolbar() {
         let schema = schema();
@@ -506,10 +521,19 @@ mod tests {
             "列表不自刷新"
         );
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        // 工具栏 = 刷新 + 新增（不再放统计摘要）
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新增");
+        // 工具栏只有一行：刷新 + 重载监听 + 换握手路径 + 新增（不再放统计摘要）
+        assert_eq!(
+            toolbar.len(),
+            4,
+            "工具栏 = 刷新 + 重载监听 + 换握手路径 + 新增"
+        );
+        let labels: Vec<&str> = toolbar
+            .iter()
+            .map(|node| node["props"]["text"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(labels, vec!["刷新", "重载监听", "换握手路径", "新增接入点"]);
         assert_eq!(toolbar[0]["action"]["type"], "refreshPage");
-        assert_eq!(toolbar[1]["props"]["text"], "新增接入点");
+        assert_eq!(toolbar[3]["props"]["text"], "新增接入点");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
         assert_eq!(by_key("status")["filterable"], true);

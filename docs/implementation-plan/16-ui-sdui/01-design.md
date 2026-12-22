@@ -103,7 +103,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.6/budding-icons.json`，共 83 个字形）：
+- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.7/budding-icons.json`，共 85 个字形）：
   写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs` 有一条单测拿这份清单校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
 
@@ -180,7 +180,6 @@ impl Node {
 ```rust
 pub struct UiCtx {
     pub base: String,          // [admin] path，用于 shell 注入
-    pub version: &'static str, // 版本号，进 shell 与 /api/ui/routes 的 ETag
     pub geo_enabled: bool,     // 国家名单是否可用 → 决定安全策略页有没有那张卡
     pub local_tunnel: bool,    // 「服务端自身」是否存在
     pub session_ttl_hours: u32,
@@ -188,7 +187,7 @@ pub struct UiCtx {
 ```
 
 `UiCtx` 由启动时的能力快照构造（与 `/api/clients` 等接口读同一份配置），**不在每次请求里查库**。
-能力开关变化（如 Geo 库热加载成功）时 `ArcSwap` 换一份 —— Schema 的 ETag 随之变化，前端下次请求自然拿到新结构。
+能力开关变化（如 Geo 库热加载成功）时 `ArcSwap` 换一份 —— Schema 随之变化，前端下次请求自然拿到新结构。
 
 ### 3.3 端点与响应头
 
@@ -201,8 +200,9 @@ pub struct UiCtx {
 | `GET /api/ui/pages/{key}` | 会话 | 单页 Schema；未知 key → 404，无权限 → 403（outlet 显示 `forbidden` 插槽） |
 | `GET /api/ui/fragments/{name}` | 会话 | 抽屉 / 局部刷新用的片段（如某客户端的隧道列表） |
 
-- 全部 `Content-Type: application/json; charset=utf-8`，`Cache-Control: no-cache` + **`ETag`**（`sha256(base + key + ctx 摘要 + 版本)`）。
-  命中 `If-None-Match` 返回 304 —— schema 结构变化频率很低，多标签页 / 反复切页基本不吃带宽。
+- 全部 `Content-Type: application/json; charset=utf-8`，`Cache-Control: no-cache` + **`ETag`**（`sha256(实际下发的 JSON 字节)`，取前 16 字节）。
+  按内容取摘要而非「版本 + key」：同版本号下的结构改动（未发版 / 热修）也会换 ETag，
+  不会出现 304 复用旧结构；内容没变时仍命中 `If-None-Match` 返回 304。
 - 401：壳脚本捕获 embed 的失败或 `loadJson` 的错误态，跳登录页（`/login`，仍是现有页面）。
 - **Schema 生成不走任何 IO**：纯内存拼装 + 序列化，实测目标 p99 < 5 ms（9 页最大的一页约 300 个节点）。
 
@@ -230,19 +230,19 @@ pub struct UiCtx {
 ### 5.1 版本锁定与目录（已落地）
 
 ```
-assets/ui-vendor/1.9.6/
-├── budding.js             1 140 451 B（gzip ≈ 405 KB）
-├── budding.css              602 428 B（gzip ≈ 80 KB）
-├── budding-icons.css          4 747 B
-├── budding-icons.woff2        4 048 B
-├── budding-icons.json         8 464 B（图标子集清单，测试用它校验 Schema 里的图标名）
-├── packs/echarts.mjs        842 437 B（图表；`chart` 类型）
+assets/ui-vendor/1.9.7/
+├── budding.js             1 168 649 B（gzip ≈ 365 KB）
+├── budding.css              611 010 B（gzip ≈ 72 KB）
+├── budding-icons.css          4 860 B
+├── budding-icons.woff2        4 108 B
+├── budding-icons.json         8 688 B（图标子集清单，85 个字形；测试用它校验 Schema 里的图标名）
+├── packs/echarts.mjs        842 499 B（图表；`chart` 类型）
 ├── packs/echarts.manifest.json  245 B（含上游 sha384，作升级比对用）
 ├── README.txt                 2 015 B（上游交付说明，原样保留）
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.6.zip`（4 410 413 B，`builtAt = 2026-12-17T05:47:59.008Z`，解压即用）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.7.zip`（4 448 433 B，`builtAt = 2026-12-22T00:45:06.643Z`，解压即用）。**只解出用得到的 8 个文件**，
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
@@ -254,7 +254,7 @@ assets/ui-vendor/1.9.6/
   由 `embed` 的 `css` 选项显式传带版本地址，不依赖脚本目录推导）；图标字体见 §3.3 表。
   `VENDOR_CACHE_KEY` 与目录名解耦：上游未发新版但同版本热修产物时（如 2026-12-17 的 1.9.6
   热修），目录不动，只改缓存键（形如 `<版本>-<日期>`），`?v=` 与 ETag 一起失效，
-  浏览器不会再拿旧产物。
+  浏览器不会再拿旧产物；1.9.7 是正式版本，缓存键直接用 `1.9.7`。
 
 ### 5.2 与"零构建"原则的取舍
 
@@ -303,7 +303,7 @@ P0–P2 期间**双轨并存**：旧页保留在 `/legacy`（或按页灰度）�
 | 风险 | 触发 | 对策 |
 | --- | --- | --- |
 | Schema 与 REST 语义漂移 | 改了一边忘另一边 | 共享列常量 + Schema 快照测试 + UI 冒烟覆盖关键路径 |
-| ETag 算错导致 304 复用旧结构 | 上下文摘要漏字段（如漏 `geo_enabled`） | ETag 输入显式列出全部 `UiCtx` 字段，测试断言"改开关必变 ETag" |
+| ETag 算错导致 304 复用旧结构 | 版本号没变但 Schema 结构改了（未发版 / 热修） | ETag 取实际响应体摘要（`ctx::schema_etag`），测试断言"改内容必变 ETag" |
 | Budding 升级破坏契约 | 跟 latest | 锁 1.9.4 + `manifest.json` sha256 + 升级前跑全量 UI 冒烟 |
 | history 回退误吞 `/api/*` 404 | 回退规则过宽 | 回退只匹配非 `/api`、非 `/ui`、`Accept: text/html` 的 GET |
 | 二进制变大影响发布 | +1.8 MB | 先接受；必要时 gzip 预压嵌入 |

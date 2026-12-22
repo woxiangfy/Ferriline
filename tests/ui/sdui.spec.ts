@@ -343,10 +343,12 @@ test("被拒绝的访问能在连接日志里看到（结果=拒绝，带原因�
       .toBe("denied");
     expect(row?.error).toContain("拒绝");
 
-    // UI：日志页能看到「拒绝」；表头「结果」漏斗也能筛出它
+    // UI：日志页能看到「拒绝」；隧道 / 客户端列显示「名字 (#id)」而不是裸 id
     await page.goto(`http://127.0.0.1:${PORT}/#/logs`);
     const table = page.getByTestId("logs-table");
     await expect(table).toContainText("拒绝");
+    await expect(table).toContainText(`e2e-denied (#${tunnelId})`);
+    await expect(table).toContainText("服务端自身 (#");
     await table.locator("th", { hasText: "结果" }).locator(".bud-table-filter-trigger").click();
     const popover = page.locator(".bud-table-filter-popover").last();
     await popover.getByText("拒绝", { exact: true }).click();
@@ -774,7 +776,7 @@ test("接入点写操作：新建 → 编辑 → 停用/启用 → 删除 → �
   await expect(table).toContainText("default");
 
   // 5) 重载监听：不确认直接请求，成功提示说明失败项看状态列
-  //    （页头动作挂在 page 上，不在表格的 testId 子树里）
+  //    （与刷新 / 新增 / 换握手路径同在表格工具栏一行，不再是独立的页头动作行）
   await page.getByRole("button", { name: "重载监听" }).click();
   await expect(page.getByText("已按当前配置重建监听")).toBeVisible();
 });

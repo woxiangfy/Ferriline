@@ -1,8 +1,11 @@
-//! 页面 Schema 的静态上下文（入口前缀 + 版本号）。
+//! 页面 Schema 的静态上下文（入口前缀），以及 Schema 响应的 ETag 摘要。
 //!
-//! 由启动时构造，**不在每次请求里查库**。目前 Schema 结构只随版本号与入口前缀变化；
-//! 若将来 Schema 开始依赖运行时能力开关（Geo、本地归属等），必须把开关一并放进
-//! `etag` 摘要，否则会出现「改了开关但 304 复用旧结构」。
+//! 由启动时构造，**不在每次请求里查库**。
+//!
+//! ETag 按**实际下发的 JSON 字节**取摘要，不再用「版本 + 页面 key」：同版本改动
+//! （未发版 / 热修 / 开发构建）会改结构但不改版本号，旧口径下浏览器带旧
+//! `If-None-Match` 拿到 304，继续用缓存里的旧结构（2026-12-21 连接日志列改标签后
+//! 仍显示裸 id 的原因之一）。
 
 use sha2::{Digest, Sha256};
 
@@ -11,15 +14,12 @@ use sha2::{Digest, Sha256};
 pub struct UiCtx {
     /// 入口前缀：`""` 或 `/k7m2p9x4q1`（不含尾斜杠）
     pub base: String,
-    /// 版本号（进 shell 与 ETag）
-    pub version: &'static str,
 }
 
 impl UiCtx {
     pub fn new(base: &str) -> Self {
         Self {
             base: base.trim_end_matches('/').to_string(),
-            version: frl_proto::VERSION,
         }
     }
 
@@ -30,23 +30,17 @@ impl UiCtx {
         }
         format!("{}{}", self.base, path)
     }
+}
 
-    /// 单页 Schema 的 ETag：版本 + 前缀 + 页面 key（三者共同决定结构）
-    ///
-    /// 任何新增的、会影响 Schema 结构的输入都必须加进摘要，否则前端会拿 304
-    /// 复用一份过期的结构。
-    pub fn etag(&self, key: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.version.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.base.as_bytes());
-        hasher.update(b"|");
-        hasher.update(key.as_bytes());
-        let digest = hasher.finalize();
-        // 16 字节足够做协商（不是安全边界）：ETag 只需要「同结构同值、不同结构不同值」
-        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-        format!("\"{hex}\"")
-    }
+/// Schema 响应的 ETag：对实际下发的 JSON 字节取摘要
+///
+/// 内容不变时 ETag 不变（仍可 304）；结构一改 ETag 必变，不会复用旧结构。
+/// `serde_json::Value` 的 Map 用 BTreeMap，序列化结果确定，同一结构摘要稳定。
+pub fn schema_etag(body: &[u8]) -> String {
+    let digest = Sha256::digest(body);
+    // 16 字节足够做协商（不是安全边界）：只需要「同结构同值、不同结构不同值」
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
 }
 
 #[cfg(test)]
@@ -63,11 +57,13 @@ mod tests {
     }
 
     #[test]
-    fn etag_changes_with_key_and_base() {
-        let a = UiCtx::new("");
-        let b = UiCtx::new("/abc");
-        assert_ne!(a.etag("overview"), b.etag("overview"));
-        assert_ne!(a.etag("overview"), a.etag("clients"));
-        assert_eq!(a.etag("overview"), a.etag("overview"));
+    fn schema_etag_follows_body_content() {
+        let old = schema_etag(br#"{"columns":[{"key":"tunnel_id"}]}"#);
+        let new = schema_etag(br#"{"columns":[{"key":"tunnel_label"}]}"#);
+        // 结构改了摘要必变（同版本号下也不会 304 复用旧结构）
+        assert_ne!(old, new);
+        // 同内容摘要稳定
+        assert_eq!(old, schema_etag(br#"{"columns":[{"key":"tunnel_id"}]}"#));
+        assert!(old.starts_with('"') && old.ends_with('"'));
     }
 }

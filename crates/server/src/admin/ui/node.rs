@@ -131,6 +131,35 @@ impl Node {
         self
     }
 
+    /// 节点数据域 `data.items`：表格行 / 选择类组件的**静态字面量选项**
+    ///
+    /// Budding 1.9.7 起 `table` / `query-table` / `list` / `record-list` /
+    /// `virtual-list` / `each` / `select` / `radio` / `checkbox` / `autocomplete` /
+    /// `transfer` 不再读 `props.items`（lint 报 `ITEMS_PROP_LEGACY`），统一从节点
+    /// 数据域的约定键 `items` 读取；远程选项 / 行仍走节点顶层 `source`。
+    pub fn data_items(self, items: Value) -> Self {
+        self.merge_data_field("data", "items", items)
+    }
+
+    /// 节点数据域 `dataExp.items`：行 / 选项来自**表达式**（页面 source 的 `${items}`、
+    /// 本地过滤 helper 等），按值求值后并入作用域
+    pub fn data_exp_items(self, expr: &str) -> Self {
+        self.merge_data_field("dataExp", "items", json!(expr))
+    }
+
+    /// 往 `data` / `dataExp` 里合并单个键，保留已有键（不和 [`Self::data`] 互踩）
+    fn merge_data_field(mut self, field: &str, key: &str, value: Value) -> Self {
+        if let Value::Object(map) = &mut self.0 {
+            let entry = map
+                .entry(field.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(data) = entry {
+                data.insert(key.to_string(), value);
+            }
+        }
+        self
+    }
+
     /// 事件动作：`onEvent: { click: [...] }`
     pub fn on(mut self, event: &str, actions: Value) -> Self {
         if let Value::Object(map) = &mut self.0 {

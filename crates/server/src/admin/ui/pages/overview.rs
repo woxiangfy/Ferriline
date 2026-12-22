@@ -39,7 +39,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             ),
             stat(
                 "在线会话",
-                "${fmtNum(sessions_online)}",
+                "${sessions_online | number}",
                 "${sessions_online ? sessions_online + ' 条链路在复用' : '无活跃会话'}",
             ),
             stat(
@@ -49,7 +49,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             ),
             stat(
                 "活动连接",
-                "${fmtNum(active_streams)}",
+                "${active_streams | number}",
                 "正在转发的流",
             ),
         ]),
@@ -61,7 +61,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
         stat("出向流量", "${fmtBytes(bytes_out)}", "自本次启动累计"),
         stat(
             "配置版本",
-            "${'#' + fmtNum(config_revision)}",
+            "${'#' + FILTER(config_revision, 'number')}",
             "每次变更递增",
         ),
         stat(
@@ -72,7 +72,9 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]));
 
     // 近 24 小时流量：数据走聚合接口，绘图交给 echarts Pack（option 由宿主 helper 生成）。
-    // source 挂在卡片上（不是图表上）：脚注与空状态文案也要读同一份 `items`
+    // source 挂在卡片上（不是图表上）：接口返回对象 `{tier, step, from, to, points}` 会按
+    // 同名键写进卡片数据域，子节点（曲线 / 脚注 / 空态）直接读 `points` 等字段。注意
+    // **不是** `items`：只有响应体本身是数组时内核才包成 `{items: [...]}`，对象响应不会。
     body.push(
         Node::new("card")
             .prop("title", "近 24 小时流量")
@@ -85,19 +87,19 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 Node::new("chart")
                     .prop("height", 200)
                     .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
-                    .prop("option", "${trafficOption(items, from, to, step)}")
+                    .prop("option", "${trafficOption(points, from, to, step)}")
                     .test_id("overview-traffic"),
                 // 合计与峰值：曲线只能看形状，具体量级看这一行
                 Node::new("text")
-                    .prop("text", "${trafficFoot(items)}")
+                    .prop("text", "${trafficFoot(points)}")
                     .prop("size", "small")
                     .prop("color", "secondary")
-                    .visible_on("${!trafficTotals(items).empty}"),
+                    .visible_on("${!trafficTotals(points).empty}"),
                 Node::new("text")
                     .prop("text", "近 24 小时没有流量；还没有连接过隧道")
                     .prop("size", "small")
                     .prop("color", "secondary")
-                    .visible_on("${trafficTotals(items).empty}"),
+                    .visible_on("${trafficTotals(points).empty}"),
             ]),
     );
 
@@ -120,7 +122,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 ]),
                 Some("没有启用中的接入点，客户端无处接入"),
             )
-            .prop("items", "${endpoints}")
+            .data_exp_items("${endpoints}")
             .test_id("overview-endpoints")])
             // 卡片动作区在底部
             .content("actions", [more_link("管理接入点", "/endpoints")]),
@@ -173,4 +175,49 @@ fn more_link(label: &str, path: &str) -> Node {
         .prop("variant", "text")
         .prop("size", "small")
         .action(json!({ "type": "navigate", "props": { "path": path } }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Value {
+        super::schema(&UiCtx::new(""))
+    }
+
+    /// 回归：`/api/stats/traffic` 返回的是对象 `{tier, step, from, to, points}`，
+    /// `source` 按同名键写进卡片数据域（只有数组响应才会被内核包成 `items`）。
+    /// 流量曲线 / 脚注 / 空态必须读 `points`，否则参数恒为 undefined、曲线永远全 0
+    /// （2026-12-22 线上首页流量图为 0 的根因）。
+    #[test]
+    fn traffic_chart_reads_points_from_object_response() {
+        let schema = schema();
+        let cards = schema["body"].as_array().expect("页面 body");
+        let traffic_card = cards
+            .iter()
+            .find(|card| card["props"]["title"] == "近 24 小时流量")
+            .expect("近 24 小时流量卡片");
+        assert_eq!(
+            traffic_card["source"]["url"],
+            "/api/stats/traffic?max_points=480"
+        );
+        let body = traffic_card["body"].as_array().expect("卡片 body");
+        let chart = &body[0];
+        assert_eq!(chart["type"], "chart");
+        assert_eq!(
+            chart["props"]["option"],
+            "${trafficOption(points, from, to, step)}"
+        );
+        let text = body[1]["props"]["text"].as_str().expect("脚注表达式");
+        assert_eq!(text, "${trafficFoot(points)}");
+        let shown = body[1]["visibleOn"].as_str().expect("脚注显示条件");
+        assert_eq!(shown, "${!trafficTotals(points).empty}");
+        let empty = body[2]["visibleOn"].as_str().expect("空态显示条件");
+        assert_eq!(empty, "${trafficTotals(points).empty}");
+        // 这些表达式都不应再出现旧键 `items`
+        let card_json = serde_json::to_string(traffic_card).unwrap();
+        assert!(!card_json.contains("trafficOption(items"));
+        assert!(!card_json.contains("trafficFoot(items)"));
+        assert!(!card_json.contains("trafficTotals(items)"));
+    }
 }

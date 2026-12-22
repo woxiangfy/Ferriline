@@ -945,6 +945,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 连接日志随行带友好标签：隧道 / 客户端名 + `#id`，内置客户端显示「服务端自身」，
+    /// 已删除实体回退为「#id（已删除）」；原始 `tunnel_id` / `client_id` 保持不变。
+    #[tokio::test]
+    async fn connection_logs_include_entity_labels() {
+        let (router, store, dir, cancel) = test_router().await;
+        let (logs_token, _) = create_token(&store, "logs-read", &["logs:read"]).await;
+        let (client_id, _) = store
+            .add_client("edge-a", None, None, None)
+            .await
+            .expect("新增客户端");
+        let tunnel_id = add_tunnel_with_countries(&store, client_id, "web-ssh", 18_104, "").await;
+        let local_id = store.ensure_local_client().await.expect("内置客户端");
+        let local_tunnel_id =
+            add_tunnel_with_countries(&store, local_id, "local-web", 18_105, "").await;
+
+        let entry = |tunnel_id: i64, client_id: i64, started_at: i64, remote: &str| ConnLogEntry {
+            tunnel_id,
+            client_id,
+            remote: remote.parse().unwrap(),
+            started_at,
+            ended_at: started_at,
+            bytes_in: 0,
+            bytes_out: 0,
+            error: None,
+            stage: crate::store::STAGE_CONN,
+        };
+        store
+            .insert_connection_logs(&[
+                entry(tunnel_id, client_id, 3_000, "198.51.100.1:1000"),
+                entry(local_tunnel_id, local_id, 2_000, "198.51.100.1:1001"),
+                entry(999, 888, 1_000, "198.51.100.1:1002"),
+            ])
+            .await
+            .expect("写连接日志");
+
+        let (status, _, body) = send(
+            &router,
+            api_req("GET", "/v1/logs/connections?limit=10", &logs_token, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+
+        assert_eq!(items[0]["tunnel_id"], tunnel_id);
+        assert_eq!(items[0]["client_id"], client_id);
+        assert_eq!(items[0]["tunnel_label"], format!("web-ssh (#{tunnel_id})"));
+        assert_eq!(items[0]["client_label"], format!("edge-a (#{client_id})"));
+        // 内置归属显示「服务端自身」而不是库里的 server-self
+        assert_eq!(
+            items[1]["tunnel_label"],
+            format!("local-web (#{local_tunnel_id})")
+        );
+        assert_eq!(
+            items[1]["client_label"],
+            format!("服务端自身 (#{local_id})")
+        );
+        // 已删除实体：日志行仍在，标签给出占位而不是裸 id
+        assert_eq!(items[2]["tunnel_label"], "#999（已删除）");
+        assert_eq!(items[2]["client_label"], "#888（已删除）");
+
+        cancel.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn global_country_lists_roundtrip_and_validation() {
         let (router, store, dir, cancel) = test_router().await;

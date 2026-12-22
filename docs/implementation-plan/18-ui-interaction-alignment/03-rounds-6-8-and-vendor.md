@@ -1,6 +1,6 @@
-# 18 · 管理面交互对齐轮（二）：主题、外壳、表格可读性与表单说明 · 分册三：第 6–8 轮与 Budding 升级（§10–§17）
+# 18 · 管理面交互对齐轮（二）：主题、外壳、表格可读性与表单说明 · 分册三：第 6–8 轮与 Budding 升级（§10–§20）
 
-> 所属索引：[18-ui-interaction-alignment.md](../18-ui-interaction-alignment.md)（本分册收录 §10–§17）
+> 所属索引：[18-ui-interaction-alignment.md](../18-ui-interaction-alignment.md)（本分册收录 §10–§20）
 
 ## 10. 第六轮：列表页去掉外层 card（2026-12-15 晚）
 
@@ -316,3 +316,15 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
   列宽不变。`testId`（`tunnels-policy-edit` / `tunnels-schedule-edit`）保留，Playwright 定位不受影响。
 - 单测：各页工具栏长度与索引断言改为「刷新 + 创建/导出」；`tunnels` 的 `cell_edit_layer` 改从
   `tooltip.content.body[0]` 取图标按钮并断言 `icon == "mdi-pencil"` 与 tooltip 文案。
+
+## 20. 上游 1.9.7 升级：items 迁入节点数据域与外壳补丁收回（2026-12-22）
+
+- **同步**：`assets/ui-vendor/` 1.9.6 → 1.9.7（8 个文件 + `SHA256SUMS` 校验通过），`VENDOR_CACHE_KEY = "1.9.7"`；
+  图标子集 83 → 85 个字形，产物清单见 16 册 §5.1。
+- **破坏性迁移**：`props.items` 迁入节点数据域——列表类组件改 `dataExp.items`，静态 / 远程候选项改
+  `data.items` 或节点顶层 `source`；本仓库全部页面与登录页已迁完，新增
+  `page_schemas_do_not_use_legacy_props_items` 遍历用例钉住旧写法不再出现。
+- **外壳补丁收回**：删除导出按钮收起样式 / `frl:exportCsv` 与自定义 `platform.clipboard`（1.9.7 已内置
+  工具条导出按钮与剪贴板 HTTP 回退），仅保留 `platform.request` 的服务端错误文案适配。
+- **验证**：fmt / clippy 通过，`cargo test --all` 518 passed / 6 ignored；`SHA256SUMS` 全 OK、外壳脚本
+  语法校验通过；未起服务 / 未跑 Playwright，交互回归交 CI。细节见 `docs/changes/2026-12-22.md`。

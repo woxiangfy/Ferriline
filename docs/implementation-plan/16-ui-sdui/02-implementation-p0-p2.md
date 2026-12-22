@@ -11,7 +11,7 @@
 | `crates/server/src/ui/shell.html` | 新外壳：会话前置检查 + 一次 `embed` + 宿主 helper（格式化、流量 option） |
 | `crates/server/src/admin/ui/mod.rs` | `/api/ui/{shell,routes,pages/:key}` 与 `/ui/vendor/*`；ETag/304 |
 | `crates/server/src/admin/ui/node.rs` | 极简 `Node` 构造器（属性进 `props`、能力留顶层） |
-| `crates/server/src/admin/ui/ctx.rs` | `UiCtx`（前缀 + 版本）与 ETag 摘要 |
+| `crates/server/src/admin/ui/ctx.rs` | `UiCtx`（入口前缀）与 ETag 摘要（按响应体内容） |
 | `crates/server/src/admin/ui/routes.rs` | 页面清单 + 路由表（菜单唯一来源） |
 | `crates/server/src/admin/ui/pages/overview.rs` | 总览页 Schema（指标卡 / 流量图 / 接入点 / 最近操作） |
 | `crates/server/src/admin/ui/pages/placeholder.rs` | 未迁移页占位（一键跳经典界面） |
@@ -100,6 +100,11 @@
 
 四处都不改既有字段语义，经典界面照旧（它不读这些键）。日志接口顺带把航变成显式 `json!`
 （此前直接序列化 `ConnLogEntry`），字段名与顺序保持一致。
+
+> 后续追加（2026-12-21）：`/api/logs/connections` 每行再加 `tunnel_label` / `client_label`
+> （`名字 (#id)`；内置归属为 `服务端自身 (#id)`；实体已删为 `#id（已删除）`）。日志页两列
+> 改为以 label 字段做展示与表头漏斗去重筛选——动态实体名不进 Schema 的静态 `mapping`
+> （理由与验证见 `docs/changes/2026-12-21.md`）。
 
 ### 14.3 与 P1 原始验收的两处偏差（都是刻意的）
 

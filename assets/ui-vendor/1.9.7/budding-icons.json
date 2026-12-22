@@ -1,5 +1,5 @@
 {
-  "version": "1.9.6",
+  "version": "1.9.7",
   "fontFamily": "Budding Icons",
   "icons": [
     {
@@ -16,6 +16,11 @@
       "name": "alert-circle",
       "mdi": "mdi-alert-circle",
       "unicode": "U+F0028"
+    },
+    {
+      "name": "alert-circle-outline",
+      "mdi": "mdi-alert-circle-outline",
+      "unicode": "U+F05D6"
     },
     {
       "name": "apple-keyboard-command",
@@ -236,6 +241,11 @@
       "name": "image-outline",
       "mdi": "mdi-image-outline",
       "unicode": "U+F0976"
+    },
+    {
+      "name": "inbox-outline",
+      "mdi": "mdi-inbox-outline",
+      "unicode": "U+F1274"
     },
     {
       "name": "information",

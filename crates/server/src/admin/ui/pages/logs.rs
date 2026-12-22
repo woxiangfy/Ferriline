@@ -5,14 +5,14 @@
 //!
 //! 筛选与搜索走 `query-table` 的**表头弹窗**：结果 / 隧道 / 客户端是单值列（多选漏斗），
 //! 来源列是搜索框（`keywords` 对整行字符串做包含匹配）；表格上方不放独立筛选条。
+//! 隧道 / 客户端列按服务端随行给的 `tunnel_label` / `client_label` 展示与筛选
+//! （`名字 (#id)`，已删除为 `#id（已删除）`）——动态实体不用列级静态 `mapping`。
 
 use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{
-    chip, clip_mono, clip_muted_if, export_button, mono, query_table, refresh_button, stack_w,
-};
+use super::super::parts::{chip, clip_mono, clip_muted_if, query_table, refresh_button, stack_w};
 
 /// 单次返回上限（前端分页 25）
 const LIMIT: i64 = 200;
@@ -26,18 +26,20 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "body": text("${ago(record.started_at)}").build(),
         },
         {
-            "key": "tunnel_id",
+            "key": "tunnel_label",
             "label": "隧道",
-            "width": 80,
+            // 宽度按「名字 (#id)」预留；筛选候选自动取行内去重标签（无 mapping，
+            // 名字是动态数据，不能进 Schema 静态字典）
+            "width": 160,
             "filterable": true,
-            "body": mono("${'#' + record.tunnel_id}"),
+            "body": clip_mono("${record.tunnel_label}", 144),
         },
         {
-            "key": "client_id",
+            "key": "client_label",
             "label": "客户端",
-            "width": 80,
+            "width": 160,
             "filterable": true,
-            "body": mono("${'#' + record.client_id}"),
+            "body": clip_mono("${record.client_label}", 144),
         },
         {
             "key": "remote",
@@ -105,21 +107,17 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题与口径说明不再挂在页头（标题由顶栏路由 meta 承担，口径见 15 册文档）；
-    // 工具栏只留刷新与导出 CSV，不再放统计摘要
+    // 工具栏只放刷新（`exportable` 的导出按钮由内核渲染在同一行头部工具条），不放统计摘要
     let body = vec![
-        query_table(
-            columns,
-            Some("还没有连接记录"),
-            vec![refresh_button(), export_button()],
-        )
-        .prop("items", "${items}")
-        .prop("pagination", true)
-        .prop("perPage", 25)
-        .prop("perPageOptions", json!([25, 50, 100]))
-        // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
-        .prop("exportable", true)
-        .prop("exportName", "connections.csv")
-        .test_id("logs-table"),
+        query_table(columns, Some("还没有连接记录"), vec![refresh_button()])
+            .data_exp_items("${items}")
+            .prop("pagination", true)
+            .prop("perPage", 25)
+            .prop("perPageOptions", json!([25, 50, 100]))
+            // 导出走渲染器自带的能力：列定义即导出列，不必再写第二份 CSV 逻辑
+            .prop("exportable", true)
+            .prop("exportName", "connections.csv")
+            .test_id("logs-table"),
     ];
 
     Node::new("page")
@@ -151,10 +149,17 @@ mod tests {
         assert!(table["content"].get("filter").is_none(), "筛选条已移除");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
-        // 单值列走表头漏斗
-        assert_eq!(by_key("tunnel_id")["filterable"], true);
-        assert_eq!(by_key("client_id")["filterable"], true);
+        // 单值列走表头漏斗；隧道 / 客户端按服务端随行给的 label 字段去重筛选
+        assert_eq!(by_key("tunnel_label")["filterable"], true);
+        assert_eq!(by_key("client_label")["filterable"], true);
         assert_eq!(by_key("result")["filterable"], true);
+        // 隧道 / 客户端不是固定枚举：不写 mapping，候选走行内去重标签
+        assert!(by_key("tunnel_label").get("mapping").is_none());
+        assert!(by_key("client_label").get("mapping").is_none());
+        let tunnel_body = serde_json::to_string(&by_key("tunnel_label")["body"]).unwrap();
+        assert!(tunnel_body.contains("record.tunnel_label"), "{tunnel_body}");
+        let client_body = serde_json::to_string(&by_key("client_label")["body"]).unwrap();
+        assert!(client_body.contains("record.client_label"), "{client_body}");
         // 来源列的表头弹窗是两个搜索框（来源 / 错误原因）
         let search = serde_json::to_string(&by_key("remote")["searchable"]).unwrap();
         assert!(search.contains("\"name\":\"remote\""), "{search}");
@@ -182,9 +187,11 @@ mod tests {
         assert_eq!(table["props"]["exportable"], true);
         assert!(table["props"].get("title").is_none());
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 导出，不要统计摘要");
-        let export = serde_json::to_string(&toolbar[1]).unwrap();
-        assert!(export.contains("导出 CSV"), "{export}");
-        assert!(export.contains("frl:exportCsv"), "{export}");
+        assert_eq!(
+            toolbar.len(),
+            1,
+            "工具栏 = 刷新（导出按钮由内核并入同一行）"
+        );
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
     }
 }

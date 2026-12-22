@@ -144,7 +144,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             Some("还没有隧道"),
             vec![refresh_button(), create_button(ctx)],
         )
-        .prop("items", "${items}")
+        .data_exp_items("${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("tunnels-table")])
@@ -543,7 +543,7 @@ fn client_field(ctx: &UiCtx) -> Node {
         .prop("label", "客户端")
         .prop("required", true)
         // 选项来自接口（响应取 items），itemTitle / itemValue 指到客户端字段上
-        .prop("items", ctx.url("/api/clients"))
+        .source(ctx.url("/api/clients"))
         .prop("itemTitle", "name")
         .prop("itemValue", "id")
         .prop("hint", "隧道必须挂在客户端下：流量由它送到内网目标")
@@ -556,14 +556,11 @@ fn kind_field() -> Node {
             .prop("label", "类型")
             .prop("required", true)
             .prop("defaultValue", "tcp")
-            .prop(
-                "items",
-                json!([
-                    { "label": "TCP", "value": "tcp" },
-                    { "label": "UDP", "value": "udp" },
-                    { "label": "域名（HTTP / HTTPS）", "value": "sni" },
-                ]),
-            )
+            .data_items(json!([
+                { "label": "TCP", "value": "tcp" },
+                { "label": "UDP", "value": "udp" },
+                { "label": "域名（HTTP / HTTPS）", "value": "sni" },
+            ]))
             .prop("hint", "创建后不可修改，需要换类型请重建隧道"),
     )
 }
@@ -643,14 +640,11 @@ fn protocol_field(create: bool) -> Node {
     let mut select = Node::new("select")
         .prop("name", "protocol")
         .prop("label", "协议")
-        .prop(
-            "items",
-            json!([
-                { "label": "HTTPS（按 SNI）", "value": "tls" },
-                { "label": "HTTP（按 Host）", "value": "http" },
-                { "label": "两者都接受", "value": "both" },
-            ]),
-        )
+        .data_items(json!([
+            { "label": "HTTPS（按 SNI）", "value": "tls" },
+            { "label": "HTTP（按 Host）", "value": "http" },
+            { "label": "两者都接受", "value": "both" },
+        ]))
         .prop("hint", "HTTPS 取 SNI、HTTP 取 Host；创建后可在编辑里修改");
     if create {
         select = select
@@ -702,14 +696,11 @@ fn proxy_proto_field() -> Node {
             .prop("name", "proxy_proto")
             .prop("label", "PROXY 协议")
             .prop("defaultValue", "none")
-            .prop(
-                "items",
-                json!([
-                    { "label": "不注入", "value": "none" },
-                    { "label": "v1（文本）", "value": "v1" },
-                    { "label": "v2（二进制）", "value": "v2" },
-                ]),
-            )
+            .data_items(json!([
+                { "label": "不注入", "value": "none" },
+                { "label": "v1（文本）", "value": "v1" },
+                { "label": "v2（二进制）", "value": "v2" },
+            ]))
             .prop("hint", "目标监听需开启 proxy_protocol（UDP 不支持）"),
     )
 }
@@ -727,14 +718,11 @@ fn rule_fields() -> Vec<Node> {
             .prop("name", "ip_mode")
             .prop("label", "来源 IP 限制")
             .prop("inline", true)
-            .prop(
-                "items",
-                json!([
+            .data_items(json!([
                     { "label": "不启用", "value": "none" },
                     { "label": "黑名单", "value": "deny" },
                     { "label": "白名单", "value": "allow" },
-                ]),
-            )
+                ]))
             .prop(
                 "hint",
                 "白名单只放行名单内的来源；黑名单拒绝名单内的来源，其余放行",
@@ -756,14 +744,11 @@ fn rule_fields() -> Vec<Node> {
             .prop("name", "country_mode")
             .prop("label", "国家 / 地区限制")
             .prop("inline", true)
-            .prop(
-                "items",
-                json!([
+            .data_items(json!([
                     { "label": "不启用", "value": "none" },
                     { "label": "黑名单", "value": "deny" },
                     { "label": "白名单", "value": "allow" },
-                ]),
-            )
+                ]))
             .prop(
                 "hint",
                 "需要服务端在 data_dir/geoip/ 放好国家库；全局名单仍然生效，隧道不能放宽全局",
@@ -777,7 +762,7 @@ fn rule_fields() -> Vec<Node> {
             .prop("multiple", true)
             .prop("chips", true)
             .prop("clearable", true)
-            .prop("items", country_options())
+            .data_items(country_options())
             .prop(
                 "hint",
                 "ISO 3166-1 两位码，输入即筛；点选或回车加入，可逐个移除",
@@ -794,8 +779,8 @@ fn rule_submit_data() -> Value {
     json!({
         "allow_cidrs": "${ip_mode === 'allow' ? (ip_text || '') : ''}",
         "deny_cidrs": "${ip_mode === 'deny' ? (ip_text || '') : ''}",
-        "allow_countries": "${country_mode === 'allow' ? joinCountries(country_list) : ''}",
-        "deny_countries": "${country_mode === 'deny' ? joinCountries(country_list) : ''}",
+        "allow_countries": "${country_mode === 'allow' ? ARRAY_JOIN(country_list, ',') : ''}",
+        "deny_countries": "${country_mode === 'deny' ? ARRAY_JOIN(country_list, ',') : ''}",
     })
 }
 
@@ -809,7 +794,7 @@ fn rule_initial_rules() -> Value {
         "ip_mode": "${record.allow_cidrs ? 'allow' : (record.deny_cidrs ? 'deny' : 'none')}",
         "ip_text": "${record.allow_cidrs || record.deny_cidrs || ''}",
         "country_mode": "${record.allow_countries ? 'allow' : (record.deny_countries ? 'deny' : 'none')}",
-        "country_list": "${splitCodes(record.allow_countries || record.deny_countries || '')}",
+        "country_list": "${record.allow_countries || record.deny_countries ? ARRAY_UNIQ(SPLIT(UPPER(record.allow_countries || record.deny_countries), ',')) : []}",
     })
 }
 
@@ -824,14 +809,11 @@ fn denied_fields() -> Vec<Node> {
             .prop("name", "log_denied")
             .prop("label", "拒绝入表")
             .prop("defaultValue", -1)
-            .prop(
-                "items",
-                json!([
+            .data_items(json!([
                     { "label": "跟随全局", "value": -1 },
                     { "label": "记录", "value": 1 },
                     { "label": "不记录", "value": 0 },
-                ]),
-            )
+                ]))
             .prop(
                 "hint",
                 "把被规则拒绝的连接写入连接日志；全局开关在「设置 · 日志与 UDP」，改动最迟 15s 生效",
@@ -1028,7 +1010,7 @@ mod tests {
         for name in ["ip_mode", "country_mode"] {
             let radio = field(name);
             assert_eq!(radio["type"], "radio");
-            let values: Vec<&str> = radio["props"]["items"]
+            let values: Vec<&str> = radio["data"]["items"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1064,7 +1046,7 @@ mod tests {
         assert_eq!(countries["type"], "autocomplete");
         assert_eq!(countries["visibleOn"], "${country_mode !== 'none'}");
         assert_eq!(countries["props"]["multiple"], true);
-        let items = countries["props"]["items"].as_array().unwrap();
+        let items = countries["data"]["items"].as_array().unwrap();
         assert!(items.len() > 200, "候选应是全部 ISO 码：{}", items.len());
         assert_eq!(items[0]["title"], items[0]["value"]);
         // 初值走 dataExp（18 册 §9）：抽屉打开时 record 已就位，派生键按值求值
@@ -1100,7 +1082,7 @@ mod tests {
             .find(|node| node["props"]["name"] == "log_denied")
             .expect("policy drawer 有 log_denied");
         assert_eq!(select["props"]["defaultValue"], -1);
-        let items = select["props"]["items"].as_array().unwrap();
+        let items = select["data"]["items"].as_array().unwrap();
         let values: Vec<i64> = items
             .iter()
             .map(|item| item["value"].as_i64().unwrap())
@@ -1114,8 +1096,9 @@ mod tests {
         let form = create_form(&schema);
         let select = &form["body"][0];
         assert_eq!(select["props"]["name"], "client_id");
-        // `items` 只接受「选项数组 / 接口地址」，表达式不在其中——所以这里必须是地址
-        assert_eq!(select["props"]["items"], "/api/clients");
+        // 1.9.7 起远程选项走节点顶层 `source`（响应数组落数据域 `items`）
+        assert_eq!(select["source"]["url"], "/api/clients");
+        assert!(select["props"].get("items").is_none());
         assert_eq!(select["props"]["itemTitle"], "name");
         assert_eq!(select["props"]["itemValue"], "id");
     }
@@ -1184,7 +1167,7 @@ mod tests {
             .expect("create form 有 protocol");
         assert_eq!(protocol["props"]["defaultValue"], "both");
         assert_eq!(protocol["visibleOn"], "${kind === 'sni'}");
-        let values: Vec<&str> = protocol["props"]["items"]
+        let values: Vec<&str> = protocol["data"]["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -1214,7 +1197,7 @@ mod tests {
         let schema = schema();
         let table = table_node(&schema);
         assert_eq!(table["type"], "query-table");
-        assert_eq!(table["props"]["items"], "${items}");
+        assert_eq!(table["dataExp"]["items"], "${items}");
         // fillHeight 走内核默认（true）：表头表尾固定、只滚中间
         assert!(
             table["props"].get("fillHeight").is_none(),
@@ -1331,7 +1314,10 @@ mod tests {
         let table = &connections["content"]["body"][0];
         assert_eq!(table["type"], "query-table");
         // source 与 items 不能同节点（1.9.5 契约 SOURCE_ITEMS_IGNORED）
-        assert!(table["props"].get("items").is_none(), "同节点 source+items");
+        assert!(
+            table["props"].get("items").is_none(),
+            "1.9.7 起不再有 props.items"
+        );
         let source = &table["source"];
         let url = source["url"].as_str().unwrap();
         assert!(

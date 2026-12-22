@@ -59,7 +59,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
             "key": "next_run_at",
             "label": "下次执行",
             "width": 150,
-            "body": text("${record.enabled ? fmtTime(record.next_run_at) : '已停用'}").build(),
+            "body": text("${record.enabled ? DEFAULT(DATE_FORMAT(record.next_run_at, 'YYYY/MM/DD HH:mm:ss'), '-') : '已停用'}").build(),
         },
         {
             "key": "preview",
@@ -242,14 +242,11 @@ fn schedule_fields() -> Vec<Node> {
                 .prop("label", "动作")
                 .prop("required", true)
                 .prop("defaultValue", "off")
-                .prop(
-                    "items",
-                    json!([
+                .data_items(json!([
                         { "label": "开启隧道", "value": "on" },
                         { "label": "关闭隧道", "value": "off" },
                         { "label": "翻转（开↔关）", "value": "toggle" },
-                    ]),
-                )
+                    ]))
                 .prop("hint", "表达营业时间窗口建议「开」+「关」两条规则"),
         ),
         super::super::parts::half(
@@ -382,7 +379,10 @@ mod tests {
         let table = table_node(&schema);
         assert_eq!(table["type"], "query-table");
         // source 与 items 不能同节点（1.9.5 契约 SOURCE_ITEMS_IGNORED）
-        assert!(table["props"].get("items").is_none(), "同节点 source+items");
+        assert!(
+            table["props"].get("items").is_none(),
+            "1.9.7 起不再有 props.items"
+        );
         assert_eq!(
             table["source"]["url"],
             "/api/tunnels/${record.id}/schedules"

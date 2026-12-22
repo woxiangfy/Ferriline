@@ -70,7 +70,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
         query_table(columns, Some("还没有配置快照"), vec![refresh_button()])
             // 版本列的表头弹窗给区间筛（版本号是单调递增的整数）
             .prop("filters", json!({ "revision": "number-range" }))
-            .prop("items", "${items}")
+            .data_exp_items("${items}")
             .content("rowActions", [row_actions_cell(ctx)])
             .test_id("snapshots-table"),
     ];
@@ -137,7 +137,7 @@ fn diff_action(ctx: &UiCtx) -> Value {
                     "url": ctx.url("/api/config/snapshots/${record.revision}/diff"),
                 }))
                 .body([table(columns, Some("与当前配置完全一致，回滚不会有任何变化"))
-                    .prop("items", "${items}")
+                    .data_exp_items("${items}")
                     .test_id("snapshot-diff-table")]),
         ],
         vec![

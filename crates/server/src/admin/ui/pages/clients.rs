@@ -75,7 +75,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             // 数量即入口：点数量弹出这台客户端名下的全部隧道；
             // 操作列的「隧道」按钮随之取消
             "body": Node::new("button")
-                .prop("text", "${fmtNum(record.tunnels)} 条")
+                .prop("text", "${record.tunnels | number} 条")
                 .prop("variant", "text")
                 .prop("size", "small")
                 .prop("density", "compact")
@@ -126,7 +126,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             vec![refresh_button(), create_button(ctx)],
         )
         // IP 列的表头弹窗在列定义里（`searchable`）
-        .prop("items", "${items}")
+        .data_exp_items("${items}")
         .prop("rowKey", "id")
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("clients-table")])
@@ -275,7 +275,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                         "disabled": { "text": "已停用", "color": "warning" }
                     }))
                 },
-                { "key": "tunnels", "label": "隧道", "content": "${fmtNum(record.tunnels)} 条" },
+                { "key": "tunnels", "label": "隧道", "content": "${record.tunnels | number} 条" },
                 {
                     "key": "carriers",
                     "label": "接入方式",
@@ -527,17 +527,14 @@ fn policy_form(ctx: &UiCtx) -> Node {
                     .prop("multiple", true)
                     .prop("chips", true)
                     .prop("closableChips", true)
-                    .prop(
-                        "items",
-                        json!([
+                    .data_items(json!([
                             { "label": "WSS", "value": "wss" },
                             { "label": "TLS", "value": "tls" },
                             { "label": "HTTP 升级", "value": "httpupgrade" },
                             { "label": "QUIC", "value": "quic" },
                             { "label": "明文 WS", "value": "ws" },
                             { "label": "明文 TCP", "value": "tcp" },
-                        ]),
-                    )
+                        ]))
                     .prop("hint", "全不选 = 不限制"),
             ),
             half(
@@ -547,14 +544,11 @@ fn policy_form(ctx: &UiCtx) -> Node {
                     .prop("multiple", true)
                     .prop("chips", true)
                     .prop("closableChips", true)
-                    .prop(
-                        "items",
-                        json!([
+                    .data_items(json!([
                             { "label": "TCP", "value": "tcp" },
                             { "label": "UDP", "value": "udp" },
                             { "label": "SNI", "value": "sni" },
-                        ]),
-                    )
+                        ]))
                     .prop("hint", "全不选 = 不限制"),
             ),
             Node::new("textarea")
@@ -669,7 +663,7 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     // client_id 查询参数，拍板不加）。source 与 items **不能**写在同一个
                     // 表格节点上（1.9.5 契约 `SOURCE_ITEMS_IGNORED`：source 优先、items
                     // 被忽略），source 挂 card、items 挂表格正是框架推荐结构。
-                    .prop("items", "${clientTunnels(items, record)}")
+                    .data_exp_items("${clientTunnels(items, record)}")
                     .prop("rowKey", "id")
                     .prop("density", "compact")
                     .test_id("clients-detail-tunnels")]),
@@ -918,7 +912,7 @@ mod tests {
         let schema = schema();
         let table = table_node(&schema);
         assert_eq!(table["type"], "query-table");
-        assert_eq!(table["props"]["items"], "${items}");
+        assert_eq!(table["dataExp"]["items"], "${items}");
         // fillHeight 走内核默认（true）：表头表尾固定、只滚中间
         assert!(
             table["props"].get("fillHeight").is_none(),
@@ -1037,7 +1031,7 @@ mod tests {
             body["props"]["text"]
                 .as_str()
                 .unwrap()
-                .contains("fmtNum(record.tunnels)"),
+                .contains("record.tunnels | number"),
             "按钮文案是隧道数量：{}",
             body["props"]["text"]
         );
@@ -1246,7 +1240,7 @@ mod tests {
         let table = &card["body"][0];
         assert_eq!(table["type"], "query-table");
         // 本地过滤走壳子 helper（`/api/tunnels` 没有 client_id 查询参数，拍板不加）
-        assert_eq!(table["props"]["items"], "${clientTunnels(items, record)}");
+        assert_eq!(table["dataExp"]["items"], "${clientTunnels(items, record)}");
         // 表头筛选在 1.9.5 修复（抽屉内带筛选列 Esc 失效）后加回：协议 / 状态漏斗 +
         // 隧道名放大镜
         let cols = table["props"]["columns"].as_array().unwrap();

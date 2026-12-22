@@ -129,13 +129,10 @@ fn logs_card(ctx: &UiCtx) -> Node {
                 .prop("name", "log_denied_connections")
                 .prop("label", "拒绝连接入表")
                 .prop("defaultValue", "0")
-                .prop(
-                    "items",
-                    json!([
+                .data_items(json!([
                         { "label": "关闭（默认）", "value": "0" },
                         { "label": "开启", "value": "1" },
-                    ]),
-                )
+                    ]))
                 .prop(
                     "hint",
                     "开启后把被规则拒绝的连接写入连接日志：首条立即记录，其后同一条规则每分钟最多一行，行内次数为上一窗口合并数",
@@ -156,13 +153,10 @@ fn plane_card(ctx: &UiCtx) -> Node {
                 .prop("name", "data_plane")
                 .prop("label", "选路策略")
                 .prop("defaultValue", "primary_backup")
-                .prop(
-                    "items",
-                    json!([
-                        { "label": "主备（默认）", "value": "primary_backup" },
-                        { "label": "轮转", "value": "round_robin" },
-                    ]),
-                )
+                .data_items(json!([
+                    { "label": "主备（默认）", "value": "primary_backup" },
+                    { "label": "轮转", "value": "round_robin" },
+                ]))
                 .prop(
                     "hint",
                     "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条",
@@ -183,13 +177,10 @@ fn schedule_card(ctx: &UiCtx) -> Node {
                 .prop("name", "tunnel_schedule_enabled")
                 .prop("label", "定时调度")
                 .prop("defaultValue", "0")
-                .prop(
-                    "items",
-                    json!([
-                        { "label": "暂停（默认，不执行任何规则）", "value": "0" },
-                        { "label": "运行（按规则自动开关隧道）", "value": "1" },
-                    ]),
-                )
+                .data_items(json!([
+                    { "label": "暂停（默认，不执行任何规则）", "value": "0" },
+                    { "label": "运行（按规则自动开关隧道）", "value": "1" },
+                ]))
                 .prop(
                     "hint",
                     "暂停期间到点的规则不执行、恢复后也不补执行；规则不会改动隧道，只写启用状态",
@@ -447,7 +438,7 @@ mod tests {
         let select = &form["body"][0];
         assert_eq!(select["type"], "select");
         assert_eq!(select["props"]["defaultValue"], "primary_backup");
-        assert_eq!(select["props"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(select["data"]["items"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -510,7 +501,7 @@ mod tests {
         assert_eq!(select["type"], "select");
         assert_eq!(select["props"]["name"], "tunnel_schedule_enabled");
         assert_eq!(select["props"]["defaultValue"], "0");
-        assert_eq!(select["props"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(select["data"]["items"].as_array().unwrap().len(), 2);
     }
 
     /// 拒绝连接入表：全局开关下拉只认 0/1，默认关（15 册 §5.3）
@@ -526,7 +517,7 @@ mod tests {
             .expect("日志与 UDP 卡有拒绝连接入表开关");
         assert_eq!(select["type"], "select");
         assert_eq!(select["props"]["defaultValue"], "0");
-        let items = select["props"]["items"].as_array().unwrap();
+        let items = select["data"]["items"].as_array().unwrap();
         // 值必须是字符串：设置项库里存文本，数字会被当成另一档提交
         let values: Vec<&str> = items
             .iter()

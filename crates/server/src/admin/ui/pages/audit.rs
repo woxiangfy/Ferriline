@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{clip, clip_mono, export_button, mono, query_table, refresh_button};
+use super::super::parts::{clip, clip_mono, mono, query_table, refresh_button};
 
 /// 单次返回上限（前端分页 25）
 const LIMIT: i64 = 300;
@@ -73,20 +73,16 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     // 页面标题与说明由顶栏（路由 meta）承担，页内不再重复标题与静态提示；
-    // 工具栏只留刷新与导出 CSV，不再放统计摘要
+    // 工具栏只放刷新（`exportable` 的导出按钮由内核渲染在同一行头部工具条），不放统计摘要
     let body = vec![
-        query_table(
-            columns,
-            Some("还没有审计记录"),
-            vec![refresh_button(), export_button()],
-        )
-        .prop("items", "${items}")
-        .prop("pagination", true)
-        .prop("perPage", 25)
-        .prop("perPageOptions", json!([25, 50, 100]))
-        .prop("exportable", true)
-        .prop("exportName", "audit.csv")
-        .test_id("audit-table"),
+        query_table(columns, Some("还没有审计记录"), vec![refresh_button()])
+            .data_exp_items("${items}")
+            .prop("pagination", true)
+            .prop("perPage", 25)
+            .prop("perPageOptions", json!([25, 50, 100]))
+            .prop("exportable", true)
+            .prop("exportName", "audit.csv")
+            .test_id("audit-table"),
     ];
 
     Node::new("page")
@@ -114,12 +110,10 @@ mod tests {
             "表格自带标题会与顶栏重复"
         );
         assert!(!schema.to_string().contains("明文不会写入审计记录"));
-        // 工具栏：刷新 + 导出（内核单独的导出行已收起，不再放统计摘要）
+        // 工具栏只放刷新（导出按钮 1.9.7 起由内核并入头部工具条），不再放统计摘要
         let toolbar = table["content"]["toolbar"].as_array().unwrap();
-        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 导出");
-        let export = serde_json::to_string(&toolbar[1]).unwrap();
-        assert!(export.contains("导出 CSV"), "{export}");
-        assert!(export.contains("frl:exportCsv"), "{export}");
+        assert_eq!(toolbar.len(), 1, "工具栏 = 刷新");
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
         assert!(table["content"].get("filter").is_none(), "筛选条已移除");
         let columns = table["props"]["columns"].as_array().unwrap();
         let by_key = |key: &str| columns.iter().find(|c| c["key"] == key).unwrap();
