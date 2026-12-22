@@ -4,6 +4,40 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.20] - 2026-12-22
+
+### 新增
+
+- 连接日志「隧道」「客户端」列改为 `名字 (#id)`：内置归属显示 `服务端自身 (#id)`，实体已删除时
+  回退 `#id（已删除）`；两列均可按列头漏斗筛选，展示 / 筛选 / CSV 导出与隧道抽屉「最近连接」
+  同一口径。`GET /api/logs/connections` 与 `/v1/logs/connections` 每行追加只读字段
+  `tunnel_label` / `client_label`（原 `tunnel_id` / `client_id` 不变）。
+- 管理面内嵌 Budding 运行时 1.9.6 → 1.9.7（图标子集 83 → 85 个字形；`VENDOR_CACHE_KEY = "1.9.7"`）。
+  适配其破坏性变更：`props.items` 迁入节点数据域，列表类组件改用 `dataExp.items`，静态 / 远程
+  候选项改用 `data.items` 或节点顶层 `source`，并新增遍历单测禁止旧写法回流。
+
+### 变更
+
+- 管理面外壳瘦身：退出登录、登录成功重载、数字千分位、完整时间、国家名单改用内核内置能力；
+  删除无调用方的辅助函数与 `frl:logout` / `frl:reload` 自定义动作。
+- 收回 1.9.6 遗留的内核缺口补丁：表格导出按钮由内核并入头部工具条（删除 `.bud-table-toolbar`
+  收起样式、`frl:exportCsv` 与 `parts::export_button`）；剪贴板 HTTP 回退改用内核内置实现；
+  仅保留 `platform.request` 的服务端错误文案适配。
+- 接入点页的「重载监听」「换握手路径」并入表格工具栏，与「刷新」「新增接入点」同一行。
+
+### 修复
+
+- 首页「近 24 小时流量」曲线恒为 0：流量卡片改读对象响应的 `points`（此前 Schema 误用 `items`，
+  对象响应不会写入 `items`，导致曲线 / 脚注 / 空态拿不到数据）。
+- 同版本号下页面 Schema 改结构仍 304 复用旧缓存（连接日志列显示旧 id）：ETag 改为按实际下发的
+  JSON 响应体取摘要（`sha256` 前 16 字节），内容不变仍可命中 304，结构改动必换 ETag。
+
+### 兼容性
+
+- 无新增迁移、无协议 / 配置 / CLI 契约变更；连接日志接口仅追加只读字段
+  `tunnel_label` / `client_label`；管理面运行时随二进制内置升级，无前端构建步骤。
+  测试基线：519 passed / 6 ignored（Windows；Linux 侧计数以 CI 为准）。
+
 ## [0.1.19] - 2026-12-20
 
 ### 变更
