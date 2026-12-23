@@ -4,6 +4,42 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.21] - 2026-12-23
+
+### 新增
+
+- 管理面内嵌 Budding 运行时 1.9.7 → 1.9.11（`VENDOR_CACHE_KEY = "1.9.11"`，`1.9.8/` 留作历史对照）。
+  1.9.8 新增 `tree-view` 数据组件；1.9.9 起默认请求非 2xx 抛结构化 `ApiError`（`message` 为服务端原文）、
+  新增内置 `bytes` / `ago` 过滤器与 `ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_ENTRIES` /
+  `OBJECT_JOIN` / `SPLIT` 选项；1.9.10 起 `budding.css` 与相对 Pack 地址自动继承脚本 query 的 `?v=`；
+  1.9.11 起 `theme` 支持 `preset: "light" | "dark"` 并按模式嵌套覆盖，移除旧组件 `loop` / `service`
+  （本仓库未使用）。
+- `GET /api/stats/traffic` 的 `points` 按 `step` 补零为稠密序列（每点含 `ts` 与 `ts_ms`），响应新增
+  `totals`（`bytes_in` / `bytes_out` / `peak` / `empty`），首页流量曲线与脚注 / 空态读取该结果。
+
+### 变更
+
+- 管理面外壳由 276 行精简到 116 行：删除 `fmtBytes`、`ago`、`methodList`、`clientTunnels`、
+  `tunnelHint`、`dropSummary`、`splitList`、`tunnelPolicyBrief`、`tunnelLimits` 等展示 helper 与
+  `platform` / `requestWithMessage` 覆盖；主题改为 `preset: "dark"` + 扁平品牌令牌；不显式传 `css`
+  与 Pack 版本。页面 Schema 改用内置 `bytes` / `ago` 过滤器与 `ARRAY_MAP` / `WHERE` / `CONCAT_WS` /
+  `OBJECT_JOIN` / `SPLIT` 表达式（映射表放节点 `data`），表单删除静态 `errorMessage`；
+  按 1.9.11 组件目录收紧 `switch` 的 `hint`、`persistentHint` 白名单与 `confirm` 的 `color`。
+
+### 修复
+
+- 接入点取消 `quic` 并重载监听后客户端仍无限重试「QUIC 建连失败」：`HelloAck.carriers` 统一回传
+  端点勾选的全部方式（TCP 会话也含 `quic`），客户端收到后把「本地址无任何候选在名单内」的传输族
+  立即停掉（空名单不裁剪）。帧与字段不变，但需双端同版本；旧接入码里的 `quic` 在重新发码前仍可能
+  触发一次握手前竞态重试。
+
+### 兼容性
+
+- 无新增迁移、无 CLI / 配置变更；`HelloAck.carriers` 语义变更需服务端与客户端同版本（旧服务端 +
+  新客户端会误停未启用的传输族）；`/api/stats/traffic` 仅追加 `totals` 并将 `points` 补零，
+  连接日志等原有接口不变；管理面运行时随二进制内置升级，无前端构建步骤。
+  测试基线：526 passed / 6 ignored（Windows；Linux 侧计数以 CI 为准）。
+
 ## [0.1.20] - 2026-12-22
 
 ### 新增
