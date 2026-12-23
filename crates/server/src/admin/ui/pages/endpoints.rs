@@ -12,10 +12,15 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer,
-    footer_cancel_save, half, persistent, query_table, refresh_button, row_actions, row_button,
-    search_field, search_panel, stack_w, status,
+    carrier_labels, chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer,
+    footer_cancel_save, half, method_list_expr, persistent, query_table, refresh_button,
+    row_actions, row_button, search_field, search_panel, stack_w, status,
 };
+
+/// 接入方式列：按映射转中文、多路 ` · ` 连接并标出「（N 路）」，空时显示 `-`
+fn methods_expr() -> String {
+    format!("${{{} || '-'}}", method_list_expr("record.methods", None))
+}
 
 /// 接入点变化由管理面写接口触发，页面不再定时自刷新
 pub fn schema(ctx: &UiCtx) -> Value {
@@ -44,7 +49,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             // 宽度写足：表格是自动布局，没给宽度的那一列会和「操作」列平分剩余空间
             // （实测「操作」被撑到 387px），按钮被拉得老远
             "width": 420,
-            "body": text("${methodList(record.methods, '') || '-'}").build(),
+            "body": text(methods_expr()).build(),
         },
         {
             "key": "status",
@@ -84,6 +89,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ];
 
     Node::new("page")
+        .data(json!({ "CARRIER_LABELS": carrier_labels() }))
         // 列表不自刷新：刷新按钮在表格工具栏里
         .source(ctx.url("/api/endpoints"))
         .body(body)
@@ -184,10 +190,6 @@ fn create_form(ctx: &UiCtx) -> Node {
             json!({ "method": "POST", "url": ctx.url("/api/endpoints") }),
         )
         .prop("successMessage", "接入点已创建，监听已重建")
-        .prop(
-            "errorMessage",
-            "创建失败：名称重复、监听地址非法，或勾选的接入方式不可用",
-        )
         .body([
             Node::new("input-text")
                 .prop("name", "name")
@@ -248,10 +250,6 @@ fn edit_action(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存，监听已重建")
-                .prop(
-                    "errorMessage",
-                    "保存失败：监听地址非法，或启用状态下没有可用的接入方式",
-                )
                 .body([
                     half(
                         Node::new("input-text")

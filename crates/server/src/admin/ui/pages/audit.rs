@@ -32,7 +32,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "at",
             "label": "时间",
             "width": 110,
-            "body": text("${ago(record.at)}").build(),
+            "body": text("${record.at | ago}").build(),
         },
         {
             "key": "actor",

@@ -46,9 +46,9 @@ const SLOW_REQUEST: Duration = Duration::from_secs(1);
 
 /// 渲染 Schema 驱动外壳（注入入口前缀与 Budding 产物缓存键）
 ///
-/// 产物 URL 带 `?v=<VENDOR_CACHE_KEY>`：`/ui/vendor/*` 是 `immutable` 长缓存，换版本
-/// 或同版本热修时引用必须跟着变，否则浏览器会继续用旧内核 / 样式（`budding.css` 由内核
-/// 按脚本目录自动引入，不走外壳 link，所以 `embed` 里显式传 `css` 一并带缓存键）。
+/// 脚本与图标样式显式带 `?v=<VENDOR_CACHE_KEY>`：`/ui/vendor/*` 是 `immutable` 长缓存，
+/// 换版本或同版本热修时引用必须跟着变；Budding 1.9.10 起内核还会从脚本 query 提取 `v`，
+/// 自动给默认 `budding.css` 与相对 Pack 地址追加同一版本号（外壳不再手拼这两处地址）。
 pub fn render_sdui_shell(prefix: &str) -> Arc<String> {
     Arc::new(
         SDUI_SHELL_HTML
@@ -656,8 +656,8 @@ mod tests {
         assert_eq!(route_label("/api/../secret"), "/api/..");
     }
 
-    /// 外壳里的 Budding 产物引用必须带 `?v=<VENDOR_CACHE_KEY>`：`/ui/vendor/*` 是 immutable
-    /// 长缓存，不带版本号时升级后浏览器会继续用旧内核 / 样式
+    /// 外壳里直接写死的 Budding 产物引用（脚本 / 图标样式）必须带 `?v=<VENDOR_CACHE_KEY>`；
+    /// 默认样式与相对 Pack 由内核从脚本 `?v=` 自动继承（1.9.10），不再手拼也不带旧查询串
     #[test]
     fn sdui_shell_vendor_refs_are_versioned() {
         let html = render_sdui_shell("/p");
@@ -665,29 +665,27 @@ mod tests {
         assert!(!html.contains("__FRL_VENDOR_CACHE_KEY__"));
         assert!(!html.contains("__FRL_VENDOR_VERSION__"));
         let suffix = format!("?v={}", ui::VENDOR_CACHE_KEY);
-        for path in [
-            "budding.js",
-            "budding.css",
-            "budding-icons.css",
-            "packs/echarts.mjs",
-        ] {
+        for path in ["budding.js", "budding-icons.css"] {
             let expected = format!("/ui/vendor/{path}{suffix}");
             assert!(
                 html.contains(&expected),
                 "外壳缺少带版本号的引用：{expected}"
             );
         }
-        // CSS 由 JS 用 base 拼绝对路径（base 变量值由页面运行时决定）
-        assert!(html.contains("base + \"/ui/vendor/budding.css?v="));
-        // 不能漏掉任何一处 /ui/vendor/ 引用
+        // Pack 是相对地址，由内核按脚本 query 补版本号：外壳不写 `?v=`，也不显式覆盖 css
+        assert!(html.contains(r#"url: base + "/ui/vendor/packs/echarts.mjs""#));
+        assert!(!html.contains("echarts.mjs?v="));
+        assert!(!html.contains("budding.css?v="));
+        // 不能漏掉任何一处写死的 `/ui/vendor/` 引用
         for (start, _) in html.match_indices("/ui/vendor/") {
             let tail = &html[start..];
             let end = tail.find(['"', '\'']).unwrap_or(tail.len());
-            assert!(
-                tail[..end].contains(&suffix),
-                "外壳引用没带版本号：{}",
-                &tail[..end]
-            );
+            let url = &tail[..end];
+            if url.ends_with("packs/echarts.mjs") {
+                assert!(!url.contains("?v="), "Pack 相对地址不应手拼版本：{url}");
+            } else {
+                assert!(url.contains(&suffix), "外壳引用没带版本号：{url}");
+            }
         }
     }
 

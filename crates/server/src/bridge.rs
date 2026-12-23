@@ -76,11 +76,14 @@ struct Routing {
 /// 单个接入点允许谈什么（ADR-015：方式跟着端点走，不再是全局一套）
 #[derive(Clone, Default)]
 struct EndpointPlan {
-    /// tcp 侧候选（按 rank 排序：日志、`HelloAck`、协商判定三处同序）
+    /// tcp 侧候选（按 rank 排序：日志、协商判定两处同序）
     ///
     /// 用 `Arc` 共享：每条新连接只克隆指针，不再深拷贝整个候选列表
     tcp_allowed: Arc<Vec<Allowed>>,
-    /// `HelloAck` 承诺的方式名单（构造期预生成，派生自 `tcp_allowed`）
+    /// `HelloAck` 承诺的方式名单：本端点勾选的**全部**方式（含 UDP 的 `quic`）
+    ///
+    /// 不按当前会话走哪个族裁剪——「这个地址支持什么」是端点级事实，TCP 与 QUIC
+    /// 两个 accept 循环下发同一份，客户端据此停止尝试本端点未启用的传输族。
     /// 用不可变 `Arc` 共享：每条新连接只克隆指针，零拷贝
     carrier_names: Arc<[String]>,
     /// 是否接受 quic（占 UDP 端口）
@@ -440,26 +443,10 @@ impl Bridge {
                 );
                 continue;
             }
-            let tcp_names: Vec<String> = methods
-                .iter()
-                .filter(|method| !frl_proto::carrier::is_udp(method))
-                .cloned()
-                .collect();
-            let tcp_allowed: Vec<Allowed> = tcp_names
-                .iter()
-                .map(|name| Allowed::new(name.clone(), path.clone()))
-                .collect();
-            let quic = methods
-                .iter()
-                .any(|method| frl_proto::carrier::is_udp(method));
-            let plan = EndpointPlan {
-                tcp_allowed: Arc::new(tcp_allowed),
-                carrier_names: tcp_names.into(),
-                quic,
-            };
-            if !plan.listens() {
+            let plan = plan_from_methods(methods, &path);
+            let Some(plan) = plan else {
                 continue;
-            }
+            };
             endpoints.insert(row.name.clone(), Arc::new(plan));
         }
         if endpoints.is_empty() {
@@ -513,7 +500,7 @@ impl Bridge {
                 Arc::clone(&ctx),
                 quic,
                 endpoint.name.clone(),
-                Arc::from(["quic".to_string()]),
+                Arc::clone(&plan.carrier_names),
                 cancel.clone(),
             )));
         }
@@ -542,4 +529,65 @@ impl Bridge {
 /// 监听器本身按新计划判定，不需要重绑（重绑会掐断在线会话）。
 fn endpoint_signature(row: &EndpointRow) -> String {
     format!("{}|{}", row.listen, row.methods)
+}
+
+/// 由接入点的规范化方式列表构造协商计划；没有任何可服务方式时返回 `None`
+fn plan_from_methods(methods: Vec<String>, path: &str) -> Option<EndpointPlan> {
+    let tcp_names: Vec<String> = methods
+        .iter()
+        .filter(|method| !frl_proto::carrier::is_udp(method))
+        .cloned()
+        .collect();
+    let tcp_allowed: Vec<Allowed> = tcp_names
+        .iter()
+        .map(|name| Allowed::new(name.clone(), path))
+        .collect();
+    let quic = methods
+        .iter()
+        .any(|method| frl_proto::carrier::is_udp(method));
+    let plan = EndpointPlan {
+        tcp_allowed: Arc::new(tcp_allowed),
+        carrier_names: methods.into(),
+        quic,
+    };
+    plan.listens().then_some(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `HelloAck.carriers` 必须覆盖端点勾选的全部方式：TCP 会话也要告诉客户端
+    /// 本端点是否启用了 QUIC，否则客户端会继续在旧接入码上白试已取消的 quic。
+    #[test]
+    fn hello_ack_carriers_cover_both_transport_families() {
+        let methods = frl_proto::carrier::normalize(&[
+            "quic".to_string(),
+            "httpupgrade".to_string(),
+            "wss".to_string(),
+        ]);
+        let plan = plan_from_methods(methods, "/ws/test").unwrap();
+        assert_eq!(
+            plan.carrier_names.as_ref(),
+            &[
+                "wss".to_string(),
+                "httpupgrade".to_string(),
+                "quic".to_string()
+            ]
+        );
+        assert_eq!(
+            plan.tcp_allowed
+                .iter()
+                .map(|allowed| allowed.carrier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wss", "httpupgrade"],
+            "TCP 协商候选不能混入 quic"
+        );
+        assert!(plan.quic);
+    }
+
+    #[test]
+    fn plan_without_methods_is_skipped() {
+        assert!(plan_from_methods(Vec::new(), "/ws/test").is_none());
+    }
 }

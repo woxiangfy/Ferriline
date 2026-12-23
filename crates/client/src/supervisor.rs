@@ -149,14 +149,16 @@ async fn run_address(config: &SessionConfig, address: &AddressPlan, label: &str)
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let cancel = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
+    let mut family_cancels = Vec::with_capacity(address.families.len());
     for (family, targets) in address.families.iter().enumerate() {
         let config = config.clone();
         let targets = targets.clone();
         let label = label.to_string();
         let tx = tx.clone();
-        let cancel = cancel.clone();
+        let family_cancel = cancel.child_token();
+        family_cancels.push(family_cancel.clone());
         tasks.spawn(async move {
-            family_loop(config, targets, family, label, tx, cancel).await;
+            family_loop(config, targets, family, label, tx, family_cancel).await;
         });
     }
     // 只保留各族的发送端：全部退出时 rx 会关闭
@@ -170,6 +172,14 @@ async fn run_address(config: &SessionConfig, address: &AddressPlan, label: &str)
         tokio::select! {
             event = rx.recv() => match event {
                 Some(event) => {
+                    if let Event::Carriers { carriers } = &event {
+                        stop_unsupported_families(
+                            address,
+                            carriers.as_ref(),
+                            &family_cancels,
+                            label,
+                        );
+                    }
                     if policy.on_event(event, Instant::now()).is_switch() {
                         break;
                     }
@@ -229,9 +239,13 @@ async fn family_loop(
         let flag = Arc::clone(&established);
         let attempt = tokio::select! {
             _ = cancel.cancelled() => return,
-            result = session::connect_once(&config, target, move || {
+            result = session::connect_once(&config, target, move |carriers| {
                 flag.store(true, Ordering::Relaxed);
                 let _ = ready.send(Event::Established { family });
+                if !carriers.is_empty() {
+                    let carriers: Arc<[String]> = Arc::from(carriers.to_vec());
+                    let _ = ready.send(Event::Carriers { carriers });
+                }
             }) => result,
         };
         if cancel.is_cancelled() {
@@ -369,11 +383,15 @@ impl Decision {
 }
 
 /// 传输族上报的事件
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
     /// 握手完成、会话进入 Ready（用于压住「地址无会话」的切换判定）
     Established {
         family: usize,
+    },
+    /// 接入点 `HelloAck` 承诺支持的方式集合（端点级事实，两个族共用）
+    Carriers {
+        carriers: Arc<[String]>,
     },
     Disconnected {
         uptime: Duration,
@@ -387,6 +405,49 @@ enum Event {
     },
     Unauthorized,
     Incompatible,
+}
+
+/// 接入点已明确承诺支持的方式集合：本地址上没有任何候选被覆盖的传输族立即停止重连
+///
+/// 典型场景：服务端接入点取消了 QUIC，而旧接入码里仍写着 `quic`。TCP 族连上后
+/// `HelloAck.carriers` 不再包含 `quic`，UDP 族随即退出，不再无限刷「QUIC 建连失败」。
+/// 空集合视为「服务端没给信息」（旧版本），不做任何裁剪。
+fn stop_unsupported_families(
+    address: &AddressPlan,
+    carriers: &[String],
+    family_cancels: &[CancellationToken],
+    label: &str,
+) {
+    if carriers.is_empty() {
+        return;
+    }
+    for (family, targets) in address.families.iter().enumerate() {
+        let supported = targets
+            .iter()
+            .any(|target| carriers.iter().any(|name| name == &target.carrier));
+        if supported {
+            continue;
+        }
+        let Some(cancel) = family_cancels.get(family) else {
+            continue;
+        };
+        if cancel.is_cancelled() {
+            continue;
+        }
+        let names: Vec<&str> = targets
+            .iter()
+            .map(|target| target.carrier.as_str())
+            .collect();
+        tracing::info!(
+            server = %label,
+            addr = %address.addr,
+            family,
+            candidates = ?names,
+            supported = ?carriers,
+            "接入点未启用该传输族的任何方式，停止该族重连"
+        );
+        cancel.cancel();
+    }
 }
 
 /// 地址切换策略（纯状态机，便于单测）
@@ -460,6 +521,7 @@ impl AddressPolicy {
                 Decision::Keep
             }
             Event::CarrierRejected => Decision::Keep,
+            Event::Carriers { .. } => Decision::Keep,
             Event::AllRejected { family } => {
                 if let Some(flag) = self.rejected_families.get_mut(family) {
                     *flag = true;
@@ -712,5 +774,61 @@ mod tests {
                 Decision::Keep
             );
         }
+    }
+
+    fn address_plan(families: &[&[&str]]) -> AddressPlan {
+        AddressPlan {
+            addr: "127.0.0.1:8024".to_string(),
+            families: families
+                .iter()
+                .map(|carriers| {
+                    carriers
+                        .iter()
+                        .map(|carrier| Target {
+                            carrier: carrier.to_string(),
+                            addr: "127.0.0.1:8024".to_string(),
+                            path: Some("/ws/test".to_string()),
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    /// 回归：服务端接入点取消 QUIC 后，旧接入码仍带 quic；TCP 族拿到新的
+    /// `HelloAck.carriers`（不含 quic）后必须立刻停掉 UDP 族，而不是继续无限重试。
+    #[test]
+    fn hello_ack_stops_family_without_any_supported_carrier() {
+        let address = address_plan(&[&["wss", "httpupgrade"], &["quic"]]);
+        let cancels: Vec<CancellationToken> = (0..2).map(|_| CancellationToken::new()).collect();
+        let supported = vec!["wss".to_string(), "httpupgrade".to_string()];
+        stop_unsupported_families(&address, &supported, &cancels, "test");
+        assert!(!cancels[0].is_cancelled(), "TCP 族仍有被支持的方式，不能停");
+        assert!(
+            cancels[1].is_cancelled(),
+            "UDP 族没有任何被支持的方式，应停止"
+        );
+    }
+
+    #[test]
+    fn hello_ack_keeps_all_families_when_both_are_supported() {
+        let address = address_plan(&[&["wss", "httpupgrade"], &["quic"]]);
+        let cancels: Vec<CancellationToken> = (0..2).map(|_| CancellationToken::new()).collect();
+        let supported = vec![
+            "wss".to_string(),
+            "httpupgrade".to_string(),
+            "quic".to_string(),
+        ];
+        stop_unsupported_families(&address, &supported, &cancels, "test");
+        assert!(cancels.iter().all(|cancel| !cancel.is_cancelled()));
+    }
+
+    /// 空名单（旧服务端没给信息）不能误伤任何族
+    #[test]
+    fn empty_hello_ack_carriers_keeps_families() {
+        let address = address_plan(&[&["wss"], &["quic"]]);
+        let cancels: Vec<CancellationToken> = (0..2).map(|_| CancellationToken::new()).collect();
+        stop_unsupported_families(&address, &[], &cancels, "test");
+        assert!(cancels.iter().all(|cancel| !cancel.is_cancelled()));
     }
 }

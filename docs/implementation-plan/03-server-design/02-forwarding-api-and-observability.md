@@ -51,7 +51,7 @@
 | PATCH / DELETE | `/api/tunnels/{id}` | 改目标/启停/改端口 |
 | GET | `/api/tunnels/{id}/stats` | 实时流数、字节数（客户端视角跨会话求和） |
 | GET | `/api/logs/connections` | 连接日志查询 |
-| GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样 |
+| GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样；响应 `points` 按 `step` 补零成稠密序列（每点含 `ts` 秒 / `ts_ms` 毫秒、`conns` / `failed` / `bytes_in` / `bytes_out`），并附窗口合计 `totals`（`bytes_in` / `bytes_out` / `peak` / `empty`），供流量图直接绑定 |
 | GET / PATCH | `/api/security` | 全局策略与预设。GET 返回 `effective`（三层合并后的生效值）、`baseline`、`presets`（三档预设基线，供 UI 切换前预览）、`overrides`（显式覆盖项，`null` 已剔除）与 TOML 只读项；PATCH 只提交改动字段，另接受 `reset: ["key", ...]` 把指定项恢复为「继承预设基线」（与同名字段的赋值互斥，同时出现返回 422） |
 | GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选；ADR-016：握手路径为服务器级只读设置，列表额外返回 `bridge_path`）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |

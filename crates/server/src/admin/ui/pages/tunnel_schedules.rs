@@ -64,7 +64,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
         {
             "key": "preview",
             "label": "接下来",
-            "body": muted("${nextRunsText(record)}"),
+            "body": muted("${record.next_runs_text | join:\"，\"}"),
         },
         {
             "key": "last",
@@ -103,7 +103,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
                         "立即执行这条规则？",
                         "按动作开关一次隧道，用于验证；不影响下次执行时间。",
                         "执行",
-                        "primary",
+                        "info",
                     ),
                     {
                         "type": "request",
@@ -183,8 +183,8 @@ fn rules_table(ctx: &UiCtx) -> Node {
 
 /// 「上次」一列的主行：执行结果 + 相对时间；从未执行显示占位
 fn last_text_expr() -> String {
-    "${record.last_result === 'error' ? '失败 ' + ago(record.last_run_at) : \
-     (record.last_result ? 'ok ' + ago(record.last_run_at) : '从未执行')}"
+    "${record.last_result === 'error' ? '失败 ' + FILTER(record.last_run_at, 'ago') : \
+     (record.last_result ? 'ok ' + FILTER(record.last_run_at, 'ago') : '从未执行')}"
         .to_string()
 }
 
@@ -210,10 +210,6 @@ fn add_dialog(ctx: &UiCtx) -> Value {
                 json!({ "method": "POST", "url": ctx.url("/api/tunnels/${record.id}/schedules") }),
             )
             .prop("successMessage", "规则已创建")
-            .prop(
-                "errorMessage",
-                "创建失败：表达式无法解析、永远不会触发、备注过长或该隧道已有同样的规则",
-            )
             .body(schedule_fields())
             .content(
                 "actions",
@@ -302,10 +298,6 @@ fn edit_dialog(ctx: &UiCtx) -> Value {
                     }),
                 )
                 .prop("successMessage", "已保存")
-                .prop(
-                    "errorMessage",
-                    "保存失败：表达式无法解析、永远不会触发或备注过长",
-                )
                 .prop("actionsAlign", "end")
                 .body(schedule_fields())
                 .content(

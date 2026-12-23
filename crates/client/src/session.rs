@@ -66,12 +66,13 @@ pub enum Outcome {
 
 /// 建立一次会话并维持到断开
 ///
-/// `on_ready` 在 `HelloAck` 成功后、进入转发循环之前调用一次：地址监督器用它判断
-/// 「这个地址已经建立过会话」，从而不会因为长时间稳定在线而误判超时切换。
+/// `on_ready` 在 `HelloAck` 成功后、进入转发循环之前调用一次：参数是该接入点承诺
+/// 支持的全部方式（`HelloAck.carriers`）。地址监督器用它判断「这个地址已经建立过
+/// 会话」，并停掉本接入点未启用的传输族。
 pub async fn connect_once(
     config: &SessionConfig,
     target: &Target,
-    on_ready: impl FnOnce(),
+    on_ready: impl FnOnce(&[String]),
 ) -> Result<Outcome> {
     let session = dial_session(target, config.pin).await?;
     // 数据面要与会话循环共享同一个会话句柄（`Arc<dyn Session>`）
@@ -117,7 +118,7 @@ pub async fn connect_once(
         carriers = ?ack.carriers,
         "已接入服务端"
     );
-    on_ready();
+    on_ready(&ack.carriers);
 
     // 数据面与控制面同时存在：控制面（心跳/配置）维持会话，数据面接受服务端开的流
     let (table, health_rx) = TunnelTable::new();

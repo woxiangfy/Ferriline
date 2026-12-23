@@ -20,6 +20,45 @@ use super::super::parts::{
 /// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
 const CONNECTIONS_REFRESH_MS: u64 = 10_000;
 
+/// 隧道归属副行：客户端名（本地归属显示「服务端自身」）+ 域名隧道的 SNI 主机
+const TUNNEL_SUB_EXPR: &str = "${(record.client_kind === 'local' ? '服务端自身' : (record.client_name || '-')) + (record.sni_host ? ' · SNI ' + record.sni_host : '')}";
+/// 流量列：入 / 出（内置 `bytes` 过滤器，IEC 单位）
+const TRAFFIC_PAIR_EXPR: &str =
+    "${FILTER(record.stats?.bytes_in, 'bytes') + ' / ' + FILTER(record.stats?.bytes_out, 'bytes')}";
+/// 状态列副行：已禁用 / 目标健康 / 最后一次错误（unknown 是默认态，不占一行噪音）
+const TUNNEL_HINT_EXPR: &str = "${CONCAT_WS(' · ', !record.enabled ? '已禁用' : '', record.stats?.health === 'up' ? '目标 可达' : '', record.stats?.health === 'down' ? '目标 不可达' : '', record.last_error || '')}";
+/// 丢弃原因映射（写入页面节点数据域 `DROP_LABELS`，供 `OBJECT_JOIN` 引用）
+fn drop_labels() -> Value {
+    json!({
+        "rate_limit": "触发限速",
+        "acl": "来源规则",
+        "geo": "国家规则",
+        "target_down": "目标不可用",
+        "table_full": "会话表满",
+        "queue_full": "队列满",
+        "offline": "客户端离线",
+        "quota": "并发配额",
+        "oversize": "包超大",
+        "open_stream": "开流失败"
+    })
+}
+/// 丢弃汇总：按原因映射中文并用 ` · ` 拼接（`OBJECT_JOIN` 保持对象键的插入顺序）
+const DROP_SUMMARY_EXPR: &str = "${OBJECT_JOIN(record.stats?.dropped_by_reason, DROP_LABELS)}";
+const DROP_SUMMARY_OR_DASH: &str =
+    "${OBJECT_JOIN(record.stats?.dropped_by_reason, DROP_LABELS) || '-'}";
+/// 来源限制列摘要：只数四类名单的条数（`SPLIT` 去空白、去空项），全空时显示「不限」
+const POLICY_BRIEF_EXPR: &str = "${CONCAT_WS(' · ', LEN(SPLIT(record.allow_cidrs, ',', true)) ? 'IP白名单 ' + LEN(SPLIT(record.allow_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_cidrs, ',', true)) ? 'IP黑名单 ' + LEN(SPLIT(record.deny_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.allow_countries, ',', true)) ? '国家白名单 ' + LEN(SPLIT(record.allow_countries, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_countries, ',', true)) ? '国家黑名单 ' + LEN(SPLIT(record.deny_countries, ',', true)) + ' 条' : '') || '不限'}";
+/// 「管理」抽屉限额摘要：限速 / 并发 / PROXY（0 或 none 不显示），全空显示 `-`
+const TUNNEL_LIMITS_EXPR: &str = "${CONCAT_WS(' · ', record.rate_kbps ? '限速 ' + record.rate_kbps + ' KB/s' : '', record.max_conns ? '并发上限 ' + record.max_conns : '', record.proxy_proto && record.proxy_proto !== 'none' ? 'PROXY ' + record.proxy_proto : '') || '-'}";
+/// 连接列：总连接 / 活动；有丢弃时追加丢弃条数
+const CONN_SUMMARY_EXPR: &str = "${'连接 ' + (record.stats?.total_streams || 0) + ' · 活动 ' + (record.stats?.active_streams || 0) + (record.stats?.dropped ? ' · 丢弃 ' + record.stats.dropped : '')}";
+/// 定时列第一行：`2 条` 或 `2 条 · 启用 1`；无规则显示 `-`
+const SCHEDULE_HEAD_EXPR: &str = "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') : '-'}";
+/// 定时列第二行：未全局暂停且有下次时间时的紧凑文案（管理抽屉用完整时间）
+const SCHEDULE_NEXT_EXPR: &str = "${!record.schedule_paused && record.schedule_count && record.schedule_next_at ? '下次 ' + DATE_FORMAT(record.schedule_next_at, 'MM-DD HH:mm') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : ''}";
+/// 管理抽屉「定时」单行摘要：条数 + 启用 + 全局暂停 / 下次执行（完整时间）
+const SCHEDULE_SUMMARY_EXPR: &str = "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') + (record.schedule_paused ? ' · 全局暂停' : (record.schedule_next_at ? ' · 下次 ' + DATE_FORMAT(record.schedule_next_at, 'YYYY/MM/DD HH:mm:ss') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : '')) : '-'}";
+
 pub fn schema(ctx: &UiCtx) -> Value {
     let columns = json!([
         {
@@ -33,7 +72,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             ]),
             "body": stack_w(vec![
                 clip("${record.name}", 160),
-                clip_muted("${tunnelSub(record)}", 160),
+                clip_muted(TUNNEL_SUB_EXPR, 160),
             ], 160),
         },
         {
@@ -72,7 +111,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                     "error": { "text": "错误", "color": "error" },
                     "disabled": { "text": "已禁用", "color": "warning" }
                 })),
-                clip_muted_if("${tunnelHint(record)}", 96, "${tunnelHint(record)}"),
+                clip_muted_if(TUNNEL_HINT_EXPR, 96, TUNNEL_HINT_EXPR),
             ], 96),
         },
         {
@@ -80,9 +119,9 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "label": "流量 / 连接",
             "width": 150,
             "body": stack_w(vec![
-                clip("${trafficPair(record)}", 134),
-                clip_muted("${connSummary(record)}", 134),
-                clip_muted_if("${dropSummary(record)}", 134, "${dropSummary(record)}"),
+                clip(TRAFFIC_PAIR_EXPR, 134),
+                clip_muted(CONN_SUMMARY_EXPR, 134),
+                clip_muted_if(DROP_SUMMARY_EXPR, 134, DROP_SUMMARY_EXPR),
             ], 134),
         },
         {
@@ -93,11 +132,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "body": cell_with_edit(
                 // 规则摘要常常比列宽长：截断 + 悬停看全文
                 Node::new("tooltip")
-                    .prop("text", "${tunnelPolicyBrief(record) || '不限'}")
+                    .prop("text", POLICY_BRIEF_EXPR)
                     .prop("maxWidth", 360)
                     .content(
                         "body",
-                        [Node::from(clip("${tunnelPolicyBrief(record) || '不限'}", 140))],
+                        [Node::from(clip(POLICY_BRIEF_EXPR, 140))],
                     )
                     .build(),
                 policy_action(ctx),
@@ -113,7 +152,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "width": 230,
             "body": cell_with_edit(
                 stack_w(vec![
-                    clip_muted("${scheduleHead(record)}", 172),
+                    clip_muted(SCHEDULE_HEAD_EXPR, 172),
                     // 全局暂停优先展示：暂停期间 next_run_at 仍会被滚动到未来，只显示
                     // 「下次…」会让人误以为规则会到点执行
                     text("全局暂停")
@@ -122,11 +161,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
                         .style(json!({ "maxWidth": "172px" }))
                         .visible_on("${record.schedule_paused && record.schedule_count}")
                         .build(),
-                    text("${scheduleNextText(record)}")
+                    text(SCHEDULE_NEXT_EXPR)
                         .prop("size", "small")
                         .prop("truncate", true)
                         .style(json!({ "maxWidth": "172px", "opacity": 0.7 }))
-                        .visible_on("${!record.schedule_paused && scheduleNextText(record)}")
+                        .visible_on("${!record.schedule_paused && record.schedule_count && record.schedule_next_at}")
                         .build(),
                 ], 172),
                 super::tunnel_schedules::drawer_action(ctx),
@@ -137,6 +176,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     Node::new("page")
+        .data(json!({ "DROP_LABELS": drop_labels() }))
         .source(ctx.url("/api/tunnels"))
         // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏只留刷新与新建
         .body([query_table(
@@ -196,7 +236,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
     drawer_w(
         "管理隧道",
         520,
-        json!({ "record": "${record}" }),
+        json!({ "record": "${record}", "DROP_LABELS": drop_labels() }),
         vec![
             property(json!([
                 { "key": "id", "label": "ID", "content": "${'#' + record.id}", "copyable": true },
@@ -217,13 +257,13 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 },
                 { "key": "public", "label": "公网地址", "content": "${record.public_addr}", "copyable": true },
                 { "key": "target", "label": "目标", "content": "${record.target}", "copyable": true },
-                { "key": "client", "label": "客户端", "content": "${tunnelSub(record)}", "span": 2 },
-                { "key": "traffic", "label": "流量", "content": "${trafficPair(record)}" },
-                { "key": "conns", "label": "连接", "content": "${connSummary(record)}" },
-                { "key": "drops", "label": "丢弃", "content": "${dropSummary(record) || '-'}", "span": 2 },
-                { "key": "policy", "label": "来源限制", "content": "${tunnelPolicyBrief(record) || '不限'}", "span": 2 },
-                { "key": "limits", "label": "限额", "content": "${tunnelLimits(record) || '-'}", "span": 2 },
-                { "key": "schedule", "label": "定时", "content": "${scheduleSummary(record)}", "span": 2 },
+                { "key": "client", "label": "客户端", "content": TUNNEL_SUB_EXPR, "span": 2 },
+                { "key": "traffic", "label": "流量", "content": TRAFFIC_PAIR_EXPR },
+                { "key": "conns", "label": "连接", "content": CONN_SUMMARY_EXPR },
+                { "key": "drops", "label": "丢弃", "content": DROP_SUMMARY_OR_DASH, "span": 2 },
+                { "key": "policy", "label": "来源限制", "content": POLICY_BRIEF_EXPR, "span": 2 },
+                { "key": "limits", "label": "限额", "content": TUNNEL_LIMITS_EXPR, "span": 2 },
+                { "key": "schedule", "label": "定时", "content": SCHEDULE_SUMMARY_EXPR, "span": 2 },
                 { "key": "error", "label": "最近错误", "content": "${record.last_error || '-'}", "span": 2 },
             ])),
             Node::new("divider"),
@@ -342,7 +382,7 @@ fn create_form(ctx: &UiCtx) -> Node {
             json!({ "method": "POST", "url": ctx.url("/api/tunnels") }),
         )
         .prop("successMessage", "隧道已创建")
-        // 不写静态 errorMessage：宿主请求适配器会把服务端 4xx 的 {message} 抛成
+        // 不写静态 errorMessage：默认请求会把服务端 4xx 的 {message} 透成
         // Error.message，表单缺省分支直接展示真实原因（端口越界 / 重名 / 目标冲突等）
         .body(
             [
@@ -498,7 +538,7 @@ fn connections_table() -> Node {
             "key": "started_at",
             "label": "时间",
             "width": 110,
-            "body": text("${ago(record.started_at)}").build(),
+            "body": text("${record.started_at | ago}").build(),
         },
         {
             "key": "remote",
@@ -510,21 +550,24 @@ fn connections_table() -> Node {
             "label": "入",
             "width": 90,
             "align": "end",
-            "body": text("${fmtBytes(record.bytes_in)}").build(),
+            "body": text("${record.bytes_in | bytes}").build(),
         },
         {
             "key": "bytes_out",
             "label": "出",
             "width": 90,
             "align": "end",
-            "body": text("${fmtBytes(record.bytes_out)}").build(),
+            "body": text("${record.bytes_out | bytes}").build(),
         },
         {
             "key": "result",
             "label": "结果",
             "width": 220,
             "body": stack(vec![
-                chip("${logResultText(record)}", "${logResultColor(record)}"),
+                chip(
+                    "${record.result === 'error' ? '失败' : record.result === 'denied' ? '拒绝' : '正常'}",
+                    "${record.result === 'error' ? 'error' : record.result === 'denied' ? 'warning' : 'success'}",
+                ),
                 // 拒绝与失败的完整原因（被哪条规则拒、目标为什么断）放副行
                 muted_if("${record.error || ''}", "${record.error}"),
             ]),
@@ -1103,8 +1146,8 @@ mod tests {
         assert_eq!(select["props"]["itemValue"], "id");
     }
 
-    /// 写操作表单不写静态 errorMessage：宿主请求适配器已把服务端 4xx 的 `message`
-    /// 抛成 `Error.message`，表单缺省分支直接展示真实原因；静态猜谜列表会盖住它
+    /// 写操作表单不写静态 errorMessage：默认请求把服务端 4xx 的 `message` 放进
+    /// `ApiError.message`，表单缺省分支直接展示真实原因；静态猜谜列表会盖住它
     #[test]
     fn tunnel_forms_surface_the_server_error_message() {
         let schema = schema();
@@ -1392,11 +1435,15 @@ mod tests {
         let name =
             serde_json::to_string(&columns.iter().find(|c| c["key"] == "name").unwrap()).unwrap();
         assert!(!name.contains("定时"), "名称列不再有定时摘要副行：{name}");
-        // 来源限制列摘要换成「几条规则」的简单口径（tunnelPolicyBrief，不再混限额）
+        // 来源限制列摘要用内置 CONCAT_WS + SPLIT 统计四类名单（不再混限额）
         let policy =
             serde_json::to_string(&columns.iter().find(|c| c["key"] == "policy").unwrap()).unwrap();
-        assert!(policy.contains("tunnelPolicyBrief"), "{policy}");
-        assert!(!policy.contains("tunnelPolicy(record)"), "{policy}");
+        assert!(policy.contains("CONCAT_WS"), "{policy}");
+        assert!(
+            policy.contains("SPLIT(record.allow_cidrs, ',', true)"),
+            "{policy}"
+        );
+        assert!(!policy.contains("tunnelPolicy"), "{policy}");
         // 单元格 Flex 用 noMargin 关掉内核默认 mb-4（否则内容偏上、同列错位）
         let policy_col = columns.iter().find(|c| c["key"] == "policy").unwrap();
         assert_eq!(policy_col["body"]["props"]["noMargin"], true);
@@ -1424,7 +1471,8 @@ mod tests {
             .expect("定时列是竖向两行/三节点");
         assert_eq!(lines.len(), 3);
         let text_of = |node: &Value| node["props"]["text"].as_str().unwrap_or("").to_string();
-        assert!(text_of(&lines[0]).contains("scheduleHead(record)"));
+        assert!(text_of(&lines[0]).contains("record.schedule_count"));
+        assert!(text_of(&lines[0]).contains("record.schedule_enabled"));
         assert_eq!(text_of(&lines[1]), "全局暂停");
         assert!(
             lines[1]["visibleOn"]
@@ -1432,7 +1480,14 @@ mod tests {
                 .unwrap_or("")
                 .contains("schedule_paused")
         );
-        assert!(text_of(&lines[2]).contains("scheduleNextText(record)"));
+        assert!(text_of(&lines[2]).contains("DATE_FORMAT(record.schedule_next_at"));
+        assert!(text_of(&lines[2]).contains("record.schedule_next_action"));
+        assert!(
+            lines[2]["visibleOn"]
+                .as_str()
+                .unwrap_or("")
+                .contains("record.schedule_next_at")
+        );
         // 列宽与截断宽度：完整「下次 12-15 18:00:00 关」不被截断
         assert_eq!(schedule_col["width"], 230);
         assert!(serde_json::to_string(&lines).unwrap().contains("172px"));
@@ -1443,16 +1498,15 @@ mod tests {
             schedule_edit["content"]["body"][0]["props"]["icon"],
             "mdi-pencil"
         );
-        // 壳子 helper：全局暂停与紧凑时间都在、且已注册
+        // 定时摘要 / 下次时间已收回 Schema 表达式，外壳不再保留对应 helper
         let shell = include_str!("../../../ui/shell.html");
-        for needle in [
-            "function fmtScheduleTime(ms)",
-            "function scheduleHead(t)",
-            "function scheduleNextText(t, full)",
-            "if (t.schedule_paused) return \"全局暂停\"",
-            "scheduleNextText: scheduleNextText,",
+        for legacy in [
+            "scheduleHead",
+            "scheduleNextText",
+            "scheduleSummary",
+            "fmtScheduleTime",
         ] {
-            assert!(shell.contains(needle), "shell.html 缺少 {needle}");
+            assert!(!shell.contains(legacy), "shell.html 不应再有 {legacy}");
         }
     }
 }

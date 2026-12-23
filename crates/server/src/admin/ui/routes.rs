@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn every_icon_exists_in_bundled_subset() {
-        // 内置图标子集只有 83 个字形，写错名字会静默空白——用清单兜住
-        let icons = include_str!("../../../../../assets/ui-vendor/1.9.7/budding-icons.json");
+        // 内置图标子集只有 85 个字形，写错名字会静默空白——用清单兜住
+        let icons = include_str!("../../../../../assets/ui-vendor/1.9.11/budding-icons.json");
         for meta in PAGES {
             let needle = format!("\"{}\"", meta.icon);
             assert!(icons.contains(&needle), "图标不在内置子集里：{}", meta.icon);

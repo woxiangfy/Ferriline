@@ -303,28 +303,22 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
 
 ## 19. 2026-12-19：列表工具栏去统计摘要 + 隧道列修改按钮改图标
 
-用户反馈：列表表格工具栏里「共 N 条 / 在线统计 / 最近 N 条」这类摘要提示不需要，位置也显得错位；
-隧道页「来源限制」「定时」两列的「修改」文字按钮应改成图标。
+- **去统计摘要**：移除全部列表页工具栏的摘要节点（`clientsSummary` / `tunnelsSummary` / `endpointsSummary` /
+  `logsSummary` / `auditSummary` / `apiTokensSummary` 与快照的 `N 条 · 当前 #X`），外壳同步删六个 helper；
+  工具栏只留「刷新 · 导出 CSV / 新建」等动作按钮（仍右对齐）。
+- **修改按钮改图标**：`tunnels.rs::cell_with_edit` 改用 `row_button(...).prop("icon", "mdi-pencil")`
+  （`text` 作 `aria-label`），外层包 `tooltip`（「修改来源限制」/「修改定时规则」）；省出的宽度给摘要
+  （来源限制 120→140px、定时 156→172px），列宽不变；`testId` 保留。
+- 单测：工具栏长度与索引断言改为「刷新 + 创建/导出」；`cell_edit_layer` 改取 `tooltip.content.body[0]`
+  并断言图标与 tooltip 文案。
 
-- **去统计摘要**：移除全部列表页工具栏的摘要节点（客户端 `clientsSummary`、隧道 `tunnelsSummary`、
-  接入点 `endpointsSummary`、连接日志 `logsSummary`、审计 `auditSummary`、API 令牌 `apiTokensSummary`、
-  配置快照的 `N 条 · 当前 #X`），`ui/shell.html` 同步删除六个 summary helper 及注册；工具栏只留
-  「刷新 · 导出 CSV / 新建」等动作按钮（`margin-inline-start: auto` 仍贴右）。
-- **修改按钮改图标**：`pages/tunnels.rs::cell_with_edit` 改用 `row_button(...).prop("icon", "mdi-pencil")`
-  （`text` 保留为 `aria-label`，不再显示「修改」文字），外层包 `tooltip` 说明具体动作
-  （「修改来源限制」/「修改定时规则」）；省出的宽度分给摘要（来源限制截断 120→140px、定时列 156→172px），
-  列宽不变。`testId`（`tunnels-policy-edit` / `tunnels-schedule-edit`）保留，Playwright 定位不受影响。
-- 单测：各页工具栏长度与索引断言改为「刷新 + 创建/导出」；`tunnels` 的 `cell_edit_layer` 改从
-  `tooltip.content.body[0]` 取图标按钮并断言 `icon == "mdi-pencil"` 与 tooltip 文案。
+## 20. 上游 1.9.7 / 1.9.8 升级与外壳精简（2026-12-22）
 
-## 20. 上游 1.9.7 升级：items 迁入节点数据域与外壳补丁收回（2026-12-22）
+- **同步**：1.9.6 → 1.9.8，`VENDOR_CACHE_KEY = "1.9.8"`；1.9.7 图标 83 → 85、`props.items` 迁入节点数据域（`dataExp.items` / `data.items` / `source`，新增 `page_schemas_do_not_use_legacy_props_items`）；1.9.8 新增 `tree-view` / `bulkActionsVisibleOn` / `selectable`，无破坏性迁移。
+- **外壳 558 → 276 行**：流量图 / 运行时长 / 定时摘要 / 日志结果改服务端 Schema；`/api/stats/traffic` 补零并给 `ts_ms` / `totals`；收回导出 / 剪贴板补丁，仅留 9 个 helper 与请求适配。见 `docs/changes/2026-12-22.md`。
 
-- **同步**：`assets/ui-vendor/` 1.9.6 → 1.9.7（8 个文件 + `SHA256SUMS` 校验通过），`VENDOR_CACHE_KEY = "1.9.7"`；
-  图标子集 83 → 85 个字形，产物清单见 16 册 §5.1。
-- **破坏性迁移**：`props.items` 迁入节点数据域——列表类组件改 `dataExp.items`，静态 / 远程候选项改
-  `data.items` 或节点顶层 `source`；本仓库全部页面与登录页已迁完，新增
-  `page_schemas_do_not_use_legacy_props_items` 遍历用例钉住旧写法不再出现。
-- **外壳补丁收回**：删除导出按钮收起样式 / `frl:exportCsv` 与自定义 `platform.clipboard`（1.9.7 已内置
-  工具条导出按钮与剪贴板 HTTP 回退），仅保留 `platform.request` 的服务端错误文案适配。
-- **验证**：fmt / clippy 通过，`cargo test --all` 518 passed / 6 ignored；`SHA256SUMS` 全 OK、外壳脚本
-  语法校验通过；未起服务 / 未跑 Playwright，交互回归交 CI。细节见 `docs/changes/2026-12-22.md`。
+## 21. 上游 1.9.9–1.9.11 升级：外壳 116 行（2026-12-23）
+
+- **同步**：1.9.8 → 1.9.11，`VENDOR_CACHE_KEY = "1.9.11"`；落地默认请求结构化错误、`bytes` / `ago`、`ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_JOIN` / `SPLIT` 选项、`assetVersion` 自动继承、主题预设；移除 `loop` / `service`（未使用）。见 16 册 §5.1。
+- **外壳 276 → 116 行**：删 8 个展示 helper、`requestWithMessage` / `platform`、显式 `css` 与 Pack 版本、`dark` 重复块；只留会话检查、`peerIp`、`preset: "dark"` 扁平令牌与一次 `embed`；页面改用内置过滤器 / 表达式，表单去掉静态 `errorMessage`；`switch` 去 `hint`、`persistentHint` 限 9 个文本族、`confirm` 配色改 `info`。
+- **校验**：上游 MCP `validateSchema(strict: true)` 12 份 Schema 全 OK（issues=0）；`cargo test --all` 526 passed；见 `docs/changes/2026-12-23.md`。

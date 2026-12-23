@@ -82,15 +82,102 @@ pub(super) async fn traffic_series(
         step = (need + tier.secs() - 1) / tier.secs() * tier.secs();
     }
 
-    let points = state
+    let raw = state
         .store
         .traffic_series(tier, from, to, step, query.tunnel_id, query.client_id)
         .await?;
+    let points = dense_points(&raw, from, to, step);
+    let totals = traffic_totals(&points);
     Ok(Json(json!({
         "tier": tier.as_str(),
         "step": step,
         "from": from,
         "to": to,
         "points": points,
+        "totals": totals,
     })))
+}
+
+/// 把稀疏聚合点补齐成稠密序列（对齐 `step` 的每个桶都出一个点）
+///
+/// 存储层只落有流量的桶，直接连线会把「没流量」画成斜坡；这里按桶补零，
+/// 同时给每个点补 `ts_ms`（ECharts 时间轴要毫秒时间戳）。
+fn dense_points(raw: &[crate::store::TrafficPoint], from: i64, to: i64, step: i64) -> Vec<Value> {
+    let start = from - from.rem_euclid(step);
+    let by_ts: std::collections::HashMap<i64, &crate::store::TrafficPoint> =
+        raw.iter().map(|point| (point.ts, point)).collect();
+    let mut out = Vec::new();
+    let mut ts = start;
+    while ts < to {
+        let point = by_ts.get(&ts);
+        out.push(json!({
+            "ts": ts,
+            "ts_ms": ts * 1_000,
+            "conns": point.map_or(0, |p| p.conns),
+            "failed": point.map_or(0, |p| p.failed),
+            "bytes_in": point.map_or(0, |p| p.bytes_in),
+            "bytes_out": point.map_or(0, |p| p.bytes_out),
+        }));
+        ts += step;
+    }
+    out
+}
+
+/// 曲线窗口内的合计、单桶峰值与空态判定（Schema 脚注 / 空态 / y 轴上限直接引用）
+fn traffic_totals(points: &[Value]) -> Value {
+    let mut bytes_in = 0i64;
+    let mut bytes_out = 0i64;
+    let mut peak = 0i64;
+    for point in points {
+        let vin = point["bytes_in"].as_i64().unwrap_or(0);
+        let vout = point["bytes_out"].as_i64().unwrap_or(0);
+        bytes_in += vin;
+        bytes_out += vout;
+        peak = peak.max(vin).max(vout);
+    }
+    json!({
+        "bytes_in": bytes_in,
+        "bytes_out": bytes_out,
+        "peak": peak,
+        "empty": bytes_in + bytes_out == 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::TrafficPoint;
+
+    #[test]
+    fn dense_points_fill_missing_buckets_and_totals() {
+        let raw = vec![
+            TrafficPoint {
+                ts: 120,
+                conns: 2,
+                failed: 1,
+                bytes_in: 100,
+                bytes_out: 300,
+            },
+            TrafficPoint {
+                ts: 300,
+                conns: 1,
+                failed: 0,
+                bytes_in: 200,
+                bytes_out: 50,
+            },
+        ];
+        let points = dense_points(&raw, 125, 360, 60);
+        // 起点向下对齐到 120：120 / 180 / 240 / 300 四个桶（to=360 不含）
+        let ts: Vec<i64> = points.iter().map(|p| p["ts"].as_i64().unwrap()).collect();
+        assert_eq!(ts, vec![120, 180, 240, 300]);
+        assert_eq!(points[0]["ts_ms"], 120_000);
+        assert_eq!(points[1]["bytes_in"], 0);
+        assert_eq!(points[1]["bytes_out"], 0);
+        let totals = traffic_totals(&points);
+        assert_eq!(totals["bytes_in"], 300);
+        assert_eq!(totals["bytes_out"], 350);
+        assert_eq!(totals["peak"], 300);
+        assert_eq!(totals["empty"], false);
+        assert_eq!(traffic_totals(&points[1..2])["empty"], true);
+    }
 }

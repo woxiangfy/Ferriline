@@ -23,7 +23,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "started_at",
             "label": "时间",
             "width": 110,
-            "body": text("${ago(record.started_at)}").build(),
+            "body": text("${record.started_at | ago}").build(),
         },
         {
             "key": "tunnel_label",
@@ -82,14 +82,14 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "label": "入",
             "width": 90,
             "align": "end",
-            "body": text("${fmtBytes(record.bytes_in)}").build(),
+            "body": text("${record.bytes_in | bytes}").build(),
         },
         {
             "key": "bytes_out",
             "label": "出",
             "width": 90,
             "align": "end",
-            "body": text("${fmtBytes(record.bytes_out)}").build(),
+            "body": text("${record.bytes_out | bytes}").build(),
         },
         {
             "key": "result",
@@ -99,7 +99,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "filterable": true,
             "mapping": { "ok": "正常", "error": "失败", "denied": "拒绝" },
             "body": stack_w(vec![
-                chip("${logResultText(record)}", "${logResultColor(record)}"),
+                chip(
+                    "${record.result === 'error' ? '失败' : record.result === 'denied' ? '拒绝' : '正常'}",
+                    "${record.result === 'error' ? 'error' : record.result === 'denied' ? 'warning' : 'success'}",
+                ),
                 // 失败 / 拒绝的原因放副行（结果列只展示原因文本）
                 clip_muted_if("${record.error || ''}", 184, "${record.error}"),
             ], 184),

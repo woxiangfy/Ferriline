@@ -899,13 +899,12 @@ test("安全策略写操作：覆盖 → 改回基线即继承 → 清除全部�
   expect(security.effective.max_clients).toBe(500);
   expect(security.override_keys).toEqual([]);
 
-  // 5) strict 下放宽（基线并发流 1024 → 99999）→ 422，内核读不到响应体，
-  //    提示是静态文案；「保存失败」出现在 snackbar 里
+  // 5) strict 下放宽（基线并发流 1024 → 99999）→ 422，表单默认展示服务端 message
   const capacity = await openCapacity();
   await capacity.getByLabel("单客户端并发流").fill("99999");
   await capacity.getByRole("button", { name: "保存", exact: true }).click();
   await expect(
-    page.getByText(/保存失败：取值越界，或 strict 预设下只能收紧/).first(),
+    page.getByText(/strict 下不能超过基线 1024/).first(),
   ).toBeVisible();
 });
 

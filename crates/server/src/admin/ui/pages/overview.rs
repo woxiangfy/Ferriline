@@ -57,8 +57,8 @@ pub fn schema(ctx: &UiCtx) -> Value {
 
     // 第二排：系统自身的量
     body.push(Node::new("grid").prop("columns", 4).prop("gap", 12).body([
-        stat("入向流量", "${fmtBytes(bytes_in)}", "自本次启动累计"),
-        stat("出向流量", "${fmtBytes(bytes_out)}", "自本次启动累计"),
+        stat("入向流量", "${bytes_in | bytes}", "自本次启动累计"),
+        stat("出向流量", "${bytes_out | bytes}", "自本次启动累计"),
         stat(
             "配置版本",
             "${'#' + FILTER(config_revision, 'number')}",
@@ -66,19 +66,23 @@ pub fn schema(ctx: &UiCtx) -> Value {
         ),
         stat(
             "运行时长",
-            "${fmtDuration(uptime_secs)}",
+            "${uptime_secs >= 86400 ? FLOOR(uptime_secs / 86400) + ' 天 ' + FLOOR((uptime_secs % 86400) / 3600) + ' 小时' : uptime_secs >= 3600 ? FLOOR(uptime_secs / 3600) + ' 小时 ' + FLOOR((uptime_secs % 3600) / 60) + ' 分' : uptime_secs >= 60 ? FLOOR(uptime_secs / 60) + ' 分' : ROUND(uptime_secs) + ' 秒'}",
             "自服务端启动算起",
         ),
     ]));
 
-    // 近 24 小时流量：数据走聚合接口，绘图交给 echarts Pack（option 由宿主 helper 生成）。
-    // source 挂在卡片上（不是图表上）：接口返回对象 `{tier, step, from, to, points}` 会按
-    // 同名键写进卡片数据域，子节点（曲线 / 脚注 / 空态）直接读 `points` 等字段。注意
-    // **不是** `items`：只有响应体本身是数组时内核才包成 `{items: [...]}`，对象响应不会。
+    // 近 24 小时流量：数据走聚合接口，option 直接在 Schema 里声明（不写宿主 JS）。
+    // source 挂在卡片上（不是图表上）：接口返回对象 `{tier, step, from, to, points, totals}`
+    // 会按同名键写进卡片数据域，子节点（曲线 / 脚注 / 空态）直接读 `points` / `totals`。
+    // 注意 **不是** `items`：只有响应体本身是数组时内核才包成 `{items: [...]}`，对象响应不会。
+    // 服务端已按 step 补零并给每个点带 `ts_ms`，这里用时间轴 + dataset.encode 绑定即可。
     body.push(
         Node::new("card")
             .prop("title", "近 24 小时流量")
-            .prop("subtitle", "${trafficCaption(from, to, step, tier)}")
+            .prop(
+                "subtitle",
+                "${(tier === 'minute' ? '分钟级' : tier === 'hour' ? '小时级' : '天级') + '桶 · 每 ' + (step < 3600 ? ROUND(step / 60) + ' 分钟' : ROUND(step / 3600) + ' 小时') + ' 一个点'}",
+            )
             .source_with(json!({
                 "url": ctx.url("/api/stats/traffic?max_points=480"),
                 "autoRefresh": 60_000,
@@ -87,19 +91,22 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 Node::new("chart")
                     .prop("height", 200)
                     .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
-                    .prop("option", "${trafficOption(points, from, to, step)}")
+                    .prop("option", traffic_option())
                     .test_id("overview-traffic"),
                 // 合计与峰值：曲线只能看形状，具体量级看这一行
                 Node::new("text")
-                    .prop("text", "${trafficFoot(points)}")
+                    .prop(
+                        "text",
+                        "${'入向合计 ' + FILTER(totals.bytes_in, 'bytes') + ' · 出向合计 ' + FILTER(totals.bytes_out, 'bytes') + ' · 单桶峰值 ' + FILTER(totals.peak, 'bytes')}",
+                    )
                     .prop("size", "small")
                     .prop("color", "secondary")
-                    .visible_on("${!trafficTotals(points).empty}"),
+                    .visible_on("${!totals.empty}"),
                 Node::new("text")
                     .prop("text", "近 24 小时没有流量；还没有连接过隧道")
                     .prop("size", "small")
                     .prop("color", "secondary")
-                    .visible_on("${trafficTotals(points).empty}"),
+                    .visible_on("${totals.empty}"),
             ]),
     );
 
@@ -135,7 +142,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             .prop("subtitle", "管理面的最后 6 条留痕")
             .body([table(
                 json!([
-                    { "key": "at", "label": "时间", "width": 130, "body": text("${ago(record.at)}").build() },
+                    { "key": "at", "label": "时间", "width": 130, "body": text("${record.at | ago}").build() },
                     { "key": "action", "label": "动作", "body": mono("${record.action}") },
                     { "key": "target", "label": "对象", "body": text("${record.target || '-'}").build() },
                     { "key": "actor", "label": "操作者", "body": text("${record.actor || '-'}").build() }
@@ -156,6 +163,50 @@ pub fn schema(ctx: &UiCtx) -> Value {
         }))
         .body(body)
         .build()
+}
+
+/// 流量曲线 ECharts option：只用声明式字面量与嵌套表达式（无函数值）
+///
+/// - `dataset.source` 绑定卡片数据域里的稠密 `points`（含 `ts_ms`）
+/// - 时间轴交给 ECharts，避免宿主再算 `HH:mm` 标签
+/// - y 轴下限 1 KiB + `totals.peak`：全天没流量时不会重复成「1 B / 1 B」
+fn traffic_option() -> Value {
+    json!({
+        "animation": false,
+        "grid": { "left": 4, "right": 12, "top": 30, "bottom": 4, "containLabel": true },
+        "tooltip": { "trigger": "axis" },
+        "legend": { "right": 0, "top": 0, "itemWidth": 12, "itemHeight": 2, "textStyle": { "fontSize": 12 } },
+        "dataset": {
+            "source": "${points}",
+            "dimensions": ["ts_ms", "bytes_in", "bytes_out"]
+        },
+        "xAxis": {
+            "type": "time",
+            "axisLabel": { "hideOverlap": true, "fontSize": 11 }
+        },
+        "yAxis": {
+            "type": "value",
+            "max": "${MAX(1024, totals.peak)}",
+            "axisLabel": { "fontSize": 11 }
+        },
+        "series": [
+            {
+                "name": "入向",
+                "type": "line",
+                "encode": { "x": "ts_ms", "y": "bytes_in" },
+                "showSymbol": false,
+                "lineStyle": { "width": 1.5 },
+                "areaStyle": { "opacity": 0.12 }
+            },
+            {
+                "name": "出向",
+                "type": "line",
+                "encode": { "x": "ts_ms", "y": "bytes_out" },
+                "showSymbol": false,
+                "lineStyle": { "width": 1.5 }
+            }
+        ]
+    })
 }
 
 /// 指标卡：标题 + 大号数值 + 说明
@@ -185,12 +236,11 @@ mod tests {
         super::schema(&UiCtx::new(""))
     }
 
-    /// 回归：`/api/stats/traffic` 返回的是对象 `{tier, step, from, to, points}`，
-    /// `source` 按同名键写进卡片数据域（只有数组响应才会被内核包成 `items`）。
-    /// 流量曲线 / 脚注 / 空态必须读 `points`，否则参数恒为 undefined、曲线永远全 0
-    /// （2026-12-22 线上首页流量图为 0 的根因）。
+    /// 回归：`/api/stats/traffic` 返回对象 `{tier, step, from, to, points, totals}`，
+    /// 曲线 option 直接在 Schema 里声明（`dataset.source` 绑稠密 `points`、`ts_ms` 时间轴、
+    /// y 轴上限读 `totals.peak`），脚注 / 空态读 `totals`；不再调用宿主 JS helper。
     #[test]
-    fn traffic_chart_reads_points_from_object_response() {
+    fn traffic_chart_is_declared_in_schema_and_binds_points_and_totals() {
         let schema = schema();
         let cards = schema["body"].as_array().expect("页面 body");
         let traffic_card = cards
@@ -201,23 +251,37 @@ mod tests {
             traffic_card["source"]["url"],
             "/api/stats/traffic?max_points=480"
         );
+        let subtitle = traffic_card["props"]["subtitle"].as_str().unwrap();
+        assert!(subtitle.contains("ROUND(step / 60)"), "{subtitle}");
         let body = traffic_card["body"].as_array().expect("卡片 body");
         let chart = &body[0];
         assert_eq!(chart["type"], "chart");
-        assert_eq!(
-            chart["props"]["option"],
-            "${trafficOption(points, from, to, step)}"
-        );
+        let option = &chart["props"]["option"];
+        assert!(option.is_object(), "option 应为声明式对象：{option}");
+        assert_eq!(option["dataset"]["source"], "${points}");
+        assert_eq!(option["dataset"]["dimensions"][0], "ts_ms");
+        assert_eq!(option["xAxis"]["type"], "time");
+        assert_eq!(option["yAxis"]["max"], "${MAX(1024, totals.peak)}");
+        assert_eq!(option["series"][0]["encode"]["y"], "bytes_in");
+        assert_eq!(option["series"][1]["encode"]["y"], "bytes_out");
         let text = body[1]["props"]["text"].as_str().expect("脚注表达式");
-        assert_eq!(text, "${trafficFoot(points)}");
-        let shown = body[1]["visibleOn"].as_str().expect("脚注显示条件");
-        assert_eq!(shown, "${!trafficTotals(points).empty}");
-        let empty = body[2]["visibleOn"].as_str().expect("空态显示条件");
-        assert_eq!(empty, "${trafficTotals(points).empty}");
-        // 这些表达式都不应再出现旧键 `items`
+        assert!(text.contains("totals.bytes_in"), "{text}");
+        assert!(text.contains("totals.bytes_out"), "{text}");
+        assert!(text.contains("totals.peak"), "{text}");
+        assert_eq!(body[1]["visibleOn"], "${!totals.empty}");
+        assert_eq!(body[2]["visibleOn"], "${totals.empty}");
+        // 不再引用已删除的宿主 helper，也不出现旧键 `items`
         let card_json = serde_json::to_string(traffic_card).unwrap();
-        assert!(!card_json.contains("trafficOption(items"));
-        assert!(!card_json.contains("trafficFoot(items)"));
-        assert!(!card_json.contains("trafficTotals(items)"));
+        for legacy in [
+            "trafficOption",
+            "trafficFoot",
+            "trafficTotals",
+            "trafficCaption",
+        ] {
+            assert!(!card_json.contains(legacy), "不应再出现 {legacy}");
+        }
+        // 运行时长也走内置表达式，不再有 fmtDuration
+        let schema_json = serde_json::to_string(&schema).unwrap();
+        assert!(!schema_json.contains("fmtDuration"));
     }
 }

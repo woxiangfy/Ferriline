@@ -231,10 +231,6 @@ fn card_with(ctx: &UiCtx, title: &str, subtitle: &str, fields: Vec<Node>, data_e
                 json!({ "method": "PATCH", "url": ctx.url("/api/settings") }),
             )
             .prop("successMessage", "设置已保存（只提交改动过的项）")
-            .prop(
-                "errorMessage",
-                "保存失败：取值越界、端口区间非法（要求 0 < 起点 ≤ 终点），或该端口在保留列表里",
-            )
             .prop("actionsAlign", "end")
             .body(fields.into_iter().map(half).collect::<Vec<_>>())
             .content(
@@ -289,7 +285,6 @@ fn password_card(ctx: &UiCtx) -> Node {
                 json!({ "method": "POST", "url": ctx.url("/api/auth/password") }),
             )
             .prop("successMessage", "口令已修改，下次登录请用新口令")
-            .prop("errorMessage", "修改失败：当前口令不对，或新口令至少 8 位")
             .prop("resetOnSuccess", true)
             .prop("actionsAlign", "end")
             .body([

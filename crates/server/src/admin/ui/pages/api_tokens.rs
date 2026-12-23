@@ -52,13 +52,13 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "expires_at",
             "label": "到期",
             "width": 120,
-            "body": text("${record.expires_at ? ago(record.expires_at) : '长期'}").build()
+            "body": text("${record.expires_at ? FILTER(record.expires_at, 'ago') : '长期'}").build()
         },
         {
             "key": "last_used",
             "label": "最近使用",
             "width": 160,
-            "body": text("${record.last_used_at ? ago(record.last_used_at) + (record.last_used_ip ? ' · ' + record.last_used_ip : '') : '从未'}").build()
+            "body": text("${record.last_used_at ? FILTER(record.last_used_at, 'ago') + (record.last_used_ip ? ' · ' + record.last_used_ip : '') : '从未'}").build()
         },
         {
             "key": "created_by",
@@ -186,10 +186,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                             },
                             // 令牌明文只在响应里出现一次：先落到动作作用域，再交给弹窗
                             "assign": "issued",
-                            "messages": {
-                                "success": "令牌已创建",
-                                "error": "创建失败：名称已存在、scope 无效或有效期不合法",
-                            },
+                            "messages": { "success": "令牌已创建" },
                         },
                     },
                     // 叠开一次性令牌弹窗（弹窗上面再叠一层）；完成后一次关两层
@@ -248,7 +245,7 @@ fn token_dialog(layers: usize) -> Value {
             code_block("${token}"),
             text("名称：${item.name}").prop("size", "small"),
             text("权限：${item.scopes_text}").prop("size", "small"),
-            text("到期：${item.expires_at ? ago(item.expires_at) : '长期有效'}").prop("size", "small"),
+            text("到期：${item.expires_at ? FILTER(item.expires_at, 'ago') : '长期有效'}").prop("size", "small"),
         ],
         vec![
             Node::new("button")

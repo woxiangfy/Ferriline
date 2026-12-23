@@ -57,7 +57,7 @@ Framing      控制流：长度前缀帧（JSON）
 - **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
 - 服务端不按承载分别监听：一个接入点（`bridge_endpoints`）一个端口号，TCP socket 上按握手内容协商方式（ADR-014），UDP socket 上只有 `quic`（ADR-015：同端口双族是勾选方式的自然结果）。端点没勾的方式直接拒（不静默降级成别的方式）。
 - ws / wss / httpupgrade 的升级路径是**服务器级设置** `bridge_path`（ADR-016，迁移 0011 删除 `bridge_endpoints.path`）：所有接入点共用 `/ws/<hex>`，随接入码 `p` 下发，不做普通配置项；`frl endpoint rotate-path` 应急轮换（轮换后旧码全部失效）。
-- `Hello` 携带 `carrier`，写入审计与指标；`HelloAck` 回传该端点勾选的方式列表（只承诺本端口支持的）。
+- `Hello` 携带 `carrier`，写入审计与指标；`HelloAck.carriers` 回传该端点勾选的全部方式（含 UDP 的 `quic`，不按当前会话所在传输族裁剪），客户端据此停掉未启用的传输族。
 
 ### 5.4 控制帧格式
 

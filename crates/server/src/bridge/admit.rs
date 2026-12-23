@@ -180,10 +180,15 @@ pub(super) async fn tcp_endpoint_loop(
         .local_addr()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "-".to_string());
+    let tcp_carriers: Vec<&str> = plan
+        .tcp_allowed
+        .iter()
+        .map(|allowed| allowed.carrier.as_str())
+        .collect();
     tracing::info!(
         endpoint = %endpoint,
         %listen,
-        carriers = ?plan.carrier_names,
+        carriers = ?tcp_carriers,
         "接入点开始接受连接（TCP，方式按连接内容协商）"
     );
     loop {

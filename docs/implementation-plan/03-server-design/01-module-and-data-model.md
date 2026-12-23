@@ -159,7 +159,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 三层表 `traffic_minute` / `traffic_hour` / `traffic_day`（迁移 0012），主键 `(bucket_start, tunnel_id, client_id)`，`WITHOUT ROWID` 另加 `(tunnel_id, bucket_start)` 索引。**数据来源是每分钟采样隧道计数器的差值，不是逐连接累加**：字节与连接数都是单调计数器，差值累加即精确总量；采样不碰数据面热路径，也不受连接日志队列丢弃影响。计数器回退（隧道重建 / 进程重启）按「本期值即当前值」处理，与 Prometheus 的 counter reset 口径一致。桶按采样时刻回退一分钟对齐整分，每个差值正好对应刚走完的一分钟；三档在同一事务里 UPSERT，层间天然一致，重启最多丢一个采样周期。
 
-保留期是两道独立配置：`traffic_minute_days`（默认 3）与 `traffic_hour_days`（默认 60），分钟 / 小时层按桶分批删除后 checkpoint；**日层不自动清理**，由 `frl stats purge --keep-days N` 显式删除并写审计。查询走 `GET /api/stats/traffic`：按起点自动选最细的可覆盖档位，并限制返回点数，超出部分由服务端 `GROUP BY` 再聚合。
+保留期是两道独立配置：`traffic_minute_days`（默认 3）与 `traffic_hour_days`（默认 60），分钟 / 小时层按桶分批删除后 checkpoint；**日层不自动清理**，由 `frl stats purge --keep-days N` 显式删除并写审计。查询走 `GET /api/stats/traffic`：按起点自动选最细的可覆盖档位，并限制返回点数，超出部分由服务端 `GROUP BY` 再聚合；响应由服务端按 `step` 补零成稠密点（带 `ts_ms`）并附 `totals` 合计，前端只做声明式绑定。
 
 ### 6.3 端口分配器
 

@@ -469,16 +469,34 @@ pub fn dismiss_layers(layers: usize) -> Value {
     })
 }
 
-/// 把所有带 `hint` 的字段的 `persistentHint` 打开
+/// 支持 `persistentHint` 的文本族字段（1.9.11 目录口径；checkbox 只有 `hint`，switch 两者都无）
+pub(crate) const PERSISTENT_HINT_TYPES: &[&str] = &[
+    "autocomplete",
+    "date",
+    "file",
+    "input-text",
+    "number",
+    "radio",
+    "select",
+    "textarea",
+    "time",
+];
+
+/// 把所有带 `hint` 的文本族字段的 `persistentHint` 打开
 ///
-/// 1.9.4 的文本族字段（input-text / number / select / textarea）只在**聚焦**时显示 hint，
+/// 1.9.4 的文本族字段（input-text / number / select / textarea 等）只在**聚焦**时显示 hint，
 /// 说明文字藏着等于没写（「留空 = 不限」「0 = 不限速」
 /// 这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
-/// 各写一遍。只认带 `type` 的节点：表格列、`property` 条目这类非节点对象不会有 `hint`。
+/// 各写一遍。checkbox 支持 hint 但无 `persistentHint`，按组件清单白名单只给文本族补；
+/// 表格列、`property` 条目这类非节点对象不会有 `hint`。
 pub fn show_hints(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            let has_hint = map.get("type").is_some()
+            let is_text_type = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| PERSISTENT_HINT_TYPES.contains(&ty));
+            let has_hint = is_text_type
                 && map
                     .get("props")
                     .and_then(Value::as_object)
@@ -505,6 +523,36 @@ pub fn code_block(expr: &str) -> Node {
             "wordBreak": "break-all",
             "lineHeight": 1.5,
         }))])
+}
+
+/// 接入方式标签映射（写入页面节点数据域 `CARRIER_LABELS`，供 [`method_list_expr`] 引用）
+pub fn carrier_labels() -> Value {
+    json!({
+        "wss": "WSS",
+        "tls": "TLS",
+        "httpupgrade": "HTTP 升级",
+        "quic": "QUIC",
+        "ws": "明文 WS",
+        "tcp": "明文 TCP"
+    })
+}
+
+/// 接入方式展示表达式（替代旧外壳 `methodList`）
+///
+/// 数组逐项按作用域里的 `CARRIER_LABELS` 映射后用 ` · ` 连接，多路追加「（N 路）」；
+/// 列表为空时回退到 `fallback` 字段（单个值同样按映射转中文，空值返回空串）。
+/// 映射放数据域而不是表达式里的对象字面量：静态校验对嵌套花括号的模板提取会误报。
+pub fn method_list_expr(list: &str, fallback: Option<&str>) -> String {
+    let fallback = match fallback {
+        Some(field) => {
+            format!("({field} ? ARRAY_JOIN(ARRAY_MAP([{field}], CARRIER_LABELS), '') : '')")
+        }
+        None => "''".to_string(),
+    };
+    format!(
+        "(LEN({list} || []) ? ARRAY_JOIN(ARRAY_MAP({list}, CARRIER_LABELS), ' · ') + \
+         (LEN({list}) > 1 ? '（' + LEN({list}) + ' 路）' : '') : {fallback})"
+    )
 }
 
 #[cfg(test)]

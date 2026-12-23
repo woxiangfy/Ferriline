@@ -21,13 +21,23 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    button, chain_button, clip, clip_mono, clip_muted_if, close, code_block, confirm, dialog,
-    dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono, muted_if,
-    persistent, property, query_table, refresh_button, row_actions, row_button, search_field,
-    search_panel, stack_w, status, tile_actions, tile_button,
+    button, carrier_labels, chain_button, clip, clip_mono, clip_muted_if, close, code_block,
+    confirm, dialog, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half,
+    method_list_expr, mono, muted_if, persistent, property, query_table, refresh_button,
+    row_actions, row_button, search_field, search_panel, stack_w, status, tile_actions,
+    tile_button,
 };
 
+/// 接入方式列 / 抽屉字段：在线时多路并排，离线时回退最近一次接入方式
+fn carriers_expr() -> String {
+    format!(
+        "${{record.local ? '服务端直连目标' : ({} || '未接入过')}}",
+        method_list_expr("record.carriers", Some("record.last_carrier"))
+    )
+}
+
 pub fn schema(ctx: &UiCtx) -> Value {
+    let carriers = carriers_expr();
     let columns = json!([
         {
             "key": "id",
@@ -90,7 +100,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "carriers",
             "label": "接入方式",
             "width": 170,
-            "body": clip_mono("${record.local ? '服务端直连目标' : (methodList(record.carriers, record.last_carrier) || '未接入过')}", 154),
+            "body": clip_mono(&carriers, 154),
         },
         {
             "key": "client_version",
@@ -117,6 +127,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
     ]);
 
     Node::new("page")
+        .data(json!({ "CARRIER_LABELS": carrier_labels() }))
         // 列表不自刷新：刷新按钮在表格工具栏里
         .source(ctx.url("/api/clients"))
         // 不套 card、不写表格 title：页面标题由顶栏路由 meta 承担，工具栏只留刷新与新建
@@ -213,11 +224,7 @@ fn create_form(ctx: &UiCtx) -> Node {
                             },
                             // 接入码只在响应里出现一次：先落到动作作用域，再交给弹窗
                             "assign": "issued",
-                            "messages": {
-                                "success": "客户端已创建",
-                                // 内核拿不到 4xx 的响应体，讲清常见原因比一句「操作失败」有用
-                                "error": "创建失败：名称重复、数量达上限或没有可用的接入点",
-                            },
+                            "messages": { "success": "客户端已创建" },
                         },
                     },
                     // 叠开接入码弹窗（弹窗上面再叠一层）；完成后一次关两层
@@ -261,7 +268,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
     drawer_w(
         "管理客户端",
         520,
-        json!({ "record": "${record}" }),
+        json!({ "record": "${record}", "CARRIER_LABELS": carrier_labels() }),
         vec![
             property(json!([
                 { "key": "id", "label": "ID", "content": "${'#' + record.id}", "copyable": true },
@@ -279,7 +286,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 {
                     "key": "carriers",
                     "label": "接入方式",
-                    "content": "${record.local ? '服务端直连目标' : (methodList(record.carriers, record.last_carrier) || '未接入过')}",
+                    "content": carriers_expr(),
                     "span": 2
                 },
                 {
@@ -293,7 +300,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 {
                     "key": "token",
                     "label": "凭据到期",
-                    "content": "${record.local ? '不适用' : (record.token_expires_at ? ago(record.token_expires_at) : '不限')}",
+                    "content": "${record.local ? '不适用' : (record.token_expires_at ? FILTER(record.token_expires_at, 'ago') : '不限')}",
                     "span": 2
                 },
                 { "key": "remark", "label": "备注", "content": "${record.remark || '-'}", "span": 2 },
@@ -659,11 +666,11 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     "autoRefresh": 10_000,
                 }))
                 .body([query_table(columns, Some("还没有任何隧道"), vec![])
-                    // 只看这台机器名下的隧道：helper 本地过滤（`/api/tunnels` 没有
+                    // 只看这台机器名下的隧道：`WHERE` 按 `client_id` 本地过滤（`/api/tunnels` 没有
                     // client_id 查询参数，拍板不加）。source 与 items **不能**写在同一个
                     // 表格节点上（1.9.5 契约 `SOURCE_ITEMS_IGNORED`：source 优先、items
                     // 被忽略），source 挂 card、items 挂表格正是框架推荐结构。
-                    .data_exp_items("${clientTunnels(items, record)}")
+                    .data_exp_items("${WHERE(items, 'client_id', record.id)}")
                     .prop("rowKey", "id")
                     .prop("density", "compact")
                     .test_id("clients-detail-tunnels")]),
@@ -1239,8 +1246,11 @@ mod tests {
         );
         let table = &card["body"][0];
         assert_eq!(table["type"], "query-table");
-        // 本地过滤走壳子 helper（`/api/tunnels` 没有 client_id 查询参数，拍板不加）
-        assert_eq!(table["dataExp"]["items"], "${clientTunnels(items, record)}");
+        // 本地过滤走内置 `WHERE`（`/api/tunnels` 没有 client_id 查询参数，拍板不加）
+        assert_eq!(
+            table["dataExp"]["items"],
+            "${WHERE(items, 'client_id', record.id)}"
+        );
         // 表头筛选在 1.9.5 修复（抽屉内带筛选列 Esc 失效）后加回：协议 / 状态漏斗 +
         // 隧道名放大镜
         let cols = table["props"]["columns"].as_array().unwrap();

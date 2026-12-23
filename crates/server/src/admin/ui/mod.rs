@@ -3,7 +3,7 @@
 //! 四层（见 `docs/implementation-plan/16-ui-sdui.md` §2）：
 //!
 //! ```text
-//! GET /                     shell（`ui/shell.html`：内联样式、请求适配器与少量宿主扩展，唯一留在页面里的东西）
+//! GET /                     shell（`ui/shell.html`：请求适配器与少量宿主扩展，唯一留在页面里的东西）
 //! GET /ui/vendor/*          Budding 产物（编译期嵌入，immutable；外壳引用带 ?v= 版本号）
 //! GET /api/ui/{shell,routes,pages/:key}
 //! GET /api/clients|…        现有 REST，数据照旧
@@ -31,12 +31,12 @@ use super::{AdminState, ApiError};
 use ctx::UiCtx;
 use node::Node;
 
-/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.7/`）：外壳 `?v=` 与 ETag 都用它。
+/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.11/`）：外壳 `?v=` 与 ETag 都用它。
 ///
 /// 与目录名解耦：换版本时换目录并把这里改成新版本号；上游未发新版、同版本热修了
 /// 产物时（如 2026-12-17 的 1.9.6 热修），目录不动，只改这里（`<版本>-<日期>`），
 /// 即可破掉浏览器 `immutable` 长缓存。
-pub const VENDOR_CACHE_KEY: &str = "1.9.7";
+pub const VENDOR_CACHE_KEY: &str = "1.9.11";
 
 /// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
 pub(super) fn public_router() -> Router<AdminState> {
@@ -228,27 +228,27 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: "budding.js",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding.js"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding.js"),
     },
     Asset {
         path: "budding.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding.css"),
     },
     Asset {
         path: "budding-icons.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding-icons.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding-icons.css"),
     },
     Asset {
         path: "budding-icons.woff2",
         mime: "font/woff2",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/budding-icons.woff2"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding-icons.woff2"),
     },
     Asset {
         path: "packs/echarts.mjs",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.7/packs/echarts.mjs"),
+        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/packs/echarts.mjs"),
     },
 ];
 
@@ -311,18 +311,97 @@ mod tests {
         assert_eq!(logout[1]["props"]["reload"], true);
     }
 
-    /// Budding 1.9.7 已把导出按钮并入 query-table 头部工具条、内置剪贴板 HTTP 回退，
-    /// 外壳不再保留旧版补丁（导出行 CSS / `frl:exportCsv` / 自定义 clipboard）；
-    /// 仅保留请求错误文案适配（把服务端 `{message}` 作为 `Error.message`，并拆开 `${`）
+    /// 外壳只剩会话前置、`peerIp`、一次 embed：Budding 1.9.9–1.9.11 已原生提供
+    /// 默认请求错误语义、`bytes` / `ago`、数组与对象表达式、主题预设与资产版本继承，
+    /// 旧适配器 / 格式化与业务 helper 不得回流；显式 `css` 与 Pack 版本 query 也删掉
+    /// （内核从脚本 `?v=` 自动继承）
     #[test]
-    fn shell_keeps_only_the_request_message_adapter() {
+    fn shell_uses_builtin_request_filters_theme_and_asset_version() {
         let html = include_str!("../../ui/shell.html");
         assert!(!html.contains("bud-table-toolbar"));
         assert!(!html.contains("frl:exportCsv"));
         assert!(!html.contains("copyText"));
         assert!(!html.contains("clipboard:"));
-        assert!(html.contains("request: requestWithMessage"));
-        assert!(html.contains(r#"replace(/\$\{/g"#));
+        assert!(!html.contains("platform:"));
+        assert!(!html.contains("requestWithMessage"));
+        assert!(!html.contains(r#"replace(/\$\{/g"#));
+        assert!(!html.contains("css: base"));
+        assert!(!html.contains("echarts.mjs?v="));
+        // 脚本 `?v=` 是内核自动给默认样式与相对 Pack 追加版本号的来源
+        assert!(html.contains("budding.js?v=__FRL_VENDOR_CACHE_KEY__"));
+        assert!(html.contains(r#"url: base + "/ui/vendor/packs/echarts.mjs""#));
+        // 业务侧唯一保留的展示 helper + 主题预设
+        assert!(html.contains("peerIp: peerIp"));
+        assert!(html.contains("preset: \"dark\""));
+        assert!(html.contains("themeMode: \"dark\""));
+        for migrated in [
+            "trafficOption",
+            "fillSeries",
+            "trafficTotals",
+            "trafficCaption",
+            "fmtDuration",
+            "reasonText",
+            "logResultText",
+            "logResultColor",
+            "scheduleHead",
+            "scheduleNextText",
+            "scheduleSummary",
+            "nextRunsText",
+            "fmtScheduleTime",
+            "tunnelSub",
+            "trafficPair",
+            "connSummary",
+            "fmtTime(",
+            "fmtBytes",
+            "function ago",
+            "METHOD_LABELS",
+            "methodList",
+            "clientTunnels",
+            "tunnelHint",
+            "dropSummary",
+            "tunnelPolicyBrief",
+            "tunnelLimits",
+        ] {
+            assert!(!html.contains(migrated), "外壳不应再保留 {migrated}");
+        }
+    }
+
+    /// 页面 Schema 必须走 1.9.9+ 内置表达式与过滤器，不再调用已删除的宿主 helper
+    #[test]
+    fn page_schemas_use_builtin_filters_and_expressions() {
+        let ctx = UiCtx::new("");
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).unwrap();
+            let text = serde_json::to_string(&schema).unwrap();
+            for legacy in [
+                "fmtBytes(",
+                "ago(",
+                "methodList(",
+                "clientTunnels(",
+                "tunnelHint(",
+                "dropSummary(",
+                "tunnelPolicyBrief(",
+                "tunnelLimits(",
+            ] {
+                assert!(
+                    !text.contains(legacy),
+                    "{key} 仍在调用宿主 helper：{legacy}"
+                );
+            }
+        }
+        let overview = serde_json::to_string(&pages::schema(&ctx, "overview").unwrap()).unwrap();
+        assert!(overview.contains("bytes_in | bytes"), "{overview}");
+        let tunnels = serde_json::to_string(&pages::schema(&ctx, "tunnels").unwrap()).unwrap();
+        assert!(tunnels.contains("CONCAT_WS"), "{tunnels}");
+        assert!(tunnels.contains("OBJECT_JOIN"), "{tunnels}");
+        let clients = serde_json::to_string(&pages::schema(&ctx, "clients").unwrap()).unwrap();
+        assert!(
+            clients.contains("WHERE(items, 'client_id', record.id)"),
+            "{clients}"
+        );
+        assert!(clients.contains("ARRAY_MAP"), "{clients}");
+        let clients_text = serde_json::to_string(&pages::schema(&ctx, "clients").unwrap()).unwrap();
+        assert!(!clients_text.contains("clientTunnels"), "{clients_text}");
     }
 
     /// 1.9.7 起 `table / query-table / list / record-list / virtual-list / each /
@@ -506,10 +585,11 @@ mod tests {
         }
     }
 
-    /// 带 `hint` 的字段必须常显说明（内核默认只在聚焦时显示）
+    /// 文本族字段带 `hint` 必须常显说明（内核默认只在聚焦时显示）；非文本族按组件契约不补
     ///
     /// `field-hint` 必须常显（内核默认只在聚焦时显示）；藏起来的说明等于没写——
     /// 「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错，所以用测试盯住出口 `show_hints`。
+    /// 1.9.11 目录里只有 9 个文本族组件声明 `persistentHint`（checkbox 仅为 `hint`，switch 两者都无）。
     #[test]
     fn every_hint_is_persistent() {
         let ctx = UiCtx::new("");
@@ -528,9 +608,12 @@ mod tests {
                         .and_then(Value::as_object)
                         .is_some_and(|props| props.contains_key("hint"))
                 {
+                    let ty = map["type"].as_str().unwrap_or_default();
+                    let expected = super::parts::PERSISTENT_HINT_TYPES.contains(&ty);
+                    let actual = node["props"]["persistentHint"] == true;
                     assert_eq!(
-                        node["props"]["persistentHint"], true,
-                        "{key} 里有 hint 没常显：{}",
+                        actual, expected,
+                        "{key} 的 {ty} 字段 persistentHint 与组件契约不符：{}",
                         node["props"]["hint"]
                     );
                 }

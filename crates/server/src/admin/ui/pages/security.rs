@@ -17,9 +17,6 @@ use super::super::parts::{close, confirm, country_options, dialog_w, dismiss, ha
 /// 策略改动由管理面写接口触发；30s 兜住 CLI 等绕过页面的改动
 const REFRESH_MS: u64 = 30_000;
 
-/// 保存失败的统一文案：内核读不到 4xx 响应体，原因只能静态写全
-const SAVE_ERROR: &str = "保存失败：取值越界，或 strict 预设下只能收紧（不能放宽或关闭限制）；国家名单还需要 GeoIP 库可用";
-
 pub fn schema(ctx: &UiCtx) -> Value {
     // 页面标题与说明由顶栏路由 meta 承担；三层合并 / 继承规则的说明不再挂在页头占位
     // （预设切换弹窗里有同一套继承与覆盖说明）
@@ -104,7 +101,6 @@ fn preset_dialog(ctx: &UiCtx) -> Value {
                 )
                 // 提交体是内核的 dirty values：radio 勾了新档、checkbox 勾了清除，就发什么
                 .prop("successMessage", "预设已切换，继承项已跟随新基线")
-                .prop("errorMessage", SAVE_ERROR)
                 .prop("actionsAlign", "end")
                 .body([
                     Node::new("radio")
@@ -174,7 +170,6 @@ fn clear_overrides_button(ctx: &UiCtx) -> Node {
                             "data": "${ {preset: preset, reset: override_keys} }",
                         },
                         "successMessage": "已回到预设基线",
-                        "errorMessage": SAVE_ERROR,
                     },
                 }),
                 { "type": "refreshPage" },
@@ -220,7 +215,6 @@ fn policy_card(ctx: &UiCtx, key: &str, title: &str, subtitle: &str, fields: Vec<
                 json!({ "method": "PATCH", "url": ctx.url("/api/security") }),
             )
             .prop("successMessage", "策略已保存（已清空 fail2ban 状态）")
-            .prop("errorMessage", SAVE_ERROR)
             .prop("actionsAlign", "end")
             .body(fields)
             .content(
@@ -248,13 +242,10 @@ fn access_card(ctx: &UiCtx) -> Node {
         "谁能接进来、被拒绝时看到什么",
         vec![
             half(
+                // switch 组件不支持 hint（1.9.11 目录口径），说明不再挂在此字段上
                 Node::new("switch")
                     .prop("name", "ip_allowlist_enabled")
-                    .prop("label", "强制 IP 白名单")
-                    .prop(
-                        "hint",
-                        "开启后，未配置白名单的客户端直接拒绝接入；strict 下不能关闭",
-                    ),
+                    .prop("label", "强制 IP 白名单"),
             ),
             half(
                 Node::new("select")
@@ -439,7 +430,6 @@ fn geo_card(ctx: &UiCtx) -> Node {
                                 },
                                 "messages": {
                                     "success": "策略已保存（已清空 fail2ban 状态）",
-                                    "error": SAVE_ERROR,
                                 },
                             },
                         },

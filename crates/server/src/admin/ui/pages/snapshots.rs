@@ -29,7 +29,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "key": "created_at",
             "label": "时间",
             "width": 110,
-            "body": text("${ago(record.created_at)}").build(),
+            "body": text("${record.created_at | ago}").build(),
         },
         {
             "key": "actor",
@@ -46,21 +46,27 @@ pub fn schema(ctx: &UiCtx) -> Value {
             // （实测「操作」被撑到 449px），按钮被拉得老远
             "width": 460,
             "filterable": true,
-            // mapping 同时给筛选候选与文案；body 只负责把英文键翻成中文
+            // mapping 同时给筛选候选与文案；body 用 text 的 mapping 把英文键翻成中文
             "mapping": {
                 "tunnels": "隧道变更", "clients": "客户端变更", "settings": "设置变更",
                 "policy": "策略变更", "endpoints": "接入点变更", "rollback": "回滚",
                 "import": "配置导入", "system": "系统"
             },
             // 这一列不设宽度上限：理由文案很短，让它吃掉剩余宽度，而不是灌进「操作」列
-            "body": text("${reasonText(record.reason)}").build(),
+            "body": text("${record.reason}")
+                .prop("mapping", json!({
+                    "tunnels": "隧道变更", "clients": "客户端变更", "settings": "设置变更",
+                    "policy": "策略变更", "endpoints": "接入点变更", "rollback": "回滚",
+                    "import": "配置导入", "system": "系统"
+                }))
+                .build(),
         },
         {
             "key": "bytes",
             "label": "大小",
             "width": 100,
             "align": "end",
-            "body": mono("${fmtBytes(record.bytes)}"),
+            "body": mono("${record.bytes | bytes}"),
         }
     ]);
 
@@ -131,7 +137,7 @@ fn diff_action(ctx: &UiCtx) -> Value {
                 .prop("title", "${'回滚到 #' + record.revision + ' 会发生什么'}")
                 .prop(
                     "subtitle",
-                    "${'快照 #' + record.revision + '（' + ago(record.created_at) + ' · ' + (record.actor || '-') + ' · ' + reasonText(record.reason) + '）对比当前配置 #' + current}",
+                    "${'快照 #' + record.revision + '（' + FILTER(record.created_at, 'ago') + ' · ' + (record.actor || '-') + ' · ' + (record.reason === 'tunnels' ? '隧道变更' : record.reason === 'clients' ? '客户端变更' : record.reason === 'settings' ? '设置变更' : record.reason === 'policy' ? '策略变更' : record.reason === 'endpoints' ? '接入点变更' : record.reason === 'rollback' ? '回滚' : record.reason === 'import' ? '配置导入' : record.reason === 'system' ? '系统' : (record.reason || '-')) + '）对比当前配置 #' + current}",
                 )
                 .source_with(json!({
                     "url": ctx.url("/api/config/snapshots/${record.revision}/diff"),

@@ -4,8 +4,8 @@
 
 ## 0. 一句话
 
-管理面前端从「一个 175 KB 的手写 HTML（CSS/JS 全内联、9 个页面全写在里面）」改为「**一个约 40 行的 shell + 每次请求由服务端返回的页面 JSON**」：
-结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding 1.9.4（JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
+管理面前端从「一个 175 KB 的手写 HTML（CSS/JS 全内联、9 个页面全写在里面）」改为「**一个薄 shell（现 116 行）+ 每次请求由服务端返回的页面 JSON**」：
+结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding（当前 1.9.11；JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
 
 三条硬规则，任何实现都不得违反：
 
@@ -32,7 +32,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 
 ```
 浏览器
-  GET /                     → shell.html（内联 boot 脚本，≈40 行）
+  GET /                     → shell.html（内联 boot 脚本 ≈116 行：会话检查 + 主题预设 + peerIp + 一次 embed）
   GET /ui/vendor/*          → budding.js / budding.css / budding-icons.* / manifest.json（编译期嵌入，immutable 缓存）
   GET /api/ui/shell         → 外壳 Schema（admin 壳 + 品牌 + 主题）
   GET /api/ui/routes        → 路由表（菜单、页签、权限都从它派生）
@@ -76,8 +76,11 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 </script>
 ```
 
-> 上面是**实际落地版**（与 `crates/server/src/ui/shell.html` 一致），与立稿时的示意差异有三处：
-> `src:` 改由宿主先取外壳 JSON；`routerMode` 用 `hash`；CSRF 走服务端双提交回退而不是注入请求头。
+> 上面是 P0 落地时的示意；现外壳已多轮精简（见 `crates/server/src/ui/shell.html`，116 行）：
+> 只做会话检查、注册业务侧唯一保留的 `peerIp` helper、`preset: "dark"` 主题预设 + 扁平品牌令牌、
+> 一次 `embed`（不传 `platform` / `css`，Pack 用相对地址）；展示表达式、过滤器、图表 option、
+> 定时摘要、日志结果等全在服务端 Schema（内置 `bytes` / `ago`、`ARRAY_MAP` / `WHERE` /
+> `CONCAT_WS` / `OBJECT_JOIN`、`SPLIT` 选项与组件 `mapping`）。
 
 - `__BASE__` 沿用现有 `[admin] path` 注入机制（`admin.rs` 的 `SHELL_HTML.replace("__FRL_BASE__", prefix)`），只是替换对象从整页换成这 40 行。
 - **已核对 1.9.4 的 `budding.js` 实现**：`embed` 的第三个参数并非只认文档表里那些键 —— 源码里 `X4()` 把白名单
@@ -103,7 +106,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.7/budding-icons.json`，共 85 个字形）：
+- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.11/budding-icons.json`，共 85 个字形）：
   写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs` 有一条单测拿这份清单校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
 
@@ -230,31 +233,31 @@ pub struct UiCtx {
 ### 5.1 版本锁定与目录（已落地）
 
 ```
-assets/ui-vendor/1.9.7/
-├── budding.js             1 168 649 B（gzip ≈ 365 KB）
-├── budding.css              611 010 B（gzip ≈ 72 KB）
+assets/ui-vendor/1.9.11/
+├── budding.js             1 191 991 B（gzip ≈ 372 KB）
+├── budding.css              614 698 B（gzip ≈ 72 KB）
 ├── budding-icons.css          4 860 B
 ├── budding-icons.woff2        4 108 B
-├── budding-icons.json         8 688 B（图标子集清单，85 个字形；测试用它校验 Schema 里的图标名）
+├── budding-icons.json         8 689 B（图标子集清单，85 个字形；测试用它校验 Schema 里的图标名）
 ├── packs/echarts.mjs        842 499 B（图表；`chart` 类型）
 ├── packs/echarts.manifest.json  245 B（含上游 sha384，作升级比对用）
-├── README.txt                 2 015 B（上游交付说明，原样保留）
+├── README.txt                 2 017 B（上游交付说明，原样保留）
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.7.zip`（4 448 433 B，`builtAt = 2026-12-22T00:45:06.643Z`，解压即用）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.11.zip`（4 475 471 B，`builtAt = 2026-12-23T00:45:16.980Z`，解压即用）。**只解出用得到的 8 个文件**，
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
-- 体积账：未压缩 **+2.61 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
+- 体积账：未压缩 **+2.67 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
   （`Content-Encoding: gzip` 直接下发压缩字节）；先不做，等实测再说。
 - 升级契约：换目录 + 改 `ui::VENDOR_CACHE_KEY` 常量，跑一遍 UI 冒烟。**不跟随 latest**。
-- 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的引用统一带 `?v=<VENDOR_CACHE_KEY>`
-  （`shell.html` 的 `__FRL_VENDOR_CACHE_KEY__` 占位符由 `render_sdui_shell` 注入；`budding.css`
-  由 `embed` 的 `css` 选项显式传带版本地址，不依赖脚本目录推导）；图标字体见 §3.3 表。
+- 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的 `budding.js` / `budding-icons.css` 带
+  `?v=<VENDOR_CACHE_KEY>`（`shell.html` 的 `__FRL_VENDOR_CACHE_KEY__` 占位符由 `render_sdui_shell` 注入）；
+  `budding.css` 与相对 Pack 地址由内核从脚本 query 自动继承 `v`（1.9.10 起），不再显式传 `css` / 拼 Pack 版本。
   `VENDOR_CACHE_KEY` 与目录名解耦：上游未发新版但同版本热修产物时（如 2026-12-17 的 1.9.6
   热修），目录不动，只改缓存键（形如 `<版本>-<日期>`），`?v=` 与 ETag 一起失效，
-  浏览器不会再拿旧产物；1.9.7 是正式版本，缓存键直接用 `1.9.7`。
+  浏览器不会再拿旧产物；1.9.11 是正式版本，缓存键直接用 `1.9.11`。
 
 ### 5.2 与"零构建"原则的取舍
 
