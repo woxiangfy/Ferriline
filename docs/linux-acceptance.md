@@ -151,3 +151,40 @@
 
 `0.1.20` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.19` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.21（2026-12-23）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.21`（`Cargo.toml` workspace version 0.1.21，测试基线 526 passed / 6 ignored
+  （Windows）；Linux 门禁 528 passed / 6 ignored：frl 353、frl-proto 64、frl-service 15、
+  frl-transport 46（另有 6 ignored）、frlc 50）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `36d262e`：fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `51220495024` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `51220494883` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版改动集中在管理面（Budding 1.9.8–1.9.11 与外壳 276 → 116 行、页面改用内置过滤器与表达式、
+  流量接口稠密序列与 `totals`）与客户端 / 服务端控制面修复（`HelloAck.carriers` 回传端点勾选的
+  全部方式，客户端停用未启用的传输族）；无新增迁移、无 CLI / 配置变更，
+  `HelloAck.carriers` 语义变更需双端同版本，因此未单独触发手动全量 E2E
+  （由每日全量与 CI 的 UI 冒烟覆盖）。
+
+### 产物
+
+- `frl-0.1.21-x86_64-unknown-linux-gnu.tar.gz`（15,392,005 B）
+- `frl-0.1.21-x86_64-unknown-linux-musl.tar.gz`（15,591,214 B）
+- `frl-0.1.21-x86_64-pc-windows-msvc.tar.gz`（15,476,389 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.21` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.20` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
