@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -105,10 +105,19 @@ impl std::error::Error for OutsidePrefix {}
 /// 不用 axum 中间件是因为它（以及 `Router` 本身）的错误类型是 `Infallible`，
 /// 表达不了「这条连接我不要了」；hyper 的 `service_fn` 又拿不到 `Router` 的 tower 入口，
 /// 所以这里手写一个薄 `Service`，具体实现只有三行。
+/// 管理面外壳 HTML 的内联脚本 nonce 占位符（每请求随机替换，见 [`CspNonce`]）
+const CSP_NONCE_PLACEHOLDER: &str = "__FRL_CSP_NONCE__";
+
+/// 每次请求生成的 CSP nonce：外壳内联脚本带 `nonce="..."`，响应头按同一值放行
+#[derive(Debug, Clone)]
+struct CspNonce(String);
+
 struct GuardedService {
     app: Router,
     prefix: Arc<str>,
     peer: SocketAddr,
+    /// 管理面是否走 TLS（决定是否下发 HSTS）
+    secure: bool,
 }
 
 impl hyper::service::Service<Request<hyper::body::Incoming>> for GuardedService {
@@ -120,8 +129,10 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for GuardedService 
         let app = self.app.clone();
         let prefix = self.prefix.clone();
         let peer = self.peer;
+        let secure = self.secure;
         Box::pin(async move {
-            if !inside_prefix(&prefix, req.uri().path()) {
+            let path = req.uri().path().to_string();
+            if !inside_prefix(&prefix, &path) {
                 // 计数照旧：这是「有人在扫」的唯一信号，接 fail2ban 也靠它
                 crate::metrics::admin_miss_inc();
                 return Err(Box::new(OutsidePrefix) as BoxError);
@@ -129,11 +140,66 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for GuardedService 
             // 手写 accept 循环就丢了 `into_make_service_with_connect_info`，
             // 而登录限流与审计都依赖真实来源 IP，所以每连接注入一次 ConnectInfo
             req.extensions_mut().insert(ConnectInfo(peer));
+            let nonce = auth::random_secret();
+            req.extensions_mut().insert(CspNonce(nonce.clone()));
             // `Router` 的错误类型是 `Infallible`，只能空 match 掉
-            app.oneshot(req)
+            let mut response = app
+                .oneshot(req)
                 .await
-                .map_err(|never: std::convert::Infallible| match never {})
+                .map_err(|never: std::convert::Infallible| match never {})?;
+            // 前缀已由 nest 剥掉一次的是 Router 内部路径；这里看到的是原始路径，手工剥前缀
+            let inner = if prefix.is_empty() {
+                path.as_str()
+            } else {
+                path.strip_prefix(prefix.as_ref()).unwrap_or(path.as_str())
+            };
+            let is_api = inner == "/api"
+                || inner.starts_with("/api/")
+                || inner == "/v1"
+                || inner.starts_with("/v1/");
+            apply_security_headers(&mut response, &nonce, secure, is_api);
+            Ok(response)
         })
+    }
+}
+
+/// 管理面统一安全响应头（全部响应，包含 404 / 静态产物 / API）
+///
+/// - `CSP`：自托管，脚本只认同源与本次请求的 nonce（外壳内联脚本），样式允许内联
+///   （Budding / Vuetify 会注入 `<style>` 与内联 style 属性）；
+/// - `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy` 兜底 MIME 嗅探、
+///   点击劫持与 Referer 泄露；
+/// - TLS 下追加 HSTS；
+/// - `/api/*` 与 `/v1/*` 若处理函数没显式声明缓存（如 Schema 的 `no-cache`），默认
+///   `no-store`，避免会话内数据被浏览器或中间缓存落盘。
+fn apply_security_headers(response: &mut Response, nonce: &str, secure: bool, is_api: bool) {
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         font-src 'self' data:; connect-src 'self'; object-src 'none'; \
+         base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if secure {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 }
 
@@ -276,6 +342,7 @@ pub async fn serve(
     // 这里也不读 Cookie / 不校验 CSRF / 不写 Cookie）。全部路由与 fallback 都在中间件之后。
     let v1 = v1_router(&state);
 
+    let secure = state.secure_cookie;
     let app = Router::new()
         .route("/", get(sdui_page))
         .merge(ui::asset_router())
@@ -335,6 +402,7 @@ pub async fn serve(
                         app: app.clone(),
                         prefix: prefix.clone(),
                         peer,
+                        secure,
                     };
                     let cancel = cancel.clone();
                     tokio::spawn(async move {
@@ -382,6 +450,7 @@ pub async fn serve(
                         app: app.clone(),
                         prefix: prefix.clone(),
                         peer,
+                        secure,
                     };
                     let cancel = cancel.clone();
                     tokio::spawn(async move {
@@ -561,14 +630,19 @@ async fn require_auth(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
 }
 
 /// Schema 驱动界面（外壳不含任何页面结构，结构全部走 `/api/ui/*`）
-async fn sdui_page(State(state): State<AdminState>) -> Response {
+async fn sdui_page(
+    State(state): State<AdminState>,
+    axum::Extension(CspNonce(nonce)): axum::Extension<CspNonce>,
+) -> Response {
+    // 每次请求换一个 nonce：外壳是静态模板，替换占位符后与本响应头里的 CSP 对齐
+    let html = state.sdui_shell.replace(CSP_NONCE_PLACEHOLDER, &nonce);
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             // 外壳也可能随版本变化（embed 参数、helper），一律协商缓存
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        state.sdui_shell.to_string(),
+        html,
     )
         .into_response()
 }
@@ -761,7 +835,12 @@ mod tests {
         let prefix = Arc::from(prefix);
         let task = tokio::spawn(async move {
             let (socket, peer) = listener.accept().await.expect("接受连接");
-            let service = GuardedService { app, prefix, peer };
+            let service = GuardedService {
+                app,
+                prefix,
+                peer,
+                secure: false,
+            };
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
                 .await;
@@ -780,5 +859,53 @@ mod tests {
         assert_eq!(token_fingerprint("abc"), None);
         // 指纹必须是哈希的子串，不能是某种「加压」后的新值
         assert!(hash.starts_with(token_fingerprint(hash).unwrap().as_str()));
+    }
+
+    /// 外壳内联脚本必须带 CSP nonce 占位符，由 `sdui_page` 每请求替换
+    #[test]
+    fn shell_script_carries_csp_nonce_placeholder() {
+        let html = render_sdui_shell("/p");
+        assert!(
+            html.contains(&format!("nonce=\"{CSP_NONCE_PLACEHOLDER}\"")),
+            "外壳内联脚本缺少 nonce 占位"
+        );
+    }
+
+    /// 管理面统一安全头：CSP / 防嗅探 / 防点击劫持 / Referrer / HSTS / API 默认 no-store
+    #[test]
+    fn security_headers_cover_csp_framing_and_api_cache() {
+        let mut plain = (StatusCode::OK, "ok").into_response();
+        apply_security_headers(&mut plain, "NONCE123", false, false);
+        assert_eq!(plain.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(plain.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(plain.headers()[header::REFERRER_POLICY], "no-referrer");
+        let csp = plain.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'self' 'nonce-NONCE123'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+        assert!(
+            !plain
+                .headers()
+                .contains_key(header::STRICT_TRANSPORT_SECURITY)
+        );
+        assert!(!plain.headers().contains_key(header::CACHE_CONTROL));
+
+        let mut tls_api = (StatusCode::OK, "ok").into_response();
+        apply_security_headers(&mut tls_api, "N", true, true);
+        assert_eq!(
+            tls_api.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000"
+        );
+        assert_eq!(tls_api.headers()[header::CACHE_CONTROL], "no-store");
+
+        // 处理函数已声明的缓存头（Schema 的 no-cache）不被覆盖
+        let mut schema = (StatusCode::OK, "{}").into_response();
+        schema
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        apply_security_headers(&mut schema, "N", false, true);
+        assert_eq!(schema.headers()[header::CACHE_CONTROL], "no-cache");
     }
 }

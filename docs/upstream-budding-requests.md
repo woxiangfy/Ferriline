@@ -1,11 +1,11 @@
 # 上游 Budding 能力建议（1.9.9–1.9.11 已全部落地）
 
 > 背景：本文基于 1.9.8 与当时的 276 行外壳整理，列出适合由上游 Budding 原生提供的 5 项能力。
-> 上游已在 **1.9.9–1.9.11** 全部落地，本仓库同步后外壳降到 **116 行**
+> 上游已在 **1.9.9–1.9.11** 全部落地，本仓库同步后外壳降到 **115 行**
 > （`crates/server/src/ui/shell.html`，2026-12-23），只留会话检查、`peerIp` helper、主题预设与一次
 > `embed`；落地记录见 `docs/changes/2026-12-23.md`。本文保留作需求来源与验收对照。
 >
-> 版本基线：`assets/ui-vendor/1.9.11/`（`@budding/kernel 1.5.0`）。
+> 版本基线：`assets/ui-vendor/`（Budding 1.9.16，`@budding/kernel 1.5.2`）。
 > 原则：全部为**增量、向后兼容**的能力；上游未落地前现有外壳写法继续可用。
 
 ## 总览与优先级
@@ -199,9 +199,9 @@ ARRAY_CONTAINS / ARRAY_FLATTEN`，`FILTER(value, filterName, …)` 是调用已�
 
 - **未登录 / 401 钩子**：例如 `embed` 选项 `onUnauthorized` 或默认把 401 交回宿主统一处理。
   本仓库计划用服务端 `/api/ui/boot` 合并首屏取数即可缓解，不阻塞。
-- **升级文档**：本仓库已记录 1.9.7 → 1.9.8 → 1.9.11 的升级内容；建议上游在每个正式版的
+- **升级文档**：本仓库已记录 1.9.7 → 1.9.8 → 1.9.11 → 1.9.16 的升级内容；建议上游在每个正式版的
   `README.txt` 或变更 JSON 中标出「破坏性迁移 / 可选新特性 / 产物 sha256」，便于锁版本仓库比对。
-  当前 1.9.11 已知组件目录约束：`confirm.color` 仅接受 `info / warning / error`；`switch` 不支持
+  当前 1.9.16 已知组件目录约束：`confirm.color` 仅接受 `info / warning / error`；`switch` 不支持
   `hint`；`persistentHint` 仅 9 个文本族组件声明（`checkbox` 仅 `hint`）。
 
 ## 可供提给上游的简版文案（1.9.8 基线，已落地）

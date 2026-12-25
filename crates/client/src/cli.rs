@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use crate::config::{self, ClientConfig};
 use crate::session::{SessionConfig, Target};
 
-/// `--version` 输出：`frlc 0.1.17 (<短 commit>)`，commit 由 `build.rs` 编入
+/// `--version` 输出：`frlc <版本> (<短 commit>)`，commit 由 `build.rs` 编入
 pub(crate) const VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), " (", env!("FRL_GIT_COMMIT"), ")");
 

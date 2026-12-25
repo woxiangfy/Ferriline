@@ -2,8 +2,8 @@
 //!
 //! 不新增菜单页——规则是隧道的附属信息，入口在隧道列表的「定时」列。抽屉内容的数据来自
 //! 表格自己的 `source`（`/api/tunnels/${record.id}/schedules`，URL 表达式是 16 册 §2.3
-//! 记录过的正规用法），`autoRefresh` 让抽屉里的列表在写操作后 4s 内自动更新，不依赖未
-//! 经验证的刷新动作。
+//! 记录过的正规用法）。全站不自刷新：手动刷新与写操作后的刷新都调用表格节点 `id` 的
+//! `reload` 指令（`refreshPage` 只重建页面节点，不会重拉抽屉自己的 source）。
 //!
 //! 嵌套图层只用一层：编辑规则用 `dialog` 从抽屉里的行按钮打开（15.4 的教训是
 //! 「抽屉表单的 onSuccess 链里再开图层」会撞 15.2-2/3，行按钮开图层没有这条链）。
@@ -13,29 +13,49 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    confirm, dialog, dismiss, drawer_pct, mono, muted, muted_if, query_table, row_actions,
-    row_button, stack,
+    close, confirm, dialog, drawer_pct, invoke_reload, mono, muted, muted_if, query_table,
+    reload_button, row_actions, row_button, stack,
 };
 
-/// 抽屉里规则列表的自刷新周期：写操作后最迟这个时间看到新列表
-const DRAWER_REFRESH_MS: u64 = 4_000;
+/// 抽屉里规则表节点的 id：写操作后经 `invoke reload` 立即重取列表
+const SCHEDULES_TABLE_ID: &str = "tunnel-schedules-table";
+
+/// 写操作收尾：重载抽屉规则表 + 刷新页面（页面隧道列表的定时汇总要跟上）
+fn reload_table_and_page() -> Value {
+    json!({
+        "type": "parallel",
+        "props": {
+            "actions": [invoke_reload(SCHEDULES_TABLE_ID), { "type": "refreshPage" }],
+        },
+    })
+}
+
+/// 弹窗收尾：关弹窗 + 重载抽屉规则表 + 刷新页面
+fn close_dialog_and_reload() -> Value {
+    json!({
+        "type": "parallel",
+        "props": {
+            "actions": [
+                close(),
+                invoke_reload(SCHEDULES_TABLE_ID),
+                { "type": "refreshPage" },
+            ],
+        },
+    })
+}
 
 /// 「定时」列的修改按钮打开的抽屉（17 册 §8）
 ///
 /// 抽屉占 80vw（视口宽度的 80%）：规则表有五列 + 行操作，460px 会把「表达式 / 接下来」挤成竖排。
-/// 规则表不套 card（多一圈边框）：`query-table` 直接做抽屉正文，`autoRefresh` 让列表
-/// 在写操作后 4s 内自动更新（`refreshPage` 不会重拉抽屉自己的 source）；新增规则走
-/// 表格工具栏的按钮打开弹窗。
+/// 规则表不套 card（多一圈边框）：`query-table` 直接做抽屉正文；工具栏刷新与写后刷新都走
+/// 节点 `id` 的 `reload` 指令；新增规则走表格工具栏的按钮打开弹窗。
 pub(super) fn drawer_action(ctx: &UiCtx) -> Value {
     drawer_pct(
         "定时规则",
         80,
-        // 把隧道行带进抽屉作用域：卡片 source 与新增弹窗的 URL 都要用 record.id
+        // 把隧道行带进抽屉作用域：表格 source 与新增弹窗的 URL 都要用 record.id
         json!({ "record": "${record}" }),
-        vec![rules_table(ctx).source_with(json!({
-            "url": ctx.url("/api/tunnels/${record.id}/schedules"),
-            "autoRefresh": DRAWER_REFRESH_MS,
-        }))],
+        vec![rules_table(ctx).source(ctx.url("/api/tunnels/${record.id}/schedules"))],
         vec![],
     )
 }
@@ -80,6 +100,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
         columns,
         Some("还没有定时规则"),
         vec![
+            reload_button(SCHEDULES_TABLE_ID),
             Node::new("button")
                 .prop("text", "新增规则")
                 .prop("prependIcon", "mdi-plus")
@@ -90,6 +111,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
     )
     // source 直接挂表格（抽屉正文没有 card 可挂）；同节点不再写 `items`——
     // 1.9.5 契约：source 存在时 items 被忽略（SOURCE_ITEMS_IGNORED）
+    .id(SCHEDULES_TABLE_ID)
     .prop("rowKey", "id")
     .prop("density", "compact")
     .content(
@@ -115,7 +137,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
                             "messages": { "success": "已执行" },
                         },
                     },
-                    { "type": "refreshPage" },
+                    reload_table_and_page(),
                 ]),
             ),
             row_button(
@@ -132,7 +154,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
                             "messages": { "success": "已停用（规则保留，不再执行）" },
                         },
                     },
-                    { "type": "refreshPage" },
+                    reload_table_and_page(),
                 ]),
             )
             .visible_on("${record.enabled}"),
@@ -150,7 +172,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
                             "messages": { "success": "已启用" },
                         },
                     },
-                    { "type": "refreshPage" },
+                    reload_table_and_page(),
                 ]),
             )
             .visible_on("${!record.enabled}"),
@@ -173,7 +195,7 @@ fn rules_table(ctx: &UiCtx) -> Node {
                             "messages": { "success": "已删除" },
                         },
                     },
-                    { "type": "refreshPage" },
+                    reload_table_and_page(),
                 ]),
             )
             .prop("color", "error"),
@@ -190,8 +212,7 @@ fn last_text_expr() -> String {
 
 /// 新增规则：抽屉页脚按钮打开弹窗，POST 到当前隧道的规则集合
 ///
-/// 弹窗叠在「定时规则」抽屉上面；成功后 `dismiss()` 关掉弹窗并刷新页面
-/// （抽屉自己的列表 4s 自刷新兜底）。
+/// 弹窗叠在「定时规则」抽屉上面；成功后关弹窗、重载抽屉规则表并刷新页面
 fn add_dialog(ctx: &UiCtx) -> Value {
     dialog(
         "新增定时规则",
@@ -224,7 +245,7 @@ fn add_dialog(ctx: &UiCtx) -> Value {
                         .action(json!({ "type": "submit" })),
                 ],
             )
-            .prop("onSuccess", json!([dismiss()]))],
+            .prop("onSuccess", json!([close_dialog_and_reload()]))],
         vec![],
     )
 }
@@ -313,7 +334,7 @@ fn edit_dialog(ctx: &UiCtx) -> Value {
                             .action(json!({ "type": "submit" })),
                     ],
                 )
-                .prop("onSuccess", json!([dismiss()])),
+                .prop("onSuccess", json!([close_dialog_and_reload()])),
         ],
         vec![],
     )
@@ -332,9 +353,16 @@ mod tests {
         &schema["content"]["body"][0]
     }
 
-    /// 表格工具栏的「新增规则」按钮打开的新增弹窗
+    /// 工具栏里「新增规则」按钮打开的新增弹窗
     fn add_dialog(schema: &Value) -> &Value {
-        &table_node(schema)["content"]["toolbar"][0]["onEvent"]["click"][0]
+        let toolbar = table_node(schema)["content"]["toolbar"]
+            .as_array()
+            .expect("规则表有工具栏");
+        let button = toolbar
+            .iter()
+            .find(|node| node["props"]["text"] == "新增规则")
+            .expect("工具栏有新增规则按钮");
+        &button["onEvent"]["click"][0]
     }
 
     fn row_buttons(schema: &Value) -> Vec<Value> {
@@ -379,10 +407,20 @@ mod tests {
             table["source"]["url"],
             "/api/tunnels/${record.id}/schedules"
         );
+        assert_eq!(table["id"], "tunnel-schedules-table");
         assert!(
-            table["source"]["autoRefresh"].as_u64().unwrap() > 0,
-            "列表要自刷新"
+            table["source"].get("autoRefresh").is_none(),
+            "抽屉列表不再自刷新"
         );
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 2, "工具栏 = 刷新 + 新增规则");
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
+        assert_eq!(toolbar[0]["action"]["type"], "invoke");
+        assert_eq!(
+            toolbar[0]["action"]["props"]["component"],
+            "tunnel-schedules-table"
+        );
+        assert_eq!(toolbar[0]["action"]["props"]["command"], "reload");
         // 新增规则是工具栏按钮 → 弹窗（不是列表下面的折叠表单）
         let open = add_dialog(&schema);
         assert_eq!(open["type"], "dialog");
@@ -452,6 +490,16 @@ mod tests {
         let delete = chain(&buttons[4]);
         assert_eq!(delete[0]["props"]["color"], "error");
         assert_eq!(delete[1]["props"]["api"]["method"], "DELETE");
+        // 写操作后靠节点 reload 重取列表（不再定时自刷新），并刷新页面汇总
+        let last = &delete[2];
+        assert_eq!(last["type"], "parallel");
+        assert_eq!(last["props"]["actions"][0]["type"], "invoke");
+        assert_eq!(
+            last["props"]["actions"][0]["props"]["component"],
+            "tunnel-schedules-table"
+        );
+        assert_eq!(last["props"]["actions"][0]["props"]["command"], "reload");
+        assert_eq!(last["props"]["actions"][1]["type"], "refreshPage");
     }
 
     #[test]

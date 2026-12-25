@@ -1,6 +1,6 @@
 //! 管理面 SDUI：Schema 生成与产物下发。
 //!
-//! 四层（见 `docs/implementation-plan/16-ui-sdui.md` §2）：
+//! 四层（见 `docs/implementation-plan/16-ui-sdui/01-design.md` §2）：
 //!
 //! ```text
 //! GET /                     shell（`ui/shell.html`：请求适配器与少量宿主扩展，唯一留在页面里的东西）
@@ -31,12 +31,12 @@ use super::{AdminState, ApiError};
 use ctx::UiCtx;
 use node::Node;
 
-/// Budding 产物缓存键（来源目录 `assets/ui-vendor/1.9.11/`）：外壳 `?v=` 与 ETag 都用它。
+/// Budding 产物缓存键（来源目录 `assets/ui-vendor/`，平铺只留当前版本）：外壳 `?v=` 与 ETag 都用它。
 ///
-/// 与目录名解耦：换版本时换目录并把这里改成新版本号；上游未发新版、同版本热修了
-/// 产物时（如 2026-12-17 的 1.9.6 热修），目录不动，只改这里（`<版本>-<日期>`），
-/// 即可破掉浏览器 `immutable` 长缓存。
-pub const VENDOR_CACHE_KEY: &str = "1.9.11";
+/// 目录不带版本号、只留当前一份：换版本时原地覆盖产物并改这里；上游未发新版、同版本
+/// 热修了产物时（如 2026-12-17 的 1.9.6 热修），同样覆盖文件并把这里改成
+/// `<版本>-<日期>`，即可破掉浏览器 `immutable` 长缓存。
+pub const VENDOR_CACHE_KEY: &str = "1.9.16";
 
 /// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
 pub(super) fn public_router() -> Router<AdminState> {
@@ -60,8 +60,7 @@ pub(super) fn asset_router() -> Router<AdminState> {
 
 /// 外壳：admin 壳 + 品牌 + 出口。菜单 / 面包屑都由路由表投影，壳里不写第二份。
 ///
-/// 外壳只有顶栏（刷新 / 当前用户 / 退出）与 `outlet`；侧栏底部不放版本与入口，
-/// 也不渲染页签条。
+/// 外壳只有顶栏（退出）与 `outlet`；侧栏底部不放版本与入口，也不渲染页签条。
 fn shell_schema_value(ctx: &UiCtx) -> Value {
     Node::new("page")
         .body([Node::new("admin")
@@ -78,39 +77,26 @@ fn shell_schema_value(ctx: &UiCtx) -> Value {
             )
             .content(
                 "actions",
-                [
-                    Node::new("button")
-                        .prop("text", "刷新")
-                        .prop("prependIcon", "mdi-cached")
-                        .prop("variant", "text")
-                        .prop("size", "small")
-                        .action(json!({ "type": "refreshPage" }))
-                        .test_id("refresh"),
-                    Node::new("text")
-                        .prop("text", "${user}")
-                        .prop("size", "small")
-                        .prop("color", "secondary"),
-                    Node::new("button")
-                        .prop("text", "退出")
-                        .prop("variant", "text")
-                        .prop("size", "small")
-                        .on(
-                            "click",
-                            json!([
-                                {
-                                    "type": "request",
-                                    "props": {
-                                        "api": {
-                                            "method": "POST",
-                                            "url": ctx.url("/api/auth/logout")
-                                        }
+                [Node::new("button")
+                    .prop("text", "退出")
+                    .prop("variant", "text")
+                    .prop("size", "small")
+                    .on(
+                        "click",
+                        json!([
+                            {
+                                "type": "request",
+                                "props": {
+                                    "api": {
+                                        "method": "POST",
+                                        "url": ctx.url("/api/auth/logout")
                                     }
-                                },
-                                { "type": "refreshPage", "props": { "reload": true } },
-                            ]),
-                        )
-                        .test_id("logout"),
-                ],
+                                }
+                            },
+                            { "type": "refreshPage", "props": { "reload": true } },
+                        ]),
+                    )
+                    .test_id("logout")],
             )
             .content("body", [Node::new("outlet")])])
         .build()
@@ -228,27 +214,27 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: "budding.js",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding.js"),
+        body: include_bytes!("../../../../../assets/ui-vendor/budding.js"),
     },
     Asset {
         path: "budding.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/budding.css"),
     },
     Asset {
         path: "budding-icons.css",
         mime: "text/css; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding-icons.css"),
+        body: include_bytes!("../../../../../assets/ui-vendor/budding-icons.css"),
     },
     Asset {
         path: "budding-icons.woff2",
         mime: "font/woff2",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/budding-icons.woff2"),
+        body: include_bytes!("../../../../../assets/ui-vendor/budding-icons.woff2"),
     },
     Asset {
         path: "packs/echarts.mjs",
         mime: "text/javascript; charset=utf-8",
-        body: include_bytes!("../../../../../assets/ui-vendor/1.9.11/packs/echarts.mjs"),
+        body: include_bytes!("../../../../../assets/ui-vendor/packs/echarts.mjs"),
     },
 ];
 
@@ -299,11 +285,13 @@ mod tests {
         assert!(admin["content"].get("tabs").is_none());
         // 侧栏底部不放版本 / 入口
         assert!(admin["content"].get("footer").is_none());
-        // 顶栏：刷新 / 用户 / 退出
-        assert_eq!(admin["content"]["actions"][0]["testId"], "refresh");
-        assert_eq!(admin["content"]["actions"][2]["testId"], "logout");
+        // 顶栏只留「退出」：刷新按钮与当前用户文本已去掉
+        let actions = admin["content"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["testId"], "logout");
+        assert_eq!(actions[0]["props"]["text"], "退出");
         // 退出登录走内核内置动作：POST 登出后整页重载（回入口重登）
-        let logout = &admin["content"]["actions"][2]["onEvent"]["click"];
+        let logout = &actions[0]["onEvent"]["click"];
         assert_eq!(logout[0]["type"], "request");
         assert_eq!(logout[0]["props"]["api"]["method"], "POST");
         assert_eq!(logout[0]["props"]["api"]["url"], "/p/api/auth/logout");
@@ -396,7 +384,7 @@ mod tests {
         assert!(tunnels.contains("OBJECT_JOIN"), "{tunnels}");
         let clients = serde_json::to_string(&pages::schema(&ctx, "clients").unwrap()).unwrap();
         assert!(
-            clients.contains("WHERE(items, 'client_id', record.id)"),
+            clients.contains("WHERE(data, 'client_id', record.id)"),
             "{clients}"
         );
         assert!(clients.contains("ARRAY_MAP"), "{clients}");
@@ -492,6 +480,38 @@ mod tests {
         }
     }
 
+    /// 全站不自刷新：任何页面 / 外壳 Schema 都不得出现 `autoRefresh`
+    /// （列表靠手动刷新按钮；抽屉表格写后走 `invoke reload`）
+    #[test]
+    fn no_schema_enables_auto_refresh() {
+        fn walk(value: &Value, key: &str) {
+            match value {
+                Value::Object(map) => {
+                    assert!(
+                        !map.contains_key("autoRefresh"),
+                        "{key} 的 Schema 仍带 autoRefresh"
+                    );
+                    for (field, child) in map {
+                        walk(child, &format!("{key}.{field}"));
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        walk(item, &format!("{key}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = UiCtx::new("");
+        for key in pages::registered() {
+            let schema = pages::schema(&ctx, key).expect("页面 Schema 可生成");
+            walk(&schema, key);
+        }
+        walk(&shell_schema_value(&ctx), "shell");
+        walk(&pages::login::schema(&ctx), "login");
+    }
+
     #[test]
     fn every_bundled_asset_is_reachable_by_path() {
         // 路径写错就是 404，而 404 在浏览器里只表现为「白屏」——用测试兜住
@@ -525,6 +545,7 @@ mod tests {
             keys,
             vec![
                 "overview",
+                "traffic",
                 "clients",
                 "tunnels",
                 "endpoints",
@@ -589,7 +610,7 @@ mod tests {
     ///
     /// `field-hint` 必须常显（内核默认只在聚焦时显示）；藏起来的说明等于没写——
     /// 「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错，所以用测试盯住出口 `show_hints`。
-    /// 1.9.11 目录里只有 9 个文本族组件声明 `persistentHint`（checkbox 仅为 `hint`，switch 两者都无）。
+    /// 1.9.16 目录里只有 9 个文本族组件声明 `persistentHint`（checkbox 仅为 `hint`，switch 两者都无）。
     #[test]
     fn every_hint_is_persistent() {
         let ctx = UiCtx::new("");

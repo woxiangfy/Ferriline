@@ -6,6 +6,9 @@
 //! Prometheus 处理 counter reset 的口径一致。
 //!
 //! 三档在同一个事务里写入（见 `Store::add_traffic_sample`），因此层间天然一致。
+//!
+//! 保留期清理由后台维护任务统一调度（`maintenance.rs`），本模块只提供
+//! [`prune_expired`] 的清理实现。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,8 +21,6 @@ use crate::tunnel::Supervisor;
 
 /// 采样间隔（秒）
 const SAMPLE_SECS: i64 = 60;
-/// 保留期清理检查间隔
-const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 /// 分钟层默认保留天数
 const MINUTE_RETENTION_DAYS: i64 = 3;
 /// 小时层默认保留天数
@@ -34,8 +35,6 @@ const PENDING_MAX: usize = 10_000;
 
 /// 启动采样任务（随 cancel 退出）
 pub fn start(store: Store, tunnels: Arc<Supervisor>, cancel: CancellationToken) {
-    // 清理独立成任务：大表分批删除可能持续数秒，不能挤占整分采样
-    tokio::spawn(prune_loop(store.clone(), cancel.clone()));
     tokio::spawn(async move {
         let mut sampler = Sampler {
             store,
@@ -53,17 +52,6 @@ pub fn start(store: Store, tunnels: Arc<Supervisor>, cancel: CancellationToken) 
             }
         }
     });
-}
-
-async fn prune_loop(store: Store, cancel: CancellationToken) {
-    let mut ticker = tokio::time::interval(PRUNE_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = ticker.tick() => prune_once(&store).await,
-        }
-    }
 }
 
 struct Sampler {
@@ -151,7 +139,8 @@ impl Sampler {
     }
 }
 
-async fn prune_once(store: &Store) {
+/// 清理三档过期桶；返回是否有行被删除（checkpoint 由调用方统一执行）
+pub(crate) async fn prune_expired(store: &Store) -> bool {
     let minute_days = store
         .setting_i64("traffic_minute_days", MINUTE_RETENTION_DAYS)
         .await
@@ -189,9 +178,7 @@ async fn prune_once(store: &Store) {
     }
     // 日层也进自动清理后，`frl stats purge` 退化为「立刻清一次」的手动入口：
     // 想在 janitor 周期（10 分钟）之前腾出空间时用
-    if pruned && let Err(err) = store.wal_checkpoint().await {
-        tracing::debug!(error = %err, "WAL checkpoint 失败（不影响清理结果）");
-    }
+    pruned
 }
 
 /// 计数器差值：回退视为重置，本期值即当前值

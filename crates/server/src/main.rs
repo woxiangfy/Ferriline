@@ -19,6 +19,7 @@ mod confighub;
 mod connlog;
 mod enroll;
 mod geo;
+mod maintenance;
 mod metrics;
 mod registry;
 mod schedule;
@@ -489,6 +490,8 @@ async fn run_server(
     scheduler.start().await?;
     // 流量聚合：每分钟采样一次计数器，写分钟 / 小时 / 天三档
     traffic::start(store.clone(), Arc::clone(&tunnels), cancel.clone());
+    // 后台维护：流量聚合 / 连接日志 / 滥用状态清理，单任务串行（首轮延后 180s）
+    maintenance::start(store.clone(), Arc::clone(&security), cancel.clone());
     ready.store(true, Ordering::SeqCst);
     // 启动流程全部成功：服务模式下这时才向 SCM 报 Running
     if let Some(ctx) = &service {

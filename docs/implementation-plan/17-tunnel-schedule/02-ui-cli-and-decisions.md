@@ -49,6 +49,7 @@ frl schedule pause | resume    # 全局开关，等价 frl setting set tunnel_sc
   首轮浏览器验收要重点看这里）。
 - 抽屉列表用 `autoRefresh: 4s` 自刷新，写操作后最迟 4s 看到新列表；
   写链路一律 `refreshPage`（已验证原语），不依赖未验证的局部刷新动作。
+  （**2026-12-24 已改**：全站取消 `autoRefresh`，规则表加「刷新」按钮并在写后 `parallel [invoke reload, refreshPage]`，见 `docs/changes/2026-12-24.md`。）
 - 页首暂停 `alert` 未做（列表抽屉副标题已提示「全局暂停在设置页」），够用且少一个状态源。
 - **定时列两行 + 全局暂停显式展示（2026-12-18）**：`/api/tunnels` 每条新增 `schedule_paused`
   布尔字段（该请求内统一读一次 `settings.tunnel_schedule_enabled`）；列宽 210 → 230，

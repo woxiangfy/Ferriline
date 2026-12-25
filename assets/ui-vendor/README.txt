@@ -1,4 +1,4 @@
-Budding 1.9.11 静态交付包
+Budding 1.9.16 静态交付包
 ================================
 
 这个目录就是使用方需要的全部前端资源，不需要 Node / pnpm。
@@ -43,4 +43,4 @@ Budding 1.9.11 静态交付包
 - 用本服务在线构建器（/icons）点选累积成一款子集并下载，产物即同名 css + woff2 + json。
 - 用法：<link rel="stylesheet" href="/budding/budding-icons.css" />
 
-版本：1.9.11
+版本：1.9.16

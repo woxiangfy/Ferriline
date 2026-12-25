@@ -15,14 +15,16 @@
 每次改动后必须全绿，缺一不可：
 
 ```powershell
-cargo fmt --all --check
-cargo clippy --all-targets          # 必须零告警
-cargo test --all                    # 单元 + 集成
-cargo build --all                   # 产物：target/debug/frl.exe、frl-client.exe
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings   # 必须零告警
+cargo test --all                            # 单元 + 集成
+cargo build --all                           # 产物：target/debug/frl.exe、frlc.exe
 ```
 
-当前测试基线：server 138、client 24、proto 51、service 9、transport 30（另有 6 个 `#[ignore]`
-压测 / 排查用例），合计 252 通过 / 6 ignored；另加各里程碑的 e2e 脚本。测试数变化时同步更新这一行。
+当前测试基线（Windows，2026-12-25）：frl 369 + frlc 50 + frl-proto 64 + frl-service 14 +
+frl-transport 46（另有 6 个 `#[ignore]` 压测 / 排查用例），合计 543 通过 / 6 ignored；
+Linux 侧另有 Unix 专属用例，计数以 CI 为准。另加各里程碑的 e2e 脚本。
+测试数变化时同步更新这一行。
 
 ### 0.1 端到端环境模板
 
@@ -60,7 +62,7 @@ level = "info"
 
 ```powershell
 $frl = (Resolve-Path '.\target\debug\frl.exe').Path
-$client = (Resolve-Path '.\target\debug\frl-client.exe').Path
+$client = (Resolve-Path '.\target\debug\frlc.exe').Path
 
 & $frl --config $Root\frl.toml endpoint methods 1 tls           # 默认接入点只留 tls
 & $frl --config $Root\frl.toml endpoint listen 1 127.0.0.1:18024
@@ -77,23 +79,25 @@ Start-Process $client -ArgumentList @('--token', $invite, '--server', '127.0.0.1
 & $frl --config $Root\frl.toml bench --addr 127.0.0.1:10001 --bytes 1048576 --conns 4
 ```
 
-管理面（仅 loopback 可访问，M5 起才有登录）：
+管理面（仅 loopback；除登录与对外 `/v1/*` 外均需会话，写操作另带 `X-CSRF-Token`，登录方式见 `tests/e2e/lib/admin.sh`）：
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:18080/api/overview
-Invoke-RestMethod http://127.0.0.1:18080/api/clients
-Invoke-RestMethod http://127.0.0.1:18080/api/tunnels
-Invoke-RestMethod http://127.0.0.1:18080/api/tunnels/1/stats
-Invoke-RestMethod 'http://127.0.0.1:18080/api/logs/connections?limit=20'
-Invoke-RestMethod http://127.0.0.1:18080/metrics
+# 假定 $session 为 POST /api/auth/login 后的 WebSession
+Invoke-RestMethod http://127.0.0.1:18080/api/overview -WebSession $session
+Invoke-RestMethod http://127.0.0.1:18080/api/clients -WebSession $session
+Invoke-RestMethod http://127.0.0.1:18080/api/tunnels -WebSession $session
+Invoke-RestMethod http://127.0.0.1:18080/api/tunnels/1/stats -WebSession $session
+Invoke-RestMethod 'http://127.0.0.1:18080/api/logs/connections?limit=20' -WebSession $session
+Invoke-RestMethod http://127.0.0.1:18080/api/metrics -WebSession $session   # JSON；Prometheus 文本走 /v1/metrics（Bearer，scope metrics:read）
 ```
 
-验收后必须清理：`Get-Process frl, frl-client | Stop-Process -Force` 并删除 `$Root`。
+验收后必须清理：`Get-Process frl, frlc | Stop-Process -Force` 并删除 `$Root`。
 
 ### 0.3 日志与排障要点
 
 - 日志默认输出到 stdout；重定向到文件时**不写 ANSI 颜色码**（便于 grep）。
-- `--log-level debug` 才能看到「公网连接结束」「数据流结束」这类逐连接日志。
+- 服务端把 `[log] level` 设为 `debug`（或 `FRL_LOG_LEVEL=debug`），客户端用 `--log-level debug`，
+  才能看到「公网连接结束」「数据流结束」这类逐连接日志。
 - 服务端日志里的 `revision=N` 与 客户端日志里的「配置快照已应用 revision=N」可对齐，
   用来判断配置是否真的下发到 客户端 （这是「热更新是否生效」最直接的证据）。
 - 端口被占的表现：`tunnels.state=error`、`last_error` 带 `绑定 … 失败`（含端口号与系统错误）。

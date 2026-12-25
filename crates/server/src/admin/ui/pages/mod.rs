@@ -13,6 +13,7 @@ pub mod overview;
 pub mod security;
 pub mod settings;
 pub mod snapshots;
+pub mod traffic;
 pub mod tunnel_schedules;
 pub mod tunnels;
 
@@ -35,6 +36,7 @@ pub fn registered() -> Vec<&'static str> {
 pub fn schema(ctx: &UiCtx, key: &str) -> Option<Value> {
     let mut schema = match key {
         "overview" => Some(overview::schema(ctx)),
+        "traffic" => Some(traffic::schema(ctx)),
         "clients" => Some(clients::schema(ctx)),
         "tunnels" => Some(tunnels::schema(ctx)),
         "endpoints" => Some(endpoints::schema(ctx)),

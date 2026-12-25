@@ -4,12 +4,12 @@
 
 ## 0. 一句话
 
-管理面前端从「一个 175 KB 的手写 HTML（CSS/JS 全内联、9 个页面全写在里面）」改为「**一个薄 shell（现 116 行）+ 每次请求由服务端返回的页面 JSON**」：
-结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding（当前 1.9.11；JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
+管理面前端从「一个 175 KB 的手写 HTML（CSS/JS 全内联、9 个页面全写在里面）」改为「**一个薄 shell（现 115 行）+ 每次请求由服务端返回的页面 JSON**」：
+结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding（当前 1.9.16；JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
 
 三条硬规则，任何实现都不得违反：
 
-1. **页面结构只能来自服务端 HTTP 响应**。不允许把 9 个页面的 Schema 打成一个 JSON，也不允许把页面布局写回 HTML。
+1. **页面结构只能来自服务端 HTTP 响应**。不允许把全部页面的 Schema 打成一个 JSON，也不允许把页面布局写回 HTML。
    每一页一个端点：`GET /api/ui/pages/{key}`，**每次请求实时生成**（不是启动时预生成后当静态文件发）。
 2. **Schema 里不放数据**。表格行、列表、统计值一律由 `source` / `table.remote` 指回现有 REST，服务端不把 `SELECT` 结果拼进 JSON
    （否则分页、筛选、缓存全部失效，响应体还会涨到几百 KB）。
@@ -32,8 +32,8 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 
 ```
 浏览器
-  GET /                     → shell.html（内联 boot 脚本 ≈116 行：会话检查 + 主题预设 + peerIp + 一次 embed）
-  GET /ui/vendor/*          → budding.js / budding.css / budding-icons.* / manifest.json（编译期嵌入，immutable 缓存）
+  GET /                     → shell.html（内联 boot 脚本 ≈115 行：会话检查 + 主题预设 + peerIp + 一次 embed）
+  GET /ui/vendor/*          → budding.js / budding.css / budding-icons.* / packs/echarts.mjs（编译期嵌入，immutable 缓存）
   GET /api/ui/shell         → 外壳 Schema（admin 壳 + 品牌 + 主题）
   GET /api/ui/routes        → 路由表（菜单、页签、权限都从它派生）
   GET /api/ui/pages/{key}   → 单页 Schema，每次请求实时生成
@@ -76,7 +76,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 </script>
 ```
 
-> 上面是 P0 落地时的示意；现外壳已多轮精简（见 `crates/server/src/ui/shell.html`，116 行）：
+> 上面是 P0 落地时的示意；现外壳已多轮精简（见 `crates/server/src/ui/shell.html`，115 行）：
 > 只做会话检查、注册业务侧唯一保留的 `peerIp` helper、`preset: "dark"` 主题预设 + 扁平品牌令牌、
 > 一次 `embed`（不传 `platform` / `css`，Pack 用相对地址）；展示表达式、过滤器、图表 option、
 > 定时摘要、日志结果等全在服务端 Schema（内置 `bytes` / `ago`、`ARRAY_MAP` / `WHERE` /
@@ -106,7 +106,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/1.9.11/budding-icons.json`，共 85 个字形）：
+- **图标必须落在内置子集里**（`assets/ui-vendor/budding-icons.json`，共 85 个字形）：
   写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs` 有一条单测拿这份清单校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
 
@@ -156,7 +156,7 @@ crates/server/src/admin/ui/
 ├── ctx.rs        // UiCtx：账号、能力开关、base 路径、版本、品牌名
 ├── routes.rs     // 路由表（唯一菜单源）
 └── pages/
-    ├── overview.rs   clients.rs   tunnels.rs   endpoints.rs
+    ├── overview.rs   traffic.rs   clients.rs   tunnels.rs   endpoints.rs
     ├── security.rs   settings.rs  snapshots.rs logs.rs   audit.rs
 ```
 
@@ -225,39 +225,38 @@ pub struct UiCtx {
   这比让宿主接管每一个请求简单得多，安全强度与"头 = 会话值"等价（攻击者既不能读 Cookie 也不能设头）。
   登录接口与 `/api/auth/*` 维持现状，不放宽。
 - **CSP**：Budding 的表达式解释器不用 `eval` / `new Function`，因此**不需要 `unsafe-eval`**；唯一宽松项是 `style-src 'unsafe-inline'`
-  （Vuetify 把主题落在 style 属性上）。相对现在手写页面用的是同一套宽松度，没有变差。
-  现管理面未下发 CSP 头，落地时按 Budding 文档给的整套响应头一并加上（`default-src 'self'`、`img-src 'self' data:`、`font-src 'self'`）。
+  （Vuetify 把主题落在 style 属性上）。**已落地**（2026-12-24）：`GuardedService` 对前缀内全部响应统一加 CSP 与安全头，脚本源为同源 + 每请求随机 nonce（外壳内联脚本带 `nonce="__FRL_CSP_NONCE__"`，`sdui_page` 每请求替换）；TLS 下追加 HSTS，`/api/*` 与 `/v1/*` 默认 `Cache-Control: no-store`。见 `docs/changes/2026-12-24.md`。
 
 ## 5. 产物与体积
 
 ### 5.1 版本锁定与目录（已落地）
 
 ```
-assets/ui-vendor/1.9.11/
-├── budding.js             1 191 991 B（gzip ≈ 372 KB）
-├── budding.css              614 698 B（gzip ≈ 72 KB）
+assets/ui-vendor/          （平铺，不带版本目录；升级时原地覆盖，只留当前一份）
+├── budding.js             1 221 038 B（gzip ≈ 381 KB）
+├── budding.css              620 497 B（gzip ≈ 72 KB）
 ├── budding-icons.css          4 860 B
 ├── budding-icons.woff2        4 108 B
 ├── budding-icons.json         8 689 B（图标子集清单，85 个字形；测试用它校验 Schema 里的图标名）
-├── packs/echarts.mjs        842 499 B（图表；`chart` 类型）
+├── packs/echarts.mjs        837 330 B（图表；`chart` 类型）
 ├── packs/echarts.manifest.json  245 B（含上游 sha384，作升级比对用）
 ├── README.txt                 2 017 B（上游交付说明，原样保留）
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.11.zip`（4 475 471 B，`builtAt = 2026-12-23T00:45:16.980Z`，解压即用）。**只解出用得到的 8 个文件**，
+- 取包：`/download/budding-web-1.9.16.zip`（4 483 767 B，`builtAt = 2026-12-25T00:32:55.112Z`，解压即用）。**只解出用得到的 8 个上游文件**（另生成 `SHA256SUMS`），
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
 - 体积账：未压缩 **+2.67 MB**，release 二进制相应变大。若在意，可在构建期 gzip 预压后嵌入
   （`Content-Encoding: gzip` 直接下发压缩字节）；先不做，等实测再说。
-- 升级契约：换目录 + 改 `ui::VENDOR_CACHE_KEY` 常量，跑一遍 UI 冒烟。**不跟随 latest**。
+- 升级契约：**原地覆盖** `assets/ui-vendor/` 下 8 个文件并重算 `SHA256SUMS`（目录不带版本号，不保存旧版本副本），同步改 `ui::VENDOR_CACHE_KEY` 常量，跑一遍 UI 冒烟。**不跟随 latest**；版本信息以 `VENDOR_CACHE_KEY`、上游 `README.txt` 与 `docs/changes/` 为准。
 - 防缓存：`/ui/vendor/*` 是 `immutable` 长缓存，外壳里的 `budding.js` / `budding-icons.css` 带
   `?v=<VENDOR_CACHE_KEY>`（`shell.html` 的 `__FRL_VENDOR_CACHE_KEY__` 占位符由 `render_sdui_shell` 注入）；
   `budding.css` 与相对 Pack 地址由内核从脚本 query 自动继承 `v`（1.9.10 起），不再显式传 `css` / 拼 Pack 版本。
-  `VENDOR_CACHE_KEY` 与目录名解耦：上游未发新版但同版本热修产物时（如 2026-12-17 的 1.9.6
-  热修），目录不动，只改缓存键（形如 `<版本>-<日期>`），`?v=` 与 ETag 一起失效，
-  浏览器不会再拿旧产物；1.9.11 是正式版本，缓存键直接用 `1.9.11`。
+  `VENDOR_CACHE_KEY` 独立于目录（目录不带版本号）：上游未发新版但同版本热修产物时（如 2026-12-17 的
+  1.9.6 热修），文件原地覆盖、只把缓存键改成 `<版本>-<日期>`，`?v=` 与 ETag 一起失效，
+  浏览器不会再拿旧产物；1.9.16 是正式版本，缓存键直接用 `1.9.16`。
 
 ### 5.2 与"零构建"原则的取舍
 
@@ -320,7 +319,7 @@ P0–P2 期间**双轨并存**：旧页保留在 `/legacy`（或按页灰度）�
 | 2 | 图表 Pack | **上 `chart`**（ECharts），但**本地下发**：`packs/echarts.mjs` 一并嵌进 vendor（+842 KB），不引运行期外网依赖 | `/ui/vendor/packs/echarts.mjs`；总览页 `chart` 节点 |
 | 3 | 双轨期 | **保留旧页可回退**，P0–P2 期间两个界面并存 | `[admin] ui = classic\|sdui` + 固定入口 `/sdui`、`/legacy` |
 | 4 | 旧 `ui/index.html` | **等新界面确定无误后一次性删除**（P3），不逐页删 | P3 收尾；期间旧页是回退手段 |
-| 5 | vendor 入 git | **入 git**（含 `SHA256SUMS`），离线构建与可审计优先于 4.2 MB 仓库体积 | `assets/ui-vendor/1.9.5/` |
+| 5 | vendor 入 git | **入 git**（含 `SHA256SUMS`，平铺 `assets/ui-vendor/` 只留当前一份），离线构建与可审计优先于 4.2 MB 仓库体积 | `assets/ui-vendor/` |
 
 补充决定（实现时定的，同样有约束力）：
 

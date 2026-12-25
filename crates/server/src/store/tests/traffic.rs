@@ -90,7 +90,7 @@ async fn traffic_samples_accumulate_across_tiers() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 过期清理按档独立；日层只由显式 purge 删除
+/// 存储层清理按档独立；显式 purge 只删日层
 #[tokio::test]
 async fn traffic_prune_is_per_tier() {
     let (store, dir) = temp_store().await;

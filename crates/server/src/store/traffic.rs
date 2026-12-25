@@ -192,7 +192,7 @@ impl Store {
         Ok(removed)
     }
 
-    /// 立刻清理日层（`frl stats purge`；常规定时清理见 `traffic::prune_once`）
+    /// 立刻清理日层（`frl stats purge`；常规定时清理见 `maintenance::run_once`）
     pub async fn purge_traffic_day(&self, before_secs: i64) -> Result<u64> {
         self.prune_traffic_tier(TrafficTier::Day, before_secs).await
     }

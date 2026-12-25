@@ -16,6 +16,22 @@ pub(super) struct LoginBody {
     password: String,
 }
 
+/// 登录失败审计里的用户名：截断到 64 字符并抹掉控制字符，避免超大 / 恶意输入灌审计表
+const LOGIN_AUDIT_USER_MAX_CHARS: usize = 64;
+
+fn login_audit_user(username: &str) -> String {
+    let cleaned: String = username
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .take(LOGIN_AUDIT_USER_MAX_CHARS + 1)
+        .collect();
+    let mut chars = cleaned.chars();
+    let head: String = chars.by_ref().take(LOGIN_AUDIT_USER_MAX_CHARS).collect();
+    let truncated = chars.next().is_some();
+    format!("user:{head}{}", if truncated { "…" } else { "" })
+}
+
 pub(super) async fn login(
     State(state): State<AdminState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -76,7 +92,7 @@ pub(super) async fn login(
                 "anonymous",
                 Some(peer.ip().to_string()),
                 "auth.login_failed",
-                Some(format!("user:{}", body.username.trim())),
+                Some(login_audit_user(&body.username)),
                 Some("口令错误".to_string()),
             )
             .await;
@@ -89,7 +105,7 @@ pub(super) async fn login(
                 "anonymous",
                 Some(peer.ip().to_string()),
                 "auth.login_blocked",
-                Some(format!("user:{}", body.username.trim())),
+                Some(login_audit_user(&body.username)),
                 Some(format!("限流 {retry_after_secs}s")),
             )
             .await;
@@ -168,14 +184,36 @@ pub(super) async fn change_password(
         .store
         .set_setting("admin_password_hash", &new_hash)
         .await?;
+    let revoked = state.auth.revoke_others(&session.id);
+    tracing::info!(user = %session.user, revoked, "管理员口令已修改，其他会话已失效");
     audit_op(
         &state,
         &session,
         &peer,
         "auth.password_change",
         Some("admin".to_string()),
-        None,
+        Some(format!("注销其他会话 {revoked} 个")),
     )
     .await;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_audit_user_truncates_and_flattens_control_chars() {
+        assert_eq!(login_audit_user(" admin "), "user:admin");
+        assert_eq!(login_audit_user("a\nb\u{0007}c"), "user:a?b?c");
+        let long = "x".repeat(200);
+        let user = login_audit_user(&long);
+        assert!(user.starts_with("user:"));
+        assert!(user.ends_with('…'));
+        // user: + 64 字符 + …
+        assert_eq!(
+            user.chars().count(),
+            "user:".len() + LOGIN_AUDIT_USER_MAX_CHARS + 1
+        );
+    }
 }

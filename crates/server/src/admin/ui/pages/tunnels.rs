@@ -13,12 +13,12 @@ use super::super::node::{Node, text};
 use super::super::parts::{
     chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
     country_options, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono,
-    muted_if, persistent, property, query_table, refresh_button, row_actions, row_button,
-    search_field, search_panel, stack, stack_w, status, tile_actions, tile_button,
+    muted_if, persistent, property, query_table, refresh_button, reload_button, row_actions,
+    row_button, search_field, search_panel, stack, stack_w, status, tile_actions, tile_button,
 };
 
-/// 抽屉里最近连接的自刷新周期：`refreshPage` 不会重拉抽屉自己的 source，只能靠定时
-const CONNECTIONS_REFRESH_MS: u64 = 10_000;
+/// 「最近连接」抽屉里的表格节点 id（工具栏刷新与后续扩展用 `invoke reload` 寻址）
+const CONNECTIONS_TABLE_ID: &str = "tunnels-connections-table";
 
 /// 隧道归属副行：客户端名（本地归属显示「服务端自身」）+ 域名隧道的 SNI 主机
 const TUNNEL_SUB_EXPR: &str = "${(record.client_kind === 'local' ? '服务端自身' : (record.client_name || '-')) + (record.sni_host ? ' · SNI ' + record.sni_host : '')}";
@@ -521,12 +521,8 @@ fn connections_action(ctx: &UiCtx) -> Value {
         json!({ "record": "${record}" }),
         vec![
             connections_table()
-                // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
-                // 抽屉自己的 source（浏览器实测：新建的行在刷新后仍不出现）
-                .source_with(json!({
-                    "url": ctx.url("/api/logs/connections?tunnel_id=${record.id}&limit=200"),
-                    "autoRefresh": CONNECTIONS_REFRESH_MS,
-                })),
+                // 全站不自刷新：source 挂表格自身，手动刷新走节点 `id` 的 `reload` 指令
+                .source(ctx.url("/api/logs/connections?tunnel_id=${record.id}&limit=200")),
         ],
         vec![],
     )
@@ -575,7 +571,13 @@ fn connections_table() -> Node {
     ]);
     // source 在「连接」抽屉里挂到本表格节点上；同节点不写 `items`——
     // 1.9.5 契约：source 存在时 items 被忽略（SOURCE_ITEMS_IGNORED）
-    query_table(columns, Some("还没有连接记录"), vec![]).prop("density", "compact")
+    query_table(
+        columns,
+        Some("还没有连接记录"),
+        vec![reload_button(CONNECTIONS_TABLE_ID)],
+    )
+    .id(CONNECTIONS_TABLE_ID)
+    .prop("density", "compact")
 }
 
 /// 客户端下拉：只管「挂在哪台客户端下」，本地归属就是服务端自身
@@ -1371,11 +1373,17 @@ mod tests {
             !url.contains("stage"),
             "单隧道视图不带 stage，正常与拒绝一起看: {url}"
         );
-        // 抽屉里的连接表靠定时刷新（`refreshPage` 不会重拉抽屉的 source）
-        assert!(
-            source["autoRefresh"].as_u64().unwrap() > 0,
-            "抽屉列表要自刷新"
+        // 抽屉不自刷新：手动刷新在表格工具栏里，走节点 id 的 reload 指令
+        assert!(source.get("autoRefresh").is_none());
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 1, "工具栏 = 刷新");
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
+        assert_eq!(toolbar[0]["action"]["type"], "invoke");
+        assert_eq!(
+            toolbar[0]["action"]["props"]["component"],
+            "tunnels-connections-table"
         );
+        assert_eq!(toolbar[0]["action"]["props"]["command"], "reload");
         // 结果列：chip + 完整原因副行（拒绝/失败都能看到为什么）
         let columns = table["props"]["columns"].as_array().unwrap();
         let result = columns

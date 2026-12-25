@@ -162,7 +162,7 @@ CDN 只解决一种情况：**客户端出网受限，只有 443 + 一个普通�
 | **SPKI pin 失效** | 边缘用自己的证书终止 TLS，回源另起一条连接 | 接入码内自签 pin 对不上，只能改成域名 + 公共 CA，丢掉「零配置、自签、pin」的设计 |
 | **QUIC 不可用** | CDN 只代理 TCP/HTTP，不转 UDP | TCP 族 + UDP 族并行的模型退化为单族 |
 | **`httpupgrade` 常被拒** | 请求无 `Sec-WebSocket-Key`，多数 CDN 不认 | 只能勾 `wss` |
-| **真实源 IP 丢失** | 服务端看到的 peer 是 CDN 回源节点 | IP 白名单与数据面 geo ACL 失效；正确解法是 PROXY protocol v2（见 [数据面 Geo](implementation-plan/11-geo-ip-acl.md) D7，本期未做） |
+| **真实源 IP 丢失** | 服务端看到的 peer 是 CDN 回源节点 | IP 白名单与数据面 geo ACL 失效；反代 / CDN 场景需前置层自己传递真实来源，或让隧道开启 PROXY protocol 注入（见 [部署手册](deployment.md)「让内网服务看到真实访客 IP」） |
 | **条款风险** | 主流 CDN 禁止「非网站流量 / 代理 / VPN」用途 | 可能被限速或封号，这是最硬的一条 |
 
 **不适用**：服务端有固定公网 IP 且端口自选（本项目默认部署形态，不存在那道关卡）；服务端在家宽后面无公网 IP（CDN 回源同样连不到，需要的是反向隧道而非 CDN）；**自建 Nginx/Caddy 反代**（证书仍是自己的，pin 成立，与本节的 CDN 不是一回事，反代示例见 [部署手册](deployment.md)）。
@@ -238,7 +238,7 @@ M4 阶段在 Windows 本机、单连接 100 MB、校验一致的前提下测得�
 | 取消方式后客户端日志仍刷「QUIC 建连失败」 | 新客户端在收到首个 `HelloAck.carriers` 后会停掉未启用的传输族；旧客户端 / 旧服务端需重新发码或双端升级到同一版本 |
 | 改了端口/方式后在线连接全断 | 预期行为：监听重建会断开该端口会话，客户端自动重连其余接入点；建议先加新接入点再停旧的 |
 | 公网 `tls` 很快被阻断 | ALPN `frl/1` 是可识别特征；公网改用 `wss` / `httpupgrade` / `quic` |
-| 想知道「哪个接入方式在失败、为什么」 | 看 `/metrics` 的 `frl_carrier_handshake_failed_total{carrier,reason}`：`rejected` = 端点未勾该方式或路径/ALPN 不匹配（多为接入码过期），`timeout` = 中间设备或 UDP 被阻断，`tls` = 证书/pin 或 ALPN 协商失败 |
+| 想知道「哪个接入方式在失败、为什么」 | 看 `<入口前缀>/v1/metrics`（Bearer，scope `metrics:read`）的 `frl_carrier_handshake_failed_total{carrier,reason}`：`rejected` = 端点未勾该方式或路径/ALPN 不匹配（多为接入码过期），`timeout` = 中间设备或 UDP 被阻断，`tls` = 证书/pin 或 ALPN 协商失败 |
 
 ## 10. 相关文档
 

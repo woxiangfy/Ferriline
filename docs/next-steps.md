@@ -1,21 +1,18 @@
-# Ferriline 后续工作清单（`0.1.21` 之后）
+# Ferriline 后续工作清单（`0.1.22` 之后）
 
 > 本文只列**还没做或做得不够硬**的排期项；已完成能力见 `AGENTS.md` 与 `docs/changes/`，
 > 具体设计在 `docs/implementation-plan/` 各分册。性能与稳定性专项（原 S7/S8/S9/S11：
 > fuzz、24h 长稳、性能回归基线、容量基线）见 `docs/performance-and-stability.md`。
 >
-> 当前状态（2026-12-23，`0.1.21`）：`0.1.21` 已发布（管理面 Budding 1.9.7 → 1.9.11 与外壳
-> 276 → 116 行、流量接口稠密序列与 `totals`、`HelloAck.carriers` 回传端点全部方式让客户端停用
-> 未启用的传输族），标签 `v0.1.0`–`v0.1.21`
-> 共 22 个；性能专项收尾（热路径运行时消耗优化、承载层写合并、短连接固定开销与同机 A/B
-> 基准，见 `docs/performance-and-stability.md` §4.1），后续转本文 0.2.0 排期；发布配套已补齐
-> （`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、
-> `--version` 带短 commit、`upgrade-e2e.sh`）；`frl schedule` CLI 与 `schedule-e2e.sh` 已落地；
-> UDP / 域名端口接入共用崩溃自愈；`tls.min_version` 按预设收紧（strict/balanced 1.3、compat 1.2）；
-> IPv6 双栈监听（F3）已落地（接入点/隧道端口双栈、客户端 IPv6 接入与 IPv6 目标、`ipv6-e2e.sh`）。
-> CI 门禁与每日全量 e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿；
-> 测试基线 526 passed / 6 ignored（Windows）；Linux CI 528 passed / 6 ignored（多 2 条 Unix
-> 专属用例：frl 353、frl-proto 64、frl-service 15、frl-transport 46、frlc 50）。
+> 当前状态（2026-12-25，`0.1.22`）：`0.1.22` 已发布（后台维护任务统一为 `maintenance.rs`
+> 单任务、全站取消自动刷新并精简顶栏、管理面安全加固（内部错误脱敏 / CSP 与安全响应头 /
+> 改口令注销其他会话）、Budding 1.9.16 同步且 `assets/ui-vendor/` 平铺、新增「流量」页与
+> 纵轴自适应 IEC 单位），标签 `v0.1.0`–`v0.1.22` 共 23 个。性能专项收尾、发布配套
+> （`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、`--version`
+> 带短 commit、`upgrade-e2e.sh`）、`frl schedule` CLI 与 `schedule-e2e.sh`、UDP / 域名端口
+> 崩溃自愈、`tls.min_version` 按预设收紧、IPv6 双栈监听（F3）均已完成。CI 门禁与每日全量
+> e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿；测试基线 543 passed / 6 ignored
+> （Windows：frl 369、frl-proto 64、frl-service 14、frl-transport 46、frlc 50），Linux 侧计数以 CI 为准。
 
 ## 0. 级别与结论
 

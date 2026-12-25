@@ -14,17 +14,13 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::Node;
-use super::super::parts::half;
-
-/// 设置项改动由管理面写接口触发；30s 只用来兜住 CLI 改动
-const REFRESH_MS: u64 = 30_000;
+use super::super::parts::{half, refresh_button};
 
 pub fn schema(ctx: &UiCtx) -> Value {
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/settings"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        // 全站不自刷新：页头提供手动刷新
+        .source(ctx.url("/api/settings"))
+        .content("actions", [refresh_button()])
         .body([
             // 页面标题由顶栏路由 meta 承担；输入框总说明不再作为页头提示占用空间
             // （各字段 hint 常显，保存口径见设置页各卡片与文档）
@@ -275,7 +271,7 @@ fn password_card(ctx: &UiCtx) -> Node {
         .prop("title", "修改口令")
         .prop(
             "subtitle",
-            "已登录的其他会话不会立即失效；需要强制下线请重启服务端",
+            "修改成功后其他已登录的会话会立即失效（当前会话保留）",
         )
         .body([Node::new("form")
             .prop("layout", "grid")

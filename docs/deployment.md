@@ -335,7 +335,7 @@ frl db check                                   # 完整性 + schema 版本
 
 服务端每天自动备份一次、保留 7 份，但**异地备份要自己做**（`backups/` 在同一块盘上，盘挂了备份也挂）。
 
-数据库体积由连接日志（`log_retention_days` / `log_max_rows`）与流量聚合的分钟层（`traffic_minute_days`）、小时层（`traffic_hour_days`）决定。日层按设计**不自动清理**，按需手动维护（写审计）：
+数据库体积由连接日志（`log_retention_days` / `log_max_rows`）与三档流量聚合（`traffic_minute_days` / `traffic_hour_days` / `traffic_day_days`，默认 3 / 60 / 400 天）决定。三档由维护任务按保留期自动清理（首轮延迟 180s，之后每 600s 一轮）；需立刻腾空间时用 `frl stats purge` 手清日层（写审计）：
 
 ```bash
 frl stats purge --keep-days 730                # 只保留最近两年日层（0 = 全部删除）

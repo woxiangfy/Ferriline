@@ -37,7 +37,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/auth/login` / `/api/auth/logout` / `/api/auth/password` | 登录 / 注销 / 改口令（会话 Cookie） |
+| POST | `/api/auth/login` / `/api/auth/logout` / `/api/auth/password` | 登录 / 注销 / 改口令（会话 Cookie；改口令成功后保留当前会话、注销其余会话，并写审计） |
 | GET | `/api/auth/me` | 当前用户 |
 | GET | `/api/overview` | 在线数、隧道数、活动连接、流量、承载分布（在线数取自内存注册表） |
 | GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数、`rtt_ms`）；同一客户端可有多行 |
@@ -51,7 +51,7 @@
 | PATCH / DELETE | `/api/tunnels/{id}` | 改目标/启停/改端口 |
 | GET | `/api/tunnels/{id}/stats` | 实时流数、字节数（客户端视角跨会话求和） |
 | GET | `/api/logs/connections` | 连接日志查询 |
-| GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样；响应 `points` 按 `step` 补零成稠密序列（每点含 `ts` 秒 / `ts_ms` 毫秒、`conns` / `failed` / `bytes_in` / `bytes_out`），并附窗口合计 `totals`（`bytes_in` / `bytes_out` / `peak` / `empty`），供流量图直接绑定 |
+| GET | `/api/stats/traffic` | 流量聚合查询：`tier` 取 `auto` / `minute` / `hour` / `day`，`from` / `to`（UTC 秒）、`tunnel_id` / `client_id`、`max_points`；自动选档并按 `step` 降采样；响应 `points` 按 `step` 补零成稠密序列（每点含 `ts` 秒 / `ts_ms` 毫秒、`conns` / `failed` / `bytes_in` / `bytes_out`，以及按 IEC 单位换算后的 `bytes_in_scaled` / `bytes_out_scaled`），附窗口合计 `totals`（`bytes_in` / `bytes_out` / `peak` / `empty`）与轴信息 `axis`（`unit` / `divisor` / `max`，按窗口峰值选 B / KiB / MiB / … / PiB；空窗口为 B / 1 KiB），供流量图做纵轴自适应单位与声明式绑定 |
 | GET / PATCH | `/api/security` | 全局策略与预设。GET 返回 `effective`（三层合并后的生效值）、`baseline`、`presets`（三档预设基线，供 UI 切换前预览）、`overrides`（显式覆盖项，`null` 已剔除）与 TOML 只读项；PATCH 只提交改动字段，另接受 `reset: ["key", ...]` 把指定项恢复为「继承预设基线」（与同名字段的赋值互斥，同时出现返回 422） |
 | GET/POST/PUT/DELETE | `/api/endpoints` | 接入点列表与增删改（ADR-014/015：`listen` + `methods` 方式勾选；ADR-016：握手路径为服务器级只读设置，列表额外返回 `bridge_path`）；写操作后立即热重建监听，返回 `applied` / `started` / `stopped` / `failed`；列表额外带 `running` 与 `active_listen`（DB 期望态 vs 实际监听） |
 | POST | `/api/endpoints/reload` | 手动重载监听（CLI 改过库、或上次重载有 `failed` 项时） |
@@ -61,7 +61,7 @@
 | GET | `/api/config/current` | 与快照同构的当前配置（回滚差异预览） |
 | POST | `/api/config/rollback` | 回滚到指定 revision（产生新 revision；口令与版本号不回滚） |
 | GET | `/api/audit` | 审计日志 |
-| GET / PATCH | `/api/settings` | 12 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`traffic_minute_days`、`traffic_hour_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`；数值项越界 422、枚举值非法 422，未知键 400 |
+| GET / PATCH | `/api/settings` | 15 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`log_denied_connections`、`traffic_minute_days`、`traffic_hour_days`、`traffic_day_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`、`tunnel_schedule_enabled`；数值项越界 422、枚举值非法 422，未知键 400 |
 | GET | `/{prefix}/v1/metrics` | Prometheus 文本，对外接口命名空间，**只认 Bearer**（scope `metrics:read`）；与 Web 会话完全独立，见 [20-api-token.md](../20-api-token.md) |
 | GET | `/{prefix}/v1/healthz` / `v1/readyz` | 探针，只认 Bearer（scope `health:read`）；旧免鉴权 `<prefix>/healthz`、`/readyz`、`/metrics` 已移除（前缀内 404） |
 | GET | `/api/metrics` | 同一批指标的 JSON 版，走会话鉴权 |
@@ -70,18 +70,18 @@
 | POST | `/api/api-tokens/{id}/revoke` | 吊销令牌（幂等，立即生效）；会话鉴权 + CSRF |
 | GET | `/api/ui/shell` | 外壳 Schema（`admin` 壳 + 品牌 + 主题）；会话鉴权，`no-cache` + `ETag`（命中 304） |
 | GET | `/api/ui/routes` | 路由表：菜单 / 页签 / 路由级权限都从它派生，**按账号裁剪**（无权限的页不进表） |
-| GET | `/api/ui/pages/{key}` | 单页 Schema，**每次请求实时生成**（`overview`/`clients`/`tunnels`/`endpoints`/`security`/`api_tokens`/`settings`/`snapshots`/`logs`/`audit`）；未知 key 404、无权限 403 |
-| GET | `/api/ui/fragments/{name}` | 抽屉与局部刷新用的片段 Schema（如某客户端的隧道列表） |
+| GET | `/api/ui/pages/{key}` | 单页 Schema，**每次请求实时生成**（`overview`/`traffic`/`clients`/`tunnels`/`endpoints`/`security`/`api_tokens`/`settings`/`snapshots`/`logs`/`audit`）；未知 key 404、无权限 403 |
+| GET | `/api/ui/login` | 登录页 Schema（唯一免鉴权的 `/api/ui/*` 端点，未登录时由外壳渲染登录表单） |
 
 > UI 的形态是 Schema 驱动（SDUI）：`GET /` 只下发薄 shell，页面结构由上述 `/api/ui/*` 每请求返回，**数据仍只走本表其余 REST**（Schema 里只写绑定，不嵌数据）。
-> 原设计中静态的 `/api/ui/schema`（一次拉全量页面描述）不再存在——每页一个端点、按需拉取。详见 [16-ui-sdui.md](../16-ui-sdui.md)。
+> 现行实现中不存在静态 `/api/ui/schema` 与片段端点 `/api/ui/fragments/*`——每页一个端点、按需拉取，抽屉直接绑定现有 REST。详见 [16-ui-sdui.md](../16-ui-sdui.md)。
 > 约定：错误 `{code, message, field?}`；时间戳毫秒。登录失败限流为「同一用户名 5 次 / 5 分钟」，超出 429 并带 `retry_after_secs`。
 
 ### 6.7 Web UI
 
-**形态**：Schema 驱动（SDUI）。`GET /` 只下发**薄 shell**（约 40 行 HTML：一个挂载点 + 引 `/ui/vendor/budding.js` + 一段 boot 脚本，按 `[admin] path` 注入前缀），
-页面结构与交互由 `/api/ui/{shell,routes,pages/*,fragments/*}` **每请求返回的 JSON** 决定；渲染由 Budding 1.9.4 完成。
-运行时产物（`budding.js` 1.06 MiB、`budding.css`、图标子集、`manifest.json`）放 `assets/ui-vendor/<版本>/`，`include_bytes!` 编译进二进制、经 `/ui/vendor/*` 下发，
+**形态**：Schema 驱动（SDUI）。`GET /` 只下发**薄 shell**（现 115 行 HTML：会话检查、`peerIp` 辅助函数、主题预设与一次 `embed`，按 `[admin] path` 注入前缀），
+页面结构与交互由 `/api/ui/{shell,routes,pages/*}` **每请求返回的 JSON** 决定（登录页走免鉴权的 `/api/ui/login`）；渲染由 Budding 1.9.16 完成。
+运行时产物（`budding.js`、`budding.css`、图标子集、`packs/echarts.mjs` 与其 manifest）平铺放 `assets/ui-vendor/`（不带版本目录，只留当前一份），`include_bytes!` 编译进二进制、经 `/ui/vendor/*` 下发，
 **日常构建不联网、不需要 Node**；品牌图标仍内嵌，`/favicon.ico` 指向内置副本（免鉴权，缓存 1 天）。
 
 **三层结构**：`admin`（后台壳：侧栏 + 顶栏 + 内容区）+ `outlet`（路由出口，按当前路由拉该页 Schema）+ 路由表（`/api/ui/routes`）。
@@ -93,17 +93,17 @@
 **鉴权与 CSRF**：`/api/ui/*` 全部要会话；同源 fetch 自动带 `frl_sid`。业务请求由内核发出，因此服务端在原「`X-CSRF-Token` 头必须匹配」之外
 增加**双提交回退**——头缺失时比对同值 Cookie `frl_csrf`（非 HttpOnly、`SameSite=Lax`），登录与 `/api/auth/*` 不放宽。
 `/api/ui/*` 响应 `Cache-Control: no-cache` + `ETag`（输入含 `UiCtx` 全字段与版本），命中 304。
+前缀内全部响应统一带安全头：CSP（脚本仅同源 + 每请求随机 nonce，样式允许内联）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`，TLS 下追加 HSTS；`/api/*` 与 `/v1/*` 未显式声明缓存时默认 `Cache-Control: no-store`。
 
 **页面要点**：
 
 - 客户端页：新增后**一次性**展示接入码 + 复制按钮；列表带「主机 / 版本」列（`client_hostname` / `client_version`）；行内可改策略、轮换 token、踢下线。
-- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角），可编辑来源 ACL、限速与 SNI；「最近连接」抽屉读 `/api/ui/fragments/<name>`。
+- 隧道页：公网端口留空即自动分配；列表含 `state` 与实时 stats（客户端视角 + 服务端视角），可编辑来源 ACL、限速与 SNI；「最近连接」抽屉读 `/api/logs/connections?tunnel_id=<id>&limit=200`。
 - 安全策略页：预设与伪装、容量、限流 / 封禁、凭据有效期四组（13 个数值项）；Geo 未启用时国家名单那张卡**不出现在 JSON 里**。
 - 配置快照页：历史列表、差异预览与精确回滚。
 - 审计页：默认展示 200 条，只读。
 
-**路由模式**：迁移期用 hash（`#/clients`，零服务端改动），收尾期切 `history`（`/clients`）——那时 axum 需对 `GET` + `Accept: text/html` 的未命中路径回退到 shell，
-且回退规则不得吞掉 `/api/*` 与 `/ui/*` 的 404。
+**路由模式**：外壳仍用 hash（`#/clients`）；设计稿里的 `history` 路由切换（`/clients`，以及 axum 对未命中 HTML 路径回退 shell 且不吞掉 `/api/*`、`/ui/*` 的 404）未实施，另议。
 
 **已知约束**：单管理员，无多用户与权限位（路由表的 `permission` 先留给后续多角色，当前靠「不进表」实现不可见）；
 页面平铺展示策略字段，不区分「只能在 TOML 改」的项（这些项由后端 422 拒绝）。

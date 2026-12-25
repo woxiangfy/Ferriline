@@ -2,7 +2,7 @@
 //!
 //! 只解决一件事：少写嵌套 `json!`，并保证「组件属性进 `props`、节点级能力留顶层」这条分层
 //! 不被写错。**不做二次抽象**——不引入「Schema DSL 编译器」，那会变成第三套要维护的元语言
-//! （见 `docs/implementation-plan/16-ui-sdui.md` §3.1）。
+//! （见 `docs/implementation-plan/16-ui-sdui/01-design.md` §3.1）。
 
 use serde_json::{Map, Value, json};
 
@@ -81,7 +81,7 @@ impl Node {
         self
     }
 
-    /// 完整数据源配置（需要 `method` / `params` / `autoRefresh` 时用）
+    /// 完整数据源配置（需要 `method` / `params` 等字段时用）
     pub fn source_with(mut self, source: Value) -> Self {
         if let Value::Object(map) = &mut self.0 {
             map.insert("source".to_string(), source);
@@ -190,6 +190,14 @@ impl Node {
         self
     }
 
+    /// 节点标识（顶层 `id`）：`invoke` / `dispatchEvent` 用它在全局组件表里寻址
+    pub fn id(mut self, id: &str) -> Self {
+        if let Value::Object(map) = &mut self.0 {
+            map.insert("id".to_string(), Value::String(id.to_string()));
+        }
+        self
+    }
+
     /// 稳定的自动化测试标识（渲染成 `data-testid`，E2E 不靠文案定位）
     pub fn test_id(mut self, id: &str) -> Self {
         if let Value::Object(map) = &mut self.0 {
@@ -249,6 +257,15 @@ mod tests {
         // 节点级能力不能漏进 props
         assert!(node["props"].get("source").is_none());
         assert!(node["props"].get("testId").is_none());
+    }
+
+    #[test]
+    fn id_is_node_level_for_component_invoke() {
+        let node = Node::new("query-table")
+            .id("tunnels-connections-table")
+            .build();
+        assert_eq!(node["id"], "tunnels-connections-table");
+        assert!(node["props"].get("id").is_none());
     }
 
     #[test]

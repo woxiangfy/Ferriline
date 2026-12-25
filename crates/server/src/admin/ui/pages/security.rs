@@ -12,10 +12,9 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::Node;
-use super::super::parts::{close, confirm, country_options, dialog_w, dismiss, half};
-
-/// 策略改动由管理面写接口触发；30s 兜住 CLI 等绕过页面的改动
-const REFRESH_MS: u64 = 30_000;
+use super::super::parts::{
+    close, confirm, country_options, dialog_w, dismiss, half, refresh_button,
+};
 
 pub fn schema(ctx: &UiCtx) -> Value {
     // 页面标题与说明由顶栏路由 meta 承担；三层合并 / 继承规则的说明不再挂在页头占位
@@ -23,14 +22,16 @@ pub fn schema(ctx: &UiCtx) -> Value {
     let body = vec![tabs(ctx)];
 
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/security"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        // 全站不自刷新：页头提供手动刷新（写操作成功后仍会自动刷新页面）
+        .source(ctx.url("/api/security"))
         .body(body)
         .content(
             "actions",
-            [clear_overrides_button(ctx), switch_preset_button(ctx)],
+            [
+                refresh_button(),
+                clear_overrides_button(ctx),
+                switch_preset_button(ctx),
+            ],
         )
         .build()
 }
@@ -242,7 +243,7 @@ fn access_card(ctx: &UiCtx) -> Node {
         "谁能接进来、被拒绝时看到什么",
         vec![
             half(
-                // switch 组件不支持 hint（1.9.11 目录口径），说明不再挂在此字段上
+                // switch 组件不支持 hint（1.9.16 目录口径），说明不再挂在此字段上
                 Node::new("switch")
                     .prop("name", "ip_allowlist_enabled")
                     .prop("label", "强制 IP 白名单"),

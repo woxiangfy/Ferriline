@@ -15,7 +15,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/proto/` | 帧、消息、错误码、流头、`frl1://` 编解码；纯数据层，不依赖 tokio/IO |
-| `crates/transport/` | `tcp`/`tls`/`ws`/`httpupgrade`/`quic` 适配 + yamux / QUIC 多流；`Carrier` / `Session` 唯一实现 |
+| `crates/transport/` | `tcp`/`tls`/`ws`/`httpupgrade`/`quic` 适配 + yamux / QUIC 多流；`Session` 抽象唯一实现 |
 | `crates/service/` | SCM / systemd 服务管理与日志初始化；两二进制共用 |
 | `crates/server/` | 二进制 `frl`：`bridge`（控制面）、`registry` + `allocator` + `tunnel/` + `udp`（数据面）、安全、`admin/`（REST + UI Schema）、`store/` |
 | `crates/client/` | 二进制 `frlc`：`config`、`cli`、`supervisor`（故障切换 / 退避）、`session/` |

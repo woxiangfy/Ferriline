@@ -23,6 +23,8 @@ const FAIL_LIMIT: usize = 5;
 /// 一次登录后的会话
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
+    /// 会话 ID（与 `sessions` 表的键一致；改口令后保留当前会话、注销其它会话要靠它）
+    pub id: String,
     pub user: String,
     pub csrf: String,
     pub expires_at: Instant,
@@ -72,7 +74,9 @@ impl Auth {
         let Some(hash) = password_hash.filter(|hash| !hash.trim().is_empty()) else {
             return Err(LoginError::NotConfigured);
         };
-        if user != expected_user || !verify_password(hash, password) {
+        // 先做口令校验再判用户名：用户名错误也走一次 Argon2，避免按响应时间枚举管理员名
+        let password_ok = verify_password(hash, password);
+        if user != expected_user || !password_ok {
             self.record_failure(ip);
             return Err(LoginError::BadCredentials);
         }
@@ -80,6 +84,7 @@ impl Auth {
 
         let session_id = random_secret();
         let info = SessionInfo {
+            id: session_id.clone(),
             user: user.to_string(),
             csrf: random_secret(),
             expires_at: Instant::now() + self.ttl,
@@ -89,6 +94,14 @@ impl Auth {
             .unwrap_or_else(|err| err.into_inner())
             .insert(session_id.clone(), info.clone());
         Ok((session_id, info))
+    }
+
+    /// 注销除指定会话外的全部会话（改口令后旧会话立即失效），返回被注销数量
+    pub fn revoke_others(&self, keep_session_id: &str) -> usize {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let before = sessions.len();
+        sessions.retain(|id, _| id == keep_session_id);
+        before.saturating_sub(sessions.len())
     }
 
     /// 注销；不存在也返回成功（幂等）
@@ -247,11 +260,29 @@ mod tests {
         let (sid, session) = auth
             .login(ip(), "admin", "s3cret-pass", "admin", Some(&hash))
             .unwrap();
+        assert_eq!(session.id, sid);
         assert!(auth.session(&sid).is_some());
         assert!(!session.csrf.is_empty());
 
         auth.logout(&sid);
         assert!(auth.session(&sid).is_none());
+    }
+
+    #[test]
+    fn revoke_others_keeps_the_current_session() {
+        let auth = Auth::new(Duration::from_secs(60));
+        let hash = hash_password("s3cret-pass").unwrap();
+        let (sid1, _) = auth
+            .login(ip(), "admin", "s3cret-pass", "admin", Some(&hash))
+            .unwrap();
+        let (sid2, _) = auth
+            .login(ip(), "admin", "s3cret-pass", "admin", Some(&hash))
+            .unwrap();
+        assert_eq!(auth.revoke_others(&sid1), 1);
+        assert!(auth.session(&sid1).is_some(), "当前会话要保留");
+        assert!(auth.session(&sid2).is_none(), "其它会话要立即失效");
+        // 再调一次没有可注销的会话
+        assert_eq!(auth.revoke_others(&sid1), 0);
     }
 
     #[test]

@@ -86,8 +86,10 @@ pub(super) async fn traffic_series(
         .store
         .traffic_series(tier, from, to, step, query.tunnel_id, query.client_id)
         .await?;
-    let points = dense_points(&raw, from, to, step);
+    let mut points = dense_points(&raw, from, to, step);
     let totals = traffic_totals(&points);
+    let peak = totals["peak"].as_i64().unwrap_or(0);
+    let axis = scale_points(&mut points, peak);
     Ok(Json(json!({
         "tier": tier.as_str(),
         "step": step,
@@ -95,6 +97,7 @@ pub(super) async fn traffic_series(
         "to": to,
         "points": points,
         "totals": totals,
+        "axis": axis,
     })))
 }
 
@@ -121,6 +124,81 @@ fn dense_points(raw: &[crate::store::TrafficPoint], from: i64, to: i64, step: i6
         ts += step;
     }
     out
+}
+
+/// IEC 单位（1024 进位），与内置 `bytes` 过滤器（B/KiB/MiB/GiB/TiB/PiB）一致
+const IEC_UNITS: &[(&str, i64)] = &[
+    ("B", 1),
+    ("KiB", 1024),
+    ("MiB", 1024 * 1024),
+    ("GiB", 1024 * 1024 * 1024),
+    ("TiB", 1024 * 1024 * 1024 * 1024),
+    ("PiB", 1024 * 1024 * 1024 * 1024 * 1024),
+];
+
+/// 按窗口内单桶峰值选 IEC 单位：取不超过峰值的最大单位（0 落 B）
+fn choose_axis_unit(peak: i64) -> (&'static str, i64) {
+    let mut chosen = IEC_UNITS[0];
+    for &(unit, divisor) in IEC_UNITS {
+        if peak >= divisor {
+            chosen = (unit, divisor);
+        }
+    }
+    chosen
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1_000.0).round() / 1_000.0
+}
+
+/// y 轴上限的「好看」上取整（1 / 2 / 2.5 / 5 / 10 × 10^n）；无流量时保留 1 KiB 轴（单位 B）
+fn nice_axis_max(peak: f64) -> f64 {
+    if peak <= 0.0 {
+        return 1024.0;
+    }
+    let base = 10f64.powf(peak.log10().floor());
+    let frac = peak / base;
+    let mult = if frac <= 1.0 + 1e-9 {
+        1.0
+    } else if frac <= 2.0 + 1e-9 {
+        2.0
+    } else if frac <= 2.5 + 1e-9 {
+        2.5
+    } else if frac <= 5.0 + 1e-9 {
+        5.0
+    } else {
+        10.0
+    };
+    round3(mult * base)
+}
+
+/// 给每个点补缩放后的绘图值（`bytes_in_scaled` / `bytes_out_scaled`），并返回轴信息
+///
+/// ECharts 的 `yAxis.axisLabel.formatter` 不允许函数值（Schema 也要纯声明式），
+/// 因此由服务端按峰值选单位并把绘图序列换算到该单位；脚注的合计仍读原始字节。
+fn scale_points(points: &mut [Value], peak: i64) -> Value {
+    let (unit, divisor) = choose_axis_unit(peak);
+    let divisor_f = divisor as f64;
+    for point in points.iter_mut() {
+        let bytes_in = point["bytes_in"].as_i64().unwrap_or(0) as f64;
+        let bytes_out = point["bytes_out"].as_i64().unwrap_or(0) as f64;
+        if let Some(obj) = point.as_object_mut() {
+            obj.insert(
+                "bytes_in_scaled".to_string(),
+                json!(round3(bytes_in / divisor_f)),
+            );
+            obj.insert(
+                "bytes_out_scaled".to_string(),
+                json!(round3(bytes_out / divisor_f)),
+            );
+        }
+    }
+    let peak_scaled = peak as f64 / divisor_f;
+    json!({
+        "unit": unit,
+        "divisor": divisor,
+        "max": nice_axis_max(peak_scaled),
+    })
 }
 
 /// 曲线窗口内的合计、单桶峰值与空态判定（Schema 脚注 / 空态 / y 轴上限直接引用）
@@ -179,5 +257,33 @@ mod tests {
         assert_eq!(totals["peak"], 300);
         assert_eq!(totals["empty"], false);
         assert_eq!(traffic_totals(&points[1..2])["empty"], true);
+    }
+
+    #[test]
+    fn axis_unit_is_iec_and_scaled_values_follow_peak() {
+        assert_eq!(choose_axis_unit(0), ("B", 1));
+        assert_eq!(choose_axis_unit(1023), ("B", 1));
+        assert_eq!(choose_axis_unit(1024), ("KiB", 1024));
+        assert_eq!(choose_axis_unit(1024 * 1024), ("MiB", 1024 * 1024));
+        assert_eq!(choose_axis_unit(3 * 1024 * 1024 * 1024).0, "GiB");
+
+        let mut points = vec![json!({"bytes_in": 1536, "bytes_out": 1024})];
+        let axis = scale_points(&mut points, 1536);
+        assert_eq!(axis["unit"], "KiB");
+        assert_eq!(axis["divisor"], 1024);
+        assert_eq!(axis["max"], 2.0);
+        assert_eq!(points[0]["bytes_in_scaled"], 1.5);
+        assert_eq!(points[0]["bytes_out_scaled"], 1.0);
+    }
+
+    #[test]
+    fn empty_traffic_keeps_kib_axis_and_zero_scaled_points() {
+        let mut points = vec![json!({"bytes_in": 0, "bytes_out": 0})];
+        let axis = scale_points(&mut points, 0);
+        assert_eq!(axis["unit"], "B");
+        assert_eq!(axis["divisor"], 1);
+        assert_eq!(axis["max"], 1024.0);
+        assert_eq!(points[0]["bytes_in_scaled"], 0.0);
+        assert_eq!(points[0]["bytes_out_scaled"], 0.0);
     }
 }

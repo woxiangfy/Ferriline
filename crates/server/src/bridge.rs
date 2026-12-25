@@ -34,9 +34,6 @@ mod session;
 
 use admit::{ConnectionLimiter, quic_accept_loop, tcp_endpoint_loop};
 
-/// fail2ban 状态的清理间隔
-const ABUSE_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
-
 /// 承载接入上下文
 ///
 /// 只放「所有接入点共享」的东西：会话收尾要用的存储、注册表、安全策略，以及协商判定要的
@@ -212,22 +209,6 @@ pub async fn start(
         ctx: Arc::clone(&ctx),
         running: Mutex::new(HashMap::new()),
     });
-
-    // fail2ban 状态定期清理，避免长期运行时 HashMap 无限增长
-    {
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(ABUSE_PRUNE_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
-                security.abuse().prune(&security.current().settings);
-            }
-        });
-    }
 
     let report = bridge.reload().await.context("首次建立接入点监听失败")?;
     // 一个都没绑上就等于没在服务：启动阶段必须硬失败，不能起个「活着但不接客」的进程

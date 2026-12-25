@@ -36,8 +36,9 @@ crates/server/src/
 ├─ enroll.rs          # 接入码生成（服务器级路径 + 启用端点方式并集；不含地址）
 ├─ auth.rs            # 管理面登录、会话、口令
 ├─ cert.rs            # 自签证书与 SPKI 指纹
-├─ connlog.rs         # 连接日志批量落盘 + 保留期清理
-├─ traffic.rs         # 流量聚合采样器（计数器差值 → 分钟/小时/天）
+├─ connlog.rs         # 连接日志批量落盘（保留期清理由 `maintenance` 调度）
+├─ traffic.rs         # 流量聚合采样器（计数器差值 → 分钟/小时/天；清理由 `maintenance` 调度）
+├─ maintenance.rs     # 后台维护任务：串行清理流量聚合 / 连接日志 / 滥用状态，整轮最多一次 WAL checkpoint
 ├─ stats.rs           # 客户端上报统计的聚合
 ├─ metrics.rs         # 进程级兜底计数器（探测丢弃、协议拒绝等）
 ├─ ui/shell.html      # 管理面 SDUI 薄外壳（页面结构由 admin/ui/ 生成，见 16 册）
@@ -147,7 +148,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 管理面会话保存在进程内内存（重启即失效），不落库；预留的 sessions 表在迁移合并进 `0001` 时已删掉
 ```
 
-写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁），删完执行 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。**被闸门拒绝的连接也进这张表**（15 册，迁移 `0003`）：`stage` 列区分 `conn`（进过转发）与
+写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁）；三类清理由后台维护任务（`maintenance::run_once`）串行执行，整轮 DELETE 到行才统一做一次 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。**被闸门拒绝的连接也进这张表**（15 册，迁移 `0003`）：`stage` 列区分 `conn`（进过转发）与
 `denied`（被来源 ACL / 国家名单拒绝，`bytes_*` 恒 0、起止同一时刻）。默认**关**，由
 `settings.log_denied_connections`（全局）与 `tunnels.log_denied`（`-1` 跟随 / `0` 强制关 /
 `1` 强制记）合成；开启后每（隧道, 规则）**60s 最多一行**，行内 `error` 的次数是「上一个窗口
@@ -159,7 +160,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 三层表 `traffic_minute` / `traffic_hour` / `traffic_day`（迁移 0012），主键 `(bucket_start, tunnel_id, client_id)`，`WITHOUT ROWID` 另加 `(tunnel_id, bucket_start)` 索引。**数据来源是每分钟采样隧道计数器的差值，不是逐连接累加**：字节与连接数都是单调计数器，差值累加即精确总量；采样不碰数据面热路径，也不受连接日志队列丢弃影响。计数器回退（隧道重建 / 进程重启）按「本期值即当前值」处理，与 Prometheus 的 counter reset 口径一致。桶按采样时刻回退一分钟对齐整分，每个差值正好对应刚走完的一分钟；三档在同一事务里 UPSERT，层间天然一致，重启最多丢一个采样周期。
 
-保留期是两道独立配置：`traffic_minute_days`（默认 3）与 `traffic_hour_days`（默认 60），分钟 / 小时层按桶分批删除后 checkpoint；**日层不自动清理**，由 `frl stats purge --keep-days N` 显式删除并写审计。查询走 `GET /api/stats/traffic`：按起点自动选最细的可覆盖档位，并限制返回点数，超出部分由服务端 `GROUP BY` 再聚合；响应由服务端按 `step` 补零成稠密点（带 `ts_ms`）并附 `totals` 合计，前端只做声明式绑定。
+保留期是三道独立配置：`traffic_minute_days`（默认 3）、`traffic_hour_days`（默认 60）与 `traffic_day_days`（默认 400，上限 3650 天），三档均由后台维护任务周期清理（`maintenance::run_once`，按桶分批删除，整轮删到行才统一 checkpoint）；`frl stats purge --keep-days N` 是立刻清一次日层的手动入口。查询走 `GET /api/stats/traffic`：按起点自动选最细的可覆盖档位，并限制返回点数，超出部分由服务端 `GROUP BY` 再聚合；响应由服务端按 `step` 补零成稠密点（带 `ts_ms`），附 `totals` 合计与 `axis`（IEC 单位、除数、上限）及缩放后的绘图字段，前端只做声明式绑定。
 
 ### 6.3 端口分配器
 

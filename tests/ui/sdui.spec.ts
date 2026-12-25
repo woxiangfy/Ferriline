@@ -92,10 +92,11 @@ test("未登录显示登录页，登录后进入 SDUI 总览", async ({ page }) 
 test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ page }) => {
   await login(page);
 
-  // 路由表投影出的 10 个菜单项（菜单是唯一来源，不写第二份）
+  // 路由表投影出的 11 个菜单项（菜单是唯一来源，不写第二份）
   const nav = page.locator("aside").first();
   for (const title of [
     "总览",
+    "流量",
     "客户端",
     "隧道",
     "接入点",
@@ -118,6 +119,21 @@ test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ pag
   await expect(page.getByTestId("overview-endpoints")).toContainText("default");
   // 最近操作表（独立 source：/api/audit）
   await expect(page.getByTestId("overview-audit")).toContainText("auth.login");
+});
+
+test("流量页：独立图表、范围切换与隧道筛选由 Schema 渲染", async ({ page }) => {
+  await login(page);
+  await page.locator("aside").first().getByText("流量", { exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`:${PORT}/#/traffic$`));
+  await expect(page.getByTestId("traffic-chart")).toBeVisible();
+  await expect(page.getByTestId("traffic-range")).toContainText("24 小时");
+  await expect(page.getByTestId("traffic-tunnel")).toBeVisible();
+  // 独立页的数据源仍走 /api/stats/traffic，且页面不自动刷新
+  const req = await page.request.get(`http://127.0.0.1:${PORT}/api/ui/pages/traffic`);
+  expect(req.ok()).toBeTruthy();
+  const schema = await req.json();
+  expect(schema.source.reloadOn).toEqual(["range", "tunnelId"]);
+  expect(schema.source.url).toContain("/api/stats/traffic?from=");
 });
 
 test("客户端页：筛选区真的收敛行（状态下拉 → 选「离线」→ 搜索）", async ({ page }) => {

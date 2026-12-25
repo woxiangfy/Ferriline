@@ -62,10 +62,10 @@ pub fn query_table(columns: Value, empty: Option<&str>, toolbar: Vec<Node>) -> N
     node
 }
 
-/// 表格工具栏的「刷新」按钮
+/// 表格工具栏的「刷新」按钮（`refreshPage`：重取当前页 Schema 与页面数据源）
 ///
-/// 列表页不自刷新（避免定时刷新换掉正在看的行），改为手动刷新。
-/// 图标只能用 vendor 子集里有的字形（`budding-icons.css` 只带 83 个）。
+/// 全站不自刷新，一律手动刷新。图标只能用 vendor 子集里有的字形
+/// （`budding-icons.css` 只带 83 个）。
 pub fn refresh_button() -> Node {
     Node::new("button")
         .prop("text", "刷新")
@@ -73,6 +73,27 @@ pub fn refresh_button() -> Node {
         .prop("size", "small")
         .prop("prependIcon", "mdi-cached")
         .action(json!({ "type": "refreshPage" }))
+}
+
+/// 调用目标节点 `reload` 指令的动作对象
+///
+/// 抽屉里的表格不随 `refreshPage` 重拉自己的 `source`（内核只重建页面节点），
+/// 必须按节点 `id` 调 `reload` 指令；节点顶层要写 `id`（[`Node::id`]）。
+pub fn invoke_reload(component: &str) -> Value {
+    json!({
+        "type": "invoke",
+        "props": { "component": component, "command": "reload" },
+    })
+}
+
+/// 抽屉 / 局部表格的「刷新」按钮：触发指定节点的 `reload` 指令
+pub fn reload_button(component: &str) -> Node {
+    Node::new("button")
+        .prop("text", "刷新")
+        .prop("variant", "text")
+        .prop("size", "small")
+        .prop("prependIcon", "mdi-cached")
+        .action(invoke_reload(component))
 }
 
 /// 表头弹窗里的搜索框（列级 `searchable` 的字段）
@@ -469,7 +490,7 @@ pub fn dismiss_layers(layers: usize) -> Value {
     })
 }
 
-/// 支持 `persistentHint` 的文本族字段（1.9.11 目录口径；checkbox 只有 `hint`，switch 两者都无）
+/// 支持 `persistentHint` 的文本族字段（1.9.16 目录口径；checkbox 只有 `hint`，switch 两者都无）
 pub(crate) const PERSISTENT_HINT_TYPES: &[&str] = &[
     "autocomplete",
     "date",
@@ -484,9 +505,8 @@ pub(crate) const PERSISTENT_HINT_TYPES: &[&str] = &[
 
 /// 把所有带 `hint` 的文本族字段的 `persistentHint` 打开
 ///
-/// 1.9.4 的文本族字段（input-text / number / select / textarea 等）只在**聚焦**时显示 hint，
-/// 说明文字藏着等于没写（「留空 = 不限」「0 = 不限速」
-/// 这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
+/// 文本族字段默认只在**聚焦**时显示 hint（1.9.4 实测，1.9.16 同），说明文字藏着等于没写
+/// （「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
 /// 各写一遍。checkbox 支持 hint 但无 `persistentHint`，按组件清单白名单只给文本族补；
 /// 表格列、`property` 条目这类非节点对象不会有 `hint`。
 pub fn show_hints(value: &mut Value) {
@@ -573,5 +593,17 @@ mod tests {
         let actions = row_actions(vec![Node::new("button")]).build();
         assert_eq!(actions["props"]["noMargin"], true);
         assert!(actions.get("style").is_none());
+    }
+
+    #[test]
+    fn reload_button_invokes_component_reload() {
+        let button = reload_button("tunnels-connections-table").build();
+        assert_eq!(button["props"]["text"], "刷新");
+        assert_eq!(button["action"]["type"], "invoke");
+        assert_eq!(
+            button["action"]["props"]["component"],
+            "tunnels-connections-table"
+        );
+        assert_eq!(button["action"]["props"]["command"], "reload");
     }
 }

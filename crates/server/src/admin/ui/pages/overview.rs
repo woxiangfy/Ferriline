@@ -6,10 +6,8 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
-use super::super::parts::{mono, table};
-
-/// 页面级数据源：5 秒刷新一次
-const REFRESH_MS: u64 = 5_000;
+use super::super::parts::{mono, refresh_button, table};
+use super::traffic::{TIER_STEP_SUBTITLE, summary_nodes, traffic_option};
 
 pub fn schema(ctx: &UiCtx) -> Value {
     let mut body: Vec<Node> = Vec::new();
@@ -79,35 +77,19 @@ pub fn schema(ctx: &UiCtx) -> Value {
     body.push(
         Node::new("card")
             .prop("title", "近 24 小时流量")
-            .prop(
-                "subtitle",
-                "${(tier === 'minute' ? '分钟级' : tier === 'hour' ? '小时级' : '天级') + '桶 · 每 ' + (step < 3600 ? ROUND(step / 60) + ' 分钟' : ROUND(step / 3600) + ' 小时') + ' 一个点'}",
-            )
-            .source_with(json!({
-                "url": ctx.url("/api/stats/traffic?max_points=480"),
-                "autoRefresh": 60_000,
-            }))
-            .body([
-                Node::new("chart")
+            .prop("subtitle", TIER_STEP_SUBTITLE)
+            .source(ctx.url("/api/stats/traffic?max_points=480"))
+            .body(
+                [Node::new("chart")
                     .prop("height", 200)
                     .prop("ariaLabel", "近 24 小时入向与出向流量曲线")
                     .prop("option", traffic_option())
-                    .test_id("overview-traffic"),
-                // 合计与峰值：曲线只能看形状，具体量级看这一行
-                Node::new("text")
-                    .prop(
-                        "text",
-                        "${'入向合计 ' + FILTER(totals.bytes_in, 'bytes') + ' · 出向合计 ' + FILTER(totals.bytes_out, 'bytes') + ' · 单桶峰值 ' + FILTER(totals.peak, 'bytes')}",
-                    )
-                    .prop("size", "small")
-                    .prop("color", "secondary")
-                    .visible_on("${!totals.empty}"),
-                Node::new("text")
-                    .prop("text", "近 24 小时没有流量；还没有连接过隧道")
-                    .prop("size", "small")
-                    .prop("color", "secondary")
-                    .visible_on("${totals.empty}"),
-            ]),
+                    .test_id("overview-traffic")]
+                .into_iter()
+                .chain(summary_nodes("近 24 小时没有流量；还没有连接过隧道")),
+            )
+            // 完整历史趋势与时间范围切换在独立「流量」页
+            .content("actions", [more_link("查看流量详情", "/traffic")]),
     );
 
     // 接入点：`/api/overview` 已带 `endpoints`，不再单开一次请求
@@ -157,56 +139,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
     // 不再写 page 的 `title` / `subtitle`：壳的顶栏已经显示路由标题与副标题，
     // 内容区再重复一遍只是占地方
     Node::new("page")
-        .source_with(json!({
-            "url": ctx.url("/api/overview"),
-            "autoRefresh": REFRESH_MS,
-        }))
+        // 全站不自刷新：手动点页头「刷新」重取总览与流量曲线
+        .source(ctx.url("/api/overview"))
+        .content("actions", [refresh_button()])
         .body(body)
         .build()
-}
-
-/// 流量曲线 ECharts option：只用声明式字面量与嵌套表达式（无函数值）
-///
-/// - `dataset.source` 绑定卡片数据域里的稠密 `points`（含 `ts_ms`）
-/// - 时间轴交给 ECharts，避免宿主再算 `HH:mm` 标签
-/// - y 轴下限 1 KiB + `totals.peak`：全天没流量时不会重复成「1 B / 1 B」
-fn traffic_option() -> Value {
-    json!({
-        "animation": false,
-        "grid": { "left": 4, "right": 12, "top": 30, "bottom": 4, "containLabel": true },
-        "tooltip": { "trigger": "axis" },
-        "legend": { "right": 0, "top": 0, "itemWidth": 12, "itemHeight": 2, "textStyle": { "fontSize": 12 } },
-        "dataset": {
-            "source": "${points}",
-            "dimensions": ["ts_ms", "bytes_in", "bytes_out"]
-        },
-        "xAxis": {
-            "type": "time",
-            "axisLabel": { "hideOverlap": true, "fontSize": 11 }
-        },
-        "yAxis": {
-            "type": "value",
-            "max": "${MAX(1024, totals.peak)}",
-            "axisLabel": { "fontSize": 11 }
-        },
-        "series": [
-            {
-                "name": "入向",
-                "type": "line",
-                "encode": { "x": "ts_ms", "y": "bytes_in" },
-                "showSymbol": false,
-                "lineStyle": { "width": 1.5 },
-                "areaStyle": { "opacity": 0.12 }
-            },
-            {
-                "name": "出向",
-                "type": "line",
-                "encode": { "x": "ts_ms", "y": "bytes_out" },
-                "showSymbol": false,
-                "lineStyle": { "width": 1.5 }
-            }
-        ]
-    })
 }
 
 /// 指标卡：标题 + 大号数值 + 说明
@@ -259,11 +196,30 @@ mod tests {
         let option = &chart["props"]["option"];
         assert!(option.is_object(), "option 应为声明式对象：{option}");
         assert_eq!(option["dataset"]["source"], "${points}");
-        assert_eq!(option["dataset"]["dimensions"][0], "ts_ms");
+        assert_eq!(
+            option["dataset"]["dimensions"],
+            json!(["ts_ms", "bytes_in_scaled", "bytes_out_scaled"])
+        );
         assert_eq!(option["xAxis"]["type"], "time");
-        assert_eq!(option["yAxis"]["max"], "${MAX(1024, totals.peak)}");
-        assert_eq!(option["series"][0]["encode"]["y"], "bytes_in");
-        assert_eq!(option["series"][1]["encode"]["y"], "bytes_out");
+        assert_eq!(option["yAxis"]["max"], "${axis ? axis.max : 1024}");
+        let formatter = option["yAxis"]["axisLabel"]["formatter"]
+            .as_str()
+            .expect("y 轴单位表达式");
+        assert!(
+            formatter.contains("{value}") && formatter.contains("axis.unit"),
+            "{formatter}"
+        );
+        assert_eq!(option["series"][0]["encode"]["y"], "bytes_in_scaled");
+        assert_eq!(option["series"][1]["encode"]["y"], "bytes_out_scaled");
+        // 独立流量页入口：卡片底部动作
+        assert_eq!(
+            traffic_card["content"]["actions"][0]["action"]["props"]["path"],
+            "/traffic"
+        );
+        assert_eq!(
+            traffic_card["content"]["actions"][0]["props"]["text"],
+            "查看流量详情"
+        );
         let text = body[1]["props"]["text"].as_str().expect("脚注表达式");
         assert!(text.contains("totals.bytes_in"), "{text}");
         assert!(text.contains("totals.bytes_out"), "{text}");
@@ -283,5 +239,12 @@ mod tests {
         // 运行时长也走内置表达式，不再有 fmtDuration
         let schema_json = serde_json::to_string(&schema).unwrap();
         assert!(!schema_json.contains("fmtDuration"));
+        // 不自刷新：页面与卡片都不带 autoRefresh，页头提供手动刷新
+        assert!(!schema_json.contains("autoRefresh"));
+        assert_eq!(
+            schema["content"]["actions"][0]["action"]["type"],
+            "refreshPage"
+        );
+        assert_eq!(schema["content"]["actions"][0]["props"]["text"], "刷新");
     }
 }

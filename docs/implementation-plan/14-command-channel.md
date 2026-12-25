@@ -12,7 +12,7 @@
 - **最多一次**：不重发、不重放，断连/服务端重启/回执丢失均为合法终态 `lost`；同客户端仅 1 条在途，不排队、不取消、不流式；仅加密承载可下发。
 - 两端开关默认关：`settings.commands_enabled`（默认 `0`，热生效）+ 客户端 `[commands] enabled`（默认 `false`）；单机策略 `commands_disabled` 只能收紧；下发与终态记审计。`id` 统一用 `command_logs.id`（自增永不复用），REST id 即 wire id。
 - 多会话（ADR-014）：在途槽按客户端；选「在线 ∧ 实际加密 ∧ `caps` 含 `command.v1`」中最早建立的一条下发，不广播；选中会话收尾即 `lost`，不换会话补发。
-- 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`（迁移 `0006`），保留期并入 `connlog::prune` 固定 30 天。
+- 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`（迁移 `0006`），保留期并入 `connlog::prune_expired`（由 `maintenance::run_once` 调度）固定 30 天。
 
 ## 1. 现状基础（对照 0.1.13）
 
@@ -26,7 +26,7 @@
 | 心跳 | `HEARTBEAT_SECS` 心跳、`DEAD_AFTER_SECS` 判死；客户端单循环收帧 | `proto/src/lib.rs`、`client/src/session/control.rs` | 命令必须异步执行，否则长命令触发判死 |
 | 多会话 | `client_id → Vec<SessionSlot>`（插入序）；槽无 `secure`/`caps`/命令通道；`session_of` 受 `data_plane` 影响 | `server/src/registry.rs` | 槽需补字段；命令选会话不看 `data_plane` |
 | 客户端配置 | 顶层只有 `log` / `[[server]]`，`deny_unknown_fields` | `client/src/config.rs` | 新增顶层 `[commands]` |
-| 审计 / 清理 | `audit_op` 需管理面 `SessionInfo`+IP，异步可用 `store.insert_audit`；日志清理在 `connlog::prune`，`stats purge` 只清流量日层 | `server/src/admin/audit.rs`、`server/src/connlog.rs` | 终态审计走仓储；清理并入 `connlog::prune` |
+| 审计 / 清理 | `audit_op` 需管理面 `SessionInfo`+IP，异步可用 `store.insert_audit`；日志清理由 `maintenance::run_once` 调度 `connlog::prune_expired`，`stats purge` 只清流量日层 | `server/src/admin/audit.rs`、`server/src/connlog.rs` | 终态审计走仓储；清理并入 `connlog::prune_expired` |
 
 ## 2. 协议设计
 
@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS command_logs (
 CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id DESC);
 ```
 
-- `id` 自增永不复用；不建外键（同 `connection_logs`，删客户端不级联，随保留期清理）；`session_id` 为选中会话内部 id，仅本进程有效；`argv` 存 JSON 原文；`actor` 为下发操作者。清理并入 `connlog::prune`：固定保留 30 天、分批删除（`frl stats purge` 仍只管流量日层）。
+- `id` 自增永不复用；不建外键（同 `connection_logs`，删客户端不级联，随保留期清理）；`session_id` 为选中会话内部 id，仅本进程有效；`argv` 存 JSON 原文；`actor` 为下发操作者。清理并入 `connlog::prune_expired`（由 `maintenance::run_once` 统一调度）：固定保留 30 天、分批删除（`frl stats purge` 仍只管流量日层）。
 - **审计**：`audit_logs` 不加列。下发入队写 `client.command`（`audit_op`，`target="client:{id}"`，`detail` JSON 含 `command_id`/`argv`/`timeout_ms`/`session_id`）；终态写 `client.command_result`（异步用 `store.insert_audit`，`actor` 取原操作者、`ip=None`，`detail` 含 `command_id`/`status`/`reason`/`exit_code`/`late`）；迟到改判再写一条 `late=true`；启动批量 `lost` 不补审计。
 - **UI（SDUI，遵循 16/18 册）**：客户端页加「命令」入口，按 `command_ready` 置灰并用 `command_block_reason` 说明；弹窗含 argv 输入（仅本地引号分词，不执行 shell）、「重启客户端」`["@restart"]` 与「重启主机」`["@reboot"]` 快捷按钮（均二次确认，后者更高危）；提交后轮询 `GET /api/commands/{id}` 到终态并展示输出与截断标记，同时展示历史（状态/原因/退出码/耗时/截断；`lost` 固定文案「结果未知，未重试」且样式区别于 `failed`）。客户端本地 `enabled`/`allow` 服务端不可预知，以 `rejected` 呈现。`tests/ui` 补置灰、确认、轮询、`lost` 用例。
 
@@ -186,7 +186,7 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id
 
 1. **`caps` 与就绪态铺路**：`Hello`/`HelloAck` 加 `caps`（proto 常量 `CAP_COMMAND_V1` + 交集 helper）；`SessionSlot` 补 `secure`/`caps`/命令发送端（`Registry::insert` 增参）；`Registry` 增 `command_ready` 计算；`GET /api/clients` 增就绪两字段；`ClientPolicy` 增 `commands_disabled`；`settings` 增 `commands_enabled`（白名单与 `0/1` 校验）。可独立上线。单测：交集/缺省、多会话聚合、各 block reason、设置校验。
 2. **proto 消息与帧上限**：`MsgType` 加 10/11/12；三消息结构与可选字段省略规则；状态/原因校验与 argv 校验（项数、单项/合计字节、NUL、`argv[0]` 非空、`timeout_ms` 范围）；`frameio` 写侧按 `limit_for` 校验（当前仅读侧有）。单测：roundtrip 与缺省、未知字段容忍、argv 非法形态、超限结果帧写/读均拒。
-3. **服务端命令服务与存储**：新增模块建议 `command_hub.rs`（避开 CLI 子命令模块 `commands/`）：在途槽、选会话、原子受理、`session_loop` 的 `command_rx` 与 11/12 分支、会话收尾钩子（`SessionGuard::finish`）、看门狗与迟到改判、启动置 `lost`；迁移 `0006_command_logs.sql` 与 store 方法；`connlog::prune` 30 天清理；REST 与审计；可选 `frl_commands_total{status}` 指标。单测覆盖 §5。
+3. **服务端命令服务与存储**：新增模块建议 `command_hub.rs`（避开 CLI 子命令模块 `commands/`）：在途槽、选会话、原子受理、`session_loop` 的 `command_rx` 与 11/12 分支、会话收尾钩子（`SessionGuard::finish`）、看门狗与迟到改判、启动置 `lost`；迁移 `0006_command_logs.sql` 与 store 方法；`connlog::prune_expired` 30 天清理（由 `maintenance::run_once` 调度）；REST 与审计；可选 `frl_commands_total{status}` 指标。单测覆盖 §5。
 4. **客户端执行**：`frlc.toml` 加 `[commands]`（模板、`--check-config`、校验）；`ready_loop` 分发与结果回写通道；argv 直启、stdio/cwd/环境、进程组与终止、退出码/信号；头尾截断与 UTF-8 边界、并发排空与 500ms 收尾；超时/断连取消；内置 `@restart`/`@reboot`。Unix 进程组信号所需安全依赖按 AGENTS 4.4 实施前确认。
 5. **管理面 UI（SDUI）**：客户端页命令入口与置灰原因、命令弹窗、快捷按钮与确认、轮询详情、历史表与 `lost` 文案；策略表单加「禁止命令下发」；设置页加 `commands_enabled` 开关；`tests/ui` 用例。
 6. **文档同步**：`02-protocol.md` 消息表与预留段、`01-architecture.md` ADR-018 摘要、`00-overview.md` 非目标句、`implementation-plan.md` 索引行、`AGENTS.md` 状态句（实施后）、`frlc.toml.example`、`tests/e2e/README.md`、本册状态句。
@@ -229,6 +229,6 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id
   1. 统一标识为 `command_logs.id`（`AUTOINCREMENT` 永不复用），删会话内序号与 `wire_id`。
   2. 明确 `CommandResult` 字段必填/省略条件（内置、拒绝、信号、超时边界），补 `insecure` 与固定判定顺序，`duration_ms` 对拒绝为 0。
   3. 修正内置时序：`@reboot` 先查权限并提交请求（失败回 `failed`）再回 `ok`；`@restart` 先回 `ok` 等写侧确认再重启；写不出按 `lost`。
-  4. 表名 `command_logs`、迁移 `0006_command_logs.sql`；清理并入 `connlog::prune` 固定 30 天；列表接口不带输出、详情才返回；终态审计改走 `store.insert_audit`。
+  4. 表名 `command_logs`、迁移 `0006_command_logs.sql`；清理并入 `connlog::prune_expired` 固定 30 天；列表接口不带输出、详情才返回；终态审计改走 `store.insert_audit`。
   5. 补 `command_ready`/`command_block_reason`、`commands_disabled`、`settings.commands_enabled` 白名单与「先提交后回执」；补 stdout/stderr 并发排空、结束 500ms 有界排空、写侧帧上限待补与 `omitted_bytes` 原始字节公式。
   6. 压缩重排（仍在 30KB / 500 行红线内）；协议与产品口径无待决项；Unix 进程组信号的安全封装依赖按 AGENTS 4.4 实施前确认（默认引入 `rustix`/`nix`，不写 unsafe）。

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// `--version` 输出：`frl 0.1.17 (<短 commit>)`，commit 由 `build.rs` 编入
+/// `--version` 输出：`frl <版本> (<短 commit>)`，commit 由 `build.rs` 编入
 pub(super) const VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), " (", env!("FRL_GIT_COMMIT"), ")");
 
@@ -361,7 +361,7 @@ pub(super) enum ServiceAction {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum StatsAction {
-    /// 删除 N 天之前的日层聚合（0 = 全部删除；分钟/小时层由服务自动清理）
+    /// 删除 N 天之前的日层聚合（0 = 全部删除；三档平时由维护任务按保留期自动清理）
     Purge {
         /// 保留最近多少天
         #[arg(long, default_value_t = 365)]

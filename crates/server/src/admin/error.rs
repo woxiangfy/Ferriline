@@ -14,6 +14,7 @@ pub(super) enum ApiError {
     Conflict(String),
     Unprocessable(String),
     TooManyAttempts(String),
+    /// 内部错误：文案只进服务端日志，响应体统一回「服务端内部错误」
     Internal(String),
 }
 
@@ -65,11 +66,37 @@ impl IntoResponse for ApiError {
             Self::TooManyAttempts(message) => {
                 (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", message)
             }
-            Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", message),
+            // 内部错误细节（anyhow / SQLite / serde / 路径）只写日志，不回给客户端：
+            // 这些文案可能暴露表结构、文件路径或依赖版本
+            Self::Internal(detail) => {
+                tracing::error!(error = %detail, "管理面内部错误");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "code": "internal", "message": "服务端内部错误" })),
+                )
+                    .into_response();
+            }
         };
-        if status.is_server_error() {
-            tracing::error!(error = %message, "管理面请求失败");
-        }
         (status, Json(json!({ "code": code, "message": message }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 内部错误细节只进日志，响应体统一通用文案（不泄露 SQLite / 文件路径 / 依赖错误）
+    #[tokio::test]
+    async fn internal_error_hides_details_from_response() {
+        let response =
+            ApiError::Internal("sqlite error at /srv/secret/frl.db".to_string()).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["message"], "服务端内部错误");
+        assert!(!serde_json::to_string(&body).unwrap().contains("secret"));
     }
 }

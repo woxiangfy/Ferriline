@@ -15,7 +15,7 @@
 | --- | --- |
 | `server/auth.rs`（新） | 单管理员会话：`Argon2id` 口令哈希（`hash_password`/`verify_password`，口令 ≥ 8 位）、内存会话表（TTL 默认 12h，来自设置项 `admin_session_ttl_hours`）、登录失败限流（同一用户名 5 次/5 分钟 → 429 带 `retry_after_secs`）、`SESSION_COOKIE="frl_sid"` 的 Cookie 拼装与解析 |
 | `server/admin.rs` | `AdminState{store,registry,started_at,ready,tunnels,stats,pin,alloc,auth,admin_user}`；`/api/auth/login` 单独挂载（不要求会话），其余 REST 走 `require_auth` 中间件：Cookie 会话校验 + 非 GET 必须带 `X-CSRF-Token`；统一错误体 `{code,message}` 映射 400/401/403/404/409/422/429/500；`/healthz`、`/readyz`、`/metrics` 不鉴权 |
-| `server/admin.rs`（设置项） | 设置项白名单（现为 `store::SETTING_KEYS`，12 项：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`、`traffic_minute_days`、`traffic_hour_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`）；数值项做区间校验，越界 422，未知键 400。白名单只有一处，`frl setting list|set` 与管理面共用（CLI 同样拒绝未知键） |
+| `server/admin.rs`（设置项） | 设置项白名单（现为 `store::SETTING_KEYS`，15 项，完整清单与校验以代码为准：含日志/流量保留期、日志保留行数、拒绝入表开关、UDP 会话上限、管理员名、数据面选路与定时全局开关等）；数值项做区间校验，越界 422，未知键 400。白名单只有一处，`frl setting list|set` 与管理面共用（CLI 同样拒绝未知键） |
 | `server/ui/index.html`（新，`include_str!` 内嵌） | 单文件管理页（约 20 KB，无外部请求、无构建步骤）：登录、总览、客户端（一次性接入码展示与复制）、隧道（含实时 stats）、承载、设置（含改口令）、连接日志；`api()` 统一注入 CSRF 头，遇 401 自动回登录 |
 | `server/main.rs` | `frl admin set-password [--password]` / `frl admin clear-password`；启动时构造 `Auth` 并读取 `admin_session_ttl_hours`，口令未设置时打 WARN |
 | `server/store.rs` | `update_client`/`delete_client`/`reset_client_token`、`tunnel_by_id`/`update_tunnel`/`delete_tunnel`/`used_ports`、`recent_connection_logs`/`prune_connection_logs`、`setting_i64`、`set_carrier_full`；冲突用 `TunnelConflict`/`ColumnConflict` 表达（REST 映射 409） |

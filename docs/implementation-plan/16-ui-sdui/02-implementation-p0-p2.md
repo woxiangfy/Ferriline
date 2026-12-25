@@ -15,7 +15,7 @@
 | `crates/server/src/admin/ui/routes.rs` | 页面清单 + 路由表（菜单唯一来源） |
 | `crates/server/src/admin/ui/pages/overview.rs` | 总览页 Schema（指标卡 / 流量图 / 接入点 / 最近操作） |
 | `crates/server/src/admin/ui/pages/placeholder.rs` | 未迁移页占位（一键跳经典界面） |
-| `assets/ui-vendor/1.9.5/` | 产物入 git（8 个文件 + `SHA256SUMS`） |
+| `assets/ui-vendor/`（当时为 `1.9.5/` 版本目录，现平铺） | 产物入 git（8 个上游文件 + `SHA256SUMS`） |
 | `crates/server/src/admin.rs` | `entry_page` / `sdui_page` / `legacy_page`；CSRF 双提交回退 |
 | `crates/server/src/admin/login.rs` | 登录下发 `frl_csrf`，登出清两个 Cookie |
 | `crates/server/src/config.rs`、`frl.toml.example` | `[admin] ui = "classic" \| "sdui"` |
@@ -64,7 +64,7 @@
 
 - ~~视觉：新界面是 Vuetify 默认浅色主题~~ → 已对齐：深色主题 + 经典页色板（18 册 §1）。
 - ~~流量卡片还没有旧页那行「入向合计 / 出向合计 / 峰值」脚注~~ → 已补（18 册 §2）。
-- 新外壳未下发 CSP（与旧页一致）；Budding 不需要 `unsafe-eval`，落地时按 §4 一次性加上。
+- ~~新外壳未下发 CSP（与旧页一致）；Budding 不需要 `unsafe-eval`~~ → 2026-12-24 已下发（同源脚本 + 每请求 nonce、安全头、TLS HSTS、API 默认 `no-store`，见 `docs/changes/2026-12-24.md`）。
 - `/healthz` 暂无 `ui_vendor` 字段（§5.1 原计划）；等升级流程真正跑一次再加。
 
 ## 14. P1 实施记录（2026-12-14）
@@ -136,7 +136,7 @@
 - 日志 / 审计的**服务端筛选**：`/api/logs/connections` 已支持 `stage` / `errors` / `tunnel_id`，
   当前 UI 只在已取回的 200 条上做列筛选；接 `query-table` 后才是真·服务端筛选。
 - 隧道页的公网地址还不能一键复制（旧页有复制按钮）。
-- `/healthz` 的 `ui_vendor` 字段、CSP 下发、history 路由（P3）。
+- `/healthz` 的 `ui_vendor` 字段、history 路由仍属 P3；~~CSP 下发~~ 已于 2026-12-24 完成。
 
 ## 15. P2 实施记录（一）：客户端的写操作
 

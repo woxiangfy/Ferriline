@@ -710,7 +710,7 @@ mod tests {
     ///
     /// 回归意义：把 driver 的入站流交接改回「有界通道 + 阻塞 send」，本用例 2 次尝试即命中
     /// 一条永久停滞；当前形态 8 次尝试（≈11.5 万条连接）未命中，但**仍会低频命中**
-    /// （剩余缺陷在 yamux 上游，见 `docs/full-review.md` §9.1）。因此本用例目前的定位是
+    /// （剩余缺陷在 yamux 上游，见 `docs/full-review.md` §4）。因此本用例目前的定位是
     /// **复现与定位工具**，不当作全绿门禁；跑绿一次不代表 F6 已关闭。
     ///
     /// 参数可覆盖：`FRL_STRESS_CONNS`（默认 1200）、`FRL_STRESS_ROUNDS`（默认 8）、
@@ -982,7 +982,7 @@ mod tests {
                             // 与「shutdown 后确认 + 重试」。Windows 下 poll_shutdown 偶发
                             // 返回 Ok 却没发出 FIN，对端永远收不到 EOF——relay 重试把 FIN
                             // 补回来，配合读侧自唤醒，半关闭链路不再永久挂住
-                            // （见 docs/full-review.md §9.1）。
+                            // （见 `docs/changes/2026-12-10.md` §13）。
                             crate::relay::relay(stream, upstream, crate::relay::HALF_CLOSE_IDLE)
                                 .await
                                 .expect("转发失败");

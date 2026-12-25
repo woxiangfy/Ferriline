@@ -11,13 +11,13 @@
 <body>
 <div id="root"></div>
 <script src="__FRL_BASE__/ui/vendor/budding.js?v=__FRL_VENDOR_CACHE_KEY__"></script>
-<script>
+<script nonce="__FRL_CSP_NONCE__">
 /**
  * 管理面外壳：唯一留在页面里的东西。
  *
  * 页面结构一律来自服务端（`/api/ui/shell` + `/api/ui/routes` + `/api/ui/pages/*`），
  * 这里只做三件事：会话前置检查、注册业务侧唯一保留的 `peerIp`、一次 embed。
- * 其余展示逻辑由 Budding 1.9.11 的内置能力承担：`bytes` / `ago` 过滤器、
+ * 其余展示逻辑由 Budding 1.9.16 的内置能力承担：`bytes` / `ago` 过滤器、
  * `ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_JOIN` 表达式、默认请求错误语义
  * （`ApiError.message` 为服务端原文，错误文案不再二次模板求值）、主题预设与
  * 资产版本自动继承（脚本 `?v=` 同时作用于默认 `budding.css` 与相对 Pack 地址）。
@@ -100,13 +100,12 @@
     const meResponse = await fetch(base + "/api/auth/me", { credentials: "same-origin", cache: "no-store" });
     if (meResponse.status === 401) return showLogin();
     if (!meResponse.ok) throw new Error("会话检查失败（HTTP " + meResponse.status + "）");
-    const me = await meResponse.json();
     const shellResponse = await fetch(base + "/api/ui/shell", { credentials: "same-origin", cache: "no-cache" });
     if (shellResponse.status === 401) return showLogin();
     if (!shellResponse.ok) throw new Error("外壳加载失败（HTTP " + shellResponse.status + "）");
     const shell = await shellResponse.json();
-    // 根作用域初始数据：外壳 Schema 用 ${user} / ${base} 渲染顶栏与侧栏底部
-    await embed(shell, { user: me && me.user ? me.user : "", base: base }, base + "/api/ui/routes");
+    // 根作用域初始数据：外壳 / 页面 Schema 用 ${base} 拼接口与资源地址
+    await embed(shell, { base: base }, base + "/api/ui/routes");
   }
 
   start().catch((error) => fail(error && error.message ? error.message : String(error)));

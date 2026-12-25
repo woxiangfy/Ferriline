@@ -1,6 +1,6 @@
-# 18 · 管理面交互对齐轮（二）：主题、外壳、表格可读性与表单说明 · 分册三：第 6–8 轮与 Budding 升级（§10–§20）
+# 18 · 管理面交互对齐轮（二）：主题、外壳、表格可读性与表单说明 · 分册三：第 6–8 轮与 Budding 升级（§10–§22）
 
-> 所属索引：[18-ui-interaction-alignment.md](../18-ui-interaction-alignment.md)（本分册收录 §10–§20）
+> 所属索引：[18-ui-interaction-alignment.md](../18-ui-interaction-alignment.md)（本分册收录 §10–§22）
 
 ## 10. 第六轮：列表页去掉外层 card（2026-12-15 晚）
 
@@ -289,36 +289,37 @@ u9-app.jclm.net / 两者都接受）只弹出「创建失败：客户端不允�
 
 | # | 要求 | 落地 |
 | --- | --- | --- |
-| 1 | 新建隧道弹窗隐藏限速与并发上限，按默认新建，新建内容最小化 | `pages/tunnels.rs` 新建表单不再渲染 `rate_kbps` / `max_conns` 两个字段（仅保留 `proxy_proto_field()`）；不提交即走服务端缺省 `0`（不限）。编辑抽屉仍保留这两项可调 |
+| 1 | 新建隧道弹窗隐藏限速与并发上限，按默认新建，新建内容最小化 | `pages/tunnels.rs` 新建表单不再渲染 `rate_kbps` / `max_conns`（仅保留 `proxy_proto_field()`），不提交即走服务端缺省 `0`（不限）；编辑抽屉仍可调 |
 | 2 | 编辑隧道不需要启用切换 | 编辑表单移除 `enabled` 开关；启停只走「管理」抽屉的停用 / 启用按钮（`PATCH` 缺省字段保持原值） |
-| 3 | 「管理隧道 → 复制地址」报「操作失败，请稍后重试」 | 根因：内核复制动作默认只用 `navigator.clipboard`，HTTP（非 HTTPS / 非 localhost）下不可用或拒绝。修复：`shell.html` 通过 `platform.clipboard.writeText` 注入 `copyText`，安全上下文优先现代 API、失败 / 不可用回退隐藏 textarea + `document.execCommand("copy")`；接入码、API 令牌等全部复制按钮一并受用 |
+| 3 | 「管理隧道 → 复制地址」报「操作失败，请稍后重试」 | 根因：内核复制动作默认只用 `navigator.clipboard`，HTTP（非 HTTPS / 非 localhost）下不可用或拒绝。修复：`shell.html` 通过 `platform.clipboard.writeText` 注入 `copyText`，安全上下文优先现代 API、失败 / 不可用回退隐藏 textarea + `document.execCommand("copy")`；全部复制按钮一并受用 |
 | 4 | 来源限制修改界面初始只有 3 项，整行排布、不要两列 | 「来源限制」抽屉表单去掉 `layout: grid` + `columns: 2`，`ip_mode` / `country_mode` / `log_denied` 等字段去掉 `half()`，初始三项与条件出现的 CIDR / 国家输入都占整行 |
-| 5 | 抽屉按钮放页脚（footer），一般为保存和取消 | `parts::footer_cancel_save(save_text)` 生成页脚「取消 → 保存」；用于隧道编辑、隧道来源限制、接入点编辑、客户端策略四个表单抽屉，表单内 `content.actions` / `actionsAlign` 移除。内核图层页脚与正文共用 layer extras，页脚 `submit` 可提交本层唯一表单 |
+| 5 | 抽屉按钮放页脚（footer），一般为保存和取消 | `parts::footer_cancel_save(save_text)` 生成页脚「取消 → 保存」；用于隧道编辑、隧道来源限制、接入点编辑、客户端策略四个表单抽屉，表单内 `content.actions` / `actionsAlign` 移除；页脚 `submit` 可提交本层唯一表单 |
 
 ### 18.1 验证
 
-- 单测：`tunnels` 的创建（排除 `rate_kbps` / `max_conns`）、编辑（排除 `enabled`、保留限额与页脚按钮）、来源限制（无 grid、无 span、页脚取消 / 保存）断言；`endpoints`、`clients::policy_form_submits_all_fields_via_event_mode` 补页脚断言；`admin::ui::tests::shell_provides_clipboard_fallback_for_http_admin` 锚定剪贴板回退。
-- 门禁：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`cargo test --all` = frl 322 + frl-proto 62 + frl-service 14 + frl-transport 32（6 ignored）+ frlc 46 全过；外壳内联脚本 `node` 语法校验通过。
-- 未做浏览器实测（Playwright 按约定不自动安装）；既有 `tests/ui/sdui.spec.ts` 隧道用例按按钮文案定位，不受按钮移至页脚影响。
+- 单测：`tunnels` 创建（排除 `rate_kbps` / `max_conns`）、编辑（排除 `enabled`、保留限额与页脚）、来源限制（无 grid / span、页脚取消 / 保存）；`endpoints`、`clients::policy_form_submits_all_fields_via_event_mode` 补页脚断言；`shell_provides_clipboard_fallback_for_http_admin` 锚定剪贴板回退。
+- 门禁：fmt / clippy 通过，`cargo test --all` 全过（frl 322、frl-proto 62、frl-service 14、frl-transport 32 含 6 ignored、frlc 46），外壳内联脚本 `node` 语法通过；未做浏览器实测（既有 UI 用例按按钮文案定位，不受页脚移动影响）。
 
 ## 19. 2026-12-19：列表工具栏去统计摘要 + 隧道列修改按钮改图标
 
 - **去统计摘要**：移除全部列表页工具栏的摘要节点（`clientsSummary` / `tunnelsSummary` / `endpointsSummary` /
   `logsSummary` / `auditSummary` / `apiTokensSummary` 与快照的 `N 条 · 当前 #X`），外壳同步删六个 helper；
   工具栏只留「刷新 · 导出 CSV / 新建」等动作按钮（仍右对齐）。
-- **修改按钮改图标**：`tunnels.rs::cell_with_edit` 改用 `row_button(...).prop("icon", "mdi-pencil")`
-  （`text` 作 `aria-label`），外层包 `tooltip`（「修改来源限制」/「修改定时规则」）；省出的宽度给摘要
-  （来源限制 120→140px、定时 156→172px），列宽不变；`testId` 保留。
-- 单测：工具栏长度与索引断言改为「刷新 + 创建/导出」；`cell_edit_layer` 改取 `tooltip.content.body[0]`
-  并断言图标与 tooltip 文案。
+- **修改按钮改图标**：`tunnels.rs::cell_with_edit` 改用 `row_button(...).prop("icon", "mdi-pencil")`（`text` 作 `aria-label`），外层包 `tooltip`（「修改来源限制」/「修改定时规则」）；省出的宽度给摘要（来源限制 120→140px、定时 156→172px），列宽不变，`testId` 保留。
+- 单测：工具栏长度与索引断言改为「刷新 + 创建/导出」；`cell_edit_layer` 改取 `tooltip.content.body[0]` 并断言图标与 tooltip 文案。
 
 ## 20. 上游 1.9.7 / 1.9.8 升级与外壳精简（2026-12-22）
 
-- **同步**：1.9.6 → 1.9.8，`VENDOR_CACHE_KEY = "1.9.8"`；1.9.7 图标 83 → 85、`props.items` 迁入节点数据域（`dataExp.items` / `data.items` / `source`，新增 `page_schemas_do_not_use_legacy_props_items`）；1.9.8 新增 `tree-view` / `bulkActionsVisibleOn` / `selectable`，无破坏性迁移。
-- **外壳 558 → 276 行**：流量图 / 运行时长 / 定时摘要 / 日志结果改服务端 Schema；`/api/stats/traffic` 补零并给 `ts_ms` / `totals`；收回导出 / 剪贴板补丁，仅留 9 个 helper 与请求适配。见 `docs/changes/2026-12-22.md`。
+- **同步**：1.9.6 → 1.9.8，`VENDOR_CACHE_KEY = "1.9.8"`；1.9.7 图标 83 → 85、`props.items` 迁入节点数据域（`dataExp.items` / `data.items` / `source`，单测 `page_schemas_do_not_use_legacy_props_items` 防回流）；1.9.8 新增 `tree-view` / `bulkActionsVisibleOn` / `selectable`，无破坏性迁移。当时按版本目录落盘，现行已平铺（见 §22）。
+- **外壳 558 → 276 行**：流量图 / 运行时长 / 定时摘要 / 日志结果改服务端 Schema；`/api/stats/traffic` 补零并给 `ts_ms` / `totals`；收回导出 / 剪贴板补丁，仅留 9 个 helper 与请求适配（见 `docs/changes/2026-12-22.md`）。
 
 ## 21. 上游 1.9.9–1.9.11 升级：外壳 116 行（2026-12-23）
 
-- **同步**：1.9.8 → 1.9.11，`VENDOR_CACHE_KEY = "1.9.11"`；落地默认请求结构化错误、`bytes` / `ago`、`ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_JOIN` / `SPLIT` 选项、`assetVersion` 自动继承、主题预设；移除 `loop` / `service`（未使用）。见 16 册 §5.1。
-- **外壳 276 → 116 行**：删 8 个展示 helper、`requestWithMessage` / `platform`、显式 `css` 与 Pack 版本、`dark` 重复块；只留会话检查、`peerIp`、`preset: "dark"` 扁平令牌与一次 `embed`；页面改用内置过滤器 / 表达式，表单去掉静态 `errorMessage`；`switch` 去 `hint`、`persistentHint` 限 9 个文本族、`confirm` 配色改 `info`。
-- **校验**：上游 MCP `validateSchema(strict: true)` 12 份 Schema 全 OK（issues=0）；`cargo test --all` 526 passed；见 `docs/changes/2026-12-23.md`。
+- **同步**：1.9.8 → 1.9.11，`VENDOR_CACHE_KEY = "1.9.11"`；落地默认请求结构化错误、`bytes` / `ago`、`ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_JOIN` / `SPLIT`、`assetVersion` 自动继承、主题预设；移除未使用的 `loop` / `service`。见 16 册 §5.1。
+- **外壳 276 → 116 行**：删 8 个展示 helper、`requestWithMessage` / `platform`、显式 `css` 与 Pack 版本；页面改用内置过滤器 / 表达式；`switch` 去 `hint`、`persistentHint` 限 9 个文本族、`confirm` 配色改 `info`。校验：MCP 12 份 Schema 全 OK、`cargo test --all` 526 passed（`docs/changes/2026-12-23.md`）。
+
+## 22. 上游 1.9.12–1.9.16 升级（2026-12-25）
+
+- **同步**：1.9.11 → 1.9.16，`VENDOR_CACHE_KEY = "1.9.16"`，`@budding/kernel 1.5.0 → 1.5.2`；本仓库外壳与页面 Schema 无需改动：1.9.12 调整 `createUi().setup` 的呈现壳装配（`page` / `embed` 行为不变），1.9.13–1.9.15 为未使用的 `transfer` / `tree-view` 增强，1.9.16 升级 vue / vuetify / office Pack 并修正日期控件 ARIA（无 Schema 字段变化）。
+- **产物**：`assets/ui-vendor/` 平铺、只留当前一份（旧版本目录已删），原地覆盖为 1.9.16 的 8 个上游文件 + 重算 `SHA256SUMS`：`budding.js` 1 221 038 B、`budding.css` 620 497 B、图标 3 件（json 仅 version 变，85 字形）、`packs/echarts.mjs` 837 330 B（manifest 同步）、`README.txt`。
+- **校验**：上游 MCP `validateSchema(strict: true)` 12 份（外壳、登录页与十个页面）全 `ok: true`、`issues = []`、`catalogVersion = "1.9.16"`；门禁见 `docs/changes/2026-12-25.md`。

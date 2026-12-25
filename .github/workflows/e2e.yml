@@ -163,8 +163,9 @@ jobs:
           path: tests/e2e/out/
           if-no-files-found: ignore
 
-  # 管理面是单文件内嵌 HTML，没有前端构建链，也没有任何浏览器级用例：
-  # 表单字段改名、按钮 id 变动、接口字段改结构都只能靠人点。这里用 Playwright 跑最小闭环。
+  # 管理面是 Schema 驱动 SDUI（外壳与 Budding 运行时编译期嵌入，无 Node 构建链），
+  # 但页面结构由服务端生成、交互依赖浏览器：表单字段改名、按钮 id 变动、接口字段改结构
+  # 都只能靠浏览器级用例兜住。这里用 Playwright 跑最小闭环。
   ui:
     name: 管理面 UI 冒烟（Playwright）
     runs-on: ubuntu-latest

@@ -141,7 +141,7 @@ tests/e2e/tcp-e2e.sh             # 端到端（需先构建；CARRIER=wss 换接
 
 CI 见 `.github/workflows/gate.yml`（可复用门禁：fmt / clippy / ubuntu+windows 测试 / MSRV / e2e 脚本语法），
 `ci.yml` 在 push / PR 上调用它，另加双平台构建（ubuntu + windows；macOS 暂时关闭）与容器镜像 `<前缀>/v1/healthz`（Bearer）冒烟；`e2e.yml` 在 PR 上跑最小子集
-（`tls` 转发 + SNI/ACL + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 11 个专项脚本），也可手动指定承载。
+（`tls` 转发 + SNI/ACL + Windows 最小集 + UI 冒烟），每日 UTC 18:00 跑全量（4 种承载 + 12 个专项脚本），也可手动指定承载。
 `geoip.yml` 每周抓取并校验 DB-IP Lite，提前发现上游变更。
 打 `v*` 标签触发 `.github/workflows/release.yml`（先过同一门禁）产出 3 份压缩包与 `SHA256SUMS`：
 Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好，要求目标机 glibc 不低于构建机）
@@ -174,10 +174,11 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 
 ## 状态
 
-当前版本 `0.1.21`（2026-12-23）：M0–M9 已完成并通过验收，`0.1.x` 已发布三平台发行包
-（Linux gnu / musl + Windows）。管理面为 Schema 驱动 SDUI（经典单文件页已移除）；
-已支持 TCP / UDP / SNI / 域名隧道、IPv6 双栈监听、定时开关、来源 IP 与国家黑白名单、拒绝连接日志、配置快照与回滚、
-客户端策略与多方式接入点，以及 Bearer API 令牌保护的 `/v1/*` 对外运维接口。
+当前版本 `0.1.22`（2026-12-25）：M0–M9 已完成并通过验收，`0.1.x` 已发布三平台发行包
+（Linux gnu / musl + Windows）。管理面为 Schema 驱动 SDUI（经典单文件页已移除，现十一页，
+含流量统计与自适应单位）；已支持 TCP / UDP / SNI / 域名隧道、IPv6 双栈监听、定时开关、
+来源 IP 与国家黑白名单、拒绝连接日志、配置快照与回滚、客户端策略与多方式接入点，
+以及 Bearer API 令牌保护的 `/v1/*` 对外运维接口。
 
 后续排期见 [后续工作清单](docs/next-steps.md)，逐日改动见 [docs/changes/](docs/changes/)。
 

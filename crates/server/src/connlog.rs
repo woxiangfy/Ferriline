@@ -3,8 +3,8 @@
 //! 数据面每条连接结束都会产生一条记录；直接同步写库会把 SQLite 变成吞吐瓶颈，
 //! 因此走「有界通道 + 批量提交」：每 200 条或每 500ms 落一次，满了就丢并计入
 //! `frl_connlog_dropped_total`，绝不阻塞转发路径。存储边界由两道闸控制：
-//! `log_retention_days`（默认 3 天）与 `log_max_rows`（默认 200 万行，0 为不限），
-//! 分批删除后做一次 WAL checkpoint。
+//! `log_retention_days`（默认 3 天）与 `log_max_rows`（默认 200 万行，0 为不限）；
+//! 分批删除由后台维护任务统一调度（`maintenance.rs`），本模块提供 [`prune_expired`]。
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -20,8 +20,6 @@ const QUEUE_CAPACITY: usize = 8192;
 const BATCH_MAX: usize = 200;
 /// 刷盘最长间隔
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
-/// 保留期清理间隔
-const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 /// 队列满告警的最小间隔：高连接率下逐条 warn 会自己把日志打爆
 const DROP_WARN_INTERVAL_MS: i64 = 10_000;
 /// 上一次「队列满」告警的时间戳
@@ -43,14 +41,10 @@ pub struct ConnLogger {
 }
 
 impl ConnLogger {
-    /// 启动批量刷盘任务
-    ///
-    /// 清理单独一个任务：数百万行的分批删除 + checkpoint 可能持续数秒，
-    /// 放在刷盘循环里会让 `rx.recv()` 长时间得不到轮询，队列一满就开始丢日志。
+    /// 启动批量刷盘任务（清理另由 `maintenance` 调度，避免挤占 `rx.recv()` 轮询）
     pub fn start(store: Store, cancel: CancellationToken) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(writer_loop(store.clone(), rx, cancel.clone()));
-        tokio::spawn(prune_loop(store, cancel));
+        tokio::spawn(writer_loop(store, rx, cancel));
         Self { tx }
     }
 
@@ -137,18 +131,6 @@ fn drain(rx: &mut mpsc::Receiver<ConnLogEntry>, buffer: &mut Vec<ConnLogEntry>) 
     }
 }
 
-/// 定期清理（时间保留期 + 行数上限 + 审计 + 快照），与刷盘解耦
-async fn prune_loop(store: Store, cancel: CancellationToken) {
-    let mut ticker = tokio::time::interval(PRUNE_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = ticker.tick() => prune(&store).await,
-        }
-    }
-}
-
 /// 写一批；失败只记日志，丢弃本批（连接日志不应反过来拖垮数据面）
 async fn flush(store: &Store, buffer: &mut Vec<ConnLogEntry>) {
     if buffer.is_empty() {
@@ -160,7 +142,11 @@ async fn flush(store: &Store, buffer: &mut Vec<ConnLogEntry>) {
     }
 }
 
-async fn prune(store: &Store) {
+/// 清理（时间保留期 + 行数上限 + 审计 + 快照），与刷盘解耦；返回是否有行被删除
+///
+/// checkpoint 由调用方统一执行。保留期读取失败或 `<= 0` 时整体跳过（含审计与快照），
+/// 保持原有语义。
+pub(crate) async fn prune_expired(store: &Store) -> bool {
     let days = match store
         .setting_i64("log_retention_days", DEFAULT_RETENTION_DAYS)
         .await
@@ -168,11 +154,11 @@ async fn prune(store: &Store) {
         Ok(days) => days,
         Err(err) => {
             tracing::debug!(error = %err, "读取日志保留期失败，跳过清理");
-            return;
+            return false;
         }
     };
     if days <= 0 {
-        return;
+        return false;
     }
     let before = now_ms() - days * 86_400 * 1000;
     let mut pruned = false;
@@ -235,10 +221,7 @@ async fn prune(store: &Store) {
         Err(err) => tracing::warn!(error = %err, "清理配置快照失败"),
     }
 
-    // 发生过删除才做 checkpoint：WAL 只增不减会把磁盘吃满，而这里正是回收时机
-    if pruned && let Err(err) = store.wal_checkpoint().await {
-        tracing::debug!(error = %err, "WAL checkpoint 失败（不影响清理结果）");
-    }
+    pruned
 }
 
 #[cfg(test)]

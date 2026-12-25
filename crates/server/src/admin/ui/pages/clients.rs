@@ -24,8 +24,8 @@ use super::super::parts::{
     button, carrier_labels, chain_button, clip, clip_mono, clip_muted_if, close, code_block,
     confirm, dialog, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half,
     method_list_expr, mono, muted_if, persistent, property, query_table, refresh_button,
-    row_actions, row_button, search_field, search_panel, stack_w, status, tile_actions,
-    tile_button,
+    reload_button, row_actions, row_button, search_field, search_panel, stack_w, status,
+    tile_actions, tile_button,
 };
 
 /// 接入方式列 / 抽屉字段：在线时多路并排，离线时回退最近一次接入方式
@@ -610,6 +610,7 @@ fn policy_form(ctx: &UiCtx) -> Node {
 /// 初始筛选（`props.data`）把「客户端」预填成这台机器——与表头筛选是同一个内核能力，
 /// 不需要新接口；清空该字段就能看全部。
 fn detail_action(ctx: &UiCtx) -> Value {
+    const TABLE_ID: &str = "clients-detail-tunnels-table";
     let columns = json!([
         {
             "key": "name",
@@ -659,21 +660,22 @@ fn detail_action(ctx: &UiCtx) -> Value {
                     "title",
                     "${record.local ? '服务端自身' : record.name} 的隧道",
                 )
-                // 抽屉里的表保留定时刷新：`refreshPage` 只重建页面节点，**不会**重新拉取
-                // 抽屉卡片自己的 source（浏览器实测：新建的行在刷新后仍不出现）
+                .body([query_table(
+                    columns,
+                    Some("还没有任何隧道"),
+                    vec![reload_button(TABLE_ID)],
+                )
+                // 只看这台机器名下的隧道：`/api/tunnels` 没有 client_id 查询参数（拍板不加），
+                // 在数据源响应适配里按 `record.id` 过滤（`WHERE` 内置表达式）。source 挂表格
+                // 自身，手动刷新走节点 `id` 的 `reload` 指令（不自刷新）。
                 .source_with(json!({
                     "url": ctx.url("/api/tunnels"),
-                    "autoRefresh": 10_000,
+                    "responseAdaptor": "${WHERE(data, 'client_id', record.id)}",
                 }))
-                .body([query_table(columns, Some("还没有任何隧道"), vec![])
-                    // 只看这台机器名下的隧道：`WHERE` 按 `client_id` 本地过滤（`/api/tunnels` 没有
-                    // client_id 查询参数，拍板不加）。source 与 items **不能**写在同一个
-                    // 表格节点上（1.9.5 契约 `SOURCE_ITEMS_IGNORED`：source 优先、items
-                    // 被忽略），source 挂 card、items 挂表格正是框架推荐结构。
-                    .data_exp_items("${WHERE(items, 'client_id', record.id)}")
-                    .prop("rowKey", "id")
-                    .prop("density", "compact")
-                    .test_id("clients-detail-tunnels")]),
+                .id(TABLE_ID)
+                .prop("rowKey", "id")
+                .prop("density", "compact")
+                .test_id("clients-detail-tunnels")]),
         ],
         vec![],
     )
@@ -1050,7 +1052,8 @@ mod tests {
         let drawer = cell_action(&schema, "tunnels", 0);
         assert_eq!(drawer["type"], "drawer");
         let card = &drawer["content"]["body"][0];
-        assert_eq!(card["source"]["url"], "/api/tunnels");
+        let table = &card["body"][0];
+        assert_eq!(table["source"]["url"], "/api/tunnels");
     }
 
     /// 名称列：普通客户端点击名称弹出改名弹窗（单层收尾）；内置归属是纯文本
@@ -1231,7 +1234,8 @@ mod tests {
         assert_eq!(footer[1]["action"]["type"], "submit");
     }
 
-    /// 隧道抽屉：全量隧道表 + 预填「客户端」筛选（本轮拍板：不加 client_id 查询参数）
+    /// 隧道抽屉：表格自身取数 + 响应适配按客户端过滤 + 工具栏手动刷新
+    /// （`/api/tunnels` 没有 client_id 查询参数，本轮拍板不加）
     #[test]
     fn detail_drawer_prefills_the_client_filter_instead_of_a_query_param() {
         // 入口在「隧道」列的数量上，不占用操作列
@@ -1239,18 +1243,27 @@ mod tests {
         let action = cell_action(&schema, "tunnels", 0);
         assert_eq!(action["type"], "drawer");
         let card = &action["content"]["body"][0];
-        assert_eq!(card["source"]["url"], "/api/tunnels");
-        assert!(
-            card["source"]["autoRefresh"].as_u64().unwrap() > 0,
-            "抽屉列表要自刷新（refreshPage 不会重拉抽屉 source）"
-        );
+        // 抽屉不再自刷新，source 下沉到表格节点以便用 `id` + `reload` 手动刷新
+        assert!(card.get("source").is_none());
         let table = &card["body"][0];
         assert_eq!(table["type"], "query-table");
-        // 本地过滤走内置 `WHERE`（`/api/tunnels` 没有 client_id 查询参数，拍板不加）
+        assert_eq!(table["id"], "clients-detail-tunnels-table");
+        assert_eq!(table["source"]["url"], "/api/tunnels");
+        assert!(table["source"].get("autoRefresh").is_none());
+        // 本地过滤走响应适配里的内置 `WHERE`（`/api/tunnels` 没有 client_id 查询参数）
         assert_eq!(
-            table["dataExp"]["items"],
-            "${WHERE(items, 'client_id', record.id)}"
+            table["source"]["responseAdaptor"],
+            "${WHERE(data, 'client_id', record.id)}"
         );
+        assert!(table.get("dataExp").is_none());
+        let toolbar = table["content"]["toolbar"].as_array().unwrap();
+        assert_eq!(toolbar.len(), 1);
+        assert_eq!(toolbar[0]["props"]["text"], "刷新");
+        assert_eq!(
+            toolbar[0]["action"]["props"]["component"],
+            "clients-detail-tunnels-table"
+        );
+        assert_eq!(toolbar[0]["action"]["props"]["command"], "reload");
         // 表头筛选在 1.9.5 修复（抽屉内带筛选列 Esc 失效）后加回：协议 / 状态漏斗 +
         // 隧道名放大镜
         let cols = table["props"]["columns"].as_array().unwrap();
