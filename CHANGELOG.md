@@ -4,6 +4,44 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.22] - 2026-12-25
+
+### 新增
+
+- 管理面新增「流量」页（菜单位于「总览」之后）：1 小时 / 6 小时 / 24 小时 / 7 天 / 30 天 / 90 天 / 1 年
+  范围预设 + 隧道筛选；`GET /api/stats/traffic` 响应追加 `axis`（`unit` / `divisor` / `max`，按窗口
+  峰值选 B / KiB / MiB … PiB，空窗口为 B / 1 KiB）与每个点的 `bytes_in_scaled` / `bytes_out_scaled`；
+  总览流量曲线同步改用自适应纵轴并新增「查看流量详情」入口。
+- 管理面内嵌 Budding 运行时 1.9.11 → 1.9.16（`VENDOR_CACHE_KEY = "1.9.16"`）；`assets/ui-vendor/`
+  改为平铺、只留当前一份（不再按版本号建目录，旧 `1.9.7/`、`1.9.8/`、`1.9.11/` 目录已删除），
+  升级时原地覆盖 8 个上游文件并重算 `SHA256SUMS`。1.9.12–1.9.16 无 Schema 字段 / 动作 / 指令 /
+  公共导出破坏性变化。
+
+### 变更
+
+- 后台维护任务统一（`maintenance.rs`）：原流量聚合 / 连接日志 / 滥用状态三个 600s 清理循环合并为
+  单任务串行执行（首轮延迟 180s，之后每 600s 一轮），整轮删到行才做一次 `wal_checkpoint(TRUNCATE)`；
+  常驻周期任务 9 → 7，日志文案、保留期默认值与 `frl stats purge` 入口不变。
+- 全站取消管理面自动刷新（`autoRefresh`）：总览 / 安全策略 / 设置页头新增「刷新」；抽屉表格把
+  `source` 下沉到表格节点，改用节点 `id` + `invoke reload` 手动刷新；顶栏只保留「退出」，不再显示
+  当前用户。
+- 管理面安全加固：内部错误（500）不再回显 SQLite / serde 等细节；前缀内全部响应统一加 CSP
+  （脚本仅同源 + 每请求随机 nonce，样式允许内联）、`X-Content-Type-Options: nosniff`、
+  `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`，TLS 下追加 HSTS，`/api/*` 与 `/v1/*`
+  未显式声明缓存时默认 `Cache-Control: no-store`；改口令成功后保留当前会话、注销其余会话；
+  登录失败审计用户名截断到 64 字符；用户名错误同样执行一次 Argon2 校验。
+- 文档与代码注释一致性整理：同步保留期 / 手动刷新 / CSP / Budding 平铺 / 十一页 / 设置项 15 项等
+  现状口径，补全 e2e 脚本清单，清理失效的审查章节引用；超限分册压缩回体积红线内。
+
+### 兼容性
+
+- 无新增迁移、无协议 / wire / CLI / 配置变更；`/api/stats/traffic` 仅追加 `axis` 与 `*_scaled`
+  字段，旧字段语义不变；`/api/auth/password` 成功后其他已登录会话立即失效；管理面响应新增安全头
+  （反向代理不要改写管理面 HTML，否则每请求 nonce 失效）；管理面运行时随二进制内置升级，无前端
+  构建步骤。
+  测试基线：543 passed / 6 ignored（Windows；frl 369、frl-proto 64、frl-service 14、
+  frl-transport 46、frlc 50；Linux 侧计数以 CI 为准）。
+
 ## [0.1.21] - 2026-12-23
 
 ### 新增
