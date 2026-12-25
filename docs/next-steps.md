@@ -12,7 +12,8 @@
 > 带短 commit、`upgrade-e2e.sh`）、`frl schedule` CLI 与 `schedule-e2e.sh`、UDP / 域名端口
 > 崩溃自愈、`tls.min_version` 按预设收紧、IPv6 双栈监听（F3）均已完成。CI 门禁与每日全量
 > e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿；测试基线 543 passed / 6 ignored
-> （Windows：frl 369、frl-proto 64、frl-service 14、frl-transport 46、frlc 50），Linux 侧计数以 CI 为准。
+> （Windows：frl 369、frl-proto 64、frl-service 14、frl-transport 46、frlc 50），Linux CI
+> 545 passed / 6 ignored（frl 370、frl-proto 64、frl-service 15、frl-transport 46、frlc 50）。
 
 ## 0. 级别与结论
 

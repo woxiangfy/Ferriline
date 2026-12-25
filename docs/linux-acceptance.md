@@ -188,3 +188,41 @@
 
 `0.1.21` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.20` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.22（2026-12-25）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.22`（`Cargo.toml` workspace version 0.1.22，测试基线 543 passed / 6 ignored
+  （Windows）；Linux 门禁 545 passed / 6 ignored：frl 370、frl-proto 64、frl-service 15、
+  frl-transport 46（另有 6 ignored）、frlc 50）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `3a3e90e`：fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `51783423574` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `51783423710` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版改动集中在服务端后台任务（流量聚合 / 连接日志 / 滥用状态清理合并为 `maintenance.rs`
+  单任务串行 + 整轮一次 `wal_checkpoint(TRUNCATE)`）、管理面（新增「流量」页与自适应 IEC 纵轴、
+  全站取消 `autoRefresh`、内部错误脱敏 / CSP 与安全响应头 / 改口令注销其他会话、Budding 1.9.16
+  平铺内嵌）与文档注释口径同步；无新增迁移、无协议 / wire / CLI / 配置变更，
+  `GET /api/stats/traffic` 仅追加 `axis` 与点上 `*_scaled` 字段，因此未单独触发手动全量 E2E
+  （由每日全量与 CI 的 UI 冒烟覆盖）。
+
+### 产物
+
+- `frl-0.1.22-x86_64-unknown-linux-gnu.tar.gz`（15,272,420 B）
+- `frl-0.1.22-x86_64-unknown-linux-musl.tar.gz`（15,472,527 B）
+- `frl-0.1.22-x86_64-pc-windows-msvc.tar.gz`（15,484,188 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.22` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.21` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
