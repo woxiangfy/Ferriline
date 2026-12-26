@@ -31,6 +31,7 @@
 | [19-domain-tunnel.md](implementation-plan/19-domain-tunnel.md) | 第七梯队：**域名隧道**——一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中/非所选协议直接断开；复用 `kind='sni'` + 新增 `protocol`（tls/http/both），80/443 不特殊处理、新建默认 both、不做通配符 | 做「按域名匹配 / 隐藏入口 / 域名白名单」前读（**已实施**，2026-12-15，迁移 0005、bundle v10，ADR-019） |
 | [20-api-token.md](implementation-plan/20-api-token.md) | **API 令牌（F4）**：Web 管理端（Cookie+CSRF，`/api/*`）与对外接口（仅 Bearer，`<prefix>/v1/*`）路径与鉴权完全隔离；`api_tokens` 表（只存 SHA-256）、scope、过期/吊销、审计；`/healthz`、`/readyz`、`/metrics` 三个免鉴权端点迁入 `/v1/*`；接受明文、不绑 IP | 动管理面鉴权 / 新增对外 API / 发布管理面公网访问前读（**已实施**：第一阶段 2026-12-17，迁移 0006；第二阶段运维接口 2026-12-19 落地，含隧道读/启停/来源名单、连接与审计日志、全局国家名单） |
 | [21-background-maintenance.md](implementation-plan/21-background-maintenance.md) | 后台维护任务统一（方案 A）：把流量聚合 / 连接日志 / 滥用状态三个 600s 清理循环合并为单任务串行执行，一轮最多一次 WAL checkpoint，首轮延迟 180s；不改 wire / 迁移 / 设置 / UI / 客户端；明确不做「负载过高跳过」与「指定时刻清理」，并说明与隧道定时开关只在同一 Tokio Runtime、不共用调度器 | 动后台清理 / 保留期 / 新增周期任务 / 评估清理是否影响性能前读（**已实施**，2026-12-24） |
+| [22-client-multi-session.md](implementation-plan/22-client-multi-session.md) | 客户端多会话（`[[server]].sessions`，默认 1、1..=16）：客户端同服务器同传输族并行开 N 条会话；服务端设置项 `max_sessions_per_client`（默认 CPU 核数、≤8；可配 1..=16，默认仍封顶 8）经 `HelloAck.max_sessions` 通告，按 `(传输族, slot)` 顶替、超限非致命 `LimitExceeded`、`data_plane=round_robin` 轮转新流；`Hello.slot` / `HelloAck.max_sessions` 可选字段（不升 `PROTO_VER`，缺省 0=旧端）与旧端兼容矩阵 | 评估单客户端吞吐上限 / 改多会话注册与选路前读（**设计稿，未实施**，2026-12-26，含可配上限 1..=16；三轮审查补 `known_max` 降界、单探测槽位、槽位 0 门闩） |
 
 > 03 / 13 / 15 / 16 / 17 / 18 册因超过 30KB / 500 行红线已拆为同名目录，原 `.md` 为导航索引（含分册表与阅读顺序）；其余分册为单文件。
 
@@ -48,5 +49,6 @@
 10. `18` 是管理面**交互对齐轮（二）**及后续内核升级的实现记录：逐页截图对照经典页找退步并修（深色主题、页头主操作、行操作抽屉、列表筛选、表格列宽、表单初值与常显说明、快照差异与回滚），并记下各轮核实的 Budding 1.9.4–1.9.16 行为与升级记录（§20–§22）——写 Schema 字段前先读它，能省掉一轮「为什么没生效」。
 11. `19` 是**域名隧道**的实现记录（**已实施**，2026-12-15，ADR-019，迁移 0005、bundle v10）：一条隧道绑定一个域名，HTTPS 按 SNI、HTTP 按 Host，命中原样转发、未命中直接断开；复用 `kind='sni'` + 新增 `protocol` 列。五项决策已全部拍板（80/443 不特殊处理、新建默认 both、未命中直接断开、通配符本轮不做、协议创建后可 PATCH 修改）；实现记录见该册 §12，后续方向见该册 §11。注意未命中没有隧道归属，不入拒绝日志、只计数——别按「可选入表」设计。
 12. `21` 是**后台维护任务统一**的设计与实现记录（**已实施**，2026-12-24）：三个 600s 清理循环（原 `traffic::prune_loop` / `connlog::prune_loop` / `bridge` 内联 abuse 清理）合并为 `maintenance.rs` 单任务串行执行，统一一次 `wal_checkpoint`，首轮延迟 180s；同时定下「不做负载阈值跳过、不做指定时刻清理」的取舍与理由。
+13. `22` 是**客户端多会话**的设计稿（**未实施**，2026-12-26）：`[[server]].sessions`（默认 1、每传输族、1..=16）；服务端设置项 `max_sessions_per_client`（默认 `min(CPU 核数, 8)`、1..=16、默认仍封顶 8、握手直读 DB 热生效，`HelloAck.max_sessions` 缺省 0=旧服务端）、超限非致命 `LimitExceeded`（客户端 `SlotLimited`，族级 `known_max` 由被拒槽位降界、仅 `slot == known_max` 300s 慢探测、槽位 >0 拨号需槽位 0 在线，不用 `ProtocolMismatch`）、顶替键 `(实际承载族, slot)`、调小不踢存量、`open_tunnel_stream` 重试 `min(3, 可用会话数)`、`AddressPolicy` 事件按地址级计数、`Unauthorized`/`Incompatible` 取消同族全部槽位；多会话收益只在 `data_plane=round_robin` 下成立，默认 `primary_backup` 时其余会话只是热备。
 
 相关文档：[里程碑验收手册](milestone-acceptance.md)、[审查与遗留清单](full-review.md)、[M8 压测结果](stress-test-m8.txt)。
