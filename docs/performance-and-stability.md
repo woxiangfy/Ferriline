@@ -150,13 +150,22 @@
   `StreamHead::decode` / `decode_udp_len`），+3 个用例（frl-proto 67 → 70，总量
   574 → 577 passed / 6 ignored），总耗时 < 10ms。价值是锁定解码契约与防回归，不替代 §3.3 的
   `cargo-fuzz`。
+- **2026-12-27 连接日志丢失加固（`docs/changes/2026-12-27.md`，23 册）**：`denied / failed / ok` 三通道有界队列
+  （4096 / 2048 / 8192）各自头丢保留最新；全路径丢弃计数 3×3（保留 `frl_connlog_dropped_total`，新增
+  `frl_connlog_dropped_reason_total{class,reason}`）；批写失败只丢单通道单批，关停按 200 条逐通道分块
+  （修整队单条 INSERT 超 SQLite 32,766 变量上限）；`Store::insert_audit` 单点计 `frl_audit_write_failed_total`，
+  调度器审计失败不再误记调度失败或退避 30s。验证：Windows 586 passed / 7 ignored、Linux 588 passed / 7 ignored；
+  写入基准（`#[ignore]`，debug 测试构建，200 条/批 × 1000 批，另计 50 批热身；环境与 commit 见 23 册 §9）：
+  Windows 本机（Win10 / i7-11700 / 4 逻辑核 / 9.3 GiB）纯写 87,691 rows/s（p99 7.091 ms）/ 混 10ms 审计
+  56,779 rows/s；Linux 固定 VM（Debian 13 / 4 vCPU / 3.8 GiB）纯写 252,953 rows/s（p99 1.383 ms）/ 混审计 250,651 rows/s。
 - **验证口径**：本地只跑 `cargo fmt` / `clippy` / `test`，不在本地起常驻服务或跑压测；Linux 侧在固定
-  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 577 passed / 6 ignored，Linux 576 passed / 6 ignored（多 2 条 Unix 专属用例）。
+  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 586 passed / 7 ignored，Linux 588 passed / 7 ignored（多 2 条 Unix 专属用例）。
 
 ### 4.2 待评估 / 待决策
 
-1. **连接日志采样口径（产品/审计决策）**：高建连速率下队列满即丢（已有计数指标）；是否改为采样、
-   哪些事件必须必达需先定口径。
+1. **连接日志采样口径（产品/审计决策，基于 2026-12-27 落地后的写入基线再定）**：高建连速率下队列满
+   即丢（已有全路径分类计数指标）；是否改为采样、哪些事件必须必达需先定口径。23 册已把「丢的是哪类、
+   为什么丢」变成可观测并给出写入速率基准（debug 测试构建），是定口径的前置输入，不替它做决定。
 2. **多进程 / `SO_REUSEPORT` 分片**、**单会话内部并行度（会话内多 driver）**：先明确目标规模
    （万级还是十万级并发）再决定；改协议与 yamux 封装风险高。
 

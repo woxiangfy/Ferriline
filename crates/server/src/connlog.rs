@@ -1,29 +1,39 @@
 //! 连接日志批量落盘。
 //!
 //! 数据面每条连接结束都会产生一条记录；直接同步写库会把 SQLite 变成吞吐瓶颈，
-//! 因此走「有界通道 + 批量提交」：每 200 条或每 500ms 落一次，满了就丢并计入
-//! `frl_connlog_dropped_total`，绝不阻塞转发路径。存储边界由两道闸控制：
+//! 因此走「三通道有界队列 + 批量提交」：按 `denied / failed / ok` 分道、各自容量与
+//! 头丢（满时丢最旧、保留最近现场），每 200 条或每 500ms 落盘。所有未入库路径
+//! （队列满 / 写任务已退出 / 写库失败）按类别与原因计入 `frl_connlog_dropped_*`，
+//! 绝不阻塞转发路径。存储边界由两道闸控制：
 //! `log_retention_days`（默认 3 天）与 `log_max_rows`（默认 200 万行，0 为不限）；
 //! 分批删除由后台维护任务统一调度（`maintenance.rs`），本模块提供 [`prune_expired`]。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{ConnLogEntry, Store, now_ms};
+use crate::metrics::{ConnLogClass, ConnLogDropReason};
+use crate::store::{ConnLogEntry, STAGE_DENIED, Store, now_ms};
 
-/// 通道容量：突发流量下允许积压的条数
-const QUEUE_CAPACITY: usize = 8192;
-/// 单批最多写入条数
+/// 三通道容量：`denied / failed / ok`
+const CAPACITY_DENIED: usize = 4096;
+const CAPACITY_FAILED: usize = 2048;
+const CAPACITY_OK: usize = 8192;
+const CAPACITIES: [usize; 3] = [CAPACITY_DENIED, CAPACITY_FAILED, CAPACITY_OK];
+/// 单批最多写入条数（200 行 × 9 列 = 1,800 个绑定参数，远低于 SQLite 上限）
 const BATCH_MAX: usize = 200;
 /// 刷盘最长间隔
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
-/// 队列满告警的最小间隔：高连接率下逐条 warn 会自己把日志打爆
-const DROP_WARN_INTERVAL_MS: i64 = 10_000;
-/// 上一次「队列满」告警的时间戳
-static LAST_DROP_WARN_MS: AtomicI64 = AtomicI64::new(0);
+/// 同类告警的最小间隔：逐条 warn 会把日志打爆，反而放大拥塞
+const WARN_INTERVAL_MS: i64 = 10_000;
+/// 每类最近一次「队列满」告警的时间戳（按类隔离，避免一类刷屏压掉别类首报）
+static LAST_QUEUE_FULL_WARN_MS: [AtomicI64; 3] = [const { AtomicI64::new(0) }; 3];
+/// 每类最近一次「写库失败」告警的时间戳
+static LAST_WRITE_FAILED_WARN_MS: [AtomicI64; 3] = [const { AtomicI64::new(0) }; 3];
 /// 保留期默认天数
 ///
 /// 连接日志是「每连接一行」，体积由连接速率决定而非天数；3 天足以覆盖排障窗口，
@@ -34,111 +44,293 @@ const DEFAULT_MAX_ROWS: i64 = 2_000_000;
 /// 审计保留期（设计文档 8.8：180 天，不受连接日志保留期影响）
 const AUDIT_RETENTION_DAYS: i64 = 180;
 
-/// 连接日志写入句柄（克隆共享同一个通道）
-#[derive(Clone)]
-pub struct ConnLogger {
-    tx: mpsc::Sender<ConnLogEntry>,
+/// 单通道状态：`closed` 与入队必须在同一把锁内检查/修改
+struct ChannelState {
+    closed: bool,
+    queue: VecDeque<ConnLogEntry>,
 }
 
-impl ConnLogger {
-    /// 启动批量刷盘任务（清理另由 `maintenance` 调度，避免挤占 `rx.recv()` 轮询）
-    pub fn start(store: Store, cancel: CancellationToken) -> Self {
-        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(writer_loop(store, rx, cancel));
-        Self { tx }
+/// 一个类别的有界队列
+struct Channel {
+    cap: usize,
+    /// 达到该长度即唤醒写任务（生产为 200；小容量测试为 min(200, cap)）
+    threshold: usize,
+    state: Mutex<ChannelState>,
+}
+
+impl Channel {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            threshold: BATCH_MAX.min(cap.max(1)),
+            state: Mutex::new(ChannelState {
+                closed: false,
+                queue: VecDeque::with_capacity(cap),
+            }),
+        }
     }
 
-    /// 记录一条连接日志；队列满时丢弃（计数 + 限频告警，不影响转发）
-    pub fn record(&self, entry: ConnLogEntry) {
-        if let Err(err) = self.tx.try_send(entry) {
-            match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    crate::metrics::connlog_dropped_inc();
-                    warn_drop_rate_limited(crate::metrics::connlog_dropped_total());
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    tracing::debug!("连接日志任务已退出，本条记录已丢弃");
-                }
+    fn lock(&self) -> std::sync::MutexGuard<'_, ChannelState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn len(&self) -> usize {
+        self.lock().queue.len()
+    }
+
+    fn mark_closed(&self) {
+        self.lock().closed = true;
+    }
+
+    /// 需要时才取：队列不足 `min_len` 条返回空
+    fn take_up_to(&self, max: usize, min_len: usize) -> Vec<ConnLogEntry> {
+        let mut state = self.lock();
+        if state.queue.len() < min_len {
+            return Vec::new();
+        }
+        let n = state.queue.len().min(max);
+        let mut batch = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(entry) = state.queue.pop_front() {
+                batch.push(entry);
             }
+        }
+        batch
+    }
+
+    fn take_batch(&self, max: usize) -> Vec<ConnLogEntry> {
+        self.take_up_to(max, 1)
+    }
+}
+
+/// 写任务与所有 `ConnLogger` 克隆共享的状态
+struct Shared {
+    channels: [Channel; 3],
+    notify: Notify,
+}
+
+impl Shared {
+    fn new(caps: [usize; 3]) -> Self {
+        Self {
+            channels: std::array::from_fn(|index| Channel::new(caps[index])),
+            notify: Notify::new(),
+        }
+    }
+
+    fn has_over_threshold(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| channel.len() >= channel.threshold)
+    }
+
+    fn close_all(&self) {
+        for channel in &self.channels {
+            channel.mark_closed();
         }
     }
 }
 
-/// 每 [`DROP_WARN_INTERVAL_MS`] 最多告警一次，并带上累计丢弃数
+/// 连接日志写入句柄（克隆共享同一组队列）
 ///
-/// 丢弃高峰时逐条 `warn!` 会把日志量和磁盘 IO 再放大一轮，反而加重拥塞。
-fn warn_drop_rate_limited(dropped_total: u64) {
-    let now = now_ms();
-    let last = LAST_DROP_WARN_MS.load(Ordering::Relaxed);
-    if now - last < DROP_WARN_INTERVAL_MS {
-        return;
+/// `inner == None` 仅用于 [`ConnLogger::for_test`]：单测静默丢弃，不进入任何队列与指标。
+#[derive(Clone)]
+pub struct ConnLogger {
+    inner: Option<Arc<Shared>>,
+}
+
+impl ConnLogger {
+    /// 启动批量刷盘任务（清理另由 `maintenance` 调度，避免挤占写任务轮询）
+    pub fn start(store: Store, cancel: CancellationToken) -> Self {
+        let shared = Arc::new(Shared::new(CAPACITIES));
+        tokio::spawn(writer_loop(store, Arc::clone(&shared), cancel));
+        Self {
+            inner: Some(shared),
+        }
     }
-    if LAST_DROP_WARN_MS
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
-    {
-        tracing::warn!(
-            dropped_total,
-            interval_secs = DROP_WARN_INTERVAL_MS / 1000,
-            "连接日志队列已满，记录已丢弃（累计值见 frl_connlog_dropped_total）"
-        );
+
+    /// 记录一条连接日志；不阻塞转发路径
+    pub fn record(&self, entry: ConnLogEntry) {
+        let Some(shared) = self.inner.as_ref() else {
+            return;
+        };
+        let class = class_of(&entry);
+        let channel = &shared.channels[class.index()];
+        let (dropped, notify) = {
+            let mut state = channel.lock();
+            if state.closed {
+                drop(state);
+                crate::metrics::connlog_dropped_inc(class, ConnLogDropReason::WriterClosed);
+                return;
+            }
+            // 头丢：满时淘汰最旧，保留事故最近现场
+            let dropped = if state.queue.len() >= channel.cap {
+                state.queue.pop_front()
+            } else {
+                None
+            };
+            state.queue.push_back(entry);
+            let len = state.queue.len();
+            (dropped, len == channel.threshold)
+        };
+        if let Some(entry) = dropped {
+            crate::metrics::connlog_dropped_inc(class, ConnLogDropReason::QueueFull);
+            warn_queue_full(class);
+            drop(entry);
+        }
+        if notify {
+            shared.notify.notify_one();
+        }
     }
 }
 
-async fn writer_loop(
-    store: Store,
-    mut rx: mpsc::Receiver<ConnLogEntry>,
-    cancel: CancellationToken,
-) {
-    let mut buffer: Vec<ConnLogEntry> = Vec::with_capacity(BATCH_MAX);
+/// 类别由条目派生：`stage=denied → denied`；`error` 非空 → `failed`；否则 `ok`
+fn class_of(entry: &ConnLogEntry) -> ConnLogClass {
+    if entry.stage == STAGE_DENIED {
+        ConnLogClass::Denied
+    } else if entry.error.is_some() {
+        ConnLogClass::Failed
+    } else {
+        ConnLogClass::Ok
+    }
+}
+
+fn warn_rate_limited(slot: &AtomicI64, now: i64, emit: impl FnOnce()) {
+    let last = slot.load(Ordering::Relaxed);
+    if now - last < WARN_INTERVAL_MS {
+        return;
+    }
+    if slot
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        emit();
+    }
+}
+
+fn warn_queue_full(class: ConnLogClass) {
+    warn_rate_limited(&LAST_QUEUE_FULL_WARN_MS[class.index()], now_ms(), || {
+        let dropped_total = crate::metrics::connlog_dropped_total();
+        tracing::warn!(
+            class = class.as_str(),
+            dropped_total,
+            interval_secs = WARN_INTERVAL_MS / 1000,
+            "连接日志队列已满，已丢弃最旧记录（累计值见 frl_connlog_dropped_total）"
+        );
+    });
+}
+
+fn warn_write_failed(class: ConnLogClass, count: usize, err: &anyhow::Error) {
+    warn_rate_limited(&LAST_WRITE_FAILED_WARN_MS[class.index()], now_ms(), || {
+        let dropped_total = crate::metrics::connlog_dropped_total();
+        tracing::warn!(
+            class = class.as_str(),
+            count,
+            dropped_total,
+            error = %err,
+            "写入连接日志失败，本批已丢弃并计入 frl_connlog_dropped_total"
+        );
+    });
+}
+
+async fn writer_loop(store: Store, shared: Arc<Shared>, cancel: CancellationToken) {
+    /// 任务退出（含 panic）兜底置 closed，避免后续记录被误报为 queue_full
+    struct CloseGuard(Arc<Shared>);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            self.0.close_all();
+        }
+    }
+    let _guard = CloseGuard(Arc::clone(&shared));
+
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        let over = shared.has_over_threshold();
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
-                // 退出前把剩下的写完，避免最后几条连接日志丢失
-                drain(&mut rx, &mut buffer);
-                flush(&store, &mut buffer).await;
+                // 先封口再整队取空：此后到达的记录计 writer_closed，不再入队
+                shared.close_all();
+                shutdown_flush(&store, &shared).await;
                 break;
             }
             _ = ticker.tick() => {
-                flush(&store, &mut buffer).await;
+                flush_remaining(&store, &shared).await;
             }
-            entry = rx.recv() => {
-                match entry {
-                    Some(entry) => {
-                        buffer.push(entry);
-                        if buffer.len() >= BATCH_MAX {
-                            flush(&store, &mut buffer).await;
-                        }
-                    }
-                    None => {
-                        flush(&store, &mut buffer).await;
-                        break;
-                    }
-                }
+            _ = shared.notify.notified() => {
+                // 回到循环顶部按阈值判断是否立即排空
+            }
+            _ = std::future::ready(()), if over => {
+                drain_over_threshold_once(&store, &shared).await;
             }
         }
     }
     tracing::debug!("连接日志刷盘任务已退出");
 }
 
-/// 把通道里剩余的条目搬进缓冲区（不阻塞）
-fn drain(rx: &mut mpsc::Receiver<ConnLogEntry>, buffer: &mut Vec<ConnLogEntry>) {
-    while let Ok(entry) = rx.try_recv() {
-        buffer.push(entry);
+/// 对达到阈值的通道各取一批并写库（每通道单独一句 INSERT）
+async fn drain_over_threshold_once(store: &Store, shared: &Shared) {
+    for channel in &shared.channels {
+        let batch = channel.take_up_to(BATCH_MAX, channel.threshold);
+        if !batch.is_empty() {
+            write_batch(store, batch).await;
+        }
     }
 }
 
-/// 写一批；失败只记日志，丢弃本批（连接日志不应反过来拖垮数据面）
-async fn flush(store: &Store, buffer: &mut Vec<ConnLogEntry>) {
-    if buffer.is_empty() {
-        return;
+/// 500ms 节拍：把各通道不足批量的余量各写一批
+async fn flush_remaining(store: &Store, shared: &Shared) {
+    for channel in &shared.channels {
+        let batch = channel.take_batch(BATCH_MAX);
+        if !batch.is_empty() {
+            write_batch(store, batch).await;
+        }
     }
-    let entries = std::mem::take(buffer);
-    if let Err(err) = store.insert_connection_logs(&entries).await {
-        tracing::warn!(count = entries.len(), error = %err, "写入连接日志失败，本批已丢弃");
+}
+
+/// 关停刷盘：按通道分块（每块 ≤200 条）；任一块失败后余量逐条计 `write_failed` 并停止重试
+async fn shutdown_flush(store: &Store, shared: &Shared) {
+    let mut aborted = false;
+    for channel in &shared.channels {
+        loop {
+            let batch = channel.take_batch(BATCH_MAX);
+            if batch.is_empty() {
+                break;
+            }
+            if aborted {
+                count_write_failed(&batch);
+                continue;
+            }
+            if !write_batch(store, batch).await {
+                aborted = true;
+            }
+        }
+    }
+    if aborted {
+        tracing::warn!("关停刷盘失败，剩余连接日志已按 write_failed 计数并放弃");
+    }
+}
+
+/// 写一批（≤200 条）；失败时逐条按类别计 `write_failed` 并丢弃本批
+async fn write_batch(store: &Store, batch: Vec<ConnLogEntry>) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    match store.insert_connection_logs(&batch).await {
+        Ok(()) => true,
+        Err(err) => {
+            count_write_failed(&batch);
+            let class = class_of(&batch[0]);
+            warn_write_failed(class, batch.len(), &err);
+            false
+        }
+    }
+}
+
+fn count_write_failed(entries: &[ConnLogEntry]) {
+    for entry in entries {
+        crate::metrics::connlog_dropped_inc(class_of(entry), ConnLogDropReason::WriteFailed);
     }
 }
 
@@ -226,45 +418,319 @@ pub(crate) async fn prune_expired(store: &Store) -> bool {
 
 #[cfg(test)]
 impl ConnLogger {
-    /// 单测用空句柄：接收端已丢弃，`record` 走 Closed 分支（不落库、不阻塞）
+    /// 单测用空句柄：静默丢弃，不进入队列、不污染全局指标
     pub(crate) fn for_test() -> Self {
-        let (tx, _rx) = mpsc::channel(1);
-        Self { tx }
+        Self { inner: None }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
-    fn entry() -> ConnLogEntry {
+    use super::*;
+    use crate::metrics::{connlog_dropped_snapshot, test_lock};
+    use crate::store::STAGE_CONN;
+
+    fn entry(port: u16, stage: &'static str, error: Option<&str>) -> ConnLogEntry {
         ConnLogEntry {
             tunnel_id: 1,
             client_id: 1,
-            remote: "127.0.0.1:12345".parse().unwrap(),
-            started_at: now_ms(),
-            ended_at: now_ms(),
+            remote: format!("127.0.0.1:{port}").parse().unwrap(),
+            started_at: 1,
+            ended_at: 2,
             bytes_in: 0,
             bytes_out: 0,
-            error: None,
-            stage: crate::store::STAGE_CONN,
+            error: error.map(str::to_string),
+            stage,
         }
     }
 
-    /// 回归：队列满必须计数
-    ///
-    /// 此前只有逐条 `warn!`，模块文档说的「记数」并不存在，线上答不出丢了
-    /// 多少条连接审计。这里用容量 1 的通道把第二条必定顶成 Full。
+    async fn temp_store() -> (Store, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("frl-connlog-test-{}-{}", std::process::id(), seq));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).await.expect("打开测试库");
+        (store, dir)
+    }
+
+    /// 仅入队的句柄（不启动写任务）：用于验证队列、头丢与分类
+    fn unscheduled(caps: [usize; 3]) -> ConnLogger {
+        ConnLogger {
+            inner: Some(Arc::new(Shared::new(caps))),
+        }
+    }
+
+    fn cell(snapshot: &[[u64; 3]; 3], class: ConnLogClass, reason: ConnLogDropReason) -> u64 {
+        snapshot[class.index()][reason.index()]
+    }
+
+    fn queue_ports(logger: &ConnLogger, class: ConnLogClass) -> Vec<u16> {
+        let shared = logger.inner.as_ref().expect("非 for_test 句柄");
+        shared.channels[class.index()]
+            .lock()
+            .queue
+            .iter()
+            .map(|entry| entry.remote.port())
+            .collect()
+    }
+
+    async fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "等待超时：{label}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 分类入队互不串道，且正常入队不产生任何丢弃计数
     #[tokio::test]
-    async fn queue_full_increments_dropped_counter() {
-        let (tx, _rx) = mpsc::channel(1);
-        let logger = ConnLogger { tx };
-        let before = crate::metrics::connlog_dropped_total();
-        logger.record(entry()); // 占满缓冲
-        logger.record(entry()); // 队列满 → 丢弃并计数
-        assert!(
-            crate::metrics::connlog_dropped_total() > before,
-            "队列满必须计入 frl_connlog_dropped_total"
+    async fn classification_routes_to_three_channels() {
+        let _guard = test_lock().lock().await;
+        let logger = unscheduled([4, 4, 4]);
+        let before = connlog_dropped_snapshot();
+        logger.record(entry(1, STAGE_DENIED, Some("denied")));
+        logger.record(entry(2, STAGE_CONN, Some("failed")));
+        logger.record(entry(3, STAGE_CONN, None));
+        assert_eq!(queue_ports(&logger, ConnLogClass::Denied), vec![1]);
+        assert_eq!(queue_ports(&logger, ConnLogClass::Failed), vec![2]);
+        assert_eq!(queue_ports(&logger, ConnLogClass::Ok), vec![3]);
+        assert_eq!(connlog_dropped_snapshot(), before, "入队成功不计数");
+    }
+
+    /// 头丢保留最新、淘汰最旧，并按通道类别计 queue_full
+    #[tokio::test]
+    async fn queue_full_drops_oldest_and_counts_by_class() {
+        let _guard = test_lock().lock().await;
+        let logger = unscheduled([1, 1, 2]);
+        let before = connlog_dropped_snapshot();
+        logger.record(entry(1, STAGE_CONN, None));
+        logger.record(entry(2, STAGE_CONN, None));
+        logger.record(entry(3, STAGE_CONN, None));
+        assert_eq!(
+            queue_ports(&logger, ConnLogClass::Ok),
+            vec![2, 3],
+            "满队应淘汰最旧、保留最新"
         );
+        let after = connlog_dropped_snapshot();
+        assert_eq!(
+            cell(&after, ConnLogClass::Ok, ConnLogDropReason::QueueFull)
+                - cell(&before, ConnLogClass::Ok, ConnLogDropReason::QueueFull),
+            1
+        );
+        assert_eq!(
+            crate::metrics::connlog_dropped_total(),
+            after.iter().flatten().sum::<u64>(),
+            "总量必须等于 9 格快照之和"
+        );
+    }
+
+    /// 某一类洪水不挤占另外两类
+    #[tokio::test]
+    async fn flood_in_one_channel_does_not_evict_others() {
+        let _guard = test_lock().lock().await;
+        let logger = unscheduled([2, 2, 4]);
+        logger.record(entry(10, STAGE_DENIED, Some("d1")));
+        logger.record(entry(11, STAGE_DENIED, Some("d2")));
+        logger.record(entry(20, STAGE_CONN, Some("f1")));
+        logger.record(entry(21, STAGE_CONN, Some("f2")));
+        let before = connlog_dropped_snapshot();
+        for port in 30..44 {
+            logger.record(entry(port, STAGE_CONN, None));
+        }
+        assert_eq!(queue_ports(&logger, ConnLogClass::Denied), vec![10, 11]);
+        assert_eq!(queue_ports(&logger, ConnLogClass::Failed), vec![20, 21]);
+        assert_eq!(queue_ports(&logger, ConnLogClass::Ok), vec![40, 41, 42, 43]);
+        let after = connlog_dropped_snapshot();
+        assert_eq!(
+            cell(&after, ConnLogClass::Ok, ConnLogDropReason::QueueFull)
+                - cell(&before, ConnLogClass::Ok, ConnLogDropReason::QueueFull),
+            10
+        );
+        assert_eq!(
+            cell(&after, ConnLogClass::Denied, ConnLogDropReason::QueueFull),
+            cell(&before, ConnLogClass::Denied, ConnLogDropReason::QueueFull)
+        );
+        assert_eq!(
+            cell(&after, ConnLogClass::Failed, ConnLogDropReason::QueueFull),
+            cell(&before, ConnLogClass::Failed, ConnLogDropReason::QueueFull)
+        );
+    }
+
+    /// `for_test()` 静默丢弃，不进入队列、不污染全局指标
+    #[tokio::test]
+    async fn for_test_discards_without_touching_metrics() {
+        let _guard = test_lock().lock().await;
+        let before = connlog_dropped_snapshot();
+        let logger = ConnLogger::for_test();
+        logger.record(entry(1, STAGE_CONN, None));
+        logger.record(entry(2, STAGE_DENIED, Some("d")));
+        assert_eq!(connlog_dropped_snapshot(), before);
+    }
+
+    /// 关停先封口：队列内已入队条目全部落盘；关停后到达的记录计 writer_closed
+    #[tokio::test]
+    async fn shutdown_flushes_queued_entries_then_counts_writer_closed() {
+        let _guard = test_lock().lock().await;
+        let (store, dir) = temp_store().await;
+        let shared = Arc::new(Shared::new([4, 4, 4]));
+        let logger = ConnLogger {
+            inner: Some(Arc::clone(&shared)),
+        };
+        for port in 1..=3 {
+            logger.record(entry(port, STAGE_CONN, None));
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let handle = tokio::spawn(writer_loop(store.clone(), Arc::clone(&shared), cancel));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("写任务应及时退出")
+            .expect("写任务不 panic");
+        assert_eq!(store.connection_log_count().await.unwrap(), 3);
+
+        let before = connlog_dropped_snapshot();
+        logger.record(entry(4, STAGE_CONN, None));
+        let after = connlog_dropped_snapshot();
+        assert_eq!(
+            cell(&after, ConnLogClass::Ok, ConnLogDropReason::WriterClosed)
+                - cell(&before, ConnLogClass::Ok, ConnLogDropReason::WriterClosed),
+            1
+        );
+        assert!(
+            shared.channels[ConnLogClass::Ok.index()]
+                .lock()
+                .queue
+                .is_empty(),
+            "关停后不得再入队"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 退出刷盘分块：>3,640 行必须全部落盘（旧实现整队单条 INSERT 超变量上限必败）
+    #[tokio::test]
+    async fn shutdown_chunks_more_than_sqlite_variable_limit() {
+        let _guard = test_lock().lock().await;
+        let (store, dir) = temp_store().await;
+        let shared = Arc::new(Shared::new([1, 1, 4000]));
+        let logger = ConnLogger {
+            inner: Some(Arc::clone(&shared)),
+        };
+        for port in 0..3700u16 {
+            logger.record(entry(port, STAGE_CONN, None));
+        }
+        let before = connlog_dropped_snapshot();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let handle = tokio::spawn(writer_loop(store.clone(), Arc::clone(&shared), cancel));
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("写任务应及时退出")
+            .expect("写任务不 panic");
+        assert_eq!(store.connection_log_count().await.unwrap(), 3700);
+        assert_eq!(connlog_dropped_snapshot(), before, "全部落盘不应计丢弃");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 正常刷盘失败：整批按类别计 write_failed，申请总量守恒
+    #[tokio::test]
+    async fn write_failure_counts_write_failed_per_class() {
+        let _guard = test_lock().lock().await;
+        let (store, dir) = temp_store().await;
+        store
+            .exec_for_test("DROP TABLE connection_logs")
+            .await
+            .unwrap();
+        let shared = Arc::new(Shared::new([8, 8, 8]));
+        let logger = ConnLogger {
+            inner: Some(Arc::clone(&shared)),
+        };
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(writer_loop(
+            store.clone(),
+            Arc::clone(&shared),
+            cancel.clone(),
+        ));
+        let before = connlog_dropped_snapshot();
+        for port in 0..8u16 {
+            logger.record(entry(port, STAGE_CONN, None));
+        }
+        wait_until("ok 通道 write_failed 计数到 8", || {
+            cell(
+                &connlog_dropped_snapshot(),
+                ConnLogClass::Ok,
+                ConnLogDropReason::WriteFailed,
+            ) - cell(&before, ConnLogClass::Ok, ConnLogDropReason::WriteFailed)
+                == 8
+        })
+        .await;
+        for port in 100..108u16 {
+            logger.record(entry(port, STAGE_CONN, Some("boom")));
+        }
+        wait_until("failed 通道 write_failed 计数到 8", || {
+            cell(
+                &connlog_dropped_snapshot(),
+                ConnLogClass::Failed,
+                ConnLogDropReason::WriteFailed,
+            ) - cell(
+                &before,
+                ConnLogClass::Failed,
+                ConnLogDropReason::WriteFailed,
+            ) == 8
+        })
+        .await;
+        let after = connlog_dropped_snapshot();
+        assert_eq!(
+            cell(&after, ConnLogClass::Ok, ConnLogDropReason::QueueFull),
+            cell(&before, ConnLogClass::Ok, ConnLogDropReason::QueueFull)
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("写任务应及时退出")
+            .expect("写任务不 panic");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 退出时首块失败：该块与其余未写条目都按类别计 write_failed，不逐块重试
+    #[tokio::test]
+    async fn shutdown_first_chunk_failure_counts_remaining_and_stops() {
+        let _guard = test_lock().lock().await;
+        let (store, dir) = temp_store().await;
+        store
+            .exec_for_test("DROP TABLE connection_logs")
+            .await
+            .unwrap();
+        let shared = Arc::new(Shared::new([4, 4, 8]));
+        let logger = ConnLogger {
+            inner: Some(Arc::clone(&shared)),
+        };
+        logger.record(entry(1, STAGE_DENIED, Some("d1")));
+        logger.record(entry(2, STAGE_DENIED, Some("d2")));
+        logger.record(entry(3, STAGE_CONN, Some("f1")));
+        logger.record(entry(4, STAGE_CONN, Some("f2")));
+        for port in 10..15u16 {
+            logger.record(entry(port, STAGE_CONN, None));
+        }
+        let before = connlog_dropped_snapshot();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let handle = tokio::spawn(writer_loop(store.clone(), Arc::clone(&shared), cancel));
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("写任务应及时退出")
+            .expect("写任务不 panic");
+        let after = connlog_dropped_snapshot();
+        let delta = |class| {
+            cell(&after, class, ConnLogDropReason::WriteFailed)
+                - cell(&before, class, ConnLogDropReason::WriteFailed)
+        };
+        assert_eq!(delta(ConnLogClass::Denied), 2);
+        assert_eq!(delta(ConnLogClass::Failed), 2);
+        assert_eq!(delta(ConnLogClass::Ok), 5);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

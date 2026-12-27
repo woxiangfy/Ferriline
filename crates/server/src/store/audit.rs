@@ -4,7 +4,7 @@ use super::*;
 
 impl Store {
     pub async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO audit_logs (at, actor, action, target, detail, ip)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -15,7 +15,11 @@ impl Store {
         .bind(&entry.detail)
         .bind(&entry.ip)
         .execute(&self.pool)
-        .await?;
+        .await;
+        if let Err(err) = result {
+            crate::metrics::audit_write_failed_inc();
+            return Err(err.into());
+        }
         Ok(())
     }
 

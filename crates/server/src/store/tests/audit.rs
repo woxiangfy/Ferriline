@@ -40,3 +40,33 @@ async fn audit_and_counters() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 审计写库失败指标：失败 +1、成功不增
+#[tokio::test]
+async fn audit_write_failure_increments_metric() {
+    let _guard = crate::metrics::test_lock().lock().await;
+    let (store, dir) = temp_store().await;
+    let entry = AuditEntry {
+        at: now_ms(),
+        actor: "admin".to_string(),
+        action: "client.create".to_string(),
+        target: Some("client:1".to_string()),
+        detail: None,
+        ip: None,
+    };
+    let before = crate::metrics::audit_write_failed_total();
+    store.insert_audit(&entry).await.unwrap();
+    assert_eq!(
+        crate::metrics::audit_write_failed_total(),
+        before,
+        "写成功不增"
+    );
+    store.exec_for_test("DROP TABLE audit_logs").await.unwrap();
+    assert!(store.insert_audit(&entry).await.is_err(), "表缺失必须报错");
+    assert_eq!(
+        crate::metrics::audit_write_failed_total(),
+        before + 1,
+        "失败必须 +1"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

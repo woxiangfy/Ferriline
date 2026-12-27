@@ -195,7 +195,9 @@ async fn tick(store: &Store, tunnels: &Arc<crate::tunnel::Supervisor>) -> anyhow
         match store.fire_schedule(rule.id).await? {
             FireOutcome::Applied { enabled } => {
                 metrics::schedule_fired_inc();
-                store
+                // 动作已生效：先下发配置（审计失败不得跳过），再补审计
+                tunnels.notify_as(&format!("scheduler:{}", rule.id));
+                if let Err(err) = store
                     .insert_audit(&store::AuditEntry {
                         at: now,
                         actor: format!("scheduler:{}", rule.id),
@@ -207,7 +209,17 @@ async fn tick(store: &Store, tunnels: &Arc<crate::tunnel::Supervisor>) -> anyhow
                         )),
                         ip: None,
                     })
-                    .await?;
+                    .await
+                {
+                    // 动作与配置下发不受影响；指标已由 insert_audit 计入，不误记为调度失败，
+                    // 也不退避，继续处理同一轮后续到期规则
+                    tracing::warn!(
+                        rule = rule.id,
+                        action = action.as_str(),
+                        error = %format!("{err:#}"),
+                        "定时动作已生效，但审计写入失败"
+                    );
+                }
                 tracing::info!(
                     rule = rule.id,
                     tunnel = rule.tunnel_id,
@@ -216,8 +228,6 @@ async fn tick(store: &Store, tunnels: &Arc<crate::tunnel::Supervisor>) -> anyhow
                     enabled,
                     "定时规则已执行"
                 );
-                // 毫秒级生效：监听启停 + 配置下发走既有链路
-                tunnels.notify_as(&format!("scheduler:{}", rule.id));
             }
             FireOutcome::Skipped => {
                 tracing::debug!(rule = rule.id, "规则运行态已被并发修改，本轮跳过");
@@ -284,5 +294,121 @@ async fn watchdog(
             Arc::clone(&shared),
         );
         shared.beat();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ScheduleSpec, now_ms};
+
+    async fn temp_store() -> (Store, std::path::PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("frl-schedule-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).await.expect("打开测试库");
+        (store, dir)
+    }
+
+    async fn test_supervisor(
+        store: &Store,
+        dir: &std::path::Path,
+    ) -> Arc<crate::tunnel::Supervisor> {
+        let cancel = CancellationToken::new();
+        let security = Arc::new(
+            crate::security::Security::load(store, false, false)
+                .await
+                .expect("加载安全策略"),
+        );
+        Arc::new(crate::tunnel::Supervisor::new(
+            store.clone(),
+            crate::registry::Registry::new(),
+            crate::connlog::ConnLogger::for_test(),
+            security,
+            Arc::new(crate::geo::GeoStore::new(dir.join("geoip"))),
+            cancel,
+        ))
+    }
+
+    /// 审计写失败不得中断 tick：动作已生效、不误计调度失败、同一轮后续规则继续执行
+    #[tokio::test]
+    async fn tick_continues_after_audit_write_failure() {
+        let (store, dir) = temp_store().await;
+        let (client, _) = store
+            .add_client("sched-host", None, None, None)
+            .await
+            .unwrap();
+        let tunnel = store
+            .add_tunnel(client, "ssh", "tcp", 33_001, "127.0.0.1", 22)
+            .await
+            .unwrap();
+        let first = store
+            .add_schedule(
+                ScheduleSpec {
+                    tunnel_id: tunnel,
+                    action: "on",
+                    cron: "0 8 * * *",
+                    enabled: true,
+                    note: "",
+                },
+                "admin",
+            )
+            .await
+            .unwrap();
+        let second = store
+            .add_schedule(
+                ScheduleSpec {
+                    tunnel_id: tunnel,
+                    action: "off",
+                    cron: "0 9 * * *",
+                    enabled: true,
+                    note: "",
+                },
+                "admin",
+            )
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .advance_schedule(
+                first.id,
+                first.next_run_at.unwrap(),
+                now - 3_000,
+                "ok",
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .advance_schedule(
+                second.id,
+                second.next_run_at.unwrap(),
+                now - 2_000,
+                "ok",
+                None,
+            )
+            .await
+            .unwrap();
+        store.set_setting(PAUSE_SETTING_KEY, "1").await.unwrap();
+        let supervisor = test_supervisor(&store, &dir).await;
+
+        // 让审计写入失败：本轮两条规则的动作都必须生效
+        store.exec_for_test("DROP TABLE audit_logs").await.unwrap();
+
+        let _guard = crate::metrics::test_lock().lock().await;
+        let fired_before = metrics::schedule_fired_total();
+        let failed_before = metrics::schedule_failed_total();
+        let audit_before = metrics::audit_write_failed_total();
+        tick(&store, &supervisor).await.expect("审计失败不得上抛");
+        assert_eq!(metrics::schedule_fired_total(), fired_before + 2);
+        assert_eq!(metrics::schedule_failed_total(), failed_before);
+        assert_eq!(metrics::audit_write_failed_total(), audit_before + 2);
+        assert!(
+            store.next_due_schedule(now_ms()).await.unwrap().is_none(),
+            "同一轮后续到期规则也必须已执行"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

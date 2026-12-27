@@ -537,4 +537,13 @@ pub use traffic::{TrafficDelta, TrafficPoint, TrafficTier, floor_to as traffic_f
 pub use tunnels::{MAX_TUNNEL_CONNS, TunnelPatch, TunnelSpec};
 
 #[cfg(test)]
+impl Store {
+    /// 测试注入：执行任意 SQL（如 `DROP TABLE` 制造写库失败）
+    pub(crate) async fn exec_for_test(&self, sql: &'static str) -> Result<()> {
+        sqlx::query(sql).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests;

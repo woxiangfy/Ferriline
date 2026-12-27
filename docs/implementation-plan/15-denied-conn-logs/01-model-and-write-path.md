@@ -222,13 +222,13 @@ other => {
    第一轮把它列为「更省事的选项」是错的：带 `String` 会连锁触发「`Gate` 去掉 `Copy` → 两处按值
    使用报 move → 全改引用」。正确做法是 `hit: Net`（`Copy`），文案在真正要写库时才 `Display`。
 3. **`RejectLog` 不自己写库**。`note()` 只返回文案（`Option<String>`），由 `admit()` 组装
-   `ConnLogEntry` 交给 `ctx.connlog`。这样复用「8192 有界通道 + 队列满记
-   `frl_connlog_dropped_total`」这条既有边界，不新开第二条写库路径，也不让拒绝洪水绕过背压。
+   `ConnLogEntry` 交给 `ctx.connlog`。这样复用三通道有界队列（23 册：`denied` 独立 4096 容量 +
+   全路径丢弃计数）这条既有边界，不新开第二条写库路径，也不让拒绝洪水绕过背压。
 
 `admit()` 是同步函数、热路径上是「异常分支」。关闭时 `RejectLog` 只多一次
 `AtomicBool::load(Relaxed)`——说「零开销」不准确，准确说法是「与 `gate()` 本来就要做的若干次
 原子读同量级，且只发生在已经被拒的连接上」。开启时才进一次 `Mutex`。
-`ConnLogger::record()` 内部是 `try_send`，同步函数里调用没有阻塞风险。
+`ConnLogger::record()` 内部是短临界区入队（不跨 `await`），同步函数里调用不会阻塞转发路径。
 
 > `Gate` 是 `tunnel/tcp.rs` 内的 `pub(super)` 枚举，`AclVerdict` 因此也要能被 `tunnel` 模块
 > 看见（`pub(crate)` 即可，见 §3.3）。

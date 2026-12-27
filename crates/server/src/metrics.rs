@@ -13,7 +13,8 @@ static ADMIN_MISS: AtomicU64 = AtomicU64::new(0);
 static PROTO_LEGACY: AtomicU64 = AtomicU64::new(0);
 static BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
-static CONNLOG_DROPPED: AtomicU64 = AtomicU64::new(0);
+static CONNLOG_DROPPED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static AUDIT_WRITE_FAILED: AtomicU64 = AtomicU64::new(0);
 static GEO_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_GLOBAL_DENIED: AtomicU64 = AtomicU64::new(0);
 static GEO_LOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -54,17 +55,82 @@ pub fn admin_miss_total() -> u64 {
     ADMIN_MISS.load(Ordering::Relaxed)
 }
 
-/// 连接日志因队列满被丢弃的条数
-///
-/// 模块文档一直写着「满了就丢并记数」，但此前只有逐条 `warn!`：既答不出丢了
-/// 多少，又会把日志系统自己淹掉。丢弃意味着这段时间的连接审计有缺口，必须
-/// 能被 Prometheus 看到。
-pub fn connlog_dropped_inc() {
-    CONNLOG_DROPPED.fetch_add(1, Ordering::Relaxed);
+/// 连接日志条目的类别（按条目派生，与三通道一一对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnLogClass {
+    Denied,
+    Failed,
+    Ok,
 }
 
+impl ConnLogClass {
+    pub const ALL: [Self; 3] = [Self::Denied, Self::Failed, Self::Ok];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Failed => "failed",
+            Self::Ok => "ok",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// 连接日志未入库的原因（固定三值，标签基数有界）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnLogDropReason {
+    QueueFull,
+    WriterClosed,
+    WriteFailed,
+}
+
+impl ConnLogDropReason {
+    pub const ALL: [Self; 3] = [Self::QueueFull, Self::WriterClosed, Self::WriteFailed];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::WriterClosed => "writer_closed",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// 记录一条未入库的连接日志（队列满 / 写任务已退出 / 写库失败）
+///
+/// 丢弃意味着这段时间的连接审计有缺口，必须能被 Prometheus 看到；总量不单独记账，
+/// 由 3×3 明细快照求和，保证两个指标始终一致。
+pub fn connlog_dropped_inc(class: ConnLogClass, reason: ConnLogDropReason) {
+    let slot = class.index() * 3 + reason.index();
+    CONNLOG_DROPPED[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// 3×3 明细快照：`[class][reason]`；一次快照供总量与带标签输出共用
+pub fn connlog_dropped_snapshot() -> [[u64; 3]; 3] {
+    std::array::from_fn(|class| {
+        std::array::from_fn(|reason| CONNLOG_DROPPED[class * 3 + reason].load(Ordering::Relaxed))
+    })
+}
+
+/// 全部未入库路径之和（原 `frl_connlog_dropped_total` 语义扩展）
 pub fn connlog_dropped_total() -> u64 {
-    CONNLOG_DROPPED.load(Ordering::Relaxed)
+    connlog_dropped_snapshot().into_iter().flatten().sum()
+}
+
+/// 服务端进程内审计日志写库失败次数
+pub fn audit_write_failed_inc() {
+    AUDIT_WRITE_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn audit_write_failed_total() -> u64 {
+    AUDIT_WRITE_FAILED.load(Ordering::Relaxed)
 }
 
 /// 数据面因来源国家被拒绝的连接/包数
@@ -186,6 +252,13 @@ pub fn handshake_failed_reset() {
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clear();
+}
+
+/// 全局计数在并行测试间共享：涉计数断言的异步用例取此锁串行
+#[cfg(test)]
+pub(crate) fn test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+    &LOCK
 }
 
 #[cfg(test)]

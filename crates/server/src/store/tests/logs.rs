@@ -212,3 +212,99 @@ async fn connection_logs_filter_by_stage_tunnel_and_error() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 写入速率基准（`#[ignore]`）：两档各自新建临时库，每档 20 万行
+///
+/// 仅写 / 混入每 10ms 一条审计单行写；输出持续行/秒与批延迟 p50/p95/p99，
+/// 供采样口径预算与队列容量复核，不进常规门禁。
+#[tokio::test]
+#[ignore]
+async fn bench_connlog_write_rate() {
+    use std::time::{Duration, Instant};
+
+    const BATCH: usize = 200;
+    const BATCHES: usize = 1000; // 200,000 行
+    const WARMUP: usize = 50;
+    let template = ConnLogEntry {
+        tunnel_id: 1,
+        client_id: 1,
+        remote: "127.0.0.1:12345".parse().unwrap(),
+        started_at: 1,
+        ended_at: 2,
+        bytes_in: 0,
+        bytes_out: 0,
+        error: None,
+        stage: STAGE_CONN,
+    };
+    for mixed in [false, true] {
+        let (store, dir) = temp_store().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let audit_task = if mixed {
+            let audit_store = store.clone();
+            let cancel = cancel.clone();
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let _ = audit_store
+                                .insert_audit(&crate::store::AuditEntry {
+                                    at: now_ms(),
+                                    actor: "bench".to_string(),
+                                    action: "bench".to_string(),
+                                    target: None,
+                                    detail: None,
+                                    ip: None,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        for _ in 0..WARMUP {
+            let batch = vec![template.clone(); BATCH];
+            store
+                .insert_connection_logs(&batch)
+                .await
+                .expect("热身写入");
+        }
+        let started = Instant::now();
+        let mut latencies = Vec::with_capacity(BATCHES);
+        for _ in 0..BATCHES {
+            let batch = vec![template.clone(); BATCH];
+            let one = Instant::now();
+            store
+                .insert_connection_logs(&batch)
+                .await
+                .expect("批量写入");
+            latencies.push(one.elapsed().as_secs_f64() * 1000.0);
+        }
+        let elapsed = started.elapsed();
+        let rows = BATCH * BATCHES;
+        let rows_per_sec = rows as f64 / elapsed.as_secs_f64();
+        latencies.sort_by(|a, b| a.total_cmp(b));
+        let pct = |p: f64| latencies[((latencies.len() - 1) as f64 * p).round() as usize];
+        println!(
+            "[bench_connlog_write_rate] tier={} rows={rows} elapsed_ms={:.1} rows_per_sec={:.1} batch_ms_p50={:.3} p95={:.3} p99={:.3}",
+            if mixed {
+                "mixed_audit_10ms"
+            } else {
+                "write_only"
+            },
+            elapsed.as_secs_f64() * 1000.0,
+            rows_per_sec,
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+        );
+        cancel.cancel();
+        if let Some(task) = audit_task {
+            let _ = task.await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

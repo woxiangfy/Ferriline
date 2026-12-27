@@ -108,11 +108,35 @@ pub(super) async fn metrics(
         "目标 → 用户/公网 的累计字节",
         bytes_out.to_string(),
     );
+    let connlog_dropped = crate::metrics::connlog_dropped_snapshot();
+    let connlog_dropped_total: u64 = connlog_dropped.iter().flatten().sum();
     counter(
         &mut out,
         "frl_connlog_dropped_total",
-        "连接日志因写入队列满而丢弃的条数（大于 0 表示审计有缺口）",
-        crate::metrics::connlog_dropped_total().to_string(),
+        "连接日志未入库而丢弃的条数（队列满 / 写库失败 / 写任务已退出；大于 0 表示审计有缺口）",
+        connlog_dropped_total.to_string(),
+    );
+    out.push_str(
+        "# HELP frl_connlog_dropped_reason_total 连接日志未入库而丢弃的条数（按类别与原因）\n\
+         # TYPE frl_connlog_dropped_reason_total counter\n",
+    );
+    for (class_index, class) in crate::metrics::ConnLogClass::ALL.iter().enumerate() {
+        for (reason_index, reason) in crate::metrics::ConnLogDropReason::ALL.iter().enumerate() {
+            let count = connlog_dropped[class_index][reason_index];
+            if count > 0 {
+                out.push_str(&format!(
+                    "frl_connlog_dropped_reason_total{{class=\"{}\",reason=\"{}\"}} {count}\n",
+                    class.as_str(),
+                    reason.as_str()
+                ));
+            }
+        }
+    }
+    counter(
+        &mut out,
+        "frl_audit_write_failed_total",
+        "服务端进程内审计日志写库失败次数（大于 0 表示审计有缺口）",
+        crate::metrics::audit_write_failed_total().to_string(),
     );
     gauge(
         &mut out,

@@ -148,7 +148,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 管理面会话保存在进程内内存（重启即失效），不落库；预留的 sessions 表在迁移合并进 `0001` 时已删掉
 ```
 
-写入策略：连接日志**批量异步写**（有界队列 + 每 500ms/200 条刷盘），队列满即丢弃并计入 `frl_connlog_dropped_total`（告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁）；三类清理由后台维护任务（`maintenance::run_once`）串行执行，整轮 DELETE 到行才统一做一次 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠）。**被闸门拒绝的连接也进这张表**（15 册，迁移 `0003`）：`stage` 列区分 `conn`（进过转发）与
+写入策略：连接日志**批量异步写**（`denied / failed / ok` 三通道有界队列，容量 4096 / 2048 / 8192，各自满时头丢保留最新，每通道每 500ms 或满 200 条刷盘并分块写库；见 23 册），所有未入库路径（队列满 / 写任务已退出 / 写库失败）计入 `frl_connlog_dropped_total` 与按 `class` / `reason` 拆分的 `frl_connlog_dropped_reason_total`（同类告警限频 10s，避免丢弃高峰把日志打爆）。存储边界是**两道闸**：`log_retention_days`（默认 3 天）+ `log_max_rows`（默认 200 万行，0 为不限，超出按最旧优先削顶）——只按天数约束不住体积（同样 7 天，低频几万行、高频几亿行）。清理时分 5000 条一批删除（单条 DELETE 几千万行会长期占住 SQLite 写锁）；三类清理由后台维护任务（`maintenance::run_once`）串行执行，整轮 DELETE 到行才统一做一次 `wal_checkpoint(TRUNCATE)` 回收 WAL；审计日志同步写（量小且必须可靠），写失败在 `Store::insert_audit` 单点计 `frl_audit_write_failed_total`。**被闸门拒绝的连接也进这张表**（15 册，迁移 `0003`）：`stage` 列区分 `conn`（进过转发）与
 `denied`（被来源 ACL / 国家名单拒绝，`bytes_*` 恒 0、起止同一时刻）。默认**关**，由
 `settings.log_denied_connections`（全局）与 `tunnels.log_denied`（`-1` 跟随 / `0` 强制关 /
 `1` 强制记）合成；开启后每（隧道, 规则）**60s 最多一行**，行内 `error` 的次数是「上一个窗口
