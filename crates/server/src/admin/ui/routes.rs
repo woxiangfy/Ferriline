@@ -19,6 +19,10 @@ pub struct PageMeta {
 }
 
 /// 页面清单，顺序即菜单顺序
+///
+/// 顺序约定：总览 / 流量（运行监控）→ 客户端 / 隧道 / 接入点（按接入与转发依赖配置）
+/// → 安全策略 / API 令牌（访问与凭据）→ 连接日志 / 审计 / 配置快照（数据面明细 →
+/// 管理面留痕 → 配置历史与回滚）→ 设置（低频系统项收尾）。
 pub const PAGES: &[PageMeta] = &[
     PageMeta {
         key: "overview",
@@ -63,18 +67,6 @@ pub const PAGES: &[PageMeta] = &[
         subtitle: "对外接口 Bearer 凭据与权限",
     },
     PageMeta {
-        key: "settings",
-        title: "设置",
-        icon: "mdi-cog",
-        subtitle: "公网主机、端口区间与日志保留",
-    },
-    PageMeta {
-        key: "snapshots",
-        title: "配置快照",
-        icon: "mdi-archive-outline",
-        subtitle: "变更历史与精确回滚",
-    },
-    PageMeta {
         key: "logs",
         title: "连接日志",
         icon: "mdi-format-list-bulleted",
@@ -85,6 +77,18 @@ pub const PAGES: &[PageMeta] = &[
         title: "审计",
         icon: "mdi-file-document",
         subtitle: "管理面操作留痕",
+    },
+    PageMeta {
+        key: "snapshots",
+        title: "配置快照",
+        icon: "mdi-archive-outline",
+        subtitle: "变更历史与精确回滚",
+    },
+    PageMeta {
+        key: "settings",
+        title: "设置",
+        icon: "mdi-cog",
+        subtitle: "公网主机、端口区间与日志保留",
     },
 ];
 
@@ -132,6 +136,29 @@ mod tests {
         assert_eq!(list[0]["meta"]["order"], 10);
     }
 
+    /// 菜单分组顺序：监控 → 按依赖配置的接入与转发资源 → 安全凭据 → 记录类 → 设置收尾
+    #[test]
+    fn menu_order_follows_monitoring_entities_security_records_settings() {
+        let keys: Vec<&str> = PAGES.iter().map(|meta| meta.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "overview",
+                "traffic",
+                "clients",
+                "tunnels",
+                "endpoints",
+                "security",
+                "api_tokens",
+                "logs",
+                "audit",
+                "snapshots",
+                "settings",
+            ],
+            "菜单顺序变更要同步 routes 单测、ui::tests 页面清单断言与 UI 用例"
+        );
+    }
+
     #[test]
     fn every_page_points_at_its_own_schema() {
         let ctx = UiCtx::new("");
@@ -149,7 +176,7 @@ mod tests {
 
     #[test]
     fn every_icon_exists_in_bundled_subset() {
-        // 内置图标子集只有 85 个字形，写错名字或漏掉 `mdi-` 前缀都会静默空白——
+        // 内置图标子集只有 86 个字形，写错名字或漏掉 `mdi-` 前缀都会静默空白——
         // 按清单里的 `mdi` 字段精确比对，不能只做子串匹配
         let raw = include_str!("../../../../../assets/ui-vendor/budding-icons.json");
         let manifest: Value = serde_json::from_str(raw).expect("图标清单是 JSON");

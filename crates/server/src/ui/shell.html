@@ -17,7 +17,7 @@
  *
  * 页面结构一律来自服务端（`/api/ui/shell` + `/api/ui/routes` + `/api/ui/pages/*`），
  * 这里只做三件事：会话前置检查、注册业务侧唯一保留的 `peerIp`、一次 embed。
- * 其余展示逻辑由 Budding 1.9.16 的内置能力承担：`bytes` / `ago` 过滤器、
+ * 其余展示逻辑由 Budding 1.9.18 的内置能力承担：`bytes` / `ago` 过滤器、
  * `ARRAY_MAP` / `WHERE` / `CONCAT_WS` / `OBJECT_JOIN` 表达式、默认请求错误语义
  * （`ApiError.message` 为服务端原文，错误文案不再二次模板求值）、主题预设与
  * 资产版本自动继承（脚本 `?v=` 同时作用于默认 `budding.css` 与相对 Pack 地址）。

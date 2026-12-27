@@ -490,7 +490,7 @@ pub fn dismiss_layers(layers: usize) -> Value {
     })
 }
 
-/// 支持 `persistentHint` 的文本族字段（1.9.16 目录口径；checkbox 只有 `hint`，switch 两者都无）
+/// 支持 `persistentHint` 的文本族字段（1.9.18 目录口径；checkbox 只有 `hint`，switch 两者都无）
 pub(crate) const PERSISTENT_HINT_TYPES: &[&str] = &[
     "autocomplete",
     "date",
@@ -505,7 +505,7 @@ pub(crate) const PERSISTENT_HINT_TYPES: &[&str] = &[
 
 /// 把所有带 `hint` 的文本族字段的 `persistentHint` 打开
 ///
-/// 文本族字段默认只在**聚焦**时显示 hint（1.9.4 实测，1.9.16 同），说明文字藏着等于没写
+/// 文本族字段默认只在**聚焦**时显示 hint（1.9.4 实测，1.9.18 同），说明文字藏着等于没写
 /// （「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错），所以在 Schema 出口统一打开，而不是在三十多个字段上
 /// 各写一遍。checkbox 支持 hint 但无 `persistentHint`，按组件清单白名单只给文本族补；
 /// 表格列、`property` 条目这类非节点对象不会有 `hint`。

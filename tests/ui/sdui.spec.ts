@@ -102,13 +102,30 @@ test("总览页：菜单完整 + 四块内容都由 Schema 渲染", async ({ pag
     "接入点",
     "安全策略",
     "API 令牌",
-    "设置",
-    "配置快照",
     "连接日志",
     "审计",
+    "配置快照",
+    "设置",
   ]) {
     await expect(nav).toContainText(title);
   }
+  // 菜单顺序以路由表为准：监控 → 接入与转发资源 → 安全凭据 → 记录类 → 设置收尾
+  const routes = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/ui/routes`)
+  ).json();
+  expect(routes.map((route: { name: string }) => route.name)).toEqual([
+    "overview",
+    "traffic",
+    "clients",
+    "tunnels",
+    "endpoints",
+    "security",
+    "api_tokens",
+    "logs",
+    "audit",
+    "snapshots",
+    "settings",
+  ]);
 
   // 指标卡（来自 /api/overview）
   await expect(page.getByText("在线客户端")).toBeVisible();
@@ -704,6 +721,9 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const domainRow = () => table.locator("tbody tr", { hasText: "e2e-domain" });
   await expect(domainRow()).toContainText("域名");
   await expect(domainRow()).toContainText("127.0.0.1:22");
+  // 域名隧道的公网地址用绑定域名（域名:端口）；隧道列副行不再拼 SNI
+  await expect(domainRow()).toContainText("e2e.example.com:18777");
+  await expect(domainRow()).not.toContainText("SNI");
 
   // 编辑抽屉：域名只读回显、协议可改 → 保存后接口返回 protocol=http
   await domainRow().getByRole("button", { name: "管理", exact: true }).click();

@@ -243,7 +243,7 @@ fn access_card(ctx: &UiCtx) -> Node {
         "谁能接进来、被拒绝时看到什么",
         vec![
             half(
-                // switch 组件不支持 hint（1.9.16 目录口径），说明不再挂在此字段上
+                // switch 组件不支持 hint（1.9.18 目录口径），说明不再挂在此字段上
                 Node::new("switch")
                     .prop("name", "ip_allowlist_enabled")
                     .prop("label", "强制 IP 白名单"),

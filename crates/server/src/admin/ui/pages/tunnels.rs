@@ -20,8 +20,10 @@ use super::super::parts::{
 /// 「最近连接」抽屉里的表格节点 id（工具栏刷新与后续扩展用 `invoke reload` 寻址）
 const CONNECTIONS_TABLE_ID: &str = "tunnels-connections-table";
 
-/// 隧道归属副行：客户端名（本地归属显示「服务端自身」）+ 域名隧道的 SNI 主机
-const TUNNEL_SUB_EXPR: &str = "${(record.client_kind === 'local' ? '服务端自身' : (record.client_name || '-')) + (record.sni_host ? ' · SNI ' + record.sni_host : '')}";
+/// 隧道归属副行：客户端名（本地归属显示「服务端自身」）；域名隧道的域名由
+/// 「公网地址 / 目标」列的公网地址承载，这里不再拼 SNI（长域名会被截断）
+const TUNNEL_SUB_EXPR: &str =
+    "${record.client_kind === 'local' ? '服务端自身' : (record.client_name || '-')}";
 /// 流量列：入 / 出（内置 `bytes` 过滤器，IEC 单位）
 const TRAFFIC_PAIR_EXPR: &str =
     "${FILTER(record.stats?.bytes_in, 'bytes') + ' / ' + FILTER(record.stats?.bytes_out, 'bytes')}";
@@ -50,8 +52,8 @@ const DROP_SUMMARY_OR_DASH: &str =
 const POLICY_BRIEF_EXPR: &str = "${CONCAT_WS(' · ', LEN(SPLIT(record.allow_cidrs, ',', true)) ? 'IP白名单 ' + LEN(SPLIT(record.allow_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_cidrs, ',', true)) ? 'IP黑名单 ' + LEN(SPLIT(record.deny_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.allow_countries, ',', true)) ? '国家白名单 ' + LEN(SPLIT(record.allow_countries, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_countries, ',', true)) ? '国家黑名单 ' + LEN(SPLIT(record.deny_countries, ',', true)) + ' 条' : '') || '不限'}";
 /// 「管理」抽屉限额摘要：限速 / 并发 / PROXY（0 或 none 不显示），全空显示 `-`
 const TUNNEL_LIMITS_EXPR: &str = "${CONCAT_WS(' · ', record.rate_kbps ? '限速 ' + record.rate_kbps + ' KB/s' : '', record.max_conns ? '并发上限 ' + record.max_conns : '', record.proxy_proto && record.proxy_proto !== 'none' ? 'PROXY ' + record.proxy_proto : '') || '-'}";
-/// 连接列：总连接 / 活动；有丢弃时追加丢弃条数
-const CONN_SUMMARY_EXPR: &str = "${'连接 ' + (record.stats?.total_streams || 0) + ' · 活动 ' + (record.stats?.active_streams || 0) + (record.stats?.dropped ? ' · 丢弃 ' + record.stats.dropped : '')}";
+/// 连接列：活动 / 总连接（如 `9 / 1905`）；有丢弃时追加丢弃条数
+const CONN_SUMMARY_EXPR: &str = "${(record.stats?.active_streams || 0) + ' / ' + (record.stats?.total_streams || 0) + (record.stats?.dropped ? ' · 丢弃 ' + record.stats.dropped : '')}";
 /// 定时列第一行：`2 条` 或 `2 条 · 启用 1`；无规则显示 `-`
 const SCHEDULE_HEAD_EXPR: &str = "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') : '-'}";
 /// 定时列第二行：未全局暂停且有下次时间时的紧凑文案（管理抽屉用完整时间）
@@ -259,7 +261,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 { "key": "target", "label": "目标", "content": "${record.target}", "copyable": true },
                 { "key": "client", "label": "客户端", "content": TUNNEL_SUB_EXPR, "span": 2 },
                 { "key": "traffic", "label": "流量", "content": TRAFFIC_PAIR_EXPR },
-                { "key": "conns", "label": "连接", "content": CONN_SUMMARY_EXPR },
+                { "key": "conns", "label": "连接（活动 / 总数）", "content": CONN_SUMMARY_EXPR },
                 { "key": "drops", "label": "丢弃", "content": DROP_SUMMARY_OR_DASH, "span": 2 },
                 { "key": "policy", "label": "来源限制", "content": POLICY_BRIEF_EXPR, "span": 2 },
                 { "key": "limits", "label": "限额", "content": TUNNEL_LIMITS_EXPR, "span": 2 },
@@ -1516,5 +1518,48 @@ mod tests {
         ] {
             assert!(!shell.contains(legacy), "shell.html 不应再有 {legacy}");
         }
+    }
+
+    /// 隧道列副行只显示归属客户端（SNI 域名由公网地址列承载）；连接副行改为「活动 / 总连接」
+    #[test]
+    fn tunnel_cells_show_sni_as_public_addr_and_active_over_total() {
+        let schema = schema();
+        let columns = table_node(&schema)["props"]["columns"].as_array().unwrap();
+        let name =
+            serde_json::to_string(&columns.iter().find(|c| c["key"] == "name").unwrap()).unwrap();
+        assert!(!name.contains("SNI"), "隧道列不再拼 SNI：{name}");
+        assert!(
+            !name.contains("sni_host"),
+            "隧道列不再引用 sni_host：{name}"
+        );
+        assert!(name.contains("服务端自身"), "{name}");
+
+        let stats =
+            serde_json::to_string(&columns.iter().find(|c| c["key"] == "stats").unwrap()).unwrap();
+        assert!(
+            stats.contains("active_streams || 0) + ' / ' + (record.stats?.total_streams"),
+            "{stats}"
+        );
+        assert!(
+            !stats.contains("'连接 '"),
+            "旧「连接 N · 活动 M」格式已移除：{stats}"
+        );
+        assert!(stats.contains("丢弃"), "有丢弃时仍追加条数：{stats}");
+
+        // 公网地址列直接展示接口下发的 public_addr（域名隧道由服务端拼为 域名:端口）
+        let public_addr =
+            serde_json::to_string(&columns.iter().find(|c| c["key"] == "public_addr").unwrap())
+                .unwrap();
+        assert!(
+            public_addr.contains("\"${record.public_addr}\""),
+            "{public_addr}"
+        );
+
+        // 管理抽屉：公网地址 / 复制地址共用 public_addr，客户端字段不再混入 SNI
+        let manage = &chain(&row_buttons(&schema)[1])[0];
+        let manage_text = serde_json::to_string(manage).unwrap();
+        assert!(manage_text.contains("连接（活动 / 总数）"), "{manage_text}");
+        // 协议下拉里「HTTPS（按 SNI）」是正常文案，这里只盯不再拼接 SNI 域名
+        assert!(!manage_text.contains(" · SNI "), "{manage_text}");
     }
 }

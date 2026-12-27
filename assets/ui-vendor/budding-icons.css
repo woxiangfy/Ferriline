@@ -250,6 +250,10 @@
   content: "\F035F";
 }
 
+.mdi-menu-up::before {
+  content: "\F0360";
+}
+
 .mdi-minus::before {
   content: "\F0374";
 }

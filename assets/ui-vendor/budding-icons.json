@@ -1,5 +1,5 @@
 {
-  "version": "1.9.16",
+  "version": "1.9.18",
   "fontFamily": "Budding Icons",
   "icons": [
     {
@@ -291,6 +291,11 @@
       "name": "menu-right",
       "mdi": "mdi-menu-right",
       "unicode": "U+F035F"
+    },
+    {
+      "name": "menu-up",
+      "mdi": "mdi-menu-up",
+      "unicode": "U+F0360"
     },
     {
       "name": "minus",

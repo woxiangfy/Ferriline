@@ -76,8 +76,13 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
             .copied()
             .unwrap_or(("-", false));
         let mut value = tunnel_json(tunnel, client_name, local);
-        // 拼好的公网地址：表格里直接展示，省掉前端「主机 + 端口」的拼接与作用域依赖
-        value["public_addr"] = json!(format!("{public_host}:{}", tunnel.public_port));
+        // 展示用公网地址：域名隧道以绑定域名为入口（`:公网端口`），其余用公网主机 + 端口
+        value["public_addr"] = json!(public_addr(
+            &public_host,
+            &tunnel.kind,
+            &tunnel.sni_host,
+            tunnel.public_port
+        ));
         if let Some(stat) = server_by_tunnel.get(&tunnel.id) {
             value["stats"] = json!(stat);
         }
@@ -102,6 +107,18 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
         items.push(value);
     }
     Ok(Json(json!({ "items": items, "public_host": public_host })))
+}
+
+/// 列表展示用公网地址：域名隧道用「绑定域名:公网端口」，其余用「公网主机:公网端口」。
+///
+/// 「公网地址 / 目标」列、管理抽屉与「复制地址」都读 `public_addr`，口径在这里统一；
+/// 域名隧道的访问入口是域名（按 SNI / Host 分流），不是服务器公网主机。
+fn public_addr(public_host: &str, kind: &str, sni_host: &str, public_port: i64) -> String {
+    if kind == "sni" && !sni_host.is_empty() {
+        format!("{sni_host}:{public_port}")
+    } else {
+        format!("{public_host}:{public_port}")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,4 +439,31 @@ pub(super) async fn tunnel_stats(
         "server": server,
         "client": client,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_addr_uses_sni_domain_for_domain_tunnels() {
+        assert_eq!(
+            public_addr("ferriline.example.com", "tcp", "", 10022),
+            "ferriline.example.com:10022"
+        );
+        assert_eq!(
+            public_addr("ferriline.example.com", "udp", "", 10053),
+            "ferriline.example.com:10053"
+        );
+        // 域名隧道的公网地址是绑定域名 + 公网端口，不是服务器公网主机
+        assert_eq!(
+            public_addr("ferriline.example.com", "sni", "wiki.example.com", 18443),
+            "wiki.example.com:18443"
+        );
+        // 脏数据兜底：sni 但域名为空时退回公网主机
+        assert_eq!(
+            public_addr("ferriline.example.com", "sni", "", 18443),
+            "ferriline.example.com:18443"
+        );
+    }
 }

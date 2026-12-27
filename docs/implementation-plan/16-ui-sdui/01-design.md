@@ -5,7 +5,7 @@
 ## 0. 一句话
 
 管理面前端从「一个 175 KB 的手写 HTML（CSS/JS 全内联、9 个页面全写在里面）」改为「**一个薄 shell（现 115 行）+ 每次请求由服务端返回的页面 JSON**」：
-结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding（当前 1.9.16；JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
+结构由服务端 Rust 生成，数据仍走现有 REST，渲染交给 Budding（当前 1.9.18；JSON Schema 驱动的 SDUI 运行时，编译期嵌入二进制，构建不需要 Node）。
 
 三条硬规则，任何实现都不得违反：
 
@@ -106,7 +106,7 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/budding-icons.json`，共 85 个字形，填 `mdi` 全名如
+- **图标必须落在内置子集里**（`assets/ui-vendor/budding-icons.json`，共 86 个字形，填 `mdi` 全名如
   `mdi-pulse`）：漏掉 `mdi-` 前缀或写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs`
   有一条单测按清单的 `mdi` 字段精确校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
@@ -234,18 +234,18 @@ pub struct UiCtx {
 
 ```
 assets/ui-vendor/          （平铺，不带版本目录；升级时原地覆盖，只留当前一份）
-├── budding.js             1 221 038 B（gzip ≈ 381 KB）
-├── budding.css              620 497 B（gzip ≈ 72 KB）
-├── budding-icons.css          4 860 B
-├── budding-icons.woff2        4 108 B
-├── budding-icons.json         8 689 B（图标子集清单，85 个字形；测试用它校验 Schema 里的图标名）
+├── budding.js             1 251 526 B（gzip ≈ 389 KB）
+├── budding.css              628 647 B（gzip ≈ 73 KB）
+├── budding-icons.css          4 907 B
+├── budding-icons.woff2        4 088 B
+├── budding-icons.json         8 782 B（图标子集清单，86 个字形；测试用它校验 Schema 里的图标名）
 ├── packs/echarts.mjs        837 330 B（图表；`chart` 类型）
 ├── packs/echarts.manifest.json  245 B（含上游 sha384，作升级比对用）
 ├── README.txt                 2 017 B（上游交付说明，原样保留）
 └── SHA256SUMS              （上面每个文件的 sha256）
 ```
 
-- 取包：`/download/budding-web-1.9.16.zip`（4 483 767 B，`builtAt = 2026-12-25T00:32:55.112Z`，解压即用）。**只解出用得到的 8 个上游文件**（另生成 `SHA256SUMS`），
+- 取包：`/download/budding-web-1.9.18.zip`（4 522 552 B，`builtAt = 2026-12-27T12:41:29.921Z`，解压即用）。**只解出用得到的 8 个上游文件**（另生成 `SHA256SUMS`），
   `code` / `office` / `pdf` / `terminal` / `markdown` 五个官方 Pack 不落盘（各 90 KB–650 KB，当前页面用不到）。
 - 嵌入：`include_bytes!` 编进 `frl`，`/ui/vendor/*` 直接下发；**不引入 `include_dir`**
   （显式清单能一眼看出下发了什么，也避免把 README 之类误发出去）。
@@ -257,7 +257,7 @@ assets/ui-vendor/          （平铺，不带版本目录；升级时原地覆�
   `budding.css` 与相对 Pack 地址由内核从脚本 query 自动继承 `v`（1.9.10 起），不再显式传 `css` / 拼 Pack 版本。
   `VENDOR_CACHE_KEY` 独立于目录（目录不带版本号）：上游未发新版但同版本热修产物时（如 2026-12-17 的
   1.9.6 热修），文件原地覆盖、只把缓存键改成 `<版本>-<日期>`，`?v=` 与 ETag 一起失效，
-  浏览器不会再拿旧产物；1.9.16 是正式版本，缓存键直接用 `1.9.16`。
+  浏览器不会再拿旧产物；1.9.18 是正式版本，缓存键直接用 `1.9.18`。
 
 ### 5.2 与"零构建"原则的取舍
 

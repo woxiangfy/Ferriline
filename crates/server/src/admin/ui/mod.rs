@@ -36,7 +36,7 @@ use node::Node;
 /// 目录不带版本号、只留当前一份：换版本时原地覆盖产物并改这里；上游未发新版、同版本
 /// 热修了产物时（如 2026-12-17 的 1.9.6 热修），同样覆盖文件并把这里改成
 /// `<版本>-<日期>`，即可破掉浏览器 `immutable` 长缓存。
-pub const VENDOR_CACHE_KEY: &str = "1.9.16";
+pub const VENDOR_CACHE_KEY: &str = "1.9.18";
 
 /// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
 pub(super) fn public_router() -> Router<AdminState> {
@@ -551,10 +551,10 @@ mod tests {
                 "endpoints",
                 "security",
                 "api_tokens",
-                "settings",
-                "snapshots",
                 "logs",
-                "audit"
+                "audit",
+                "snapshots",
+                "settings"
             ],
             "页面清单变了就同步这条断言（防止漏注册）"
         );
@@ -610,7 +610,7 @@ mod tests {
     ///
     /// `field-hint` 必须常显（内核默认只在聚焦时显示）；藏起来的说明等于没写——
     /// 「留空 = 不限」「0 = 不限速」这类约束不看说明就一定会填错，所以用测试盯住出口 `show_hints`。
-    /// 1.9.16 目录里只有 9 个文本族组件声明 `persistentHint`（checkbox 仅为 `hint`，switch 两者都无）。
+    /// 1.9.18 目录里只有 9 个文本族组件声明 `persistentHint`（checkbox 仅为 `hint`，switch 两者都无）。
     #[test]
     fn every_hint_is_persistent() {
         let ctx = UiCtx::new("");

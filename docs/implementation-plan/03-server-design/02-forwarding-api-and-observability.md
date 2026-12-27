@@ -80,7 +80,7 @@
 ### 6.7 Web UI
 
 **形态**：Schema 驱动（SDUI）。`GET /` 只下发**薄 shell**（现 115 行 HTML：会话检查、`peerIp` 辅助函数、主题预设与一次 `embed`，按 `[admin] path` 注入前缀），
-页面结构与交互由 `/api/ui/{shell,routes,pages/*}` **每请求返回的 JSON** 决定（登录页走免鉴权的 `/api/ui/login`）；渲染由 Budding 1.9.16 完成。
+页面结构与交互由 `/api/ui/{shell,routes,pages/*}` **每请求返回的 JSON** 决定（登录页走免鉴权的 `/api/ui/login`）；渲染由 Budding 1.9.18 完成。
 运行时产物（`budding.js`、`budding.css`、图标子集、`packs/echarts.mjs` 与其 manifest）平铺放 `assets/ui-vendor/`（不带版本目录，只留当前一份），`include_bytes!` 编译进二进制、经 `/ui/vendor/*` 下发，
 **日常构建不联网、不需要 Node**；品牌图标仍内嵌，`/favicon.ico` 指向内置副本（免鉴权，缓存 1 天）。
 
