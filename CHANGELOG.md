@@ -4,6 +4,32 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.25] - 2026-12-27
+
+### 新增
+
+- 管理面内嵌 Budding 运行时 1.9.16 → 1.9.18（`VENDOR_CACHE_KEY = "1.9.18"`，
+  `@budding/kernel 1.5.2 → 1.5.3`）：图标子集 85 → 86 字形（新增 `mdi-menu-up`），
+  上游新增 `tree-select`、`repeater`、`minItems` / `maxItems` 等增量能力；本仓库外壳与页面
+  Schema 无需改动。`assets/ui-vendor/` 仍平铺、只留当前一份，升级时原地覆盖 8 个文件并重算
+  `SHA256SUMS`；`/ui/vendor/*` 的 ETag 与外壳 `?v=` 随缓存键一起失效。
+
+### 变更
+
+- 管理面菜单顺序按运维链路调整为：总览 → 流量 → 客户端 → 隧道 → 接入点 → 安全策略 →
+  API 令牌 → 连接日志 → 审计 → 配置快照 → 设置。
+- 隧道页列展示调整：域名隧道（`kind=sni` 且域名非空）的「公网地址」改为 `绑定域名:公网端口`
+  （「公网地址 / 目标」列、管理抽屉与「复制地址」统一读该字段）；「隧道」列副行只显示归属，
+  不再拼接 `SNI` 域名；连接列副行由 `连接 N · 活动 M` 改为 `活动 / 总连接`（有丢弃时仍追加
+  ` · 丢弃 N`），管理抽屉标签同步为「连接（活动 / 总数）」。
+
+### 兼容性
+
+- 无新增迁移、无 wire 变更、无新依赖；`/api/tunnels` 字段名不变，仅 `kind=sni` 行的
+  `public_addr` 拼接口径改为域名地址（顶层 `public_host` 不变）。
+- 测试基线：Windows 589 passed / 7 ignored（frl 393、frl-proto 70、frl-service 14、
+  frl-transport 49、frlc 63）。
+
 ## [0.1.24] - 2026-12-27
 
 ### 新增
