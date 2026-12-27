@@ -175,7 +175,7 @@ wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: trans
 - 第 1 条：`transport::endpoint::negotiate` 做判定，`bridge::serve_endpoint` 只拿「协商结果」，不再按承载名分叉。
 - 第 2 条：`bridge_endpoints` 表 + `frl endpoint list|add|remove|enable|disable|listen` + `GET|POST|PUT|DELETE /api/endpoints`；分流器里承载是否可用查该端点的 `methods`（ADR-015 后），准入仍只走 `admit()`。
 - 第 3 条：接入码 v2 用 `x` 写传输族（v1 双读）；客户端按**接入点分组**并发，组内按 `rank` 回退、组间并行。
-- 第 4 条：`registry` 为 `HashMap<client_id, Vec<SessionSlot>>`，`settings.data_plane`（`primary_backup` 默认 / `round_robin`）决定 `session_of` 选哪条；`config_revision` ack、`StatsSync`、`max_streams`、`kick`、配置推送按客户端聚合并覆盖全部会话；`SessionGuard` 只删自己那条。同一客户端在**同一承载**上只保留最新会话（新会话顶掉旧会话并取消其控制面）——否则进程被强杀后残留的 QUIC 会话会成为主会话，把新连接全吞掉。
+- 第 4 条：`registry` 为 `HashMap<client_id, Vec<SessionSlot>>`，`settings.data_plane`（`primary_backup` 默认 / `round_robin`）决定 `session_of` 选哪条；`config_revision` ack、`StatsSync`、`max_streams`、`kick`、配置推送按客户端聚合并覆盖全部会话；`SessionGuard` 只删自己那条。同一客户端在**同一 `(传输族, slot)`** 上只保留最新会话（新会话顶掉旧槽位会话并取消其控制面；不同槽位 / 不同族共存，见 [22 册](22-client-multi-session.md)）——否则进程被强杀后残留的 QUIC 会话会成为主会话，把新连接全吞掉。客户端可配 `sessions`（默认 1、1..=16）在同族并行开多个槽位，服务端 `max_sessions_per_client`（默认 `min(CPU 核数, 8)`、1..=16）经 `HelloAck.max_sessions` 通告并限制新握手。
 - 落地后的两处补强（2026-12-10 第二轮）：① `bridge` 变成监管器（`Bridge::reload`），改接入点/改承载开关不再需要重启——见下条「热重建」；② QUIC 显式设 `max_idle_timeout = 20s` + `keep_alive_interval = 8s`（两端同设，真空闲超时取较小者），让被强杀的客户端能在 20s 内被回收，会话数与在线数不再短时虚高。
 
 **热重建（接入点）**：`Bridge` 持有「会话上下文 + 运行中的监听集合」，`reload()` 读 DB 与运行态做差量——先停（被删/停用/改端口/改传输族）再启（新增与变更）。停掉的接入点上的在线会话会被断开，客户端自行重连到其余接入点，所以文档口径是「先加新接入点、再停旧的」。承载开关同一机制：`routing` 整块替换，**新连接**按新集合协商，在线会话不受影响。管理面 `POST /api/endpoints/reload` 提供手动重载（CLI 只写库，跑着的服务端点一次即可生效，不必重启）。

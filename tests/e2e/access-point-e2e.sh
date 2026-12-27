@@ -237,6 +237,138 @@ done
 [ "$(metric frl_clients_online)" = "0" ] || die "会话已回收但在线客户端数仍为 $(metric frl_clients_online)"
 ok "强杀后两条会话按空闲超时全部回收（客户端归零）"
 
+step "同族多会话（slots）：上限设置项、槽位共存与上限热改"
+routed_sum() {
+  api GET /api/sessions | grep -o '"routed":[0-9]*' | sed 's/.*://' | awk '{s+=$1} END{print s+0}'
+}
+settings=$(api GET /api/settings)
+sess_vals=$(printf '%s' "$settings" | sed -n 's/.*"max_sessions":{"default":\([0-9]*\),"effective":\([0-9]*\)}.*/\1 \2/p')
+[ -n "$sess_vals" ] || die "/api/settings 缺 max_sessions：$settings"
+sess_def=${sess_vals% *}
+sess_eff=${sess_vals#* }
+[ "$sess_def" -ge 1 ] && [ "$sess_def" -le 8 ] || die "max_sessions.default 应在 1..=8，实际 $sess_def"
+[ "$sess_eff" = "$sess_def" ] || die "未设置时 effective 应等于 default（$sess_eff vs $sess_def）"
+for bad in 0 17; do
+  code=$(status PATCH "{\"max_sessions_per_client\":\"$bad\"}" /api/settings)
+  [ "$code" = "422" ] || die "max_sessions_per_client=$bad 应返回 422，实际 $code"
+done
+api PATCH /api/settings '{"max_sessions_per_client":"10"}' >/dev/null || die "写入上限 10 失败"
+api GET /api/settings | grep -q '"max_sessions":{"default":'"$sess_def"',"effective":10}' \
+  || die "上限 10 未生效：$(api GET /api/settings)"
+ok "上限设置项：默认 ∈ 1..=8，非法 0/17 回 422，显式 10 生效"
+
+api PATCH /api/settings '{"max_sessions_per_client":"2","data_plane":"round_robin"}' >/dev/null \
+  || die "设置上限 2 / 轮转失败"
+cat >"$RUN/frlc-slots.toml" <<EOF
+[log]
+level = "debug"
+
+[[server]]
+name = "slots"
+token = "$TOKEN"
+addresses = ["127.0.0.1:$PORT_AP"]
+pin = "$PIN"
+carrier = "wss"
+path = "$BRIDGE_PATH"
+sessions = 2
+EOF
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" --config frlc-slots.toml >"$LOGS/client-slots.log" 2>&1 &
+SLOTS_PID=$!
+PIDS+=("$SLOTS_PID")
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "2" ]; do
+  kill -0 "$SLOTS_PID" 2>/dev/null || die "多槽位客户端已退出：$(tail -n 10 "$LOGS/client-slots.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "同族 2 条会话未在 ${WAIT_SECS}s 内上线（当前 $(metric frl_sessions_online)）：$(tail -n 10 "$LOGS/client-slots.log")"
+  sleep 0.2
+done
+grep -q 'max_sessions=2' "$LOGS/client-slots.log" || die "HelloAck 未通告 max_sessions=2"
+[ "$(metric frl_clients_online)" = "1" ] || die "同族 2 条会话应只计 1 个在线客户端"
+slots=$(api GET /api/sessions | grep -o '"slot":[0-9]*' | sort -u | tr '\n' ' ')
+[ "$slots" = '"slot":0 "slot":1 ' ] || die "同客户端同承载应占槽位 0/1，实际：$(api GET /api/sessions)"
+[ "$(api GET /api/sessions | grep -o '"carrier":"wss"' | wc -l | tr -d ' ')" = "2" ] \
+  || die "两条槽位都应是 wss：$(api GET /api/sessions)"
+wait_client_tunnels "$LOGS/client-slots.log" 1 || die "多槽位客户端未应用隧道表"
+ok "sessions=2：同客户端同承载 2 条（slot 0/1），在线客户端仍为 1"
+
+routed_before=$(routed_sum)
+MSYS2_ARG_CONV_EXCL="*" "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns 2 \
+  >"$LOGS/bench-slots.log" 2>&1 || die "同族多会话数据面失败：$(tail -n 10 "$LOGS/bench-slots.log")"
+grep -q '校验一致' "$LOGS/bench-slots.log" || die "同族多会话数据校验不一致"
+routed_after=$(routed_sum)
+[ "$routed_after" -gt "$routed_before" ] || die "bench 后 routed 未增长（$routed_before → $routed_after）"
+api GET /api/sessions | grep -o '"routed":[0-9]*' | grep -q '"routed":0' \
+  && die "轮转下两条槽位都应被选到：$(api GET /api/sessions)"
+ok "轮转选路覆盖两个槽位，多连接 bench 校验一致"
+
+api PATCH /api/settings '{"max_sessions_per_client":"1"}' >/dev/null || die "调小上限失败"
+sleep 1
+[ "$(metric frl_sessions_online)" = "2" ] || die "上限调小不应踢掉已在线会话"
+routed_before=$(routed_sum)
+MSYS2_ARG_CONV_EXCL="*" "$FRL" --config frl.toml bench --addr "127.0.0.1:$PORT_TUNNEL" --bytes "$BYTES" --conns 2 \
+  >"$LOGS/bench-slots-limit1.log" 2>&1 || die "上限调小后存量数据面失败：$(tail -n 10 "$LOGS/bench-slots-limit1.log")"
+grep -q '校验一致' "$LOGS/bench-slots-limit1.log" || die "上限调小后数据校验不一致"
+routed_after=$(routed_sum)
+[ "$routed_after" -gt "$routed_before" ] || die "上限调小后存量 routed 未增长（$routed_before → $routed_after）"
+ok "上限调小：存量 2 条仍在线且 routed 继续增长"
+
+kill "$SLOTS_PID" 2>/dev/null || true
+wait "$SLOTS_PID" 2>/dev/null || true
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "0" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "强杀多槽位客户端后 ${WAIT_SECS}s 内会话未归零（当前 $(metric frl_sessions_online)）"
+  sleep 0.2
+done
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" --config frlc-slots.toml >"$LOGS/client-slots-limit1.log" 2>&1 &
+SLOTS_PID=$!
+PIDS+=("$SLOTS_PID")
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "1" ]; do
+  kill -0 "$SLOTS_PID" 2>/dev/null || die "上限 1 下客户端已退出：$(tail -n 10 "$LOGS/client-slots-limit1.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "上限 1 下未在 ${WAIT_SECS}s 内建立 1 条会话：$(tail -n 10 "$LOGS/client-slots-limit1.log")"
+  sleep 0.2
+done
+sleep 2
+[ "$(metric frl_sessions_online)" = "1" ] || die "上限 1 下重启客户端应只建 1 条（当前 $(metric frl_sessions_online)）"
+grep -q '槽位超出服务端当前会话上限' "$LOGS/client-slots-limit1.log" \
+  || die "槽位 1 应收到 LimitExceeded：$(tail -n 10 "$LOGS/client-slots-limit1.log")"
+if grep -q '协议版本与当前服务端不兼容' "$LOGS/client-slots-limit1.log"; then
+  die "LimitExceeded 被误判成协议不兼容"
+fi
+probes=$(grep -c '槽位探查连接' "$LOGS/client-slots-limit1.log" || true)
+[ "$probes" -le 1 ] || die "上限 1 下槽位 1 探测应至多 1 条，实际 $probes 条"
+ok "上限 1 重启：仅 1 条会话，slot 1 被 LimitExceeded 拒绝且只探测一次"
+
+api PATCH /api/settings '{"max_sessions_per_client":"2"}' >/dev/null || die "恢复上限 2 失败"
+kill "$SLOTS_PID" 2>/dev/null || true
+wait "$SLOTS_PID" 2>/dev/null || true
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "0" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "再次重启前会话未归零"
+  sleep 0.2
+done
+MSYS2_ARG_CONV_EXCL="*" "$FRLC" --config frlc-slots.toml >"$LOGS/client-slots-restored.log" 2>&1 &
+SLOTS_PID=$!
+PIDS+=("$SLOTS_PID")
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "2" ]; do
+  kill -0 "$SLOTS_PID" 2>/dev/null || die "恢复上限后客户端已退出：$(tail -n 10 "$LOGS/client-slots-restored.log")"
+  [ "$SECONDS" -lt "$deadline" ] || die "恢复上限 2 后未在 ${WAIT_SECS}s 内恢复 2 条会话：$(tail -n 10 "$LOGS/client-slots-restored.log")"
+  sleep 0.2
+done
+grep -q '已接入服务端.*slot=1\|slot=1.*已接入服务端' "$LOGS/client-slots-restored.log" \
+  || die "恢复后 slot 1 未完成握手：$(tail -n 20 "$LOGS/client-slots-restored.log")"
+ok "恢复上限 2：重启客户端后 slot 0/1 立即恢复"
+
+kill "$SLOTS_PID" 2>/dev/null || true
+wait "$SLOTS_PID" 2>/dev/null || true
+deadline=$((SECONDS + WAIT_SECS))
+while [ "$(metric frl_sessions_online)" != "0" ]; do
+  [ "$SECONDS" -lt "$deadline" ] || die "多槽位段收尾时会话未归零"
+  sleep 0.2
+done
+api PATCH /api/settings "{\"max_sessions_per_client\":\"$sess_def\",\"data_plane\":\"primary_backup\"}" >/dev/null \
+  || die "恢复默认上限/主备失败"
+
 step "接入点热重建：改监听端口立即生效（不重启进程）"
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 server_pid=$SERVER_PID

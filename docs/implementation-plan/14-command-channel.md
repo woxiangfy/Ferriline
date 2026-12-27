@@ -11,7 +11,7 @@
 - 交互三段：`Command` → 立即 `CommandAccepted`（不通过则直接 `CommandResult{rejected}`）→ 终态 `CommandResult`（状态/原因/退出码/信号/耗时/双流截断输出/原始字节数/截断标记）。
 - **最多一次**：不重发、不重放，断连/服务端重启/回执丢失均为合法终态 `lost`；同客户端仅 1 条在途，不排队、不取消、不流式；仅加密承载可下发。
 - 两端开关默认关：`settings.commands_enabled`（默认 `0`，热生效）+ 客户端 `[commands] enabled`（默认 `false`）；单机策略 `commands_disabled` 只能收紧；下发与终态记审计。`id` 统一用 `command_logs.id`（自增永不复用），REST id 即 wire id。
-- 多会话（ADR-014）：在途槽按客户端；选「在线 ∧ 实际加密 ∧ `caps` 含 `command.v1`」中最早建立的一条下发，不广播；选中会话收尾即 `lost`，不换会话补发。
+- 多会话（ADR-014）：在途槽按客户端；选「在线 ∧ 实际加密 ∧ `caps` 含 `command.v1`」中最早建立的一条下发，不广播；选中会话收尾即 `lost`，不换会话补发。同客户端同族可有多槽位（[22 册](22-client-multi-session.md)），选会话仍按上述规则、不受 `data_plane` 影响。
 - 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`（迁移 `0006`），保留期并入 `connlog::prune_expired`（由 `maintenance::run_once` 调度）固定 30 天。
 
 ## 1. 现状基础（对照 0.1.13）
@@ -103,7 +103,7 @@ sent ──Accepted──▶ running ──Result──▶ ok / failed / timeout
 
 - **原子受理**：单把客户端锁内完成「查在途 → 选会话 → 占槽 → 落库 → 入通道」。在途槽按客户端跨会话共用；已有在途 `POST` 返 409、不落库不发帧；客户端再检查一次，回 `rejected{busy}`。入通道失败（选中会话刚好收尾）置 `lost` 并仍返 `202 {id, session_id, status:"lost"}`，不重选会话。
 - **看门狗**：从入队起 `timeout_ms + 5s` 无终态 → 置 `timeout`、释放在途槽（5s 覆盖客户端本地超时 + 2s 杀进程宽限 + 0.5s 管道排空）。其后 30s 内到达的同 `(session_id, id)` 首个 `CommandResult` 覆盖 `timeout` 为实际终态并置 `late=1`（只改库与审计）；其他终态后的重复结果忽略；`CommandAccepted` 只在 `sent` 时置 `running`、记 `accepted_at`，终态后忽略。
-- **断连 / `lost`**：选中会话收尾（断开、同承载被新会话顶替、踢下线，走 `SessionGuard::finish`）→ 在途命令置 `lost`、释放槽，**不换另一条会话补发**。服务端启动把库中 `sent`/`running` 批量置 `lost`（`finished_at=now`，只记汇总日志，不逐条补审计）。客户端控制流断开即终止子进程/进程组、丢弃结果，不重放。
+- **断连 / `lost`**：选中会话收尾（断开、同 `(传输族, slot)` 被新会话顶替、踢下线，走 `SessionGuard::finish`）→ 在途命令置 `lost`、释放槽，**不换另一条会话补发**。服务端启动把库中 `sent`/`running` 批量置 `lost`（`finished_at=now`，只记汇总日志，不逐条补审计）。客户端控制流断开即终止子进程/进程组、丢弃结果，不重放。
 - **不排队、不取消**：同客户端最多 1 条在途；无取消命令，终止只靠 `timeout_ms` 或断连。
 - **串行化**：状态迁移、写库、审计由统一命令服务串行处理（或等价锁内迁移），不占会话读循环，避免 SQLite 写入阻塞心跳与结果读取。
 

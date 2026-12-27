@@ -1,7 +1,7 @@
 # 客户端多会话（同承载并行会话 + 服务端轮转选路）
 
-> 状态：**设计稿，未实施**（2026-12-26；同日三轮修订。第三轮补：族级共享与单探测槽位、`known_max` 降界、拒绝位置/实际承载口径、鉴权失败全族收敛）。
-> 关联：ADR-014 第 4 条、`02-protocol.md`、`03-server-design/02-forwarding-api-and-observability.md`、`04-client-design.md`、`performance-and-stability.md` §4.2.1。
+> 状态：**已实施**（2026-12-26；同日三轮修订后按 §8 落地，实现记录见 `docs/changes/2026-12-26.md`）。
+> 关联：ADR-014 第 4 条、`02-protocol.md`、`03-server-design/02-forwarding-api-and-observability.md`、`04-client-design.md`、`performance-and-stability.md` §4.1。
 >
 > 一句话：客户端对同一服务器、同一传输族可并行开 N 条会话（`sessions`，默认 1）；服务端每客户端每族上限由设置项 `max_sessions_per_client` 控制（默认 `min(CPU 核数, 8)`、可配 1..=16）并经 `HelloAck.max_sessions` 通告，`data_plane = round_robin` 时新流在这些会话间轮转——单客户端吞吐从「一条会话单核」抬到「多条会话多核」，不改转发路径、不新增迁移、不改流/连接配额口径。
 
@@ -23,21 +23,9 @@
 - 不加 `--sessions`（调试路径恒 1，要 N 条写 `frlc.toml`）；不改管理面页面结构（设置卡加一数值项、`/api/sessions` 增量字段）。
 - 本机归属隧道（`kind='local'`）无客户端会话，每条公网连接独立任务直连目标，天然吃多核，不受本设计影响（`sessions` / `max_sessions_per_client` / `round_robin` 均不适用）。
 
-## 2. 现状核对（改前的事实）
+## 2. 实现前现状核对（结论，仅留要点）
 
-| 位置 | 现状 | 对本方案的含义 |
-| --- | --- | --- |
-| `server/src/registry.rs` | `HashMap<client_id, Vec<SessionSlot>>` 按建立序；`insert` 同客户端同 `carrier` 顶替；`Selection` 读 `data_plane`（默认 `primary_backup`）；`pick_session_and_acquire` 一次读锁选路 + 配额；`push_config` 广播每 slot；`kick` 取消全部；`finish` 仅最后一条 `offline=true` | 多会话结构/选路/配额/广播/踢线/离线置位**均已完成**，只改顶替键与身份；`primary_backup` 取最早建立者 |
-| `server/src/tunnel/tcp.rs`、`udp.rs:524` | `open_tunnel_stream` 选会话 → 开流/写流头失败 `mark_failed` 再试，**固定最多 2 次**；TCP/UDP 共用 | 坏会话可能多于一条，尝试上限需调（§5-5） |
-| `server/src/stats.rs` | 键 `(client_id, session_id)`，健康按 `(received_at, session_id)` 取新 | 统计/健康天然兼容 |
-| `server/src/bridge/session.rs` | 每会话独立 `session_loop`：15s 心跳、30s 重校验、60s `touch_client`；鉴权 → `HelloAck` → `ConfigSync` → `mark_enrolled` → `set_online` → `insert` → `reset_health` | 每会话一份 DB 访问（×N）；槽位检查须在 `HelloAck` 与在册副作用前 |
-| `server/src/bridge/admit.rs`、`security.rs` | `admit()` 在鉴权前：`max_conns_per_ip` 128（compat 256）、`max_conns_global` 4096 / 8192（默认值在 `security.rs`）；`allow_probe` 按每 IP 每分钟计数**全部准入连接**（默认 60、compat 关）；`Hello.carrier` 仅观测，服务端以实际协商 `carrier` 为准 | N 条会话 = N 条接入连接，N 倍消耗上限（§5-6）；族取实际协商承载 |
-| `server/src/store/settings.rs` | `SETTING_KEYS: [&str; 15]` + `validate_setting_value`（管理面/CLI 共用）；`frl setting list` 仅 `data_plane` 特判默认 | 新键进白名单与校验（15→16）；CLI 补默认显示 |
-| `server/src/admin/settings.rs` | `GET /api/settings` 的 `items` 只列显式项，顶层另有 `port_range` / `password_set`；`PATCH` 整批校验落库，个别键有热更新钩子 | 握手直读 DB → 页面/CLI 自动生效；顶层可增量 `max_sessions` |
-| `server/src/admin/ui/pages/settings.rs` | `plane_card` 仅 `data_plane` 下拉且用 `card`；`number_field` 字符串进出；`card_with` + `dataExp` 可并入生效值（端口区间先例） | 数据面卡加数值项并改 `card_with`；旧 `dataExp == "${items}"` 断言更新 |
-| `proto/src/msg.rs` | `Hello{proto_ver, client_ver, carrier, token, name?, hostname?}`（无 `deny_unknown_fields`）；`HelloAck{server_ver, heartbeat_secs, config_revision, max_streams, carriers}`；`LimitExceeded = 6` 未使用 | 新增两个可选字段；复用 `LimitExceeded`；`Hello.carrier` 不可信 |
-| `client/src/cli.rs`、`supervisor.rs`、`session.rs` | `ServerSpec` / `ServerPlan` 无 `sessions`；`run_address` 每族一个 `family_loop`（候选 `index`、失败计数、退避均为循环局部）；`AddressPolicy` 按 `sessions_up`/`disconnects`/`consecutive_failures`/`rejected_families` 判切地址；`connect_once(config, target, on_ready(&[String]))`；`reject()` 把 `ProtocolMismatch` 映射 `Incompatible`、其余 `RetryLater{30s}` | 改「族监督（共享状态）+ N 槽位循环」；事件口径防 N 倍放大；`LimitExceeded` 单独非致命映射 |
-| `tests/e2e/access-point-e2e.sh` | 多会话用例 = 同客户端 tcp + udp 族各一条，`round_robin` 下两道 `bench` 一致 | 新用例地基；新增同族 N 条 + 上限热改 |
+实施前核对：`Registry` 的多会话结构 / 选路 / 配额 / 广播 / 踢线 / 离线置位已完成，只需改顶替键与身份；`open_tunnel_stream` 固定最多 2 次，已改 3；`stats` 键含 `(client_id, session_id)` 天然兼容；设置项白名单 15 → 16；连接 / 探测上限默认值在 `security.rs`（`admit.rs` 执行），N 倍消耗写进部署文档；客户端原 `family_loop` 为每族单循环、`AddressPolicy` 按全局计数，已按 §3.4 改为族监督 + 槽位循环 + 地址级归零计数。
 
 ## 3. 方案
 
@@ -211,8 +199,15 @@ addresses = ["203.0.113.5:8024"]
 | `crates/client/src/session.rs`、`supervisor.rs` | `connect_once(..., slot, on_ready(&HelloAck))`、`Outcome::SlotLimited`、族监督（`known_max`/`slot0_up`/候选共享）+ 槽位循环、慢探测、策略事件口径 |
 | `docs/implementation-plan/02-protocol.md`、`03-server-design/02-forwarding-api-and-observability.md`、`04-client-design.md`、`01-architecture.md` | 消息表与 `LimitExceeded` 握手语义（不升版本）；设置白名单 15→16；`sessions` 语义；「同承载顶替」改「同 `(传输族, slot)` 顶替」 |
 | `docs/implementation-plan/14-command-channel.md` | 设计稿同句改「同 `(传输族, slot)` 被顶替」 |
-| `docs/performance-and-stability.md`、`docs/next-steps.md`、`docs/implementation-plan.md` | §4.2.1 验收结果回填（实现后）；索引/阅读顺序同步 |
+| `docs/performance-and-stability.md`、`docs/next-steps.md`、`docs/implementation-plan.md` | §4.1 验收结果回填（实现后）；索引/阅读顺序同步 |
 | `docs/deployment.md`、`docs/deployment-windows.md` | 多会话 × `max_conns_per_ip` / `max_conns_global` / `probe_rate_per_min` 与上限提醒（默认封顶 8、可配 1..=16） |
 | `docs/changes/YYYY-MM-DD.md` | 实现当日记录：wire 变更、门禁与 e2e 结果 |
 
 **验证口径**：本地只跑 fmt / clippy / test 与单测，不本地起常驻服务；Linux 固定 VM 跑 e2e 新场景与同机 A/B（`tests/perf/ab-bench.sh` 可选：`sessions=2` + `round_robin` 看聚合吞吐，不作基线）。
+
+## 9. 实施记录（2026-12-26）
+
+- 按 §8 全部落地（wire 两可选字段、设置项、注册表顶替键、客户端族监督多槽位、`open_tunnel_stream` 上限 3、设置页/CLI、单测与 e2e 段）；细节与单测清单见 `docs/changes/2026-12-26.md`。
+- 门禁：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`cargo test --all` **574 passed / 6 ignored**（frl 381、frl-proto 67、frl-service 14、frl-transport 49、frlc 63；改动前 551），无下降。
+- `tests/e2e/access-point-e2e.sh` 新增「同族多会话（slots）」段（设置项默认/越界 422/热改、同族 2 条 `slot` 0/1、`round_robin` 轮转、上限改 1 不踢存量、重启收敛 1 条与恢复 2 条、无 `ProtocolMismatch` 文案）。
+- 双端验证（2026-12-27）：Windows 本地 fmt/clippy/test 574 passed / 6 ignored，`tcp-e2e.sh` 与 `access-point-e2e.sh`（含 slots 段）通过；Linux 固定 VM（`root@10.10.13.8`）fmt/clippy/test 576 passed / 6 ignored（frl 382、frl-proto 67、frl-service 15、frl-transport 49、frlc 63；多 2 条 Unix 专属用例），`access-point-e2e.sh` 与其余 12 个 e2e 脚本全通过。修正 e2e 多槽位客户端 `--config` 传相对路径（Git Bash 下原生 exe 不识别绝对 POSIX 路径）。

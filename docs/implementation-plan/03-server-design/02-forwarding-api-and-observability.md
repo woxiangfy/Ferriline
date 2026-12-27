@@ -7,7 +7,7 @@
 - `accept` → 准入闸门 → 查路由 → 取会话句柄。闸门顺序固定为「来源 ACL → 国家名单 → 目标健康 → **隧道级并发上限** → accept 速率」：前三道拒绝的流量不消耗 accept 令牌，隧道级上限同样在限速之前判；被上限拒绝计入 `dropped_by_reason.tunnel_limit`（`frl_tunnel_dropped_reason_total{reason="tunnel_limit"}`）。
 - **域名隧道路由（ADR-019，`kind='sni'` + `protocol`）**：同一端口的路由表条目为 `Route { ctx, protocol }`。`handle()` 先 peek 1 字节再分配缓冲：`0x16` → TLS 取 SNI（4 KiB），其余 → HTTP/1.x 取 `Host`（8 KiB），共用 3 s deadline；域名归一化后 `route_lookup` 判三种结果——命中 → 进 `admit` 原样转发；域名命中但 `protocol` 不接受该协议 → 按该隧道计 `reason="protocol"`（`RejectKey::Protocol`，受拒绝入表三态控制）；未命中 → 只加 `frl_sni_unmatched_total`（无隧道归属，不入拒绝日志）。`reconcile_sni` 比较 `protocol` 变化时置 `structural`。
 - **隧道级并发上限（`tunnels.max_conns`）**：0 = 不限，按公网侧在途连接数（TCP）/ 会话数计，SNI 隧道也各算一份；只拦单条热门隧道吃掉整个客户端 `max_streams_per_client` 的情况。UDP 隧道不用这一列（容量单位是会话，见 `max_udp_sessions_per_tunnel`），写入非 0 会被 422 拒绝。
-- **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
+- **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转（同客户端同传输族可有多条会话，见 6.5.1 与 22 册）。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
 - `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。隧道停用 / 删除走 `relay_limited_with_cancel`：取消命中返回 `Ok(RelayReport { cancelled: true, .. })`，字节照常结算，`forward` 记一条「隧道已停用或删除，连接被强制关闭」的连接日志。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
@@ -16,7 +16,7 @@
 
 - 结构：`HashMap<client_id, Vec<SessionSlot>>`，插入顺序即建立顺序；`SessionGuard` 只摘自己那一条，摘空才算客户端离线（`set_online(false)` 只在此时发生）。
 - **客户端上报统计按会话归集**：`StatsHub` 以 `(client_id, session_id)` 为键保存快照，会话结束即移除自己那份，查询某隧道时跨会话求和。以 `client_id` 整表覆盖会让 tcp 族与 quic 族的快照每 30s 互相顶掉，重连归零的那条还会覆盖另一条的健康累计值。
-- **同承载顶替**：同一客户端在同一承载上只保留最新会话。客户端进程被强杀时旧会话可能还挂着（QUIC 要等空闲超时），留着它会让主备选路指向对端已死的会话，新连接全被吞——新会话接入即顶掉旧会话并取消其控制面。
+- **`(传输族, slot)` 顶替**：同一客户端在同一**实际协商承载所属传输族**的同一槽位上只保留最新会话（不同槽位、不同族共存；同族换承载如 `tls → wss` 也顶替）。客户端进程被强杀时旧会话可能还挂着（QUIC 要等空闲超时），留着它会让主备选路指向对端已死的会话，新连接全被吞——新会话接入即顶掉旧同槽位会话并取消其控制面。每客户端上界 32（2 族 × 16 槽）；`Hello.slot` / `HelloAck.max_sessions` 与客户端 `sessions` 见 [22-client-multi-session.md](../22-client-multi-session.md)。
 - 按客户端聚合的量：配置推送（每条会话各发一份，备线接管不能拿旧配置）、`kick`（取消全部会话）、`max_streams`（配额按客户端共享，否则并行接入等于把上限翻倍）、在线数（`sessions_online` 是会话数，`frl_clients_online` / `/api/overview` 的 `clients_online` 才是客户端数）。
 - `/api/clients` 的每行带 `carriers`（该客户端当前各条会话的承载名），UI 承载列据此显示「wss + quic」这类多路状态。
 - **`routed` 计数**：每条会话记录被 `session_of` 选中的次数，`/api/sessions` 带出。它是「这条线到底有没有在干活」的唯一直接证据——主备下备线应长期为 0，轮转下两条都该 > 0；若「在线但 `routed` 恒为 0」，说明对端已死而空闲超时还没到。
@@ -40,7 +40,7 @@
 | POST | `/api/auth/login` / `/api/auth/logout` / `/api/auth/password` | 登录 / 注销 / 改口令（会话 Cookie；改口令成功后保留当前会话、注销其余会话，并写审计） |
 | GET | `/api/auth/me` | 当前用户 |
 | GET | `/api/overview` | 在线数、隧道数、活动连接、流量、承载分布（在线数取自内存注册表） |
-| GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数、`rtt_ms`）；同一客户端可有多行 |
+| GET | `/api/sessions` | 当前在线会话（客户端、承载、对端、接入时间、`routed` 选路次数、`rtt_ms`、`slot` 槽位号）；同一客户端可有多行 |
 | GET / POST | `/api/clients` | 列表 / 新建（**返回接入码**） |
 | GET | `/api/clients/{id}/enroll` | 重新生成接入码（可选重签 token） |
 | PATCH / DELETE | `/api/clients/{id}` | 改名/启停/删除 |
@@ -61,7 +61,7 @@
 | GET | `/api/config/current` | 与快照同构的当前配置（回滚差异预览） |
 | POST | `/api/config/rollback` | 回滚到指定 revision（产生新 revision；口令与版本号不回滚） |
 | GET | `/api/audit` | 审计日志 |
-| GET / PATCH | `/api/settings` | 15 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`log_denied_connections`、`traffic_minute_days`、`traffic_hour_days`、`traffic_day_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`、`tunnel_schedule_enabled`；数值项越界 422、枚举值非法 422，未知键 400 |
+| GET / PATCH | `/api/settings` | 16 项白名单：`public_host`、`port_range_start`、`port_range_end`、`port_range_reserved`、`log_retention_days`、`log_max_rows`（0 = 不限）、`log_denied_connections`、`traffic_minute_days`、`traffic_hour_days`、`traffic_day_days`、`udp_session_idle_secs`、`max_udp_sessions_per_tunnel`、`admin_username`、`data_plane`、`tunnel_schedule_enabled`、`max_sessions_per_client`；数值项越界 422、枚举值非法 422，未知键 400。GET 顶层另带 `max_sessions{default,effective}`（上限 `1..=16`，未设置默认 `min(CPU 核数, 8)`；握手直读 DB，PATCH 后下一次握手生效，不踢存量会话） |
 | GET | `/{prefix}/v1/metrics` | Prometheus 文本，对外接口命名空间，**只认 Bearer**（scope `metrics:read`）；与 Web 会话完全独立，见 [20-api-token.md](../20-api-token.md) |
 | GET | `/{prefix}/v1/healthz` / `v1/readyz` | 探针，只认 Bearer（scope `health:read`）；旧免鉴权 `<prefix>/healthz`、`/readyz`、`/metrics` 已移除（前缀内 404） |
 | GET | `/api/metrics` | 同一批指标的 JSON 版，走会话鉴权 |

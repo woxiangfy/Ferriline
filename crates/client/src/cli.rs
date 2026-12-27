@@ -165,6 +165,8 @@ pub(crate) struct ServerSpec {
     pub(crate) pin: Option<String>,
     pub(crate) carrier: String,
     pub(crate) path: Option<String>,
+    /// 每传输族并行会话数（1..=16）；命令行 / 环境变量来源恒 1，配置文件来源透传
+    pub(crate) sessions: u32,
 }
 
 impl ServerSpec {
@@ -205,6 +207,8 @@ pub(crate) struct ServerPlan {
     pub(crate) addresses: Vec<AddressPlan>,
     /// 日志标识：配置文件里的 name、接入码里的名称，或「裸 token」
     pub(crate) label: String,
+    /// 每传输族并行会话数（1..=16；命令行来源恒 1）
+    pub(crate) sessions: u32,
 }
 
 /// 一个地址上的连接方式：按传输族分组，族内按接入码顺序尝试，族间并行
@@ -258,6 +262,7 @@ pub(crate) fn plan_specs(cli: &Cli, config: &ClientConfig) -> Result<(Origin, Ve
             pin: entry.pin.clone(),
             carrier: entry.carrier.clone().unwrap_or_else(|| "tls".to_string()),
             path: entry.path.clone(),
+            sessions: entry.sessions,
         })
         .collect();
     if specs.is_empty() {
@@ -327,6 +332,8 @@ fn pair(tokens: Vec<TokenSource>, cli: &Cli) -> Result<Vec<ServerSpec>> {
             pin: cli.pin.clone(),
             carrier: cli.carrier.clone(),
             path: cli.path.clone(),
+            // 命令行 / 环境变量来源不提供会话数开关：恒 1（要 N 条写 frlc.toml）
+            sessions: 1,
         })
         .collect())
 }
@@ -418,6 +425,7 @@ fn build_plan(spec: &ServerSpec) -> Result<ServerPlan> {
             },
             addresses,
             label,
+            sessions: spec.sessions,
         });
     }
 
@@ -459,6 +467,7 @@ fn build_plan(spec: &ServerSpec) -> Result<ServerPlan> {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "裸 token".to_string()),
+        sessions: spec.sessions,
     })
 }
 
@@ -527,10 +536,11 @@ pub(crate) fn check_config(cli: &Cli, loaded: &config::Loaded) -> Result<()> {
             TokenSource::File(path) => format!("token_file={}", path.display()),
         };
         println!(
-            "[server {}] {}  {}",
+            "[server {}] {}  {}  sessions={}",
             index + 1,
             spec.name_hint(index),
-            token
+            token,
+            spec.sessions
         );
         println!("  地址 {}", spec.addresses.join(", "));
         // 接入码文件可能还没就位（先装服务、后放凭据）：只告警，不算配置非法
@@ -594,6 +604,7 @@ mod tests {
             pin: None,
             carrier: "tls".into(),
             path: None,
+            sessions: 1,
         }
     }
 
@@ -905,5 +916,38 @@ addresses = ["10.0.0.2:8024"]
             "{rendered}"
         );
         assert!(rendered.contains(env!("FRL_GIT_COMMIT")), "{rendered}");
+    }
+
+    /// 配置文件里的 sessions 透传到连接计划；命令行 / 环境变量来源恒 1
+    #[test]
+    fn sessions_flow_from_file_and_default_to_one_from_cli() {
+        let code = invite_code("file-token", &["wss"]);
+        let config: ClientConfig = toml::from_str(&format!(
+            r#"
+[[server]]
+token = "{code}"
+addresses = ["1.2.3.4:8024"]
+sessions = 4
+"#
+        ))
+        .unwrap();
+        let plans = resolve(&cli_parts(vec![], vec![]), &config).unwrap();
+        assert_eq!(plans[0].sessions, 4, "配置文件 sessions 应透传到计划");
+
+        let cli_plans = resolve(
+            &cli_parts(vec![code.as_str()], vec!["1.2.3.4:8024"]),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(cli_plans[0].sessions, 1, "命令行来源恒 1");
+
+        let debug = build_plan(&{
+            let mut spec = spec("raw-token", &["1.2.3.4:8024"]);
+            spec.pin = Some(format_pin(&[2u8; 32]));
+            spec.sessions = 2;
+            spec
+        })
+        .unwrap();
+        assert_eq!(debug.sessions, 2, "调试模式下 sessions 同样透传");
     }
 }

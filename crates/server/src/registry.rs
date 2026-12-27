@@ -121,6 +121,8 @@ pub struct OnlineSession {
     pub client_id: i64,
     pub client_name: String,
     pub carrier: String,
+    /// 槽位号：同一客户端同一传输族内并行会话的编号（`0..上限-1`）
+    pub slot: u8,
     pub peer: String,
     pub since_ms: i64,
     /// 被选路选中过的次数（每开一条数据流 +1）
@@ -290,16 +292,21 @@ impl Registry {
         Selection::from_code(self.selection.load(Ordering::Relaxed))
     }
 
-    /// 插入一条会话；同一客户端在同一承载上只保留最新一条
+    /// 插入一条会话；同一客户端同一传输族的同一槽位只保留最新一条
     ///
-    /// 「同承载顶替」不是优化而是必需：客户端进程被强杀后，旧会话可能还挂在注册表里
+    /// 「同（族, 槽位）顶替」不是优化而是必需：客户端进程被强杀后，旧会话可能还挂在注册表里
     /// （QUIC 没有 CONNECTION_CLOSE，只能等空闲超时）。若留着它，它的建立时间更早，
     /// 主备选路会一直指向这条对端已死的会话，新连接全被吞掉。新会话接入即顶掉旧的，
     /// 并把旧的控制面取消掉让它尽快收尾。
+    ///
+    /// 族按**实际协商的承载**判定（`carrier` 不由 `Hello.carrier` 决定）：同族同槽位
+    /// （含 `tls → wss` 换承载）互相顶替，不同槽位或不同族（tcp / udp）互不影响。
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert(
         &self,
         client: &ClientRow,
         carrier: &str,
+        slot: u8,
         peer: &str,
         session: Arc<dyn frl_transport::Session>,
         config_tx: mpsc::Sender<ConfigSync>,
@@ -308,12 +315,13 @@ impl Registry {
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let kick = CancellationToken::new();
         let rtt = Arc::new(RttSample::default());
-        let slot = SessionSlot {
+        let slot_entry = SessionSlot {
             info: OnlineSession {
                 session_id,
                 client_id: client.id,
                 client_name: client.name.clone(),
                 carrier: carrier.to_string(),
+                slot,
                 peer: peer.to_string(),
                 since_ms: now_ms(),
                 routed: Arc::new(AtomicU64::new(0)),
@@ -325,18 +333,21 @@ impl Registry {
             max_streams: Arc::new(AtomicUsize::new(max_streams as usize)),
         };
 
+        let family = carrier_family(carrier);
         let replaced: Vec<(u64, CancellationToken)> = {
             let mut map = self.sessions.write().unwrap_or_else(|err| err.into_inner());
             let slots = map.entry(client.id).or_default();
             let replaced: Vec<(u64, CancellationToken)> = slots
                 .iter()
-                .filter(|old| old.info.carrier == carrier)
+                .filter(|old| old.info.slot == slot && carrier_family(&old.info.carrier) == family)
                 .map(|old| (old.info.session_id, old.kick.clone()))
                 .collect();
             if !replaced.is_empty() {
-                slots.retain(|old| old.info.carrier != carrier);
+                slots.retain(|old| {
+                    !(old.info.slot == slot && carrier_family(&old.info.carrier) == family)
+                });
             }
-            slots.push(slot);
+            slots.push(slot_entry);
             replaced
         };
 
@@ -344,9 +355,10 @@ impl Registry {
             tracing::info!(
                 client = %client.name,
                 carrier = %carrier,
+                slot,
                 old_session = old_id,
                 new_session = session_id,
-                "同承载上有旧会话，已被新接入顶替（旧对端多半已失联）"
+                "同族同槽位上有旧会话，已被新接入顶替（旧对端多半已失联）"
             );
             old_kick.cancel();
         }
@@ -604,6 +616,15 @@ impl Registry {
     }
 }
 
+/// 承载所属传输族：按实际协商的承载名判定（`Hello.carrier` 仅供观测，不可信）
+fn carrier_family(carrier: &str) -> &'static str {
+    if frl_proto::carrier::is_udp(carrier) {
+        "udp"
+    } else {
+        "tcp"
+    }
+}
+
 /// 从注册表移除一条会话，返回「该客户端是否已完全离线」
 fn release(
     sessions: &Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
@@ -734,11 +755,22 @@ mod tests {
         }
     }
 
-    /// 插入一条假会话，返回（守卫, 句柄）
+    /// 插入一条假会话（槽位 0），返回（守卫, 句柄）
     async fn add(
         registry: &Registry,
         client_id: i64,
         carrier: &str,
+        max_streams: u32,
+    ) -> (SessionGuard, Arc<dyn frl_transport::Session>) {
+        add_at(registry, client_id, carrier, 0, max_streams).await
+    }
+
+    /// 插入一条指定槽位的假会话，返回（守卫, 句柄）
+    async fn add_at(
+        registry: &Registry,
+        client_id: i64,
+        carrier: &str,
+        slot: u8,
         max_streams: u32,
     ) -> (SessionGuard, Arc<dyn frl_transport::Session>) {
         let handle: Arc<dyn frl_transport::Session> = Arc::new(FakeSession);
@@ -747,6 +779,7 @@ mod tests {
             .insert(
                 &client(client_id),
                 carrier,
+                slot,
                 "127.0.0.1:1",
                 Arc::clone(&handle),
                 tx,
@@ -931,6 +964,7 @@ mod tests {
             .insert(
                 &client(13),
                 "tls",
+                0,
                 "127.0.0.1:1",
                 Arc::new(FakeSession),
                 tx_a,
@@ -941,6 +975,7 @@ mod tests {
             .insert(
                 &client(13),
                 "quic",
+                0,
                 "127.0.0.1:2",
                 Arc::new(FakeSession),
                 tx_b,
@@ -1075,6 +1110,7 @@ mod tests {
             .insert(
                 &client(29),
                 "tls",
+                0,
                 "127.0.0.1:1",
                 Arc::clone(&handle),
                 tx,
@@ -1093,5 +1129,56 @@ mod tests {
         assert!(!registry.mark_failed(29, 9_999).await);
         // 守卫收尾时该客户端已无会话 → 返回 true（写回离线）
         assert!(guard.finish().await);
+    }
+
+    /// 同族不同槽位可共存；同族同槽位换承载（tls → wss）顶替旧会话
+    #[tokio::test]
+    async fn slots_are_independent_and_same_slot_replaces_across_carriers() {
+        let registry = Registry::new();
+        let (g0, _h0) = add_at(&registry, 31, "tls", 0, 8).await;
+        let (g1, _h1) = add_at(&registry, 31, "wss", 1, 8).await;
+        assert_eq!(registry.len().await, 2, "同族不同槽位应共存");
+        assert_eq!(registry.sessions_of(31).await, vec!["tls", "wss"]);
+        let slots: Vec<u8> = registry.snapshot().await.iter().map(|s| s.slot).collect();
+        assert_eq!(slots, vec![0, 1]);
+
+        // 槽位 0 从 tls 换到 wss：顶替旧槽位 0（族同为 tcp），槽位 1 不受影响
+        let (g0_new, h0_new) = add_at(&registry, 31, "wss", 0, 8).await;
+        assert_eq!(registry.len().await, 2);
+        assert_eq!(registry.sessions_of(31).await, vec!["wss", "wss"]);
+        let snapshot = registry.snapshot().await;
+        let mut slots: Vec<u8> = snapshot.iter().map(|s| s.slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, vec![0, 1], "顶替只换掉同槽位那条");
+        // 新 slot 0 是最后插入的：主备仍取最早建立的 slot 1
+        let picked = registry.session_of(31).await.unwrap();
+        assert!(Arc::ptr_eq(&picked, &_h1));
+        // 被顶替的旧守卫收尾时客户端仍有会话，不能写回离线
+        assert!(!g0.finish().await);
+        g1.finish().await;
+        let _ = g0_new;
+        let _ = h0_new;
+    }
+
+    /// 同槽位同族被顶替后，旧 guard.finish 不能把客户端判离线
+    #[tokio::test]
+    async fn replaced_slot_guard_does_not_mark_offline() {
+        let registry = Registry::new();
+        let (stale, _) = add_at(&registry, 33, "tls", 0, 8).await;
+        let (fresh, _) = add_at(&registry, 33, "ws", 0, 8).await;
+        assert_eq!(registry.len().await, 1, "tls → ws 同族同槽位应顶替");
+        assert!(!stale.finish().await);
+        assert_eq!(registry.len().await, 1);
+        drop(fresh);
+    }
+
+    /// 不同族（tcp / udp）即使槽位号相同也互不顶替
+    #[tokio::test]
+    async fn same_slot_across_families_coexist() {
+        let registry = Registry::new();
+        let (_a, _) = add_at(&registry, 35, "wss", 0, 8).await;
+        let (_b, _) = add_at(&registry, 35, "quic", 0, 8).await;
+        assert_eq!(registry.len().await, 2);
+        assert_eq!(registry.sessions_of(35).await, vec!["wss", "quic"]);
     }
 }

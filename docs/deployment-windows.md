@@ -255,6 +255,15 @@ Start-Service frlc
 
 服务模式下客户端日志写 `C:\frlc\logs\frlc.log`；前台运行只写 stdout。
 
+> **多会话与连接上限（可选）**：默认每客户端每传输族 1 条会话。`[[server]]` 可加 `sessions = N`（1..=16，
+> 实际取 `min(N, 服务端上限)`）；服务端 `max_sessions_per_client`（普通设置项，默认 `min(CPU 核数, 8)`、
+> 可配 1..=16，管理面设置页或 `frl setting set max_sessions_per_client 4`）经 `HelloAck.max_sessions` 通告、
+> 下一次握手生效（调小不踢存量；旧服务端缺该字段=0 → 客户端只开槽位 0）。默认 `data_plane = primary_backup`
+> 下多条会话只是热备，叠加吞吐需改为 `round_robin`。每条会话占一条接入连接，N 条/族按 N 倍消耗
+> `max_conns_per_ip`（默认 128，compat 256）、`max_conns_global`（默认 4096，compat 8192）与握手
+> `probe_rate_per_min`（默认 60，按每 IP 每分钟全部准入连接计），同 NAT 出口多客户端或 N 较大时按需调高；
+> `max_streams_per_client` / `max_udp_sessions_per_tunnel` / 隧道级 `max_conns` 口径不变。
+
 ---
 
 ## 5. 日常运维

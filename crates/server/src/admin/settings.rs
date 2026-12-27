@@ -7,8 +7,18 @@ pub(super) async fn get_settings(State(state): State<AdminState>) -> Result<Json
             values.insert(key.to_string(), Value::String(value));
         }
     }
+    // 会话上限的默认与生效值单独给顶层：`items` 里只有显式设过的项，设置页要显示
+    // 未设置时的实际生效值（默认随 CPU 核数，封顶 8）
+    let stored_sessions = values
+        .get(crate::store::MAX_SESSIONS_KEY)
+        .and_then(Value::as_str);
+    let max_sessions = json!({
+        "default": crate::store::max_sessions_default(),
+        "effective": crate::store::max_sessions_effective(stored_sessions),
+    });
     Ok(Json(json!({
         "items": values,
+        "max_sessions": max_sessions,
         "port_range": PortRange::load(&state.store).await.ok().map(|range| json!({
             "start": range.start,
             "end": range.end,

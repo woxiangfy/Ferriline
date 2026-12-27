@@ -138,8 +138,15 @@
     替换客户端下行与服务端本机会话的 65 KiB 预置回包缓冲；成帧缓冲由预置 64 KiB 改为按需增长。
     小包会话每会话常驻内存约 65 KiB → 约 2 KiB（8192 会话上界约 512 MiB → 约 16 MiB）；触发扩容的
     边界包丢弃并打 debug 日志，不静默转发截断载荷。
+- **2026-12-26 客户端多会话（`docs/changes/2026-12-26.md`）**：客户端 `[[server]].sessions`
+  （默认 1、1..=16）同服务器同传输族并行开 N 条会话；服务端设置项 `max_sessions_per_client`
+  （默认 `min(CPU 核数, 8)`、1..=16）经 `HelloAck.max_sessions` 通告，`data_plane = round_robin`
+  时新流在槽位间轮转。单客户端吞吐从「一条会话单核」抬到「多条会话多核」，不改转发路径、
+  不新增迁移、不改流/连接配额口径；默认 `primary_backup` 下多会话只是热备（只取最早会话），
+  叠加吞吐需服务端 `round_robin` + 客户端 `sessions > 1`。方案与边界见
+  `docs/implementation-plan/22-client-multi-session.md`；本地未跑同机 A/B，收益实测留待 Linux VM。
 - **验证口径**：本地只跑 `cargo fmt` / `clippy` / `test`，不在本地起常驻服务或跑压测；Linux 侧在固定
-  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 551 passed / 6 ignored（Linux 多 2 条 Unix 专属用例）。
+  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 574 passed / 6 ignored，Linux 576 passed / 6 ignored（多 2 条 Unix 专属用例）。
 
 ### 4.2 待评估 / 待决策
 

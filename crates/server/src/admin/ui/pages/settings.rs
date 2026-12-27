@@ -140,7 +140,7 @@ fn logs_card(ctx: &UiCtx) -> Node {
 
 /// 数据面：同一客户端有多个接入点时，数据流走哪一条会话
 fn plane_card(ctx: &UiCtx) -> Node {
-    card(
+    card_with(
         ctx,
         "数据面",
         "同一客户端有多个接入点时，数据流走哪一条会话",
@@ -157,7 +157,21 @@ fn plane_card(ctx: &UiCtx) -> Node {
                     "hint",
                     "主备：固定走最早建立的会话，断了新连接自动落到另一条；轮转：每条新连接换一条",
                 ),
+            number_field(
+                "max_sessions_per_client",
+                "每客户端每传输族会话上限",
+                "默认 CPU 核数（≤8）",
+            )
+            .prop(
+                "hint",
+                "1–16 的整数；未设置取 CPU 核数且最多 8；改完下一次握手生效，只拒新槽位不踢在线会话；吞吐叠加需选「轮转」且客户端 sessions > 1",
+            ),
         ],
+        // `items` 里只有显式设过的项：未设置时显示生效值（默认随 CPU 核数，封顶 8）
+        json!({
+            "&": "${items}",
+            "max_sessions_per_client": "${items.max_sessions_per_client || (max_sessions ? max_sessions.effective : '')}",
+        }),
     )
     .test_id("settings-plane")
 }
@@ -382,23 +396,34 @@ mod tests {
             assert_eq!(form["props"]["api"]["method"], "PATCH", "{key}");
             assert_eq!(form["props"]["api"]["url"], "/api/settings", "{key}");
             // 初值就是列表接口给的 items：没显式设过的项留空，由服务端取默认
-            if key == "settings-net" {
-                // 端口区间那张卡多并两行生效值（`&` 展开 items 后覆盖）
-                assert_eq!(form["dataExp"]["&"], "${items}", "{key}");
-                assert!(
-                    form["dataExp"]["port_range_start"]
-                        .as_str()
-                        .is_some_and(|exp| exp.contains("port_range.start")),
-                    "端口区间起点要显示生效值：{key}"
-                );
-                assert!(
-                    form["dataExp"]["port_range_end"]
-                        .as_str()
-                        .is_some_and(|exp| exp.contains("port_range.end")),
-                    "端口区间终点要显示生效值：{key}"
-                );
-            } else {
-                assert_eq!(form["dataExp"], "${items}", "{key}");
+            match key {
+                "settings-net" => {
+                    // 端口区间那张卡多并两行生效值（`&` 展开 items 后覆盖）
+                    assert_eq!(form["dataExp"]["&"], "${items}", "{key}");
+                    assert!(
+                        form["dataExp"]["port_range_start"]
+                            .as_str()
+                            .is_some_and(|exp| exp.contains("port_range.start")),
+                        "端口区间起点要显示生效值：{key}"
+                    );
+                    assert!(
+                        form["dataExp"]["port_range_end"]
+                            .as_str()
+                            .is_some_and(|exp| exp.contains("port_range.end")),
+                        "端口区间终点要显示生效值：{key}"
+                    );
+                }
+                "settings-plane" => {
+                    // 数据面卡同样并入「会话上限生效值」
+                    assert_eq!(form["dataExp"]["&"], "${items}", "{key}");
+                    assert!(
+                        form["dataExp"]["max_sessions_per_client"]
+                            .as_str()
+                            .is_some_and(|exp| exp.contains("max_sessions.effective")),
+                        "会话上限要显示生效值：{key}"
+                    );
+                }
+                _ => assert_eq!(form["dataExp"], "${items}", "{key}"),
             }
             // 数据到达前不渲染表单，否则字段会把「空」写进表单值
             assert_eq!(form["visibleOn"], "${items !== undefined}", "{key}");
@@ -420,6 +445,30 @@ mod tests {
         let field = &form["body"][0];
         assert_eq!(field["type"], "input-text");
         assert_eq!(field["props"]["type"], "number");
+    }
+
+    /// 数据面卡：会话上限数值项存在、字符串进出、带生效值并入（22 册 §3.2-4）
+    #[test]
+    fn plane_card_has_max_sessions_number_field() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-plane");
+        let names = field_names(form);
+        assert_eq!(names, vec!["data_plane", "max_sessions_per_client"]);
+        let field = &form["body"][1];
+        assert_eq!(field["type"], "input-text");
+        assert_eq!(field["props"]["type"], "number");
+        assert!(
+            field["props"]["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("1–16") && hint.contains("不踢")),
+            "hint 应写明范围与只对新握手生效"
+        );
+        assert!(
+            form["dataExp"]["max_sessions_per_client"]
+                .as_str()
+                .is_some_and(|exp| exp.contains("max_sessions ? max_sessions.effective : ''")),
+            "未设置时应回落到顶层 max_sessions.effective"
+        );
     }
 
     #[test]

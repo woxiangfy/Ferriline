@@ -7,7 +7,10 @@ use anyhow::{Result, bail};
 
 use crate::cli::SettingAction;
 use crate::registry::Selection;
-use crate::store::{SETTING_KEYS, Store, is_editable_setting, validate_setting_value};
+use crate::store::{
+    MAX_SESSIONS_KEY, SETTING_KEYS, Store, is_editable_setting, max_sessions_default,
+    validate_setting_value,
+};
 
 pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Result<()> {
     match action {
@@ -17,6 +20,9 @@ pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Res
                     (Some(value), _) => value,
                     (None, Selection::KEY) => {
                         format!("{}（默认）", Selection::parse(None).as_str())
+                    }
+                    (None, MAX_SESSIONS_KEY) => {
+                        format!("{}（默认，CPU 核数 ≤8）", max_sessions_default())
                     }
                     (None, _) => "（未设置，使用默认值）".to_string(),
                 };

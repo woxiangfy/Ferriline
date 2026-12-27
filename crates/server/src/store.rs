@@ -528,7 +528,10 @@ pub use logs::ConnLogFilter;
 pub use schedules::{
     FireOutcome, ScheduleAction, SchedulePatch, ScheduleRow, ScheduleSpec, schedule_next_runs,
 };
-pub use settings::{SETTING_KEYS, is_editable_setting, validate_setting_value};
+pub use settings::{
+    MAX_SESSIONS_KEY, SETTING_KEYS, is_editable_setting, max_sessions_default,
+    max_sessions_effective, validate_setting_value,
+};
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficPoint, TrafficTier, floor_to as traffic_floor};
 pub use tunnels::{MAX_TUNNEL_CONNS, TunnelPatch, TunnelSpec};

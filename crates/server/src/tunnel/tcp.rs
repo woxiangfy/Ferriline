@@ -28,18 +28,20 @@ pub(crate) enum OpenError {
     Offline,
     /// 并发流配额已满
     Quota,
-    /// 会话上开流 / 写流头失败（已摘除坏会话，必要时换另一条会话重试过一次）
+    /// 会话上开流 / 写流头失败（已摘除坏会话，最多换其它会话重试到总尝试 3 次）
     OpenStream(anyhow::Error),
 }
 
-/// 在客户端会话上开流并写流头；尚未写出业务字节前失败会摘除该会话并换另一条重试一次
+/// 在客户端会话上开流并写流头；尚未写出业务字节前失败会摘除该会话并换另一条重试
 ///
 /// 选路 + 配额由 [`crate::registry::Registry::pick_session_and_acquire`] 原子完成。
 /// 若 `open_stream` 或写流头失败（含整体超时），这条承载已不可靠（半开 / 驱动停滞 /
-/// 对端已死），继续留着只会让主备永远选到坏会话：摘除它并在同客户端其它会话上重试一次；
-/// 若没有其它会话则直接失败，由客户端 supervisor 重连。
+/// 对端已死），继续留着只会让主备永远选到坏会话：摘除它并在同客户端其它会话上重试，
+/// 总尝试上限 3 次（多会话下坏会话可能不止一条；可用会话不足时 `PickError::Offline`
+/// 会提前结束，实际次数 `min(3, 可用会话数)`）；全部失败由客户端 supervisor 重连。
 ///
 /// 重试只发生在「没写出任何业务字节」之前，不存在把同一条连接的字节拆到两条流上的问题。
+/// 最坏时延 ≤ 3 × [`STREAM_OPEN_TIMEOUT`]。
 pub(crate) async fn open_tunnel_stream(
     registry: &Registry,
     client_id: i64,
@@ -47,7 +49,7 @@ pub(crate) async fn open_tunnel_stream(
 ) -> Result<(frl_transport::BoxStream, crate::registry::StreamSlot), OpenError> {
     let mut tried: Vec<u64> = Vec::new();
     let mut last_err: Option<anyhow::Error> = None;
-    for _ in 0..2 {
+    for _ in 0..3 {
         let (session_id, session, slot) =
             match registry.pick_session_and_acquire(client_id, &tried).await {
                 Ok(picked) => picked,

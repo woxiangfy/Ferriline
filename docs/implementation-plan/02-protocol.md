@@ -50,9 +50,9 @@ Framing      控制流：长度前缀帧（JSON）
 ### 5.3 接入码、端点回退与能力探测
 
 - 接入码结构见 ADR-010 / ADR-016。v3 是**扁平**载荷：`{v,t,p,m,pin,name?}`。`p` 是服务器级握手路径（所有接入点共用）；`m` 是所有启用接入点方式的并集，只声明 `wss` / `httpupgrade` / `quic`（裸 `tls` 与明文方式仅调试，不进码）。**不含地址**，客户端用 `--server host:port[,port]` 给出有序候选。v1/v2 是「端点数组 + 地址」的旧形态，明确拒绝（项目未发布，无存量码）。
-- 客户端把 `m` 按族展开：`udp` 族即 `quic`；`tcp` 族为 `wss → httpupgrade`（顺序按 `m`，即 `frl_proto::carrier::rank`）。**同一地址内两族并行持有**会话；地址列表是有序故障切换候选，同一时刻只使用一个地址。
+- 客户端把 `m` 按族展开：`udp` 族即 `quic`；`tcp` 族为 `wss → httpupgrade`（顺序按 `m`，即 `frl_proto::carrier::rank`）。**同一地址内两族并行持有**会话；同一服务器同一传输族可按 `[[server]].sessions` 并行开多条会话（槽位 `0..sessions-1`，上限 16，见 5.5 与 [22-c 多会话](22-client-multi-session.md)）。地址列表是有序故障切换候选，同一时刻只使用一个地址。
 - 多台独立服务器：token/pin 各不相同，必须各持一条码；一个进程要同时接入时重复 `--token` / `--server`，按出现顺序一一配对，数量不一致直接报错。
-- 地址切换阈值（ADR-016）：8s 内没有任何会话建立、该地址全部承载被拒、连续 3 次建连失败、或 60s 内断开 3 次 → 切到下一个地址；鉴权失败或协议不兼容不切换（分别 60s→30min / 5min 长退避）；地址上仍有会话在线时，另一族失败不触发切换；全部地址都失败 → 退避 1s→30s 后从第一个地址重来。**切到后面的地址后不主动切回**。
+- 地址切换阈值（ADR-016）：8s 内没有任何会话建立、该地址全部承载被拒、连续 3 次建连失败、或 60s 内断开 3 次 → 切到下一个地址；鉴权失败或协议不兼容不切换（分别 60s→30min / 5min 长退避）；地址上仍有会话在线时，另一族失败不触发切换；全部地址都失败 → 退避 1s→30s 后从第一个地址重来。**切到后面的地址后不主动切回**。多会话下断开事件按**地址级在线会话归零**才记一次，`NetworkFailure` / `AllRejected` 只由槽位 0 上报，避免 N 倍放大；任一槽位收到 `unauthorized` / `protocol_mismatch` 即收敛为地址级终态并停同族全部槽位。
 - 会话稳定 10 分钟后重置退避与失败计数，避免偶发抖动导致长期降级。
 - **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
 - 服务端不按承载分别监听：一个接入点（`bridge_endpoints`）一个端口号，TCP socket 上按握手内容协商方式（ADR-014），UDP socket 上只有 `quic`（ADR-015：同端口双族是勾选方式的自然结果）。端点没勾的方式直接拒（不静默降级成别的方式）。
@@ -77,8 +77,8 @@ Framing      控制流：长度前缀帧（JSON）
 
 | type | 方向 | 载荷 | 说明 |
 | --- | --- | --- | --- |
-| `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突） |
-| `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...]}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2） |
+| `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?, slot?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突）；`slot`（`u8`，缺省 `0`）是该传输族槽位号（身份 = `(服务端实际协商承载所属族, slot)`，不信任 `Hello.carrier`） |
+| `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...], max_sessions?}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2）；`max_sessions`（`u8`，**缺省 `0` = 旧服务端不支持槽位**，新端 `1..=16` 始终显式下发）是该客户端每传输族生效上限；`slot >= max_sessions` 在写 `HelloAck` 与任何在册副作用前回 `LimitExceeded`（6，`message` 注明上限与槽位），不建会话、不计 fail2ban，**不用 `ProtocolMismatch`** |
 | `Ping` / `Pong` | client → server / server → client | `{ts}` | **双向**：客户端按心跳周期发 `Ping`（服务端只回 `Pong`）；服务端回完 `Pong` 后也会顺手发一个自己的 `Ping`，仅用于实测会话 RTT（客户端照常回 `Pong`，`ts` 原样回显）。两侧均以「90s 未收到任何消息」判死 |
 | `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled, proxy_proto}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni`，`proxy_proto` 为 `none` / `v1` / `v2`（缺省 `none`） |
 | `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
@@ -124,6 +124,8 @@ Framing      控制流：长度前缀帧（JSON）
 错误码：`1=internal`、`2=unauthorized`、`3=protocol_mismatch`、`4=tunnel_not_found`、`5=target_unreachable`、`6=limit_exceeded`、`7=server_draining`、`8=policy_denied`。
 
 `reason` 取值：`enroll_expired`（超过首次接入截止）、`token_expired`（凭据到期）、`disabled`、`ip_denied`、`carrier_denied`、`plaintext_denied`、`quota_exceeded`。客户端对 `unauthorized` 一律长退避，并按 `reason` 打印具体指引（如「接入码已过期，请重新签发」）。
+
+`limit_exceeded`（6）还用于多会话握手槽位越界（见 5.5）：客户端只在握手首帧见到它时映射为内部 `SlotLimited`——下调认知上限后等待慢探测，不换承载 / 地址、不发策略事件；绝不复用 `protocol_mismatch`，以免上限调小后被判服务器不兼容而停掉整个地址。
 
 ### 5.9 流控与背压
 

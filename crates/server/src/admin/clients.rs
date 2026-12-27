@@ -139,6 +139,7 @@ pub(super) async fn list_sessions(State(state): State<AdminState>) -> Json<Value
                 "client_id": session.client_id,
                 "client_name": session.client_name,
                 "carrier": session.carrier,
+                "slot": session.slot,
                 "peer": session.peer,
                 "since_ms": session.since_ms,
                 // 被选路选中过的次数：多会话时判断「这条线在不在干活」的直接证据

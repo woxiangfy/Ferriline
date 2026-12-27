@@ -11,7 +11,7 @@ use frl_proto::msg::{
 };
 use frl_proto::stream::{
     ProxyMode, STREAM_ADDR_MAX_LEN, STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN,
-    UDP_MAX_PAYLOAD, append_udp_frame, decode_udp_len,
+    append_udp_frame, decode_udp_len,
 };
 use frl_proto::{DEAD_AFTER_SECS, HELLO_TIMEOUT_SECS, PROTO_VER, VERSION};
 use frl_transport::{Mode, YamuxSession, frameio, tls};
@@ -62,17 +62,22 @@ pub enum Outcome {
     RetryLater { after: Duration, reason: String },
     /// 协议版本不兼容：换网络、换端点、等到天亮都不会成功，只能换二进制
     Incompatible { message: String },
+    /// 会话槽位超出服务端当前上限（上限调小后旧槽位重连）：只该槽位慢探测，
+    /// 不换承载/地址、不进网络失败退避
+    SlotLimited { message: String },
 }
 
 /// 建立一次会话并维持到断开
 ///
-/// `on_ready` 在 `HelloAck` 成功后、进入转发循环之前调用一次：参数是该接入点承诺
-/// 支持的全部方式（`HelloAck.carriers`）。地址监督器用它判断「这个地址已经建立过
-/// 会话」，并停掉本接入点未启用的传输族。
+/// `slot` 是同一客户端在同一传输族内的会话槽位号（`0..上限-1`，旧服务端恒 0）。
+///
+/// `on_ready` 在 `HelloAck` 成功后、进入转发循环之前调用一次：参数是完整的 `HelloAck`
+/// （`carriers` 用于停掉本接入点未启用的传输族，`max_sessions` 用于更新族级上限认知）。
 pub async fn connect_once(
     config: &SessionConfig,
     target: &Target,
-    on_ready: impl FnOnce(&[String]),
+    slot: u8,
+    on_ready: impl FnOnce(&HelloAck),
 ) -> Result<Outcome> {
     let session = dial_session(target, config.pin).await?;
     // 数据面要与会话循环共享同一个会话句柄（`Arc<dyn Session>`）
@@ -92,6 +97,7 @@ pub async fn connect_once(
             token: config.token.clone(),
             name: config.name.clone(),
             hostname: crate::hostname(),
+            slot,
         },
     )
     .await
@@ -113,12 +119,14 @@ pub async fn connect_once(
     let ack: HelloAck = frameio::parse_msg(&payload)?;
     tracing::info!(
         server = %ack.server_ver,
+        slot,
         heartbeat_secs = ack.heartbeat_secs,
         max_streams = ack.max_streams,
+        max_sessions = ack.max_sessions,
         carriers = ?ack.carriers,
         "已接入服务端"
     );
-    on_ready(&ack.carriers);
+    on_ready(&ack);
 
     // 数据面与控制面同时存在：控制面（心跳/配置）维持会话，数据面接受服务端开的流
     let (table, health_rx) = TunnelTable::new();
@@ -263,6 +271,10 @@ fn reject(err: ErrorMsg) -> Outcome {
         ErrorCode::ProtocolMismatch => Outcome::Incompatible {
             message: err.message,
         },
+        // 槽位超限：非致命，只该槽位 300s 慢探测；绝映射到 Incompatible（会停整地址）
+        ErrorCode::LimitExceeded => Outcome::SlotLimited {
+            message: err.message,
+        },
         other => Outcome::RetryLater {
             after: Duration::from_secs(30),
             reason: format!("服务端拒绝（{other:?}）：{}", err.message),
@@ -285,3 +297,46 @@ mod table;
 use control::*;
 use data::*;
 use table::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(code: ErrorCode, message: &str) -> ErrorMsg {
+        ErrorMsg {
+            code,
+            reason: None,
+            message: message.to_string(),
+            tunnel_id: None,
+        }
+    }
+
+    #[test]
+    fn limit_exceeded_maps_to_slot_limited_not_incompatible() {
+        let outcome = reject(error(ErrorCode::LimitExceeded, "slot 2 out of range"));
+        match outcome {
+            Outcome::SlotLimited { message } => assert!(message.contains("slot 2")),
+            other => panic!("LimitExceeded 必须映射 SlotLimited，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_mismatch_still_maps_to_incompatible() {
+        let outcome = reject(error(ErrorCode::ProtocolMismatch, "proto"));
+        assert!(matches!(outcome, Outcome::Incompatible { .. }));
+    }
+
+    #[test]
+    fn unauthorized_reasons_keep_their_mapping() {
+        let mut err = error(ErrorCode::Unauthorized, "denied");
+        err.reason = Some(Reason::TokenExpired);
+        let outcome = reject(err);
+        match outcome {
+            Outcome::Unauthorized { reason, message } => {
+                assert_eq!(reason, Some(Reason::TokenExpired));
+                assert!(message.contains("凭据已到期"), "{message}");
+            }
+            other => panic!("应映射 Unauthorized，实际: {other:?}"),
+        }
+    }
+}

@@ -112,6 +112,9 @@ impl Reason {
     }
 }
 
+/// 每客户端每传输族会话上限的硬顶（两端共用；未设置时服务端默认值另按 CPU 核数封顶 8）
+pub const MAX_SESSIONS_PER_FAMILY: u8 = 16;
+
 /// `Hello`：客户端建立控制流后的首帧
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
@@ -125,6 +128,9 @@ pub struct Hello {
     /// 客户端主机名（与显示名区分，写入 clients.client_hostname）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// 槽位号（`0..上限-1`）：同一客户端在同一传输族内并行会话的编号；旧端缺省 0
+    #[serde(default)]
+    pub slot: u8,
 }
 
 /// `HelloAck`：鉴权通过后下发会话参数
@@ -135,6 +141,9 @@ pub struct HelloAck {
     pub config_revision: i64,
     pub max_streams: u32,
     pub carriers: Vec<String>,
+    /// 每客户端每传输族生效的会话上限（`1..=16`）；缺省 0 专表「旧服务端，不认识槽位」
+    #[serde(default)]
+    pub max_sessions: u8,
 }
 
 /// 心跳（双向）
@@ -333,6 +342,7 @@ mod tests {
             token: "abc".into(),
             name: None,
             hostname: Some("devbox".into()),
+            slot: 0,
         };
         let json = serde_json::to_string(&hello).unwrap();
         assert!(!json.contains("\"name\""), "None 字段不应序列化: {json}");
@@ -362,6 +372,70 @@ mod tests {
         assert!(json.contains("\"health\":2"), "实际输出: {json}");
         let back: StatsSync = serde_json::from_str(&json).unwrap();
         assert_eq!(back.per_tunnel[0].health, health::DOWN);
+    }
+
+    /// 槽位字段缺省为 0（旧客户端不发 slot），新服务端上限=1 也显式写 1
+    #[test]
+    fn hello_slot_and_ack_max_sessions_default_compatibly() {
+        let old_hello: Hello = serde_json::from_str(
+            r#"{"proto_ver":1,"client_ver":"0.1.0","carrier":"tls","token":"t"}"#,
+        )
+        .unwrap();
+        assert_eq!(old_hello.slot, 0);
+
+        let hello = Hello {
+            slot: 3,
+            ..old_hello
+        };
+        let json = serde_json::to_string(&hello).unwrap();
+        assert!(json.contains("\"slot\":3"), "{json}");
+        let back: Hello = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.slot, 3);
+
+        let old_ack: HelloAck = serde_json::from_str(
+            r#"{"server_ver":"0.1.0","heartbeat_secs":15,"config_revision":0,"max_streams":8,"carriers":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old_ack.max_sessions, 0, "旧服务端缺省必须是 0 哨兵");
+
+        let ack = HelloAck {
+            max_sessions: 2,
+            ..old_ack
+        };
+        let json = serde_json::to_string(&ack).unwrap();
+        assert!(json.contains("\"max_sessions\":2"), "{json}");
+        let back: HelloAck = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.max_sessions, 2);
+        assert_eq!(MAX_SESSIONS_PER_FAMILY, 16);
+    }
+
+    /// 旧端忽略未知字段：新端带新字段的消息旧端也能解析（additive 兼容）
+    #[test]
+    fn unknown_fields_are_tolerated_by_both_sides() {
+        let hello: Hello = serde_json::from_str(
+            r#"{"proto_ver":1,"client_ver":"v","carrier":"tls","token":"t","slot":1,"future":true}"#,
+        )
+        .unwrap();
+        assert_eq!(hello.slot, 1);
+        let ack: HelloAck = serde_json::from_str(
+            r#"{"server_ver":"v","heartbeat_secs":15,"config_revision":1,"max_streams":8,"carriers":["wss"],"max_sessions":4,"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(ack.max_sessions, 4);
+    }
+
+    #[test]
+    fn limit_exceeded_code_stays_numeric() {
+        let msg = ErrorMsg {
+            code: ErrorCode::LimitExceeded,
+            reason: None,
+            message: "slot".into(),
+            tunnel_id: None,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"code\":6"), "{json}");
+        let back: ErrorMsg = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.code, ErrorCode::LimitExceeded);
     }
 
     #[test]

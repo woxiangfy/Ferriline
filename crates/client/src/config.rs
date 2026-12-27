@@ -67,6 +67,13 @@ pub struct ServerEntry {
     /// 临时摘除而不删配置
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 每传输族并行会话数（默认 1，范围 `1..=16`）
+    ///
+    /// 实际每族开 `min(sessions, HelloAck.max_sessions)` 条；服务端上限调到更低时
+    /// 多出的槽位等待慢探测收敛，不报错。只有服务端 `data_plane = round_robin` 时
+    /// 多会话才叠加吞吐，主备下只是热备。
+    #[serde(default = "default_sessions")]
+    pub sessions: u32,
     /// 调试用：证书 SPKI 指纹（仅裸 token 可用，接入码已自带）
     pub pin: Option<String>,
     /// 调试用：承载名（仅裸 token 可用，接入码已自带方式集合）
@@ -77,6 +84,10 @@ pub struct ServerEntry {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_sessions() -> u32 {
+    1
 }
 
 /// 日志配置（与服务端 `[log]` 同名同义）
@@ -193,10 +204,11 @@ impl ClientConfig {
                 (None, None) => "token=（缺失）".to_string(),
             };
             out.push_str(&format!(
-                "[server {}] {}  {}{}\n  地址 {}\n",
+                "[server {}] {}  {}  sessions={}{}\n  地址 {}\n",
                 index + 1,
                 entry.label(index),
                 source,
+                entry.sessions,
                 if entry.enabled {
                     ""
                 } else {
@@ -247,6 +259,13 @@ impl ServerEntry {
         }
         if self.addresses.is_empty() {
             bail!("{label}: addresses 不能为空（至少一个 host:port）");
+        }
+        let max_sessions = u32::from(frl_proto::msg::MAX_SESSIONS_PER_FAMILY);
+        if !(1..=max_sessions).contains(&self.sessions) {
+            bail!(
+                "{label}: sessions 必须在 1..={max_sessions}（当前 {}）",
+                self.sessions
+            );
         }
         for addr in &self.addresses {
             validate_addr(addr)
@@ -532,5 +551,49 @@ addresses = ["1.2.3.4:8024"]
         assert!(loaded.config.server.is_empty());
         // 空配置本身合法；「一条都没有」由 cli 在装配连接计划时报错
         loaded.config.validate().unwrap();
+    }
+
+    /// 多会话配置：缺省 1、合法 1..=16（含 10/16）、越界拒绝；模板已带键
+    #[test]
+    fn sessions_defaults_and_bounds() {
+        let base = |sessions_line: &str| {
+            format!(
+                r#"
+[[server]]
+token = "x"
+addresses = ["1.2.3.4:8024"]
+{sessions_line}
+"#
+            )
+        };
+        let config = parse(&base("")).unwrap();
+        assert_eq!(config.server[0].sessions, 1, "缺省必须为 1（零行为变化）");
+        for ok in [1u32, 2, 8, 10, 16] {
+            let config = parse(&base(&format!("sessions = {ok}"))).unwrap();
+            assert_eq!(config.server[0].sessions, ok);
+        }
+        for bad in [0u32, 17, 100] {
+            let err = parse(&base(&format!("sessions = {bad}"))).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("sessions 必须在 1..=16"), "{text}");
+        }
+        assert!(parse(&base("sessions = -1")).is_err());
+        assert!(parse(&base("sessions = true")).is_err());
+    }
+
+    #[test]
+    fn describe_reports_sessions() {
+        let config = parse(
+            r#"
+[[server]]
+name = "home"
+token = "frl1://eyJ2IjozLCJ0Ijoic2VjcmV0LXRva2VuLXZhbHVlIn0"
+addresses = ["1.2.3.4:8024"]
+sessions = 4
+"#,
+        )
+        .unwrap();
+        let text = config.describe();
+        assert!(text.contains("sessions=4"), "{text}");
     }
 }

@@ -4,7 +4,7 @@
 
 > **Windows 见 [`deployment-windows.md`](deployment-windows.md)**：命令（systemd / `/etc` / `ufw`）一条都不能照抄，协议、配置、DB 一致。
 >
-> **命令约定**：第 1 节给完整命令（带 `--config /etc/frl/frl.toml`），后文为简洁省略；**实际执行别省**——`--config` 默认读可执行文件旁的 `frl.toml`，与 unit 用的 `/etc/frl/frl.toml` 不是一个文件，省了会读到空配置。
+> **命令约定**：第 1 节给完整命令（带 `--config /etc/frl/frl.toml`），后文省略；**实际执行别省**——省略时默认读可执行文件旁的 `frl.toml`，不是 unit 用的 `/etc/frl/frl.toml`，会读成空配置。
 
 ---
 
@@ -17,7 +17,7 @@
 | `frl-<版本>-x86_64-unknown-linux-gnu.tar.gz` | 动态链接宿主 **glibc** | 现代发行版（Debian 13 / Ubuntu 24.04 / RHEL 9 及以上）。体积最小、运行最快 |
 | `frl-<版本>-x86_64-unknown-linux-musl.tar.gz` | **全静态**（自带 musl libc，不用宿主任何 .so） | 任意 x86_64 Linux：CentOS 7（glibc 2.17）、Debian 11/12、Ubuntu 20.04/22.04、Alpine、容器基础镜像 |
 
-判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 `ubuntu-latest`（当前 glibc 2.39）上构建，目标机更低会报 `GLIBC_2.39 not found`——不是缺依赖，是包选错了。**拿不准就用 musl 包。**
+判断依据是宿主 glibc 版本（`ldd --version` 第一行）。gnu 包在 glibc 2.39 上构建，目标机更低会报 `GLIBC_2.39 not found`——包选错了。**拿不准就用 musl 包。**
 
 musl 包的两点差异：
 
@@ -85,9 +85,7 @@ sudo -u frl frl --config /etc/frl/frl.toml admin path
 然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射（内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
 CLI 不再提供 `client add` / `tunnel add`：策略闸门与审计都只在管理面这一条路径上。
 
-> **CLI 一定要用 `frl` 账户跑。** 这些子命令直接写 SQLite；用 root 跑会生成 `root:root` 的  
-> `frl.db`，之后 systemd 里的 `frl` 用户打不开，表现为「启动即报数据库错误」，而错误信息不会  
-> 提权限。已经踩了用 `chown -R frl:frl /var/lib/frl` 补救。
+> **CLI 一定要用 `frl` 账户跑。** 子命令直接写 SQLite，root 跑会生成 `root:root` 的 `frl.db`，systemd 的 `frl` 用户打不开（报数据库错误，不提示权限）；踩过，用 `chown -R frl:frl /var/lib/frl` 补救。
 
 客户端机器上：
 
@@ -114,10 +112,7 @@ token_file = "/etc/frlc/client.token"
 addresses = ["203.0.113.5:8024", "203.0.113.5:8443"]   # 有序故障切换：只用第一个，坏了才切下一个
 ```
 
-> `addresses` 写客户端实际可达的地址（NAT 后写公网 IP:端口）。每个元素必须是完整
-> `host:port`；配置文件里没有「只写端口复用前一个 host」的简写（那是命令行的省字写法）。
-> 需要专用账户时改用 `packaging/frlc.service` 手工装（它带 `User=frlc`），
-> 并 `systemctl daemon-reload` 后启用；那份 unit 的 `ExecStart` 同样是 `--config`。
+> `addresses` 写客户端实际可达的地址（NAT 后写公网 IP:端口），每个元素必须是完整 `host:port`（「只写端口复用 host」是命令行的简写，配置文件不支持）。需要专用账户时改用 `packaging/frlc.service` 手工装（带 `User=frlc`），`systemctl daemon-reload` 后启用。
 
 > **token 文件的属主必须是 `frlc` 本身**（`-o frlc -g frlc` + `600`）。  
 > 用 root 建一个 600 的文件，service 以 `frlc` 身份运行时读不到，日志报  
@@ -171,7 +166,7 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 | `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
 | `[log] level` / `format`                                 | 日志                                                                  |
 
-其余（接入点与方式勾选、端口区间、保留端口、策略、限额、日志与流量聚合保留期、数据面选路）**全在 DB**，UI / CLI 修改后热生效——这是「DB 是唯一真相」，不是遗漏。
+其余（接入点与方式勾选、端口区间、保留端口、策略、限额、会话上限、日志与流量聚合保留期、数据面选路）**全在 DB**，UI / CLI 修改后热生效——这是「DB 是唯一真相」，不是遗漏。
 
 容器可用环境变量覆盖：`FRL_DATA_DIR`、`FRL_ADMIN_BIND`、`FRL_LOG_LEVEL`、`FRL_LOG_FORMAT`、`FRL_ALLOW_PLAINTEXT_TOKEN`。
 
@@ -257,13 +252,16 @@ addresses = ["1.2.3.4:8024"]
 640 `root:frlc` 就够（把 token 内联进配置时才需要连配置文件一起收紧到 600）。
 临时排查也可以继续用命令行：`frlc --token-file /etc/frlc/client.token --server 1.2.3.4:8024`。
 
+**多会话与连接上限（可选）**：`[[server]]` 加 `sessions = N`（1..=16、默认 1、每传输族，实际取 `min(N, 服务端上限)`）；
+服务端设置项 `max_sessions_per_client` 默认 `min(CPU 核数, 8)`、可配 1..=16，下次握手生效、调小不踢存量
+（旧服务端缺 `HelloAck.max_sessions` → 仅槽位 0）；叠加吞吐需 `data_plane = round_robin`（默认 `primary_backup`
+下多条只是热备）。N 条/族 = N 条接入连接，按 N 倍消耗 `max_conns_per_ip`（128 / compat 256）、
+`max_conns_global`（4096 / 8192）与握手 `probe_rate_per_min`（默认 60），同 NAT 多客户端或 N 大时按需调高；
+`max_streams_per_client` / `max_udp_sessions_per_tunnel` / 隧道级 `max_conns` 口径不变。
+
 ### 4.3 Windows
 
-完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。三条最容易踩的：
-
-- **别手工 `sc.exe create` 挂服务**——会报 1053 并杀掉进程。用 `frl service install` / `frlc service install`（进程内 service dispatcher）；只有需要外部 stdout 轮转或旧二进制没有 `--run-as-service` 时，才用 `packaging/windows-service.ps1`（NSSM 兜底）。
-- **`--config` 与 `data_dir` 必须给绝对路径**——服务的当前目录是 `C:\Windows\System32`，相对路径会在那儿建库，不报错但找不回来。
-- **防火墙要手工放行**——SYSTEM 身份运行没有联网弹窗，`8024/tcp`、`8024/udp` 与隧道端口段都要建入站规则。
+完整步骤见 **[Windows 部署](deployment-windows.md)**（服务端 + 客户端，含防火墙、服务注册、排障）。最容易踩的三条：别手工 `sc.exe create`（报 1053），用 `frl service install` / `frlc service install`；`--config` 与 `data_dir` 必须绝对路径（服务当前目录是 `System32`）；防火墙要手工放行 `8024/tcp`、`8024/udp` 与隧道端口段。
 
 ```powershell
 # 连接信息在 C:\frlc\frlc.toml（token_file 指向 client.token），服务参数只留 --config
@@ -313,9 +311,7 @@ docker run -d --name frl --restart=always \
 
 三个坑：
 
-- 镜像的 `ENTRYPOINT` 固定读 `/etc/frl/frl.toml`，**文件不存在会退回默认配置**（`data_dir=./data`，  
-  在容器里等于 `/var/lib/frl/data`）。数据仍在卷内、不会立刻丢，但路径和文档/备份脚本的假设不一致，  
-  迁移或异地备份时最容易漏掉它。必须有这个文件并写 `data_dir = "/var/lib/frl"`。
+- 镜像的 `ENTRYPOINT` 固定读 `/etc/frl/frl.toml`，**文件不存在会退回默认配置**（`data_dir=./data`，即 `/var/lib/frl/data`；数据仍在卷内，但路径与备份脚本假设不一致）；必须提供该文件并写 `data_dir = "/var/lib/frl"`。
 - 隧道端口段必须显式 `-p`，否则服务端在自己网络命名空间里绑了端口，宿主机访问不到。
 - 管理面默认 loopback，要远程访问用 `-p 127.0.0.1:8080:8080` 再走 SSH 隧道，别 `-p 8080:8080`。
 
@@ -380,7 +376,7 @@ frl config import --in frl-config.json --dry-run
 
 ### 国家黑白名单（GeoIP 库）
 
-隧道可以按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定完全在本地，不联网、不调用外部 API。
+隧道可按来源国家放行/拒绝（`allow_countries` / `deny_countries`），判定全在本地，不联网、不调外部 API。
 
 国家名单有**两级**：安全策略页的「来源与国家」是全局名单（对所有隧道生效，是合规下限），隧道自己的名单只能在它基础上**收窄**（拒绝取并集、允许取交集）。只想整机对中国大陆开放时，
 只配全局一份即可，不必逐条隧道填。
@@ -391,7 +387,7 @@ frl config import --in frl-config.json --dry-run
 
 **发行包已内置** `data/geoip/country-v4.csv.gz` / `country-v6.csv.gz`（落盘约 4.7 MB，
 解压后约 32 MB）。解压后在包目录直接 `./frl server` 就会按默认 `data_dir=./data` 加载；systemd / Docker 部署把整个 `data/geoip/` 复制到实际 `data_dir/geoip/` 即可。
-数据由 DB-IP 提供（CC BY 4.0），包内 `data/geoip/NOTICE.txt` 是必须保留的署名。
+数据由 DB-IP 提供（CC BY 4.0），`data/geoip/NOTICE.txt` 须保留署名。
 
 加载器同时支持未压缩 `.csv` 和 `.csv.gz`；两者同时存在时优先 `.csv`。压缩文件解压后上限 64 MiB，用来挡住压缩炸弹。
 
@@ -468,8 +464,7 @@ HAProxy 对应 `bind :8080 accept-proxy`。要点：
 | 配了国家名单后全被拒         | `frl geoip status` 看库是否加载；`allow` 模式下未知/私网外的来源本就拒绝，改用 `deny` 名单或补库                        |
 | 换库后规则没变           | 文件 mtime 未变（用 `cp` 而不是原地覆盖时注意）；`frl geoip reload` 校验，服务端 60s 内自动重载               |
 
-日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frlc -f`；  
-需要结构化就用 `[log] format = "json"`。systemd 下 stdout/stderr 都进 journald：tracing 日志与线程 panic 的原生堆栈都在里面（`journalctl -u frl | grep -i panic`），轮转由 journald 负责。
+日志：服务端 `journalctl -u frl -f`，客户端 `journalctl -u frlc -f`（含线程 panic 原生堆栈；结构化用 `[log] format = "json"`，轮转由 journald 负责）。
 Windows 服务模式下日志落 `<exe 目录>\logs\frl.log` 并自行按大小轮转，panic 也写入同一文件，详见 `docs/deployment-windows.md` §2.2。
 
 ---

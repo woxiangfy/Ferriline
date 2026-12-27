@@ -212,6 +212,7 @@ mod tests {
             token: "token".to_string(),
             name: None,
             hostname: None,
+            slot: 0,
         }
     }
 

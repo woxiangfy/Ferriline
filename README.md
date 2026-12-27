@@ -58,6 +58,7 @@ cp frl.toml.example frl.toml
 name = "home-nas"
 token_file = "/etc/frlc/home-nas.token"     # 推荐：凭据单独 0600 文件
 addresses = ["203.0.113.5:8024", "198.51.100.7:8443"]   # 有序故障切换候选
+#sessions = 1                              # 每传输族并行会话数（1..=16，默认 1；实际取服务端上限）
 ```
 
 ```bash

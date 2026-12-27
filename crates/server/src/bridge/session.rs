@@ -109,6 +109,31 @@ pub(super) async fn serve_session(
         }
     };
 
+    // 每客户端每传输族会话上限：握手直读 DB（不缓存），改设置下一次握手即生效。
+    // 读库失败按默认放行 slot 0，不能因为设置表临时读失败把合法客户端全拒在门外。
+    let max_sessions = match ctx.store.max_sessions_per_client().await {
+        Ok(limit) => limit,
+        Err(err) => {
+            tracing::warn!(error = %err, "读取会话上限设置失败，按默认值处理");
+            crate::store::max_sessions_default()
+        }
+    };
+    if let Some(err) = slot_limit_rejection(hello.slot, max_sessions) {
+        // 拒绝点在 authorize 后、HelloAck 与一切在册副作用前：不建会话、不写在线/名册/
+        // 健康、不计 fail2ban。慢探测会周期性触发，降为 debug 不刷 warn。
+        // 绝不能用 ProtocolMismatch：上限调小后旧槽位重连会被客户端误判整地址不兼容。
+        tracing::debug!(
+            %peer,
+            carrier = %carrier,
+            slot = hello.slot,
+            max_sessions,
+            "会话槽位超出上限，拒绝握手"
+        );
+        let _ = frameio::write_msg(&mut ctrl, MsgType::Error, &err).await;
+        tokio::time::sleep(REJECT_FLUSH_DELAY).await;
+        return Ok(());
+    }
+
     let loaded = ctx.security.current();
     let max_streams = policy.effective_max_streams(loaded.settings.max_streams_per_client);
 
@@ -123,6 +148,8 @@ pub(super) async fn serve_session(
             // 只承诺这个端口真能服务的方式：客户端据此不再白试不支持的那些
             // 在这里（鉴权通过、会话真正建立）才落成 `Vec`，接入阶段只传共享切片
             carriers: promised.to_vec(),
+            // 生效上限（1..=16）；旧客户端忽略它，新客户端据此决定槽位是否拨号
+            max_sessions,
         },
     )
     .await?;
@@ -164,6 +191,7 @@ pub(super) async fn serve_session(
         .insert(
             &client,
             &carrier,
+            hello.slot,
             &peer_text,
             Arc::clone(&session),
             config_tx,
@@ -174,6 +202,7 @@ pub(super) async fn serve_session(
         client = %client.name,
         %peer,
         carrier = %carrier,
+        slot = hello.slot,
         client= %hello.client_ver,
         "客户端已接入"
     );
@@ -201,6 +230,18 @@ pub(super) async fn serve_session(
     }
     tracing::info!(client = %client.name, carrier = %carrier, "客户端会话已断开");
     result
+}
+
+/// 槽位越界判定：`slot >= 生效上限` 一律按超限拒绝（`slot` 为 u8，上限至少为 1）
+///
+/// 返回要回给客户端的 `LimitExceeded` 错误帧；`None` 表示放行。
+fn slot_limit_rejection(slot: u8, max_sessions: u8) -> Option<ErrorMsg> {
+    (slot >= max_sessions).then(|| ErrorMsg {
+        code: frl_proto::msg::ErrorCode::LimitExceeded,
+        reason: None,
+        message: format!("每客户端每传输族会话上限为 {max_sessions}，槽位 {slot} 超出上限"),
+        tunnel_id: None,
+    })
 }
 
 /// 已接入会话的读循环：心跳应答 + 配置确认 + 配置热推送 + 踢下线
@@ -390,5 +431,37 @@ async fn session_loop(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 超限必须回 LimitExceeded（非致命），不能回 ProtocolMismatch 或 ProtocolMismatch 同义码
+    #[test]
+    fn slot_limit_rejection_uses_limit_exceeded_only_when_out_of_range() {
+        assert!(slot_limit_rejection(0, 1).is_none(), "slot 0 永不超限");
+        assert!(slot_limit_rejection(1, 2).is_none());
+        assert!(slot_limit_rejection(15, 16).is_none());
+
+        let rejected = slot_limit_rejection(1, 1).expect("slot 1 应超出上限 1");
+        assert_eq!(rejected.code, frl_proto::msg::ErrorCode::LimitExceeded);
+        assert_ne!(rejected.code, frl_proto::msg::ErrorCode::ProtocolMismatch);
+        assert!(
+            rejected.message.contains("上限为 1"),
+            "{}",
+            rejected.message
+        );
+        assert!(rejected.message.contains("槽位 1"), "{}", rejected.message);
+
+        assert_eq!(
+            slot_limit_rejection(2, 2).unwrap().code,
+            frl_proto::msg::ErrorCode::LimitExceeded
+        );
+        assert_eq!(
+            slot_limit_rejection(16, 16).unwrap().code,
+            frl_proto::msg::ErrorCode::LimitExceeded
+        );
     }
 }

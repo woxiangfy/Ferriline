@@ -19,6 +19,7 @@ name = "home-nas"       # 日志标识；省略时用接入码里的客户端名
 token_file = "/etc/frlc/home-nas.token"   # 与 token 二选一（都写即启动失败）
 addresses = ["203.0.113.5:8024", "198.51.100.7:8443"]   # 有序故障切换候选
 #enabled = false        # 临时摘除而不删配置
+#sessions = 1           # 每传输族并行会话数（1..=16，默认 1；实际取 min(本值, 服务端上限)）
 ```
 
 - **来源整块选择**（ADR-017）：命令行 `--token` / `--token-file` / `--server`（或 `FRL_TOKEN`）一旦给出，
@@ -73,8 +74,13 @@ stateDiagram-v2
   真·网络故障（连接被拒、超时、读失败）保留原有的 3 次 + 退避。
 - **多服务器 / 多族并行**：每台服务器一个地址监督器（按 `addresses` / `--server` 顺序切地址），同一地址内 tcp / udp 两族并行持有会话；
   族内候选回落只换承载，不跨地址。多台服务器之间互不影响。裸 token 调试模式是只有一个服务器、一个承载的退化情形。
+- **多会话（`sessions`，默认 1，1..=16）**：每台服务器每传输族按 `min(sessions, 服务端 HelloAck.max_sessions)` 开槽位 `0..N-1`；
+  每族一个监督器 + 每槽位一个循环（共享 `known_max` / `slot0_up` / 候选索引，仅槽位 0 拨号与上报网络失败，槽位 >0 需
+  `known_max > slot && slot0_up`，每 300s 至多一个探测槽位；`LimitExceeded` 只降界不判不兼容）。旧服务端（`max_sessions=0`）只开槽位 0。
+  详见 [22-client-multi-session.md](22-client-multi-session.md)。
 - 选路在**服务端**（`settings.data_plane`，默认主备）：客户端只负责把会话维持在线，不猜「这次该用哪条」。
-  一个接入点最终只保留一条会话；同一承载上重复接入（客户端重启）时新会话顶掉旧会话。
+  每条 `(传输族, slot)` 独立注册，同槽位重复接入（客户端重启）时新会话顶掉旧会话；`primary_backup` 下只有最早建立的一条接新流，
+  多会话吞吐叠加需服务端 `data_plane = round_robin`。
 - `unauthorized` 不做快速重试（避免持续打服务端），并打印可操作的提示。
 - 退出：Ctrl-C 后立即结束进程，**不做 drain**（在途流转发会被中断）；服务端下发 `GoAway` 时按 `retry_after_ms` 重连。「等在途流完成再退出」的优雅 drain 未实现，属 P2。
 - 重连以 `HelloAck.config_revision` 对齐配置，避免下发丢失。
