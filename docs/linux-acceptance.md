@@ -307,3 +307,43 @@
 
 `0.1.24` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.23` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.25（2026-12-27）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.25`（`Cargo.toml` workspace version 0.1.25，测试基线 Windows 589 passed /
+  7 ignored；Linux 591 passed / 7 ignored：frl 394、frl-proto 70、frl-service 15、frl-transport 49
+  （另有 7 ignored：frl 1 个 `#[ignore]` 基准 + frl-transport 6）、frlc 63）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `0b5209b`：fmt / clippy / 双平台测试 / MSRV / 仓库卫生 / 构建 / 容器探针） | `52112750108` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `52112750125` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版为管理面调整：菜单按运维链路分组（总览 → 流量 → 客户端 → 隧道 → 接入点 → 安全策略 →
+  API 令牌 → 连接日志 → 审计 → 配置快照 → 设置）；隧道页域名隧道公网地址改用 `绑定域名:公网端口`、
+  隧道列副行只显示归属、连接列改为「活动 / 总连接」；同步 Budding 1.9.16 → 1.9.18
+  （`VENDOR_CACHE_KEY = "1.9.18"`、`@budding/kernel 1.5.3`、图标 86 字形）。无新增迁移、无 wire 变更、
+  无新依赖。
+- 除 CI 外：Windows 本机跑完整门禁 `cargo test --all --locked` **589 passed / 7 ignored**、
+  `sha256sum -c assets/ui-vendor/SHA256SUMS` 8 项全 OK；本版不改 e2e 脚本与 UI 用例逻辑（仅同步
+  `sdui.spec.ts` 断言），按约定未在本地起服务 / 跑 Playwright。
+
+### 产物
+
+- `frl-0.1.25-x86_64-unknown-linux-gnu.tar.gz`（15,369,841 B）
+- `frl-0.1.25-x86_64-unknown-linux-musl.tar.gz`（15,569,980 B）
+- `frl-0.1.25-x86_64-pc-windows-msvc.tar.gz`（15,515,836 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.25` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.24` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
