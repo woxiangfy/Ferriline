@@ -72,6 +72,8 @@ pub(crate) struct TunnelShared {
     pub(crate) reject_log: Arc<reject::RejectLog>,
     /// 隧道级取消令牌：监听停止 / 隧道停用时在途连接随之收尾
     pub(crate) cancel: CancellationToken,
+    /// 本机归属隧道的目标地址解析缓存（全服务端共享一份，见 `resolve.rs`）
+    pub(crate) resolver: Arc<resolve::ResolveCache>,
 }
 
 impl TunnelShared {
@@ -139,6 +141,8 @@ pub struct Supervisor {
     security: Arc<Security>,
     /// 数据面国家黑白名单的本地库（全局共享，按文件变化热重载）
     geo: Arc<crate::geo::GeoStore>,
+    /// 本机归属隧道的目标地址解析缓存（所有本机隧道共享一份）
+    resolver: Arc<resolve::ResolveCache>,
     /// 隧道变更后的配置下发（与监听器生命周期解耦）
     config: ConfigHub,
     running: Mutex<HashMap<i64, Arc<TunnelShared>>>,
@@ -174,6 +178,7 @@ impl Supervisor {
             connlog,
             security,
             geo,
+            resolver: Arc::new(resolve::ResolveCache::new()),
             running: Mutex::new(HashMap::new()),
             sni: Mutex::new(HashMap::new()),
             sni_ports: Mutex::new(HashMap::new()),
@@ -615,6 +620,7 @@ impl Supervisor {
             )),
             reject_log: Arc::new(reject::RejectLog::new(row.log_denied, denied_global)),
             cancel: self.cancel.child_token(),
+            resolver: Arc::clone(&self.resolver),
         })
     }
 
@@ -723,6 +729,7 @@ mod tests {
             max_conns: Arc::new(AtomicUsize::new(4)),
             reject_log: Arc::new(reject::RejectLog::new(-1, false)),
             cancel: CancellationToken::new(),
+            resolver: Arc::new(resolve::ResolveCache::new()),
         })
     }
 
@@ -770,6 +777,7 @@ pub(crate) mod health;
 pub(crate) mod local;
 mod policy;
 mod reject;
+mod resolve;
 mod sni;
 pub(crate) mod supervise;
 mod tcp;

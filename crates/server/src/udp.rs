@@ -581,8 +581,9 @@ async fn create_session(
     // 写：公网包 → 隧道流（队列里已就绪的包合并成一段连续帧一次写出）
     let writer_inner = Arc::clone(&inner);
     tokio::spawn(async move {
-        // 复用一块成帧缓冲；载荷缓冲编码完即回池，避免每包一次分配
-        let mut frame = Vec::with_capacity(UDP_WRITE_BATCH);
+        // 复用一块成帧缓冲；载荷缓冲编码完即回池，避免每包一次分配。
+        // 容量按实际攒到的数据增长，空闲会话不再先占 64 KiB
+        let mut frame = Vec::new();
         while let Some(first) = rx.recv().await {
             frame.clear();
             if let Err(err) = append_udp_frame(&mut frame, &first) {
@@ -742,17 +743,27 @@ async fn local_session(
         let ctx = Arc::clone(ctx);
         let stats = Arc::clone(&inner);
         tokio::spawn(async move {
-            // 回包缓冲按 UDP 单包上限预置：`recv` 截断是静默的，不能靠按需增长发现
-            let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
+            // 回包接收缓冲按需增长（初始 2 KiB，超出当前上限的包丢弃并扩容，
+            // 见 `frl_transport::udp_buf`）：本机 UDP 会话不再各预置 65 KiB
+            let mut reply = frl_transport::udp_buf::DatagramRecvBuf::new();
             loop {
                 let len = tokio::select! {
                     _ = stop.cancelled() => break,
-                    received = target.recv(&mut reply) => match received {
+                    received = target.recv(reply.buffer_mut()) => match received {
                         Ok(len) => len,
                         Err(_) => break,
                     },
                 };
-                if socket.send_to(&reply[..len], peer).await.is_err() {
+                let Some(payload) = reply.accept(len) else {
+                    tracing::debug!(
+                        tunnel_id = ctx.shared.tunnel_id,
+                        %peer,
+                        len,
+                        "本机 UDP 回包超出当前接收缓冲，已丢弃并扩容"
+                    );
+                    continue;
+                };
+                if socket.send_to(payload, peer).await.is_err() {
                     break;
                 }
                 stats

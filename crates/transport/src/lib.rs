@@ -13,6 +13,7 @@ pub mod quic;
 pub mod relay;
 pub mod session;
 pub mod tls;
+pub mod udp_buf;
 mod write_coalesce;
 pub mod ws;
 pub mod yamux_session;

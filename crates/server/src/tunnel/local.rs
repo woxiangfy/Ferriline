@@ -110,30 +110,63 @@ pub(super) async fn forward(
     };
     let target = format!("{host}:{port}");
 
-    // 用 (host, port) 解析：IPv6 字面量目标（如 `::1`）不能拼成 `::1:8080`
-    let mut upstream =
-        match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
-            Ok(Ok(upstream)) => {
-                ctx.shared.health.note_connect_ok();
-                upstream
-            }
+    // 用 (host, port) 解析：IPv6 字面量目标（如 `::1`）不能拼成 `::1:8080`。
+    // 解析走共享缓存（与客户端 `DnsCache` 同口径：TTL 30s / 256 条 / 失败不缓存），
+    // 解析与拨号共用同一个 `CONNECT_TIMEOUT` 预算，最坏首连耗时仍是一次超时。
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let addrs =
+        match tokio::time::timeout_at(deadline, ctx.shared.resolver.resolve(&host, port)).await {
+            Ok(Ok(addrs)) => addrs,
             Ok(Err(err)) => {
-                if frl_proto::target::counts_as_unreachable(&err) {
-                    ctx.shared.health.note_connect_fail();
-                }
                 return (
                     0,
                     0,
                     false,
-                    Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
+                    Err(err).with_context(|| format!("解析本机目标 {target} 失败")),
                 );
             }
             Err(_) => {
-                // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
+                // 解析超时同样算网络层不可达证据（单一 deadline 口径与客户端一致）
                 ctx.shared.health.note_connect_fail();
-                return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
+                return (0, 0, false, Err(anyhow!("解析本机目标 {target} 超时")));
             }
         };
+    // 多个地址按序尝试，任一个连上即成功；整体仍受同一个 deadline 约束
+    let connected = tokio::time::timeout_at(deadline, async {
+        let mut last_err = None;
+        for addr in addrs.iter() {
+            match TcpStream::connect(*addr).await {
+                Ok(upstream) => return Ok(upstream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "本机目标没有可用地址")
+        }))
+    })
+    .await;
+    let mut upstream = match connected {
+        Ok(Ok(upstream)) => {
+            ctx.shared.health.note_connect_ok();
+            upstream
+        }
+        Ok(Err(err)) => {
+            if frl_proto::target::counts_as_unreachable(&err) {
+                ctx.shared.health.note_connect_fail();
+            }
+            return (
+                0,
+                0,
+                false,
+                Err(err).with_context(|| format!("连接本机目标 {target} 失败")),
+            );
+        }
+        Err(_) => {
+            // 超时没有 io::Error，直接算证据（CONNECT_TIMEOUT 是明确的网络层判据）
+            ctx.shared.health.note_connect_fail();
+            return (0, 0, false, Err(anyhow!("连接本机目标 {target} 超时")));
+        }
+    };
     upstream.set_nodelay(true).ok();
 
     let Ok(tunnel_id) = u32::try_from(ctx.shared.tunnel_id) else {
@@ -222,11 +255,14 @@ pub(crate) async fn connect_udp(ctx: &crate::udp::UdpCtx) -> Result<tokio::net::
         (guard.0.clone(), guard.1)
     };
     let target = format!("{host}:{port}");
-    // 先解析目标再按地址族绑本地 UDP socket：写死 `0.0.0.0:0` 时连不上 IPv6 目标
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+    // 先解析目标再按地址族绑本地 UDP socket：写死 `0.0.0.0:0` 时连不上 IPv6 目标。
+    // 与 TCP 路径共用同一份解析缓存（同目标新建会话不再反复查系统解析器）。
+    let addrs = ctx
+        .shared
+        .resolver
+        .resolve(&host, port)
         .await
-        .with_context(|| format!("解析本机目标 {target} 失败"))?
-        .collect();
+        .with_context(|| format!("解析本机目标 {target} 失败"))?;
     let addr = *addrs
         .first()
         .ok_or_else(|| anyhow!("本机目标 {target} 没有可用地址"))?;

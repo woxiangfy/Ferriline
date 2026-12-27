@@ -347,28 +347,41 @@ pub(super) async fn handle_udp_stream(
     let down = {
         let counters = Arc::clone(&counters);
         async move {
-            // 回包缓冲按 UDP 单包上限预置（`recv` 截断是静默的，不能靠按需增长发现超长包），
-            // 但成帧缓冲复用一块，避免每个包一次分配 + 一次拷贝
-            let mut reply = vec![0u8; UDP_MAX_PAYLOAD + 1];
-            let mut frame = Vec::with_capacity(UDP_WRITE_BATCH);
+            // 回包接收缓冲按需增长（初始 2 KiB，遇到更大数据报时丢弃该包并扩容，
+            // 见 `udp_buf` 说明）：空闲会话不再各占 65 KiB，`recv` 截断也不会被静默放行。
+            let mut reply = frl_transport::udp_buf::DatagramRecvBuf::new();
+            // 成帧缓冲按实际攒到的数据增长，不再每个 UDP 流先预置 64 KiB
+            let mut frame = Vec::new();
             loop {
-                let len = match socket.recv(&mut reply).await {
+                let len = match socket.recv(reply.buffer_mut()).await {
                     Ok(len) => len,
                     Err(_) => return,
                 };
                 frame.clear();
-                if append_udp_frame(&mut frame, &reply[..len]).is_ok() {
-                    counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                if let Some(payload) = reply.accept(len) {
+                    if append_udp_frame(&mut frame, payload).is_ok() {
+                        counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    tracing::debug!(tunnel_id, len, "UDP 回包超出当前接收缓冲，已丢弃并扩容");
                 }
                 // 写合并：把 socket 接收缓冲里已经就绪的回包并进同一段连续帧再写一次，
                 // 流上格式仍是 `[len][payload]` 连续排列，减少帧/TLS 记录/系统调用次数。
                 // `try_recv` 只排空已就绪数据，不额外等待，不增加延迟。
                 let mut failed = false;
                 while frame.len() < UDP_WRITE_BATCH {
-                    match socket.try_recv(&mut reply) {
+                    match socket.try_recv(reply.buffer_mut()) {
                         Ok(len) => {
-                            if append_udp_frame(&mut frame, &reply[..len]).is_ok() {
-                                counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                            if let Some(payload) = reply.accept(len) {
+                                if append_udp_frame(&mut frame, payload).is_ok() {
+                                    counters.bytes_out.fetch_add(len as u64, Ordering::Relaxed);
+                                }
+                            } else {
+                                tracing::debug!(
+                                    tunnel_id,
+                                    len,
+                                    "UDP 回包超出当前接收缓冲，已丢弃并扩容"
+                                );
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
