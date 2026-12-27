@@ -4,6 +4,71 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.23] - 2026-12-27
+
+### 新增
+
+- **客户端多会话**（`docs/implementation-plan/22-client-multi-session.md`）：`frlc.toml` 的
+  `[[server]]` 新增可选 `sessions`（默认 1、1..=16、按传输族计）；客户端对同一服务器同一传输族
+  并行开 N 条会话（`Hello.slot`）。服务端新增普通设置项 `max_sessions_per_client`（默认
+  `min(CPU 核数, 8)`、可配 1..=16、默认仍封顶 8），经 `HelloAck.max_sessions` 通告并限制新握手；
+  `data_plane = round_robin` 时新流在槽位间轮转，默认 `primary_backup` 下其余会话只是热备。
+  `/api/sessions` 增 `slot` 字段，`/api/settings` 顶层增 `max_sessions{default,effective}`，
+  `frl setting list` 未设置时显示默认，设置页数据面卡新增「每客户端每传输族会话上限」；
+  `frl setting set max_sessions_per_client N` 或管理面保存后下一次握手生效（调小只拒新槽位、
+  不踢存量；调大靠重连或 300s 慢探测补齐；旧服务端缺该字段=0，客户端只开槽位 0）。
+- **本机归属隧道 DNS 缓存**：新增服务端共享 `ResolveCache`（`tunnel/resolve.rs`，TTL 30s、
+  上限 256 条、解析失败不缓存），本机归属隧道 TCP / UDP 拨号先查缓存，IP 字面量仍走快速路径。
+- **UDP 回包缓冲按需增长**：新增 `frl_transport::udp_buf::DatagramRecvBuf`（初始 2 KiB，
+  遇到超过当前上限的数据报丢弃该包并把上限翻倍至 65,507，不产生截断载荷），替换客户端 UDP
+  下行与服务端本机归属 UDP 会话的 65 KiB 预置回包缓冲；成帧缓冲由预置 64 KiB 改为按需增长。
+
+### 变更
+
+- 服务端多会话注册表顶替键由 `carrier` 改为 `(实际协商承载所属传输族, slot)`（同槽位换承载也
+  顶替、不同槽位/不同族共存、每客户端上界 32）；槽位超限握手在 `authorize` 后、写 `HelloAck`
+  与任何在册副作用（`mark_enrolled` / `set_online` / `reset_health` / `insert`）前回
+  `ErrorCode::LimitExceeded`（6），**不用** `ProtocolMismatch`，不建会话、不写在线与健康、
+  不计 fail2ban。
+- 客户端监督器改为「族监督（共享 `known_max` / `slot0_up` / 候选索引 / 阻塞态）+ 多槽位循环」：
+  槽位 >0 需已知上限 > 槽位且槽位 0 在线才拨号，首次错开 `slot × 500ms`；仅 `slot == known_max`
+  每 300s 至多探查一次；握手首帧 `LimitExceeded` 映射内部 `SlotLimited`（只降界、不换承载/地址、
+  不发策略事件）；`AddressPolicy` 断开按地址级在线归零计数，网络失败类事件只由槽位 0 上报；
+  任一槽位鉴权失败/协议不兼容即取消同族全部槽位并只上报一次。
+- 数据面 `open_tunnel_stream` 坏会话重试上限 2 → 3（实际 `min(3, 可用会话数)`，最坏时延 ≤ 30s）。
+- 管理面错误分类复用（`DomainError` / `classify_domain_error`）、隧道国家码归一化与 GeoIP 就绪
+  检查共用、配置导入按四层协议校验端口冲突并把冲突/超范围端口隧道记入 `skipped`；v1
+  `set_tunnel_acl` 先判隧道存在（不存在 404，非法国家码或缺库 422）；Web 端非法国家码文案补
+  `allow_countries:` / `deny_countries:` 字段前缀。
+- 文档同步：22 册实施记录、`02-protocol.md` / `03-server-design/02` / `04-client-design.md` /
+  `01-architecture.md` / `14-command-channel.md`、部署文档（多会话 × 连接/探测上限提醒）、
+  `performance-and-stability.md` 精简与 `next-steps.md` 状态更新。
+
+### 修复
+
+- 流量页菜单图标由 `pulse` 改为 `mdi-pulse`（漏 `mdi-` 前缀导致空位）；路由表单测改为按
+  `budding-icons.json` 精确比对 `mdi` 全名。
+- 多会话 e2e 客户端 `--config` 改用相对路径（Git Bash 下原生 exe 不识别绝对 POSIX 路径）。
+
+### 兼容性
+
+- wire：`Hello.slot`、`HelloAck.max_sessions` 为可选增量字段，不升 `PROTO_VER`（仍 3）；
+  `HelloAck.max_sessions` 缺省 0 专表旧服务端，新端即使上限 1 也显式写 1；旧客户端不发 `slot`
+  与今日一致，新客户端遇旧服务端只开槽位 0，不产生互踢风暴。无新增迁移 / 数据表。
+- API / 配置：`/api/sessions` 增 `slot`、`/api/settings` 增顶层 `max_sessions`、设置白名单
+  15→16、`frlc.toml` 增可选 `sessions`（均 additive）；默认配置下行为与 0.1.22 一致，多会话吞吐
+  叠加需服务端 `data_plane = round_robin` + 客户端 `sessions > 1`。每条会话占一条接入连接，
+  N 条/族会 N 倍消耗 `max_conns_per_ip`（默认 128 / compat 256）、`max_conns_global`
+  （默认 4096 / compat 8192）与握手 `probe_rate_per_min`（默认 60），同 NAT 出多客户端或 N 较大
+  时按需调高；`max_streams_per_client` / `max_udp_sessions_per_tunnel` / 隧道级 `max_conns`
+  口径不变（客户端仍不执行 `max_streams`）。
+- 本机归属隧道同主机名 DNS 结果缓存 30s（解析变更最多延迟 30s 生效，与客户端句柄缓存同时限）；
+  UDP 单会话遇到超过当前接收上限的数据报时该包丢弃并把上限翻倍（与 UDP 允许丢包语义一致），
+  后续大包正常转发、不产生截断载荷。
+- 测试基线：Windows 574 passed / 6 ignored（frl 381、frl-proto 67、frl-service 14、
+  frl-transport 49、frlc 63）；Linux 576 passed / 6 ignored（frl 382、frl-service 15，其余同；
+  另有 6 ignored）。
+
 ## [0.1.22] - 2026-12-25
 
 ### 新增

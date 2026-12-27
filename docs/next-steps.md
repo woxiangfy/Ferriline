@@ -1,13 +1,14 @@
-# Ferriline 后续工作清单（`0.1.22` 之后）
+# Ferriline 后续工作清单（`0.1.23` 之后）
 
 > 本文只列**还没做或做得不够硬**的排期项；已完成能力见 `AGENTS.md` 与 `docs/changes/`，
 > 具体设计在 `docs/implementation-plan/` 各分册。性能与稳定性专项（原 S7/S8/S9/S11：
 > fuzz、24h 长稳、性能回归基线、容量基线）见 `docs/performance-and-stability.md`。
 >
-> 当前状态（2026-12-25，`0.1.22`）：`0.1.22` 已发布（后台维护任务统一为 `maintenance.rs`
+> 当前状态（2026-12-27，`0.1.23`）：`0.1.23` 已发布（客户端多会话 `sessions` +
+> `max_sessions_per_client`、本机归属隧道 DNS 缓存、UDP 回包缓冲按需增长；`0.1.22` 引入后台维护任务统一为 `maintenance.rs`
 > 单任务、全站取消自动刷新并精简顶栏、管理面安全加固（内部错误脱敏 / CSP 与安全响应头 /
 > 改口令注销其他会话）、Budding 1.9.16 同步且 `assets/ui-vendor/` 平铺、新增「流量」页与
-> 纵轴自适应 IEC 单位），标签 `v0.1.0`–`v0.1.22` 共 23 个。性能专项收尾、发布配套
+> 纵轴自适应 IEC 单位），标签 `v0.1.0`–`v0.1.23` 共 24 个。性能专项收尾、发布配套
 > （`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、`--version`
 > 带短 commit、`upgrade-e2e.sh`）、`frl schedule` CLI 与 `schedule-e2e.sh`、UDP / 域名端口
 > 崩溃自愈、`tls.min_version` 按预设收紧、IPv6 双栈监听（F3）均已完成；2026-12-26 客户端多会话
