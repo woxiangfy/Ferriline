@@ -120,4 +120,48 @@ mod tests {
         let second = FrameHeader::decode(&stream[HEADER_LEN + 1..]).unwrap();
         assert_eq!(second.checked_len(MAX_PAYLOAD).unwrap(), 2);
     }
+
+    /// 确定性伪随机覆盖：任意字节只允许 `ShortHeader` 或 `Ok`，且字段与线格式逐位一致
+    ///
+    /// `FrameHeader::decode` 只校验长度（未知 `msg_type` / `flags` 留给上层忽略），
+    /// 所以 `len >= 6` 时对任何字节都必须 `Ok`；长度覆盖短头 0..=6 与更长的随机头。
+    #[test]
+    fn deterministic_random_bytes_follow_decode_contract() {
+        let mut rng = crate::test_rng::SplitMix64::new(0x4652_4C46_5241_4D45); // "FRLFRAME"
+        for case in 0..4096usize {
+            let len = match case % 12 {
+                n @ 0..=6 => n,
+                n @ 7..=10 => 6 + (n - 7),
+                _ => 6 + rng.below(8),
+            };
+            let mut buf = vec![0u8; len];
+            rng.fill_bytes(&mut buf);
+            let got = FrameHeader::decode(&buf);
+            if len < HEADER_LEN {
+                assert_eq!(
+                    got,
+                    Err(FrameError::ShortHeader),
+                    "case={case} buf={buf:02x?}"
+                );
+                continue;
+            }
+            let head = got.unwrap_or_else(|e| {
+                panic!("case={case} len={len} buf={buf:02x?}: 合法长度不应报错: {e}")
+            });
+            assert_eq!(head.msg_type, buf[0], "case={case}");
+            assert_eq!(head.flags, buf[1], "case={case}");
+            assert_eq!(
+                head.payload_len,
+                u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]),
+                "case={case} buf={buf:02x?}"
+            );
+            assert_eq!(head.encode().as_slice(), &buf[..HEADER_LEN], "case={case}");
+            let expected_len = if head.payload_len as usize > MAX_PAYLOAD {
+                Err(FrameError::PayloadTooLarge(head.payload_len))
+            } else {
+                Ok(head.payload_len as usize)
+            };
+            assert_eq!(head.checked_len(MAX_PAYLOAD), expected_len, "case={case}");
+        }
+    }
 }

@@ -476,6 +476,7 @@ pub fn decode_udp_len(bytes: [u8; UDP_FRAME_LEN]) -> Result<usize, UdpFrameError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::SplitMix64;
 
     #[test]
     fn roundtrip() {
@@ -723,5 +724,96 @@ mod tests {
         assert_eq!(decode_udp_len([0xff, 0xff]), Err(UdpFrameError::TooLarge));
         let max = (UDP_MAX_PAYLOAD as u16).to_be_bytes();
         assert_eq!(decode_udp_len(max).unwrap(), UDP_MAX_PAYLOAD);
+    }
+
+    /// 确定性伪随机覆盖 `StreamHead::decode`：任意输入不 panic，错误分类与 `Ok` 不变式精确成立
+    ///
+    /// 均匀随机字节命中合法 `kind` 仅 2/256，几乎进不了地址块解析；因此偶数轮把 `buf[4]`
+    /// 锁定在 `{1,2}`、低 2 位（proxy 模式）取 0/1/2、bit2/3（地址族）自由组合，保证
+    /// `Ok` 与地址块 `Short` 路径都被覆盖；奇数轮保持完全随机以覆盖未知 kind / proxy 分支。
+    #[test]
+    fn deterministic_random_stream_head_decode_follows_contract() {
+        let mut rng = SplitMix64::new(0x4652_4C46_5354_5245); // "FRLFSTRE"
+        for case in 0..4096usize {
+            // 长度覆盖短头、6 + extra 各边界（12 / 24 / 36 字节地址块）与更长截断
+            let len = match case % 8 {
+                0 => rng.below(STREAM_HEAD_LEN),
+                1 => STREAM_HEAD_LEN + rng.below(STREAM_ADDR_MAX_LEN),
+                2 => STREAM_HEAD_LEN + 11,
+                3 => STREAM_HEAD_LEN + 12,
+                4 => STREAM_HEAD_MAX_LEN - 1,
+                5 => STREAM_HEAD_MAX_LEN,
+                6 => STREAM_HEAD_MAX_LEN + 1,
+                _ => rng.below(STREAM_HEAD_MAX_LEN + 16),
+            };
+            let mut buf = vec![0u8; len];
+            rng.fill_bytes(&mut buf);
+            if case % 2 == 0 && len >= STREAM_HEAD_LEN {
+                buf[4] = [1, 2][rng.below(2)];
+                buf[5] = (buf[5] & 0b1111_1100) | (rng.below(3) as u8);
+            }
+            let ctx = format!("case={case} len={len} buf={buf:02x?}");
+            let got = StreamHead::decode(&buf);
+            if len < STREAM_HEAD_LEN {
+                assert_eq!(got, Err(StreamHeadError::Short), "{ctx}");
+                continue;
+            }
+            // 分支顺序与 decode 一致：kind 先于 proxy，再校验地址块长度
+            if StreamKind::from_u8(buf[4]).is_none() {
+                assert_eq!(got, Err(StreamHeadError::UnknownKind(buf[4])), "{ctx}");
+                continue;
+            }
+            let mode = buf[5] & 0b11;
+            if ProxyMode::from_u8(mode).is_none() {
+                assert_eq!(got, Err(StreamHeadError::UnknownProxy(mode)), "{ctx}");
+                continue;
+            }
+            let extra = StreamHead::extra_len(&buf);
+            if len < STREAM_HEAD_LEN + extra {
+                assert_eq!(got, Err(StreamHeadError::Short), "{ctx}");
+                continue;
+            }
+            let head = got.unwrap_or_else(|e| panic!("{ctx}: 合法流头不应报错: {e}"));
+            assert_eq!(
+                head.tunnel_id,
+                u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
+                "{ctx}"
+            );
+            assert_eq!(head.kind, StreamKind::from_u8(buf[4]).unwrap(), "{ctx}");
+            assert_eq!(head.proxy.as_u8(), mode, "{ctx}");
+            assert_eq!(head.addr.is_some(), mode != 0, "{ctx}");
+            if mode == 0 {
+                // flags 高位（含 bit2/3）被忽略，不产生地址块
+                assert_eq!(extra, 0, "{ctx}");
+            } else {
+                let addrs = head.addr.unwrap();
+                assert_eq!(addrs.src.is_ipv6(), buf[5] & 0b100 != 0, "{ctx}");
+                assert_eq!(addrs.dst.is_ipv6(), buf[5] & 0b1000 != 0, "{ctx}");
+            }
+            // 重新编码是规范化字节：长度符合 extra_len 预测，且再解稳定
+            let encoded = head.encode();
+            assert_eq!(encoded.len(), STREAM_HEAD_LEN + extra, "{ctx}");
+            assert_eq!(StreamHead::decode(&encoded), Ok(head), "{ctx}");
+            let mut canonical = buf[..STREAM_HEAD_LEN + extra].to_vec();
+            // 高位保留位不落盘；proxy 为 None 时地址族位（bit2/3）同样清零
+            canonical[5] = if mode == 0 { 0 } else { buf[5] & 0b1111 };
+            assert_eq!(encoded, canonical, "{ctx}");
+        }
+    }
+
+    /// `decode_udp_len` 输入只有 16 位：直接穷举 65536 个值，覆盖全部边界且强于随机采样
+    #[test]
+    fn decode_udp_len_matches_spec_for_every_u16() {
+        for raw in 0u16..=u16::MAX {
+            let got = decode_udp_len(raw.to_be_bytes());
+            let expected = if raw == 0 {
+                Err(UdpFrameError::Empty)
+            } else if raw as usize > UDP_MAX_PAYLOAD {
+                Err(UdpFrameError::TooLarge)
+            } else {
+                Ok(raw as usize)
+            };
+            assert_eq!(got, expected, "raw={raw}");
+        }
     }
 }
