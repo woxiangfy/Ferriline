@@ -267,3 +267,43 @@
 
 `0.1.23` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.22` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.24（2026-12-27）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.24`（`Cargo.toml` workspace version 0.1.24，测试基线 Windows 586 passed /
+  7 ignored；Linux 588 passed / 7 ignored：frl 391、frl-proto 70、frl-service 15、frl-transport 49
+  （另有 7 ignored：frl 1 个 `#[ignore]` 基准 + frl-transport 6）、frlc 63）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `a629ddc`：fmt / clippy / 双平台测试 / MSRV / 仓库卫生 / 构建 / 容器探针） | `52078644275` | 通过 |
+| CI 门禁（连接日志加固提交 `fb9b186`） | `52077219254` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `52078644296` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版为连接日志丢失加固（`docs/implementation-plan/23-connlog-loss-hardening.md`）：`denied / failed / ok`
+  三通道有界队列（4096 / 2048 / 8192）、全路径 3×3 丢弃计数、`frl_audit_write_failed_total`、调度器审计失败
+  不再上抛、关停按 200 条分块刷盘；同时移除 `[admin] ui` 配置项、精简两份 TOML 模板、新增 proto 解码器覆盖测试。
+  无新增迁移、无 wire 变更、无 REST/UI 变更。
+- 除 CI 外：Linux 固定 VM（Debian 13，4 vCPU）跑完整门禁 **588 passed / 7 ignored** 与写入基准
+  （debug 测试构建，纯写 252,953 rows/s、混 10ms 审计 250,651 rows/s）；Windows 本机跑完整门禁
+  **586 passed / 7 ignored** 与 `tcp-e2e.sh` / `schedule-e2e.sh`（均通过）。本版未改 e2e 脚本。
+
+### 产物
+
+- `frl-0.1.24-x86_64-unknown-linux-gnu.tar.gz`（15,426,674 B）
+- `frl-0.1.24-x86_64-unknown-linux-musl.tar.gz`（15,624,739 B）
+- `frl-0.1.24-x86_64-pc-windows-msvc.tar.gz`（15,493,730 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.24` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.23` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
