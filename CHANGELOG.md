@@ -4,6 +4,47 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.24] - 2026-12-27
+
+### 新增
+
+- **连接日志丢失加固**（`docs/implementation-plan/23-connlog-loss-hardening.md`）：
+  - 写入由单队列改为 `denied / failed / ok` 三通道有界队列（容量 4096 / 2048 / 8192），
+    各自满时**头丢保留最新**；达到刷盘阈值才唤醒写任务，积压 ≥200 条时逐通道各取 ≤200 条
+    分别 `INSERT` 并连续排空，500ms 节拍写余量；单批失败丢弃并逐条计入 `write_failed`。
+  - 新增计数指标：`frl_connlog_dropped_reason_total{class,reason}`（`class=ok|failed|denied` ×
+    `reason=queue_full|writer_closed|write_failed`；HELP/TYPE 恒输出、样本只出非零）与
+    `frl_audit_write_failed_total`（`Store::insert_audit` 单点计数，覆盖管理面 / 调度器 / 对外 API）。
+    既有 `frl_connlog_dropped_total` 保留原名与无标签 counter，语义扩展为全部未入库路径，由 3×3 快照求和。
+- **解码器确定性随机覆盖（测试）**：`crates/proto` 新增固定种子 SplitMix64 随机覆盖（4096 轮，
+  长度边界与 `Ok` / 错误分类断言）与 `decode_udp_len` 全 16 位穷举（65,536 输入），+3 用例、零新依赖。
+
+### 变更
+
+- 调度器 `fire_schedule` 生效后先 `notify_as` 再写审计；审计写失败仅 `warn`，不再计入
+  `frl_schedule_failed_total`、不触发退避，同一轮后续到期规则继续执行。
+- 配置收紧：`frl.toml` 移除 `[admin] ui` 项（未知字段拒绝启动）；`frl.toml.example` /
+  `frlc.toml.example` 注释精简（69→58 行 / 54→46 行），补 `geoip/` 目录与 `[admin].path` 约束说明。
+- 文档：23 册实施状态与结果、03/15 册写入路径与指标口径、`performance-and-stability.md`
+  §4.1/§4.2 与验证基线、`implementation-plan.md` 索引同步。
+
+### 修复
+
+- 服务关闭时连接日志整队单条 `INSERT`（最多 8,192 行 × 9 列 = 73,728 变量）超过 SQLite
+  32,766 绑定变量上限，末批会整体写失败且无计数；现按 200 条分块刷盘，首块失败即停止并把余量
+  计为 `write_failed`。
+- 队列满由尾丢改为头丢保留最新；关停与入队同锁检查 `closed` 并加 Drop guard 兜底 panic，
+  消除关停窗口静默丢失。
+
+### 兼容性
+
+- 无新增迁移、无 wire 变更、无 REST 路由 / JSON 字段与 UI 变更；无新依赖。
+- `/metrics`：新增 `frl_connlog_dropped_reason_total` 与 `frl_audit_write_failed_total` 两个指标族；
+  `frl_connlog_dropped_total` 名称与 counter 类型不变（HELP 改为全路径语义）。
+- 配置：既有 `frl.toml` 若仍写 `ui = "sdui"` 会按未知字段拒绝启动，删掉该行即可；其余键不变。
+- 测试基线：Windows 586 passed / 7 ignored（frl 390、frl-proto 70、frl-service 14、
+  frl-transport 49、frlc 63）；Linux 588 passed / 7 ignored（多 2 条 Unix 专属用例）。
+
 ## [0.1.23] - 2026-12-27
 
 ### 新增

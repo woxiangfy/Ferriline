@@ -1,19 +1,21 @@
-# Ferriline 后续工作清单（`0.1.23` 之后）
+# Ferriline 后续工作清单（`0.1.24` 之后）
 
 > 本文只列**还没做或做得不够硬**的排期项；已完成能力见 `AGENTS.md` 与 `docs/changes/`，
 > 具体设计在 `docs/implementation-plan/` 各分册。性能与稳定性专项（原 S7/S8/S9/S11：
 > fuzz、24h 长稳、性能回归基线、容量基线）见 `docs/performance-and-stability.md`。
 >
-> 当前状态（2026-12-27，`0.1.23`）：`0.1.23` 已发布（客户端多会话 `sessions` +
+> 当前状态（2026-12-27，`0.1.24`）：`0.1.24` 已发布（连接日志丢失加固：`denied / failed / ok`
+> 三通道有界队列、全路径 3×3 丢弃计数与 `frl_audit_write_failed_total`、调度器审计失败不再上抛；
+> 移除 `[admin] ui` 配置项、模板精简、proto 解码器覆盖测试），`0.1.23` 引入客户端多会话 `sessions` +
 > `max_sessions_per_client`、本机归属隧道 DNS 缓存、UDP 回包缓冲按需增长；`0.1.22` 引入后台维护任务统一为 `maintenance.rs`
 > 单任务、全站取消自动刷新并精简顶栏、管理面安全加固（内部错误脱敏 / CSP 与安全响应头 /
 > 改口令注销其他会话）、Budding 1.9.16 同步且 `assets/ui-vendor/` 平铺、新增「流量」页与
-> 纵轴自适应 IEC 单位），标签 `v0.1.0`–`v0.1.23` 共 24 个。性能专项收尾、发布配套
+> 纵轴自适应 IEC 单位），标签 `v0.1.0`–`v0.1.24` 共 25 个。性能专项收尾、发布配套
 > （`CHANGELOG.md`、`docs/release-checklist.md`、`docs/linux-acceptance.md`、`--version`
 > 带短 commit、`upgrade-e2e.sh`）、`frl schedule` CLI 与 `schedule-e2e.sh`、UDP / 域名端口
 > 崩溃自愈、`tls.min_version` 按预设收紧、IPv6 双栈监听（F3）均已完成；2026-12-26 客户端多会话
 > （`22-client-multi-session.md`）已实施（`[[server]].sessions` + 设置项 `max_sessions_per_client`、
-> `HelloAck.max_sessions`），测试基线更新为 Windows 574 passed / 6 ignored、Linux 576 passed / 6 ignored。CI 门禁与每日全量
+> `HelloAck.max_sessions`），测试基线更新为 Windows 586 passed / 7 ignored、Linux 588 passed / 7 ignored。CI 门禁与每日全量
 > e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿；0.1.22 发布时基线 543 passed / 6 ignored
 > （Windows：frl 369、frl-proto 64、frl-service 14、frl-transport 46、frlc 50），Linux CI
 > 545 passed / 6 ignored（frl 370、frl-proto 64、frl-service 15、frl-transport 46、frlc 50）。

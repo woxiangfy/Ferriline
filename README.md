@@ -175,12 +175,12 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 
 ## 状态
 
-当前版本 `0.1.23`（2026-12-27）：M0–M9 已完成并通过验收，`0.1.x` 已发布三平台发行包
+当前版本 `0.1.24`（2026-12-27）：M0–M9 已完成并通过验收，`0.1.x` 已发布三平台发行包
 （Linux gnu / musl + Windows）。管理面为 Schema 驱动 SDUI（经典单文件页已移除，现十一页，
 含流量统计与自适应单位）；已支持 TCP / UDP / SNI / 域名隧道、IPv6 双栈监听、定时开关、
-来源 IP 与国家黑白名单、拒绝连接日志、配置快照与回滚、客户端策略与多方式接入点，
-客户端多会话（`[[server]].sessions`，配合服务端 `data_plane = round_robin` 叠加吞吐），
-以及 Bearer API 令牌保护的 `/v1/*` 对外运维接口。
+来源 IP 与国家黑白名单、拒绝连接日志（三通道有界队列与全路径丢弃指标）、配置快照与回滚、
+客户端策略与多方式接入点，客户端多会话（`[[server]].sessions`，配合服务端
+`data_plane = round_robin` 叠加吞吐），以及 Bearer API 令牌保护的 `/v1/*` 对外运维接口。
 
 后续排期见 [后续工作清单](docs/next-steps.md)，逐日改动见 [docs/changes/](docs/changes/)。
 
