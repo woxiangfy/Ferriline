@@ -1,7 +1,7 @@
 //! 最小化 TOML 配置（ADR-004）。
 //!
-//! 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`，
-//! 另兼容 `ui` 且仅接受 `sdui`）、`[security]` 两个硬开关、`[log]`（`level` / `format`）；
+//! 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、
+//! `[security]` 两个硬开关、`[log]`（`level` / `format`）；
 //! 接入点、端口区间、策略、限额等一律存 DB。`data_dir` / `admin.bind` / `log.*` /
 //! `allow_plaintext_token` 可用 `FRL_*` 环境变量覆盖。
 
@@ -57,11 +57,6 @@ pub struct AdminConfig {
     /// 显式路径永远优先。默认值选 `auto` 而不是 `/`：随机前缀几乎没有成本，
     /// 却能让「管理面被扫到」这件事不发生。
     pub path: String,
-    /// 管理界面形态：固定为 `"sdui"`（Schema 驱动）
-    ///
-    /// 经典单文件页已移除（2026-12-17），本项保留只为兼容既有配置并给出明确提示：
-    /// 只接受 `"sdui"`，写 `"classic"` 或其它值启动即报错。
-    pub ui: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -101,7 +96,6 @@ impl Default for AdminConfig {
             tls_cert: None,
             tls_key: None,
             path: "auto".to_string(),
-            ui: "sdui".to_string(),
         }
     }
 }
@@ -180,14 +174,6 @@ impl Config {
         if self.admin.path.trim() != "/" && self.admin.path.trim() != "auto" {
             crate::admin_prefix::validate_prefix(&self.admin.path)
                 .map_err(|err| anyhow::anyhow!("[admin] path 非法: {err}"))?;
-        }
-        // 旧页已移除：拼错或仍写 classic 都在启动时报错，不静默忽略
-        match self.admin.ui.trim() {
-            "sdui" => {}
-            "classic" => bail!(
-                "[admin] ui = \"classic\" 已移除（经典单文件页已删除），请改为 \"sdui\" 或删除该项"
-            ),
-            other => bail!("[admin] ui 取值非法: {other}（唯一可选值 sdui）"),
         }
         match self.log.level.as_str() {
             "trace" | "debug" | "info" | "warn" | "error" => {}
@@ -274,13 +260,10 @@ mod tests {
     }
 
     #[test]
-    fn classic_ui_is_rejected_with_a_clear_hint() {
-        let mut config = Config::default();
-        config.admin.ui = "classic".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("已移除"), "报错应说明 classic 已移除：{err}");
-        config.admin.ui = "sdui".to_string();
-        assert!(config.validate().is_ok());
+    fn ui_key_is_rejected() {
+        // 经典单文件页已删除，`[admin] ui` 项也随之移除；旧配置写它即报未知字段
+        let err = toml::from_str::<Config>("[admin]\nui = \"sdui\"\n").unwrap_err();
+        assert!(err.to_string().contains("ui"), "报错应指向未知字段：{err}");
     }
 
     #[test]

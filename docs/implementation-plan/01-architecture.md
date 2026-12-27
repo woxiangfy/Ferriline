@@ -113,7 +113,7 @@ sequenceDiagram
 **ADR-003 端口归服务端所有**：`public_port` 可空，空则分配器在区间内分配；显式指定需校验区间、保留端口、冲突（同协议同端口唯一）。
 
 **ADR-004 DB 为唯一真相，服务端配置最小化**
-TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`，另兼容 `ui` 且仅接受 `sdui`）、`[security]`（`allow_insecure` / `allow_plaintext_token`）、`[log]`（`level` / `format`）；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
+TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` / `path`）、`[security]`（`allow_insecure` / `allow_plaintext_token`）、`[log]`（`level` / `format`）；其中 `data_dir`、`admin.bind`、`log.*`、`allow_plaintext_token` 可由 `FRL_*` 环境变量覆盖。接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期全部存 DB，UI 可改、热生效。
 理由：nps 的双来源与「配置改了没生效」是主要运维事故来源；DB 可审计、可回滚、可远程改。
 代价：引导顺序固定（读 TOML → 打开 DB → 建管理员 → 读接入点 → 建监听）；DB 损坏时只能靠备份恢复（`frl db restore` 或 `frl config import`）。
 

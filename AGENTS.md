@@ -7,7 +7,7 @@
 - **定位**：Rust 反向代理 / 端口映射（对标 nps）：客户端主动出网，一条长连接多流复用；服务端集中定义「公网端口 → 客户端 → 内网目标」。支持 TCP / UDP / SNI 域名隧道；不做 SOCKS5 / P2P / 文件服务。项目 Ferriline（渡线）/ `frl`，仓库目录固定 `D:/npt`。
 - **技术栈**：Rust 2024（MSRV 见 `Cargo.toml`）+ tokio / rustls / quinn / yamux / axum / sqlx（`sqlite-bundled`，无 CGO）/ clap / tracing / rcgen / argon2；Windows 服务用 `windows-service`（仅 `crates/service` 的 Windows 目标）。
 - **交付与平台**：`frl`（服务端 `frl.toml`）与 `frlc`（客户端 `frlc.toml`）均可 `service install`（SCM / systemd）；配置定位 `--config` → 可执行文件目录默认文件（`frlc` 另认 `FRLC_CONFIG`，`frl` 支持 `FRL_*` 覆盖）；`packaging/` 含 Dockerfile、systemd unit、NSSM。开发验收在 Windows，发布 Linux（gnu / musl）+ Windows；Linux 专属行为用 WSL2 / 容器补验。
-- **管理面**：Schema 驱动 SDUI：薄 shell + `/api/ui/*`（登录页 `/api/ui/login`）+ Budding 运行时（`assets/ui-vendor/` 编译期嵌入，零 Node 构建）；旧单文件页与 `classic` 已移除，`[admin] ui` 仅 `sdui`。动 UI 前读 `docs/implementation-plan/16-ui-sdui.md`、`18-ui-interaction-alignment.md`。
+- **管理面**：Schema 驱动 SDUI：薄 shell + `/api/ui/*`（登录页 `/api/ui/login`）+ Budding 运行时（`assets/ui-vendor/` 编译期嵌入，零 Node 构建）；旧单文件页与 `classic` 已移除，配置里也不再接受 `ui` 项。动 UI 前读 `docs/implementation-plan/16-ui-sdui.md`、`18-ui-interaction-alignment.md`。
 - **现状**：M0–M9 完成，0.1.x 迭代中；待办 `docs/next-steps.md`，设计分册 `docs/implementation-plan/`（14 命令通道仅有设计稿），逐日改动 `docs/changes/`。**本文不维护状态快照**。
 
 ## 二、仓库结构
@@ -47,7 +47,7 @@
 
 - **三段式边界不可破**（ADR 见 `docs/implementation-plan/01-architecture.md`）：管理面（REST / UI）只读写数据模型，不碰转发路径、不持有会话数据；控制面（Bridge）只传心跳、配置同步、统计与错误码，不夹带业务字节；数据面每条公网连接独立流、零编码透传，与控制通道解耦。
 - **承载与协议解耦**：新增承载只实现 `Carrier` / `Session`；承载适配 ≤ 300 行（不含会话与转发基建、注释与测试），优先现成 crate；帧、鉴权、配置同步、流语义不得感知承载。
-- **DB 是唯一真相**：TOML 仅 `data_dir`、`[admin]`（`bind`/`tls`/`tls_cert`/`tls_key`/`path`，`ui` 仅 `sdui`）、`[security] allow_insecure`/`allow_plaintext_token`、`[log] level`/`format`（环境变量见 `config.rs`）；「决定如何到达系统」的键留 TOML，其余一律进 DB（UI/CLI 改、热生效）。禁止第二配置源或「客户端本地定义映射」。
+- **DB 是唯一真相**：TOML 仅 `data_dir`、`[admin]`（`bind`/`tls`/`tls_cert`/`tls_key`/`path`）、`[security] allow_insecure`/`allow_plaintext_token`、`[log] level`/`format`（环境变量见 `config.rs`）；「决定如何到达系统」的键留 TOML，其余一律进 DB（UI/CLI 改、热生效）。禁止第二配置源或「客户端本地定义映射」。
 - **客户端最小输入**：仅接入码 + 有序 `[[server]]` / `--server` 地址（+ 日志级别）；地址不进接入码，按序故障切换、同时只用一个，多台服务器各持一条码。
 - **本机归属隧道**：`clients` 内置 `kind='local'` 行（`server-self`，开库幂等补齐、部分唯一索引）；其下隧道直连（`tunnel/local.rs`），不经客户端、无接入码、不受 `target_allowlist` / `allowed_kinds` 约束；该行拒绝改名 / 启停 / 删除 / 重置码 / 踢下线，`client_count` 与 `config export` 排除。
 - **协议兼容**：wire 变更（消息字段、错误码、`frl1://`、ALPN、`/__frl/*`、`frl_` 指标前缀等冻结标识见 4.4）必须**双端同次修改**并在变更记录标注，未发布也不豁免。

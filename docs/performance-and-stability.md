@@ -145,24 +145,27 @@
   不新增迁移、不改流/连接配额口径；默认 `primary_backup` 下多会话只是热备（只取最早会话），
   叠加吞吐需服务端 `round_robin` + 客户端 `sessions > 1`。方案与边界见
   `docs/implementation-plan/22-client-multi-session.md`；本地未跑同机 A/B，收益实测留待 Linux VM。
+- **2026-12-27 解码器确定性随机覆盖（`docs/changes/2026-12-27.md`）**：`crates/proto` 测试新增
+  固定种子 SplitMix64 随机覆盖与 `decode_udp_len` 全量穷举（`FrameHeader::decode` /
+  `StreamHead::decode` / `decode_udp_len`），+3 个用例（frl-proto 67 → 70，总量
+  574 → 577 passed / 6 ignored），总耗时 < 10ms。价值是锁定解码契约与防回归，不替代 §3.3 的
+  `cargo-fuzz`。
 - **验证口径**：本地只跑 `cargo fmt` / `clippy` / `test`，不在本地起常驻服务或跑压测；Linux 侧在固定
-  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 574 passed / 6 ignored，Linux 576 passed / 6 ignored（多 2 条 Unix 专属用例）。
+  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 577 passed / 6 ignored，Linux 576 passed / 6 ignored（多 2 条 Unix 专属用例）。
 
 ### 4.2 待评估 / 待决策
 
-1. **编译参数小调优（低风险，待同机 A/B 验证）**：`[profile.release]` 现有 `lto = "thin"`、`strip = true`，
-   `codegen-units` 默认 16；可试 `codegen-units = 1`（构建变慢换少量跨模块内联）。显式 worker 线程数、
-   阻塞池上限、日志默认级别无证据不动，不做无数据支撑的堆砌。
-2. **连接日志采样口径（产品/审计决策）**：高建连速率下队列满即丢（已有计数指标）；是否改为采样、
+1. **连接日志采样口径（产品/审计决策）**：高建连速率下队列满即丢（已有计数指标）；是否改为采样、
    哪些事件必须必达需先定口径。
-3. **多进程 / `SO_REUSEPORT` 分片**、**单会话内部并行度（会话内多 driver）**：先明确目标规模
+2. **多进程 / `SO_REUSEPORT` 分片**、**单会话内部并行度（会话内多 driver）**：先明确目标规模
    （万级还是十万级并发）再决定；改协议与 yamux 封装风险高。
-4. **解码器确定性随机覆盖（fuzz 的低成本折中）**：不装 nightly/`cargo-fuzz`，在 `cargo test` 内用固定
-   种子的伪随机字节（长度扫过 0..=最大头长+若干）喂 `FrameHeader::decode` / `StreamHead::decode` /
-   `decode_udp_len`，断言只返回 `Err` 不 panic。纯测试代码、无新依赖，可顺手补；完整 cargo-fuzz 仍留 §3.3。
 
 ### 4.3 不建议现在做
 
+- **`codegen-units = 1`（2026-12-27 评估后关闭）**：`[profile.release]` 已有 `lto = "thin"` + `strip = true`，
+  热路径以系统调用拷贝、`ring`（C/汇编）与调度为主，再收窄 CGU 预期收益低于同机 A/B 判读阈值（±3%），
+  却会拖慢全平台 release 构建并抬高峰值内存；不占用 VM 实测、不改默认 `codegen-units = 16`。显式 worker 线程数、
+  阻塞池上限、日志默认级别同样无证据不动，不做无数据支撑的堆砌。
 - **Linux 零拷贝（`splice`）与 UDP 批处理（`recvmmsg/sendmmsg`）**：两者都需要 `unsafe`/FFI，而业务 crate
   `#![forbid(unsafe_code)]`，只能走提供安全封装的新依赖（还要双平台编译验证）；且目前没有 `perf` 或
   现场 PPS 数据表明瓶颈在此（写合并后 TCP 大流与 UDP 回显都在平台期）。若现场 PPS 被打满，先只评估

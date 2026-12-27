@@ -96,7 +96,7 @@ SHA-256 哈希、明文只在创建时显示一次；吊销立即生效。Bearer
 
 | 位置 | 能放什么 |
 | --- | --- |
-| `frl.toml` | 仅 `data_dir`、`[admin] bind/tls/tls_cert/tls_key/path`（另兼容 `ui = "sdui"`）、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
+| `frl.toml` | 仅 `data_dir`、`[admin] bind/tls/tls_cert/tls_key/path`、`[security] allow_insecure` / `allow_plaintext_token`、`[log] level` / `format` |
 | SQLite（`data/frl.db`） | 接入点与方式勾选、端口区间、保留端口、策略、限额、日志保留期、数据面选路等一切可热改的配置 |
 
 配置文件多写一个键会直接启动失败（`deny_unknown_fields`）——DB 是唯一真相，避免第二配置来源。

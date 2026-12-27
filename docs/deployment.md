@@ -161,8 +161,8 @@ ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上�
 
 | 键                                                        | 说明                                                                  |
 | -------------------------------------------------------- | ------------------------------------------------------------------- |
-| `data_dir`                                               | 数据目录：`frl.db`、`tls/`、`backups/`，以及按需出现的 `admin_tls/` 与 `admin.path` |
-| `[admin] bind` / `tls` / `tls_cert` / `tls_key` / `path` | 怎么到达管理面（bootstrap 层，不能放 DB）；另保留 `ui` 兼容项，只接受 `"sdui"` |
+| `data_dir`                                               | 数据目录：`frl.db`、`tls/`、`geoip/`、`backups/`，以及按需出现的 `admin_tls/` 与 `admin.path` |
+| `[admin] bind` / `tls` / `tls_cert` / `tls_key` / `path` | 怎么到达管理面（bootstrap 层，不能放 DB） |
 | `[security] allow_insecure` / `allow_plaintext_token`    | 弱化开关，只能 TOML 打开                                                     |
 | `[log] level` / `format`                                 | 日志                                                                  |
 
