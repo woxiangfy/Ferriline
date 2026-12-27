@@ -226,3 +226,44 @@
 
 `0.1.22` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.21` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.23（2026-12-27）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.23`（`Cargo.toml` workspace version 0.1.23，测试基线 Windows 574 passed /
+  6 ignored；Linux 576 passed / 6 ignored：frl 382、frl-proto 67、frl-service 15、frl-transport 49
+  （另有 6 ignored）、frlc 63）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `1bc47fb`：fmt / clippy / 双平台测试 / MSRV / e2e 脚本语法 / 构建 / 容器探针） | `52044898505` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `52044898350` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版新增客户端多会话（`[[server]].sessions` 1..=16、`Hello.slot` / `HelloAck.max_sessions`
+  可选字段不升 `PROTO_VER`、服务端设置项 `max_sessions_per_client` 默认 `min(CPU 核数, 8)` 可配
+  1..=16、注册表按 `(实际承载族, slot)` 顶替、超限非致命 `LimitExceeded`、`round_robin` 轮转），
+  以及本机归属隧道 DNS 缓存、UDP 回包缓冲按需增长、管理面错误分类 / 端口冲突收口与流量页图标修复。
+  无新增迁移；wire 为双向兼容增量字段，旧客户端 / 旧服务端均按原单会话行为工作。
+- 除 CI 外，已在固定 Linux VM（Debian 13，4 vCPU）与 Windows 本机跑完整门禁与 e2e：
+  Windows `tcp-e2e.sh` / `access-point-e2e.sh`（含同族多会话 slots 段）通过；Linux
+  `access-point-e2e.sh` 与其余 12 个专项 e2e 全部通过（tcp / sni / geo / config / admin-tls /
+  admin-path / local / guard / recovery / schedule / upgrade / ipv6）。
+
+### 产物
+
+- `frl-0.1.23-x86_64-unknown-linux-gnu.tar.gz`（15,411,365 B）
+- `frl-0.1.23-x86_64-unknown-linux-musl.tar.gz`（15,613,455 B）
+- `frl-0.1.23-x86_64-pc-windows-msvc.tar.gz`（15,570,797 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.23` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.22` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
