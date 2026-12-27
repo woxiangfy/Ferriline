@@ -9,7 +9,7 @@
 
 | 编号 | 现状 | 方案与建议 |
 | --- | --- | --- |
-| B1 | `store` 调 `acl::Acl::parse` / `geo::normalize_list` 做入库校验；`security` 与 `client_policy` 同 crate 互引 | 抽 `domain` / `policy` 纯逻辑层。**暂缓**：无跨 crate 循环，校验只有一份且被 REST / CLI 共用，收益不抵迁移成本 |
+| B1 | `store` 调 `acl::Acl::parse` / `geo::normalize_list` 做入库校验（`client_policy → security` 为单向依赖，无代码互引） | 抽 `domain` / `policy` 纯逻辑层。**暂缓**：无跨 crate 循环，校验只有一份且被 REST / CLI 共用，收益不抵迁移成本 |
 | B3 | `server` 单二进制 crate 约 3.9 万行，承载管理面 / 控制面 / 数据面 / SDUI | 拆 `frl-core` / `frl-store` 等库 crate。**暂缓**：跨 crate 可见性放大、装配层改动大，等新功能停下再评估 |
 | B5 | `schedule::Handle::heartbeat_at` 无生产消费方，`/metrics` 不输出；看门狗最坏检出延迟约 180s（阈值 120s + 检查 60s） | ① 加指标 `frl_schedule_heartbeat_timestamp_seconds`（改指标契约，需同步 17 / 18 册）；② 删读口；③ 调阈值 / 间隔。**维持现状**，要接指标按 ① 走 |
 | B6 | SDUI 页面间同构 helper 重复：`create_button/create_dialog/create_form`、`enable_chain/disable_chain/delete_chain`、两处私有 `number_field` | 上收 `ui/parts.rs`。**仅在新页或改页时顺手收**，各页 Schema 细节略有差异，单测断言需跟着改 |

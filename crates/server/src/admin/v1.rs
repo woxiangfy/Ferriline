@@ -24,7 +24,7 @@ use super::api_tokens::{
 };
 use super::audit::{AuditQuery, audit_json, record_audit};
 use super::logs::{LogQuery, connection_logs_json};
-use super::policy_api::persist_security_patch;
+use super::policy_api::{normalize_tunnel_countries, persist_security_patch};
 use crate::security;
 use crate::store::{TunnelPatch, TunnelRow};
 
@@ -152,11 +152,10 @@ fn parse_tunnel_acl(body: &Value) -> Result<TunnelAcl, V1Error> {
         .trim()
         .to_string();
     let deny_cidrs = parse_field_string(object, "deny_cidrs")?.trim().to_string();
-    let allow_countries =
-        crate::geo::normalize_list(parse_field_string(object, "allow_countries")?)
-            .map_err(|err| V1Error::Unprocessable(format!("allow_countries: {err}")))?;
-    let deny_countries = crate::geo::normalize_list(parse_field_string(object, "deny_countries")?)
-        .map_err(|err| V1Error::Unprocessable(format!("deny_countries: {err}")))?;
+    // 国家名单只做类型与字段完备校验，归一化与 GeoIP 就绪检查统一走
+    // `normalize_tunnel_countries`（与 Web 端建/改隧道同一份口径）
+    let allow_countries = parse_field_string(object, "allow_countries")?.to_string();
+    let deny_countries = parse_field_string(object, "deny_countries")?.to_string();
     Ok(TunnelAcl {
         allow_cidrs,
         deny_cidrs,
@@ -176,14 +175,17 @@ pub(super) async fn set_tunnel_acl(
 ) -> Result<Json<Value>, V1Error> {
     let id = tunnel_id(id)?;
     let Json(body) = body.map_err(|err| V1Error::BadRequest(format!("请求体非法: {err}")))?;
-    let fields = parse_tunnel_acl(&body)?;
+    let mut fields = parse_tunnel_acl(&body)?;
     // 先判存在：GeoIP 库不可用不应把「隧道不存在」盖成 422
     load_tunnel(&state, id).await?;
-    if !fields.allow_countries.is_empty() || !fields.deny_countries.is_empty() {
-        state.tunnels.ensure_geo_ready().await.map_err(|err| {
-            V1Error::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
-        })?;
-    }
+    let (allow_countries, deny_countries) = normalize_tunnel_countries(
+        &state,
+        Some(&fields.allow_countries),
+        Some(&fields.deny_countries),
+    )
+    .await?;
+    fields.allow_countries = allow_countries.unwrap_or_default();
+    fields.deny_countries = deny_countries.unwrap_or_default();
 
     let actor = principal.actor();
     // 只填来源名单四个字段：其余字段为 None，来源校验与写入复用 `patch_tunnel` 的

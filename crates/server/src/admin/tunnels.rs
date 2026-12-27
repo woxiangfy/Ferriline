@@ -189,16 +189,14 @@ pub(super) async fn create_tunnel(
 
     let target_host = body.target_host.trim();
     // 先归一化再判断「是否为空」：`" , "` 这种输入不该触发库加载，也不该落库
-    let allow_countries = crate::geo::normalize_list(body.allow_countries.as_deref().unwrap_or(""))
-        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
-    let deny_countries = crate::geo::normalize_list(body.deny_countries.as_deref().unwrap_or(""))
-        .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
-    // 库不可用时拒绝写入国家名单：否则会建出一条「永远拒绝一切来源」的隧道
-    if !allow_countries.is_empty() || !deny_countries.is_empty() {
-        state.tunnels.ensure_geo_ready().await.map_err(|err| {
-            ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
-        })?;
-    }
+    let (allow_countries, deny_countries) = normalize_tunnel_countries(
+        &state,
+        Some(body.allow_countries.as_deref().unwrap_or("")),
+        Some(body.deny_countries.as_deref().unwrap_or("")),
+    )
+    .await?;
+    let allow_countries = allow_countries.unwrap_or_default();
+    let deny_countries = deny_countries.unwrap_or_default();
     let (id, public_port) = state
         .writer
         .create(
@@ -294,20 +292,12 @@ pub(super) async fn update_tunnel(
     // 来源规则与限速：与创建一致，只有请求里带了字段才归一化，没带就保持库里原值
     let allow_cidrs = object.get("allow_cidrs").and_then(Value::as_str);
     let deny_cidrs = object.get("deny_cidrs").and_then(Value::as_str);
-    let allow_countries = match object.get("allow_countries").and_then(Value::as_str) {
-        Some(text) => Some(
-            crate::geo::normalize_list(text)
-                .map_err(|err| ApiError::Unprocessable(err.to_string()))?,
-        ),
-        None => None,
-    };
-    let deny_countries = match object.get("deny_countries").and_then(Value::as_str) {
-        Some(text) => Some(
-            crate::geo::normalize_list(text)
-                .map_err(|err| ApiError::Unprocessable(err.to_string()))?,
-        ),
-        None => None,
-    };
+    let (allow_countries, deny_countries) = normalize_tunnel_countries(
+        &state,
+        object.get("allow_countries").and_then(Value::as_str),
+        object.get("deny_countries").and_then(Value::as_str),
+    )
+    .await?;
     let rate_kbps = object.get("rate_kbps").and_then(Value::as_i64);
     // 只会是负数或超上界时由 store 拒绝（422）：这里不做 `clamp`，否则「填错了却
     // 静默变成不限」比报错更难查
@@ -317,19 +307,6 @@ pub(super) async fn update_tunnel(
     let log_denied = object.get("log_denied").and_then(Value::as_i64);
     let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
     let protocol = object.get("protocol").and_then(Value::as_str);
-
-    // 同创建口径：库不可用时不写入国家名单（422），避免落成一条静默拒绝一切的隧道
-    let countries_present = allow_countries
-        .as_deref()
-        .is_some_and(|text| !text.is_empty())
-        || deny_countries
-            .as_deref()
-            .is_some_and(|text| !text.is_empty());
-    if countries_present {
-        state.tunnels.ensure_geo_ready().await.map_err(|err| {
-            ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
-        })?;
-    }
 
     // 三组字段（端口/名称、来源策略、PROXY 模式）先全量校验、全部通过才写：任何一项
     // 422 都不留半更新（见 `Store::patch_tunnel`）

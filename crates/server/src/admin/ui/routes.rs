@@ -29,7 +29,7 @@ pub const PAGES: &[PageMeta] = &[
     PageMeta {
         key: "traffic",
         title: "流量",
-        icon: "pulse",
+        icon: "mdi-pulse",
         subtitle: "历史流量趋势与统计档位",
     },
     PageMeta {
@@ -149,11 +149,22 @@ mod tests {
 
     #[test]
     fn every_icon_exists_in_bundled_subset() {
-        // 内置图标子集只有 85 个字形，写错名字会静默空白——用清单兜住
-        let icons = include_str!("../../../../../assets/ui-vendor/budding-icons.json");
+        // 内置图标子集只有 85 个字形，写错名字或漏掉 `mdi-` 前缀都会静默空白——
+        // 按清单里的 `mdi` 字段精确比对，不能只做子串匹配
+        let raw = include_str!("../../../../../assets/ui-vendor/budding-icons.json");
+        let manifest: Value = serde_json::from_str(raw).expect("图标清单是 JSON");
+        let available: Vec<&str> = manifest["icons"]
+            .as_array()
+            .expect("icons 是数组")
+            .iter()
+            .filter_map(|item| item["mdi"].as_str())
+            .collect();
         for meta in PAGES {
-            let needle = format!("\"{}\"", meta.icon);
-            assert!(icons.contains(&needle), "图标不在内置子集里：{}", meta.icon);
+            assert!(
+                available.contains(&meta.icon),
+                "图标不在内置子集里：{}",
+                meta.icon
+            );
         }
     }
 }

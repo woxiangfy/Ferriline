@@ -291,6 +291,34 @@ pub(super) async fn import_config_on(
                 continue;
             }
         };
+        // 与 `add_tunnel_full` 同一口径：写入前归一化大小写，否则两条只差大小写的
+        // sni 隧道会互相覆盖路由（复审 R9）
+        let sni_host = tunnel.sni_host.trim().to_ascii_lowercase();
+        let Ok(port) = u16::try_from(tunnel.public_port) else {
+            report.skipped.push(format!(
+                "tunnel:{}@{} (对外端口非法: {})",
+                tunnel.name, tunnel.client, tunnel.public_port
+            ));
+            continue;
+        };
+        // 端口冲突用新增/改端口同一套四层协议规则（`port_conflict_on`）；导入是
+        // (client_id, name) 上的 upsert，先找到自身行并从冲突判定里排除。
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM tunnels WHERE client_id = ? AND name = ?")
+                .bind(client_id)
+                .bind(&tunnel.name)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some((kind, name, owner)) =
+            super::tunnels::port_conflict_on(&mut *conn, &tunnel.kind, port, &sni_host, existing)
+                .await?
+        {
+            report.skipped.push(format!(
+                "tunnel:{}@{} (对外端口 {}:{} 已被隧道 {name}（类型 {kind}，客户端 {owner}）占用)",
+                tunnel.name, tunnel.client, tunnel.kind, port
+            ));
+            continue;
+        }
         let result = sqlx::query(
             "INSERT INTO tunnels
                 (client_id, name, kind, public_port, sni_host, protocol, target_host, target_port,
@@ -313,10 +341,8 @@ pub(super) async fn import_config_on(
         .bind(client_id)
         .bind(&tunnel.name)
         .bind(&tunnel.kind)
-        .bind(tunnel.public_port)
-        // 与 `add_tunnel_full` 同一口径：写入前归一化大小写，否则两条只差大小写的
-        // sni 隧道会互相覆盖路由（复审 R9）
-        .bind(tunnel.sni_host.trim().to_ascii_lowercase())
+        .bind(i64::from(port))
+        .bind(&sni_host)
         .bind(if tunnel.kind == "sni" {
             match tunnel.protocol.trim() {
                 "http" => "http",

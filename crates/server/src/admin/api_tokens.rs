@@ -131,20 +131,14 @@ impl From<ApiError> for V1Error {
 
 impl From<anyhow::Error> for V1Error {
     fn from(err: anyhow::Error) -> Self {
-        if let Some(conflict) = err.downcast_ref::<TunnelConflict>() {
-            return Self::Conflict(conflict.0.clone());
+        match classify_domain_error(&err) {
+            DomainError::Conflict(message) => Self::Conflict(message),
+            DomainError::Unprocessable(message) => Self::Unprocessable(message),
+            DomainError::Internal(detail) => {
+                tracing::error!(error = %detail, "v1 接口内部错误");
+                Self::Internal
+            }
         }
-        if let Some(port) = err.downcast_ref::<crate::allocator::PortUnavailable>() {
-            return Self::Conflict(port.0.clone());
-        }
-        if let Some(conflict) = err.downcast_ref::<ColumnConflict>() {
-            return Self::Conflict(conflict.0.clone());
-        }
-        if let Some(invalid) = err.downcast_ref::<TunnelInvalid>() {
-            return Self::Unprocessable(invalid.0.clone());
-        }
-        tracing::error!(error = %err, "v1 接口内部错误");
-        Self::Internal
     }
 }
 

@@ -152,6 +152,36 @@ pub(super) async fn patch_security(
     Ok(Json(body))
 }
 
+/// 归一化隧道级国家名单（可选字段），并在非空时确认 GeoIP 库可用
+///
+/// Web 端建/改隧道与 v1 的隧道 ACL 覆盖共用这一份：三处各写一遍会在错误文案、
+/// 「库不可用何时拒绝」上漂移，也会漏掉「非法国家码不落库」的校验。
+pub(super) async fn normalize_tunnel_countries(
+    state: &AdminState,
+    allow_countries: Option<&str>,
+    deny_countries: Option<&str>,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let allow = allow_countries
+        .map(crate::geo::normalize_list)
+        .transpose()
+        .map_err(|err| ApiError::Unprocessable(format!("allow_countries: {err}")))?;
+    let deny = deny_countries
+        .map(crate::geo::normalize_list)
+        .transpose()
+        .map_err(|err| ApiError::Unprocessable(format!("deny_countries: {err}")))?;
+    let has_countries = [allow.as_deref(), deny.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|text| !text.is_empty());
+    // 库不可用时拒绝写入国家名单：否则会落成一条「永远拒绝一切来源」的隧道
+    if has_countries {
+        state.tunnels.ensure_geo_ready().await.map_err(|err| {
+            ApiError::Unprocessable(format!("GeoIP 库不可用，无法写入国家名单: {err:#}"))
+        })?;
+    }
+    Ok((allow, deny))
+}
+
 /// 校验并持久化合并后的安全策略补丁，再热重载；返回生效快照与冲突告警
 ///
 /// Web 端完整策略 PATCH 与 v1 的全局国家名单接口共用这一份写入链路，保证两边在

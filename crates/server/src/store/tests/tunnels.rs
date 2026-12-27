@@ -1053,3 +1053,81 @@ async fn domain_tunnel_protocol_defaults_validation_patch_and_bundle() {
     let _ = std::fs::remove_dir_all(old_dir_2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 导入的端口冲突与新增/改端口同一套四层协议规则：tcp 与 sni 同端口必须跳过并写明
+/// 占用者；同一条隧道重复导入（upsert）要排除自身，不能被自己判成冲突
+#[tokio::test]
+async fn import_skips_cross_kind_port_conflicts_but_excludes_self_on_upsert() {
+    let (source, source_dir) = temp_store().await;
+    let (client, _) = source.add_client("box", None, None, None).await.unwrap();
+    source
+        .add_tunnel(client, "web", "tcp", 18_001, "127.0.0.1", 80)
+        .await
+        .unwrap();
+    let mut bundle = source.export_config().await.unwrap();
+    let mut sni = bundle.tunnels[0].clone();
+    sni.name = "web-sni".to_string();
+    sni.kind = "sni".to_string();
+    sni.sni_host = "site.example.com".to_string();
+    bundle.tunnels.push(sni);
+    // udp 与 tcp 可共用端口，不应被误判成冲突
+    let mut udp = bundle.tunnels[0].clone();
+    udp.name = "dns".to_string();
+    udp.kind = "udp".to_string();
+    udp.target_port = 53;
+    bundle.tunnels.push(udp);
+    // 超 u16 范围的端口连库都进不去，直接记 skipped
+    let mut bad_port = bundle.tunnels[0].clone();
+    bad_port.name = "bad-port".to_string();
+    bad_port.public_port = 70_000;
+    bundle.tunnels.push(bad_port);
+
+    let (target, target_dir) = temp_store().await;
+    let report = target.import_config(&bundle).await.unwrap();
+    assert_eq!(
+        report.tunnels, 2,
+        "tcp 与 udp 应导入，sni 与非法端口跳过：{:?}",
+        report.skipped
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|line| line.contains("web-sni@box") && line.contains("已被隧道 web")),
+        "跨类型同端口应跳过并写明占用者：{:?}",
+        report.skipped
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|line| line.contains("bad-port@box") && line.contains("对外端口非法")),
+        "非法端口应记录原因：{:?}",
+        report.skipped
+    );
+    let names: Vec<String> = target
+        .tunnels()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert!(names.contains(&"web".to_string()));
+    assert!(names.contains(&"dns".to_string()));
+    assert!(!names.contains(&"web-sni".to_string()));
+
+    // 重复导入同一份 bundle：已有同名隧道走 upsert 不应把自己判成冲突
+    let report = target.import_config(&bundle).await.unwrap();
+    assert_eq!(report.tunnels, 2, "upsert 应排除自身：{:?}", report.skipped);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|line| line.contains("web-sni@box")),
+        "sni 仍与 tcp 冲突：{:?}",
+        report.skipped
+    );
+
+    let _ = std::fs::remove_dir_all(source_dir);
+    let _ = std::fs::remove_dir_all(target_dir);
+}

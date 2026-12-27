@@ -1,5 +1,7 @@
 //! 隧道仓储：CRUD、状态回写与端口占用。
 
+use sqlx::SqliteConnection;
+
 use super::*;
 
 /// 新建隧道的完整定义（`add_tunnel` 是它的简化外壳）
@@ -209,6 +211,62 @@ fn merge_net_policy(
     })
 }
 
+/// 公网端口冲突判定（连接版）：新增/改端口与配置导入共用同一套规则
+///
+/// 按四层协议区分：tcp 与 udp 可共用端口；tcp 与 sni 互斥；两条 sni 只有同主机名
+/// 才冲突。在调用方连接/事务上执行，配置导入时才能看见本次事务前面已写入的隧道。
+/// `exclude` 是改端口/upsert 时排除自身；`kind` / `sni_host` 取改完之后的值。
+pub(super) async fn port_conflict_on(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    public_port: u16,
+    sni_host: &str,
+    exclude: Option<i64>,
+) -> Result<Option<(String, String, String)>> {
+    // 没有可排除的行时用一个不存在的 id：隧道 id 从 1 开始
+    let exclude = exclude.unwrap_or(-1);
+    let port = public_port as i64;
+    let row = match kind {
+        "udp" => {
+            sqlx::query_as(
+                "SELECT t.kind, t.name, c.name
+                   FROM tunnels t JOIN clients c ON c.id = t.client_id
+                  WHERE t.public_port = ? AND t.kind = 'udp' AND t.id <> ? LIMIT 1",
+            )
+            .bind(port)
+            .bind(exclude)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        "sni" => {
+            sqlx::query_as(
+                "SELECT t.kind, t.name, c.name
+                   FROM tunnels t JOIN clients c ON c.id = t.client_id
+                  WHERE t.public_port = ? AND t.id <> ?
+                    AND (t.kind = 'tcp' OR (t.kind = 'sni' AND lower(t.sni_host) = ?))
+                  LIMIT 1",
+            )
+            .bind(port)
+            .bind(exclude)
+            .bind(sni_host)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        _ => {
+            sqlx::query_as(
+                "SELECT t.kind, t.name, c.name
+                   FROM tunnels t JOIN clients c ON c.id = t.client_id
+                  WHERE t.public_port = ? AND t.id <> ? AND t.kind IN ('tcp','sni') LIMIT 1",
+            )
+            .bind(port)
+            .bind(exclude)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+    };
+    Ok(row)
+}
+
 impl Store {
     pub async fn tunnels(&self) -> Result<Vec<TunnelRow>> {
         let rows = sqlx::query_as::<_, TunnelRow>(
@@ -279,48 +337,8 @@ impl Store {
         sni_host: &str,
         exclude: Option<i64>,
     ) -> Result<Option<(String, String, String)>> {
-        // 没有可排除的行时用一个不存在的 id：隧道 id 从 1 开始
-        let exclude = exclude.unwrap_or(-1);
-        let port = public_port as i64;
-        let row = match kind {
-            "udp" => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ? AND t.kind = 'udp' AND t.id <> ? LIMIT 1",
-                )
-                .bind(port)
-                .bind(exclude)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            "sni" => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ? AND t.id <> ?
-                        AND (t.kind = 'tcp' OR (t.kind = 'sni' AND lower(t.sni_host) = ?))
-                      LIMIT 1",
-                )
-                .bind(port)
-                .bind(exclude)
-                .bind(sni_host)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            _ => {
-                sqlx::query_as(
-                    "SELECT t.kind, t.name, c.name
-                       FROM tunnels t JOIN clients c ON c.id = t.client_id
-                      WHERE t.public_port = ? AND t.id <> ? AND t.kind IN ('tcp','sni') LIMIT 1",
-                )
-                .bind(port)
-                .bind(exclude)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
-        Ok(row)
+        let mut conn = self.pool.acquire().await?;
+        port_conflict_on(&mut conn, kind, public_port, sni_host, exclude).await
     }
 
     /// 新增隧道的完整定义（`add_tunnel` 是它的简化外壳）

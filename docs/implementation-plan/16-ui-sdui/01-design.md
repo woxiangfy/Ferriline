@@ -106,8 +106,9 @@ ADR-006（2026-12-09）放弃 Budding 的理由是**构建期要从内部站点�
 - **按账号裁剪**：当前只有一个管理员角色（ADR-011 的单管理员模型），`permission` 先留给后续多角色；
   现在靠"路由表里干脆不放这一条"实现不可见，比渲染后隐藏更彻底。
 - `schema` 是**路径字符串**，由 outlet 在切页时按 `platform.loadJson` 取 —— 这就是"每次请求由服务端返回 JSON"的落点。
-- **图标必须落在内置子集里**（`assets/ui-vendor/budding-icons.json`，共 85 个字形）：
-  写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs` 有一条单测拿这份清单校验每个图标名。
+- **图标必须落在内置子集里**（`assets/ui-vendor/budding-icons.json`，共 85 个字形，填 `mdi` 全名如
+  `mdi-pulse`）：漏掉 `mdi-` 前缀或写别的 mdi 名字不会报错，只是空白。`admin/ui/routes.rs`
+  有一条单测按清单的 `mdi` 字段精确校验每个图标名。
 - 顺序 / 标题 / 图标只改这里，壳与菜单不接受第二份配置。
 
 ### 2.3 单页 Schema（`GET /api/ui/pages/{key}`）
