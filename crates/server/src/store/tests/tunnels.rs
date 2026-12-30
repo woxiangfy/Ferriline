@@ -140,7 +140,14 @@ async fn tunnel_update_and_delete() {
     // 只改目标：端口与名称保持不变
     assert!(
         store
-            .update_tunnel(tunnel, None, None, Some("10.0.0.5"), Some(2222), None)
+            .patch_tunnel(
+                tunnel,
+                TunnelPatch {
+                    target_host: Some("10.0.0.5"),
+                    target_port: Some(2222),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
     );
@@ -155,7 +162,13 @@ async fn tunnel_update_and_delete() {
         .await
         .unwrap();
     let err = store
-        .update_tunnel(tunnel, None, Some(20_011), None, None, None)
+        .patch_tunnel(
+            tunnel,
+            TunnelPatch {
+                public_port: Some(20_011),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<TunnelConflict>().is_some());
@@ -163,7 +176,14 @@ async fn tunnel_update_and_delete() {
 
     // F3 回归：name 与冲突端口一起提交时，报冲突之后 name 不能已经落库
     let err = store
-        .update_tunnel(tunnel, Some("renamed"), Some(20_011), None, None, None)
+        .patch_tunnel(
+            tunnel,
+            TunnelPatch {
+                name: Some("renamed"),
+                public_port: Some(20_011),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<TunnelConflict>().is_some());
@@ -174,7 +194,13 @@ async fn tunnel_update_and_delete() {
     // 启用/禁用与删除
     assert!(
         store
-            .update_tunnel(tunnel, None, None, None, None, Some(false))
+            .patch_tunnel(
+                tunnel,
+                TunnelPatch {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
     );
@@ -236,7 +262,13 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
 
     // tcp 与 sni 抢同一个 TCP 端口：改端口必须报冲突（与新增一致）
     let err = store
-        .update_tunnel(tcp, None, Some(20_031), None, None, None)
+        .patch_tunnel(
+            tcp,
+            TunnelPatch {
+                public_port: Some(20_031),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(
@@ -246,7 +278,13 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
 
     // sni 改到 tcp 占着的端口同样冲突
     let err = store
-        .update_tunnel(site_a, None, Some(20_030), None, None, None)
+        .patch_tunnel(
+            site_a,
+            TunnelPatch {
+                public_port: Some(20_030),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(
@@ -256,7 +294,13 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
 
     // 同域名的两条 sni 仍然冲突
     let err = store
-        .update_tunnel(site_a2, None, Some(20_031), None, None, None)
+        .patch_tunnel(
+            site_a2,
+            TunnelPatch {
+                public_port: Some(20_031),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(
@@ -267,7 +311,13 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
     // 不同域名的两条 sni 本来就该共用端口：改端口不能误报冲突
     assert!(
         store
-            .update_tunnel(site_b, None, Some(20_031), None, None, None)
+            .patch_tunnel(
+                site_b,
+                TunnelPatch {
+                    public_port: Some(20_031),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
     );
@@ -288,7 +338,13 @@ async fn tunnel_update_port_conflict_matches_create_rules() {
         .unwrap();
     assert!(
         store
-            .update_tunnel(dns, None, Some(20_030), None, None, None)
+            .patch_tunnel(
+                dns,
+                TunnelPatch {
+                    public_port: Some(20_030),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
     );
@@ -356,7 +412,13 @@ async fn tunnel_param_validation_is_store_side() {
         .await
         .unwrap();
     let err = store
-        .update_tunnel(tunnel, Some(" "), None, None, None, None)
+        .patch_tunnel(
+            tunnel,
+            TunnelPatch {
+                name: Some(" "),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<TunnelInvalid>().is_some());
@@ -428,18 +490,41 @@ async fn tunnel_proxy_proto_is_validated_and_target_consistent() {
         .await
         .unwrap();
     let err = store
-        .set_tunnel_proxy_proto(id, Some("bogus"))
+        .patch_tunnel(
+            id,
+            TunnelPatch {
+                proxy_proto: Some("bogus"),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<TunnelInvalid>().is_some(), "{err}");
-    assert!(store.set_tunnel_proxy_proto(id, Some("v2")).await.unwrap());
+    assert!(
+        store
+            .patch_tunnel(
+                id,
+                TunnelPatch {
+                    proxy_proto: Some("v2"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    );
     assert_eq!(
         store.tunnel_by_id(id).await.unwrap().unwrap().proxy_proto,
         "v2"
     );
     assert!(
         !store
-            .set_tunnel_proxy_proto(999_999, Some("v1"))
+            .patch_tunnel(
+                999_999,
+                TunnelPatch {
+                    proxy_proto: Some("v1"),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap(),
         "不存在的隧道返回 false"
@@ -729,7 +814,7 @@ async fn tunnel_max_conns_round_trip_and_guards() {
 
 /// 拒绝连接入表：三态写入、与并发上限同请求时都要落库、导出要带上它
 ///
-/// 回归点：`patch_tunnel` 尾部早先是「`touches_limits()` 就 `return set_tunnel_max_conns`」，
+/// 回归点：`patch_tunnel` 尾部早先是「碰到并发上限字段就提前 `return`」，
 /// 同一个 PATCH 里同时带 `max_conns` 与 `log_denied` 时后者会被**静默跳过**——HTTP 200、
 /// 界面上开关也翻过去了，实际库里没变。
 #[tokio::test]
@@ -809,7 +894,8 @@ async fn tunnel_log_denied_round_trip_and_bundle() {
 /// 回归：两个并发 PATCH 各改一部分字段时不能互相覆盖（丢更新）
 ///
 /// 旧实现是「读-改-写 + 无条件 UPDATE」：两个请求都在对方写之前读到旧值，后提交的
-/// 那个把前一个刚改的字段又写回旧值。现在 UPDATE 带旧值做比较并交换，冲突则重读重试。
+/// 那个把前一个刚改的字段又写回旧值。现在 `patch_tunnel` 在 `BEGIN IMMEDIATE` 事务内
+/// 读-合并-校验-写，并发 PATCH 被写锁串行化，后一个必然读到前一个已提交的结果。
 #[tokio::test]
 async fn concurrent_net_policy_updates_keep_both_fields() {
     let (store, dir) = temp_store().await;
@@ -838,8 +924,21 @@ async fn concurrent_net_policy_updates_keep_both_fields() {
 
     // 一个只改白名单，一个只改国家名单与限速：两者都必须生效
     let (allow, geo) = tokio::join!(
-        store.set_tunnel_net_policy(1, Some("10.0.0.0/8"), None, None, None, None),
-        store.set_tunnel_net_policy(1, None, None, Some("CN"), None, Some(2048)),
+        store.patch_tunnel(
+            1,
+            TunnelPatch {
+                allow_cidrs: Some("10.0.0.0/8"),
+                ..Default::default()
+            },
+        ),
+        store.patch_tunnel(
+            1,
+            TunnelPatch {
+                allow_countries: Some("CN"),
+                rate_kbps: Some(2048),
+                ..Default::default()
+            },
+        ),
     );
     assert!(allow.unwrap(), "白名单更新必须命中");
     assert!(geo.unwrap(), "国家名单/限速更新必须命中");
@@ -1006,7 +1105,13 @@ async fn domain_tunnel_protocol_defaults_validation_patch_and_bundle() {
     // bundle v10 导出带 protocol；导入保持；旧 bundle 缺该键按 tls 还原
     assert!(
         store
-            .set_tunnel_protocol(http_sni, Some("http"))
+            .patch_tunnel(
+                http_sni,
+                TunnelPatch {
+                    protocol: Some("http"),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
     );
@@ -1130,4 +1235,152 @@ async fn import_skips_cross_kind_port_conflicts_but_excludes_self_on_upsert() {
 
     let _ = std::fs::remove_dir_all(source_dir);
     let _ = std::fs::remove_dir_all(target_dir);
+}
+
+/// 单入口事务：一次 PATCH 带齐所有字段组时全部落库；任一冲突整条回滚、不留半更新
+#[tokio::test]
+async fn patch_tunnel_writes_all_field_groups_atomically() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+    let id = store
+        .add_tunnel_full(TunnelSpec {
+            client_id: client,
+            name: "site",
+            kind: "sni",
+            public_port: 20_200,
+            sni_host: "a.example.com",
+            target_host: "127.0.0.1",
+            target_port: 8443,
+            allow_cidrs: "",
+            deny_cidrs: "",
+            allow_countries: "",
+            deny_countries: "",
+            rate_kbps: 0,
+            proxy_proto: "none",
+            max_conns: 0,
+            log_denied: -1,
+            protocol: Some("both"),
+        })
+        .await
+        .unwrap();
+    let blocker = store
+        .add_tunnel(client, "blocker", "tcp", 20_201, "127.0.0.1", 80)
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .patch_tunnel(
+                id,
+                TunnelPatch {
+                    name: Some("site-renamed"),
+                    public_port: Some(20_202),
+                    target_host: Some("10.0.0.5"),
+                    target_port: Some(9443),
+                    enabled: Some(false),
+                    allow_cidrs: Some(" 10.0.0.0/8 "),
+                    deny_cidrs: Some("10.9.0.0/16"),
+                    allow_countries: Some("cn,hk"),
+                    deny_countries: Some("RU"),
+                    rate_kbps: Some(512),
+                    max_conns: Some(32),
+                    log_denied: Some(1),
+                    proxy_proto: Some("v1"),
+                    protocol: Some("http"),
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let row = store.tunnel_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.name, "site-renamed");
+    assert_eq!(row.public_port, 20_202);
+    assert_eq!(row.target_host, "10.0.0.5");
+    assert_eq!(row.target_port, 9443);
+    assert_eq!(row.enabled, 0);
+    assert_eq!(row.allow_cidrs, "10.0.0.0/8");
+    assert_eq!(row.deny_cidrs, "10.9.0.0/16");
+    assert_eq!(row.allow_countries, "CN,HK");
+    assert_eq!(row.deny_countries, "RU");
+    assert_eq!(row.rate_kbps, 512);
+    assert_eq!(row.max_conns, 32);
+    assert_eq!(row.log_denied, 1);
+    assert_eq!(row.proxy_proto, "v1");
+    assert_eq!(row.protocol, "http");
+
+    // 端口被占 + 其余字段全合法：整条 PATCH 失败，任何字段都不能变
+    let err = store
+        .patch_tunnel(
+            id,
+            TunnelPatch {
+                name: Some("should-not-apply"),
+                public_port: Some(20_201),
+                target_port: Some(22),
+                enabled: Some(true),
+                allow_cidrs: Some(""),
+                max_conns: Some(0),
+                log_denied: Some(0),
+                proxy_proto: Some("none"),
+                protocol: Some("tls"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TunnelConflict>().is_some(), "{err}");
+    let row = store.tunnel_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.name, "site-renamed", "冲突失败不能留下改名");
+    assert_eq!(row.public_port, 20_202, "冲突失败不能留下改端口");
+    assert_eq!(row.target_port, 9443);
+    assert_eq!(row.enabled, 0);
+    assert_eq!(row.allow_cidrs, "10.0.0.0/8");
+    assert_eq!(row.max_conns, 32);
+    assert_eq!(row.log_denied, 1);
+    assert_eq!(row.proxy_proto, "v1");
+    assert_eq!(row.protocol, "http");
+
+    // 未参与冲突的隧道保持原样，确认失败方没有副作用
+    let other = store.tunnel_by_id(blocker).await.unwrap().unwrap();
+    assert_eq!(other.name, "blocker");
+    assert_eq!(other.public_port, 20_201);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 并发 PATCH 落在不同字段组上也不能互相覆盖（事务串行化读-合并-写）
+#[tokio::test]
+async fn concurrent_patches_across_groups_keep_both_fields() {
+    let (store, dir) = temp_store().await;
+    let (client, _) = store.add_client("edge", None, None, None).await.unwrap();
+    let id = store
+        .add_tunnel(client, "web", "tcp", 20_210, "127.0.0.1", 8080)
+        .await
+        .unwrap();
+
+    let (renamed, limited) = tokio::join!(
+        store.patch_tunnel(
+            id,
+            TunnelPatch {
+                name: Some("web-renamed"),
+                ..Default::default()
+            },
+        ),
+        store.patch_tunnel(
+            id,
+            TunnelPatch {
+                enabled: Some(false),
+                max_conns: Some(16),
+                log_denied: Some(0),
+                ..Default::default()
+            },
+        ),
+    );
+    assert!(renamed.unwrap(), "改名 PATCH 必须命中");
+    assert!(limited.unwrap(), "启停/上限 PATCH 必须命中");
+
+    let row = store.tunnel_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.name, "web-renamed", "并发 PATCH 不能丢掉改名");
+    assert_eq!(row.enabled, 0, "并发 PATCH 不能丢掉启停");
+    assert_eq!(row.max_conns, 16, "并发 PATCH 不能丢掉上限");
+    assert_eq!(row.log_denied, 0, "并发 PATCH 不能丢掉拒绝入表");
+    let _ = std::fs::remove_dir_all(dir);
 }

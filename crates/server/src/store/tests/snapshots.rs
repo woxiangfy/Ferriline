@@ -126,7 +126,17 @@ async fn snapshot_bundle_keeps_sni_and_acl() {
 
     // 把隧道改回朴素配置，再回滚：sni 分流、ACL 与国家名单必须一起回来
     store
-        .set_tunnel_net_policy(1, Some(""), Some(""), Some(""), Some(""), Some(0))
+        .patch_tunnel(
+            1,
+            crate::store::TunnelPatch {
+                allow_cidrs: Some(""),
+                deny_cidrs: Some(""),
+                allow_countries: Some(""),
+                deny_countries: Some(""),
+                rate_kbps: Some(0),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     store.restore_config(rev, "tester").await.unwrap();

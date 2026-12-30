@@ -82,7 +82,7 @@ flowchart TD
 
 | # | 问题 | 选项 | 建议与理由 |
 | --- | --- | --- | --- |
-| D5 | **`protocol` 创建后能否修改** | A：只读，与 `kind` / `sni_host` 一致（编辑抽屉只展示）；B：允许 `PATCH`，新增一条独立 `UPDATE` + 校验，`reconcile_sni` 本来就要比较 `protocol` | **已拍板 B**：改协议只影响路由条目的过滤，**不重建监听**，在线连接不受影响；已落地 `set_tunnel_protocol` 与编辑抽屉可改 |
+| D5 | **`protocol` 创建后能否修改** | A：只读，与 `kind` / `sni_host` 一致（编辑抽屉只展示）；B：允许 `PATCH`，新增一条独立 `UPDATE` + 校验，`reconcile_sni` 本来就要比较 `protocol` | **已拍板 B**：改协议只影响路由条目的过滤，**不重建监听**，在线连接不受影响；已落地编辑抽屉可改（2026-12-30 起统一走 `patch_tunnel` 单入口） |
 
 ## 4. 数据模型
 
@@ -265,7 +265,7 @@ flowchart TD
 - **store**：`TunnelRow` / `TunnelSpec` / `TunnelPatch` 增 `protocol`；`TunnelRow` 三处
   SELECT 与 `add_tunnel_full` INSERT 同步；`check_protocol` 落在 store（非 sni 传非 `tls` 一律
   422）；默认值双轨：`add_tunnel_full` 对 `kind='sni'` 缺省填 `both`（D2）；D5 选 B 落地
-  `set_tunnel_protocol` 与 `TunnelPatch.protocol`。`store/bundle.rs` v9 → v10，导出 SELECT /
+  `TunnelPatch.protocol`（D5 选 B；原独立 `set_tunnel_protocol` 2026-12-30 已并入 `patch_tunnel`）。`store/bundle.rs` v9 → v10，导出 SELECT /
   `TunnelExport` / 导入 UPSERT 带 `protocol`，旧 bundle 缺键 `serde(default)` 按 `tls` 还原。
 - **数据面**：`tunnel/sni.rs` 路由条目改为 `Route { ctx, protocol }`（查表 + 协议过滤抽成纯
   函数 `route_lookup` 并有四种组合单测）；`SniRuntime` 增 `protocol`；`reconcile_sni` 比较

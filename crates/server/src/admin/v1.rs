@@ -189,7 +189,7 @@ pub(super) async fn set_tunnel_acl(
 
     let actor = principal.actor();
     // 只填来源名单四个字段：其余字段为 None，来源校验与写入复用 `patch_tunnel` 的
-    // 全量预检 + 比较并交换逻辑（不会顺手改动目标、端口、启停或限速）
+    // 事务内合并校验与单条 UPDATE（不会顺手改动目标、端口、启停或限速）
     let patch = TunnelPatch {
         name: None,
         public_port: None,
@@ -207,10 +207,12 @@ pub(super) async fn set_tunnel_acl(
         protocol: None,
     };
     let updated = state.writer.update(&state.store, id, patch).await;
-    if !matches!(updated, Ok(false)) {
+    // 事务内写入：Err 时整体回滚、Ok(false) 是隧道不存在，均无需唤醒对齐
+    let updated = updated?;
+    if updated {
         state.tunnels.notify_as(&actor);
     }
-    if !updated? {
+    if !updated {
         return Err(V1Error::NotFound(format!("隧道不存在: {id}")));
     }
     let tunnel = load_tunnel(&state, id).await?;
@@ -259,10 +261,12 @@ async fn set_tunnel_state(
         protocol: None,
     };
     let updated = state.writer.update(&state.store, id, patch).await;
-    if !matches!(updated, Ok(false)) {
+    // 事务内写入：Err 时整体回滚、Ok(false) 是隧道不存在，均无需唤醒对齐
+    let updated = updated?;
+    if updated {
         state.tunnels.notify_as(&actor);
     }
-    if !updated? {
+    if !updated {
         return Err(V1Error::NotFound(format!("隧道不存在: {id}")));
     }
     let tunnel = load_tunnel(state, id).await?;

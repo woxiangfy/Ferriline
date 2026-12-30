@@ -137,6 +137,9 @@ ALTER TABLE connection_logs ADD COLUMN stage TEXT NOT NULL DEFAULT 'conn';
 `TunnelPatch` 增加 `log_denied: Option<i64>`，校验范围 `-1..=1`；写入走独立的
 `set_tunnel_log_denied()`，与 `set_tunnel_max_conns()` 同构（单独一条 UPDATE，返回是否变化）。
 
+> **2026-12-30 收敛**：以下「独立 UPDATE / 尾部提前 return」已全部移除，`patch_tunnel`
+> 改为 `BEGIN IMMEDIATE` 事务内合并校验 + 单条 UPDATE；保留此段仅作历史记录。
+
 > **实现坑（必读）**：`Store::patch_tunnel` 的尾部现在是
 > `if patch.touches_limits() { return self.set_tunnel_max_conns(id, patch.max_conns).await; }`
 > ——直接 `return`。若照搬「再加一条独立 UPDATE」，同一请求里同时带 `max_conns` 与

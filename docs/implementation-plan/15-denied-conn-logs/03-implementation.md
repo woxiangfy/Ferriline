@@ -19,7 +19,7 @@
 | `crates/server/src/store.rs` | `STAGE_CONN` / `STAGE_DENIED`；`ConnLogEntry.stage: &'static str` + `ConnLogEntry::denied()`；`ConnLogRow.stage`；`TunnelRow.log_denied`；`TunnelExport.log_denied`（自定义 default `-1`） |
 | `crates/server/src/store/logs.rs` | INSERT 补列；`recent_connection_logs(limit, ConnLogFilter)`——一条 SQL、三个「参数为空即不过滤」的 WHERE |
 | `crates/server/src/store/settings.rs` | `SETTING_KEYS` 13 → 14（数组长度同时改）+ `validate_setting_value` 只认 `0`/`1` |
-| `crates/server/src/store/tunnels.rs` | 3 处 `SELECT` 补列、INSERT 补列；`TunnelPatch.log_denied`；`check_log_denied()`；`set_tunnel_log_denied()`；尾部两组独立 UPDATE 顺序写（修掉提前 `return`） |
+| `crates/server/src/store/tunnels.rs` | 3 处 `SELECT` 补列、INSERT 补列；`TunnelPatch.log_denied`；`check_log_denied()`（原独立 `set_tunnel_log_denied` 与尾部顺序写已于 2026-12-30 收敛为 `patch_tunnel` 单事务单条 UPDATE） |
 | `crates/server/src/store/bundle.rs` | `version` 8 → 9；新增 `TunnelExportRow`（15 → 16 列后元组的 `FromRow` 到上限，且逐位解构读不出列名）；导入侧 `clamp(-1, 1)` |
 | `crates/server/src/allocator.rs` | `NewTunnel.log_denied` → `TunnelSpec` |
 | `crates/server/src/admin/{logs,settings,tunnels}.rs` | `LogQuery` 三字段 + `stage` 非法 422；`patch_settings` 命中开关时 `notify_as`；`CreateTunnel.log_denied`、`update_tunnel` 解析、`tunnel_json`、两处审计 detail |

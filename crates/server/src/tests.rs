@@ -97,7 +97,13 @@ async fn sni_tunnel_change_bumps_config_revision() {
     assert_eq!(latest.protocol, "both", "新建域名隧道默认 both");
     assert!(
         store
-            .set_tunnel_protocol(latest.id, Some("tls"))
+            .patch_tunnel(
+                latest.id,
+                crate::store::TunnelPatch {
+                    protocol: Some("tls"),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("改协议")
     );

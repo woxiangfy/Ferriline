@@ -325,8 +325,8 @@ pub(super) async fn update_tunnel(
     let proxy_proto = object.get("proxy_proto").and_then(Value::as_str);
     let protocol = object.get("protocol").and_then(Value::as_str);
 
-    // 三组字段（端口/名称、来源策略、PROXY 模式）先全量校验、全部通过才写：任何一项
-    // 422 都不留半更新（见 `Store::patch_tunnel`）
+    // `patch_tunnel` 在单个事务内全量校验并写库：Err 时整体回滚、Ok(false) 是隧道
+    // 不存在，均无需唤醒对齐；只有真正写入（Ok(true)）才唤醒，不必等 15s 兜底轮询
     let updated = state
         .writer
         .update(
@@ -349,12 +349,11 @@ pub(super) async fn update_tunnel(
                 protocol,
             },
         )
-        .await;
-    // 写失败时可能已有部分字段落库（并发冲突）：必须照常唤醒对齐，不能等 15s 兜底轮询
-    if !matches!(updated, Ok(false)) {
+        .await?;
+    if updated {
         state.tunnels.notify_as(&session.user);
     }
-    if !updated? {
+    if !updated {
         return Err(ApiError::NotFound(format!("隧道不存在: {id}")));
     }
 

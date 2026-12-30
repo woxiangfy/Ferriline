@@ -459,7 +459,7 @@ fn compose(global: &GlobalGeo, own: &Arc<CompiledRule>) -> (Arc<CompiledRule>, u
 
 /// 解析来源规则；解析失败一律退化成「全部拒绝」并打错误日志
 ///
-/// 写库前已校验过（`store::add_tunnel_full` / `set_tunnel_net_policy`），这里仍是
+/// 写库前已校验过（`store::add_tunnel_full` / `store::patch_tunnel`），这里仍是
 /// 必要的第二道：手工改库、降级回旧版本留下的数据都可能带非法规则，而「静默放行」
 /// 恰恰是安全策略最不能接受的失效方式。
 fn parse_acl_or_deny(allow: &str, deny: &str) -> crate::acl::Acl {
