@@ -30,7 +30,7 @@
 
 | 项 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于上一次发布基线（`0.1.25`：589 passed / 7 ignored，Windows；当前 608 / 7） |
+| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于上一次发布基线（`0.1.26`：608 passed / 7 ignored，Windows） |
 | F6 高并发停滞（低频观测） | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 干净跑完；再出现先看看门狗日志与 `relay` 的 60s 兜底 `warn`（§4） |
 | 安全策略整体 | `GET /api/security` 的 `effective` 与 `baseline` 对比；单测 `strict_scope_applies_when_preset_omitted` | strict 下 `ip_allowlist_enabled` 恒为 true；省略 `preset` 只提交放宽字段返回 422 |
 | IPv6 双栈监听 | `bash tests/e2e/ipv6-e2e.sh`；单测 `bind::tests` 与 `quic::tests::quic_dial_over_ipv6_loopback` | `[::]` 双栈端口同时接受 `127.0.0.1` 与 `[::1]`，IPv4 对端归一成 v4；客户端 IPv6 接入与 IPv6 目标转发均通 |

@@ -347,3 +347,42 @@
 
 `0.1.25` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.24` 相同
 （限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。
+
+## 0.1.26（2027-01-01）
+
+### 环境与版本
+
+- 环境同上（`ubuntu-latest`，目标 `x86_64-unknown-linux-gnu` / `musl` / `x86_64-pc-windows-msvc`）。
+- 验收版本：`v0.1.26`（`Cargo.toml` workspace version 0.1.26，测试基线 Windows 608 passed /
+  7 ignored；Linux 610 passed / 7 ignored：frl 407、frl-proto 71、frl-service 18、frl-transport 49
+  （另有 7 ignored：frl 1 个 `#[ignore]` 基准 + frl-transport 6）、frlc 65）。
+
+### 证据（运行号）
+
+| 项 | 运行 | 结果 |
+| --- | --- | --- |
+| CI 门禁（主分支推送 `d8870b4`：fmt / clippy / 双平台测试 / MSRV / 仓库卫生 / 构建 / 容器探针） | `53135836610` | 通过 |
+| Release 工作流（gate → geoip → 三平台构建 → publish） | `53135836702` | 通过；三份 tar.gz + `SHA256SUMS` 已发布 |
+
+### 覆盖范围增量
+
+- 本版为内部重构与加固：隧道写入收敛 `patch_tunnel` 单事务单入口；时间 / hex / 日志配置原语收敛；
+  `frl-transport` 公开面收窄；`metrics.rs` 计数合并为 `Metrics` 单例；管理面侧栏补 logo 与版本号、
+  流量页去外边框、UI 页面 helper 上收、隧道页表达式抽函数；UI 用例 Esc 竞态修复；文档与注释准确性整理。
+  无新增迁移、无 wire 变更、无新依赖、无配置 schema 变化。
+- 除 CI 外：Windows 本机跑完整门禁 `cargo test --all --locked` **608 passed / 7 ignored**
+  （较 0.1.25 的 589 +19：frl 406、frl-proto 71、frl-service 17、frl-transport 49、frlc 65）；
+  本版不改 e2e 脚本与 UI 用例逻辑（仅修复测试侧竞态），按约定未在本地起服务 / 跑 Playwright。
+
+### 产物
+
+- `frl-0.1.26-x86_64-unknown-linux-gnu.tar.gz`（15,113,370 B）
+- `frl-0.1.26-x86_64-unknown-linux-musl.tar.gz`（15,310,484 B）
+- `frl-0.1.26-x86_64-pc-windows-msvc.tar.gz`（15,339,928 B）
+- `SHA256SUMS`（326 B，三条哈希与 GitHub Release asset digest 一致）；Release 页面说明已补
+  「主要变更 / 升级提示 / 产物」。
+
+### 结论
+
+`0.1.26` 三平台产物齐备、门禁全绿，满足对外发布条件；已知缺口与 `0.1.25` 相同
+（限速 e2e、Windows 仅最小集、macOS 暂停、长稳 / fuzz / 容量基线暂缓）。

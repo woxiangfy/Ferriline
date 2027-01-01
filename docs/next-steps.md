@@ -10,8 +10,8 @@
   时间 / hex / 日志配置原语收敛、`Metrics` 单例、`frl-transport` 公开面收窄、UI 页面 helper 上收
   与侧栏品牌区、UI 用例 Esc 竞态修复）见 `docs/changes/2026-12-28.md`–`docs/changes/2027-01-01.md`。
 - **门禁基线**：`cargo test --all` **608 passed / 7 ignored**（frl 406 / 1 ignored、frl-proto 71、
-  frl-service 17、frl-transport 49 / 6 ignored、frlc 65）；Linux 固定 VM 上次验收为 `0.1.25`
-  的 591 passed / 7 ignored。
+  frl-service 17、frl-transport 49 / 6 ignored、frlc 65）；Linux 上次验收为 `0.1.26` 的
+  610 passed / 7 ignored（frl 407、frl-proto 71、frl-service 18、frl-transport 49、frlc 65）。
 - **CI**：主分支门禁与每日全量 e2e（Linux，4 种承载 + 12 个专项脚本）+ Windows 最小集全绿。
 - **结论**：`0.1.x` 对外交付配套与代码收尾已闭合；剩余短板是上线后的告警出口（S2，暂停待方案）。
   之后进入 `0.2.0` 功能路线：F1 主备 → F2 命令通道。
