@@ -18,7 +18,7 @@
 //!    统计与连接日志系统性偏低。`Err` 因此是 [`RelayError`]（内含失败前的
 //!    [`RelayReport`]），调用方照常结算即可。
 //! 4. **可被外部取消**。隧道被停用 / 删除时，在途连接必须立刻收尾，否则它会一直跑到
-//!    对端关闭（用户看到「隧道已经关了，老连接还在传」）。[`relay_limited_with_cancel`]
+//!    对端关闭（用户看到「隧道已经关了，老连接还在传」）。[`relay_halves_limited_with_cancel`]
 //!    接收取消令牌，命中后按 `Ok(RelayReport { cancelled: true, .. })` 返回，并照常
 //!    带回已传字节——取消走的是「中止另一侧 → [`Progress`] 写回共享计数」这条既有
 //!    路径，不会像直接丢弃 future 那样把整段流量记成 0。
@@ -189,17 +189,6 @@ impl Drop for Progress {
     }
 }
 
-/// 双向转发 `a` ↔ `b`，语义与 `copy_bidirectional` 一致，另加半关闭静默超时
-///
-/// `idle` 传 [`HALF_CLOSE_IDLE`] 即可；单独参数化是为了用例能把它压到毫秒级。
-pub async fn relay<A, B>(a: A, b: B, idle: Duration) -> Result<RelayReport, RelayError>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    relay_limited(a, b, idle, None).await
-}
-
 /// 隧道限速：kbps → 每秒字节数（0 或负数表示不限）
 pub fn kbps_to_bps(kbps: i64) -> Option<u64> {
     if kbps <= 0 {
@@ -208,48 +197,12 @@ pub fn kbps_to_bps(kbps: i64) -> Option<u64> {
     Some((kbps as u64).saturating_mul(1024))
 }
 
-/// 带限速的双向转发：`rate_bps` 是**每个方向**的上限
-///
-/// 之所以放进 `relay` 而不是包一层 `AsyncRead/AsyncWrite`：限速必须作用在真正
-/// 被搬运的字节上，包在流外面会让「读到的」和「写出去的」各限一次，实际吞吐
-/// 变成一半，且难以解释。
-pub async fn relay_limited<A, B>(
-    a: A,
-    b: B,
-    idle: Duration,
-    rate_bps: Option<u64>,
-) -> Result<RelayReport, RelayError>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    relay_with_cancel(a, b, idle, rate_bps, None).await
-}
-
-/// 带限速与取消的双向转发：隧道停用 / 删除时用它强制收尾在途连接
-///
-/// 取消命中后返回 `Ok(RelayReport { cancelled: true, .. })`，且 `a_to_b` / `b_to_a`
-/// 是两条泵被中止前已搬运的真实字节数（不是 0）——调用方据此写一条带原因的连接日志，
-/// 流量统计不会因为「关隧道」而凭空少一段。
-pub async fn relay_limited_with_cancel<A, B>(
-    a: A,
-    b: B,
-    idle: Duration,
-    rate_bps: Option<u64>,
-    cancel: CancellationToken,
-) -> Result<RelayReport, RelayError>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    relay_with_cancel(a, b, idle, rate_bps, Some(cancel)).await
-}
-
 /// 双向转发「已拆分两半」的版本：调用方自己按具体类型拆好读/写半再传进来
 ///
-/// 与 [`relay`] 语义完全一致，只是省掉了内部 `tokio::io::split`：`TcpStream` 的
-/// 读/写半可用 `into_split()`（`Arc` 共享，无每块读写的互斥锁），而通用
-/// `AsyncRead + AsyncWrite` 流仍可用 `tokio::io::split` 在调用点拆好。
+/// 与 [`relay_halves_limited_with_cancel`] 语义完全一致，只是不限速、也不接收取消
+/// 令牌。拆半省掉了内部 `tokio::io::split`：`TcpStream` 的读/写半可用 `into_split()`
+/// （`Arc` 共享，无每块读写的互斥锁），通用 `AsyncRead + AsyncWrite` 流仍可用
+/// `tokio::io::split` 在调用点拆好。
 pub async fn relay_halves<AR, AW, BR, BW>(
     ar: AR,
     aw: AW,
@@ -268,8 +221,14 @@ where
 
 /// 带限速与取消、且接收已拆分两半的版本（服务端数据面用）
 ///
-/// 语义与 [`relay_limited_with_cancel`] 完全相同；拆半由调用点按具体类型完成，
-/// 让 `TcpStream` 走 `into_split()` 而不是每块读写加一次锁。
+/// 语义与 [`relay_halves`] 相同；`rate_bps` 是**每个方向**的上限，`cancel` 命中后
+/// 返回 `Ok(RelayReport { cancelled: true, .. })` 且 `a_to_b` / `b_to_a` 是两条泵
+/// 被中止前已搬运的真实字节数（不是 0）——调用方据此写一条带原因的连接日志，
+/// 流量统计不会因为「关隧道」而凭空少一段。
+///
+/// 限速必须作用在真正被搬运的字节上，不能包在流外面：那会让「读到的」和「写出去
+/// 的」各限一次，实际吞吐变成一半且难以解释。拆半由调用点按具体类型完成，让
+/// `TcpStream` 走 `into_split()` 而不是每块读写加一次锁。
 pub async fn relay_halves_limited_with_cancel<AR, AW, BR, BW>(
     ar: AR,
     aw: AW,
@@ -286,23 +245,6 @@ where
     BW: AsyncWrite + Unpin,
 {
     relay_halves_with_cancel(ar, aw, br, bw, idle, rate_bps, Some(cancel)).await
-}
-
-/// 两个公开入口的共同实现；`cancel` 为 `None` 时泵内不挂任何取消分支
-async fn relay_with_cancel<A, B>(
-    a: A,
-    b: B,
-    idle: Duration,
-    rate_bps: Option<u64>,
-    cancel: Option<CancellationToken>,
-) -> Result<RelayReport, RelayError>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let (ar, aw) = tokio::io::split(a);
-    let (br, bw) = tokio::io::split(b);
-    relay_halves_with_cancel(ar, aw, br, bw, idle, rate_bps, cancel).await
 }
 
 /// 双向转发的核心：接收已拆分的两对读/写半，`cancel` 为 `None` 时不挂取消分支
@@ -465,7 +407,7 @@ enum PumpError {
 
 /// 单向泵：读 `reader` 写 `writer`，读到 EOF 后把 FIN 转给对方（半关闭）
 ///
-/// 取消由 [`relay_with_cancel`] 在外层 select 统一处理（drop 泵 future 即停，
+/// 取消由 [`relay_halves_with_cancel`] 在外层 select 统一处理（drop 泵 future 即停，
 /// 已传字节靠 [`Progress::drop`] 写回），这里不再逐字节挂取消分支。
 #[allow(clippy::too_many_arguments)]
 async fn pump<R, W>(
@@ -670,6 +612,25 @@ mod tests {
 
     use super::*;
 
+    /// 单测里的通用流没有 `into_split`，在调用点拆好再交给生产入口 `relay_halves*`
+    fn split_pair<A, B>(
+        a: A,
+        b: B,
+    ) -> (
+        tokio::io::ReadHalf<A>,
+        tokio::io::WriteHalf<A>,
+        tokio::io::ReadHalf<B>,
+        tokio::io::WriteHalf<B>,
+    )
+    where
+        A: AsyncRead + AsyncWrite,
+        B: AsyncRead + AsyncWrite,
+    {
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        (ar, aw, br, bw)
+    }
+
     /// `relay_halves` 直接吃已拆分两半：TcpStream 用 into_split() 同样正确传数据与半关闭
     #[tokio::test]
     async fn relay_halves_relays_over_tcp_into_split() {
@@ -707,7 +668,8 @@ mod tests {
         let (a_client, a_server) = tokio::io::duplex(64 * 1024);
         let (b_client, b_server) = tokio::io::duplex(64 * 1024);
 
-        let relay_task = tokio::spawn(relay(a_server, b_server, HALF_CLOSE_IDLE));
+        let (ar, aw, br, bw) = split_pair(a_server, b_server);
+        let relay_task = tokio::spawn(relay_halves(ar, aw, br, bw, HALF_CLOSE_IDLE));
 
         // a 侧写 4 KiB 后半关闭
         let mut writer = a_client;
@@ -734,7 +696,8 @@ mod tests {
         let (b_client, b_server) = tokio::io::duplex(64 * 1024);
 
         let idle = Duration::from_millis(80);
-        let relay_task = tokio::spawn(relay(a_server, b_server, idle));
+        let (ar, aw, br, bw) = split_pair(a_server, b_server);
+        let relay_task = tokio::spawn(relay_halves(ar, aw, br, bw, idle));
 
         // a 侧写完就半关闭
         let mut writer = a_client;
@@ -763,11 +726,15 @@ mod tests {
 
         let (a_client, a_server) = tokio::io::duplex(256 * 1024);
         let (b_client, b_server) = tokio::io::duplex(256 * 1024);
-        let relay_task = tokio::spawn(relay_limited(
-            a_server,
-            b_server,
+        let (ar, aw, br, bw) = split_pair(a_server, b_server);
+        let relay_task = tokio::spawn(relay_halves_limited_with_cancel(
+            ar,
+            aw,
+            br,
+            bw,
             HALF_CLOSE_IDLE,
             Some(RATE),
+            CancellationToken::new(),
         ));
 
         let started = Instant::now();
@@ -803,9 +770,12 @@ mod tests {
         let (mut a_client, a_server) = tokio::io::duplex(64 * 1024);
         let (mut b_client, b_server) = tokio::io::duplex(64 * 1024);
         let cancel = CancellationToken::new();
-        let relay_task = tokio::spawn(relay_limited_with_cancel(
-            a_server,
-            b_server,
+        let (ar, aw, br, bw) = split_pair(a_server, b_server);
+        let relay_task = tokio::spawn(relay_halves_limited_with_cancel(
+            ar,
+            aw,
+            br,
+            bw,
             HALF_CLOSE_IDLE,
             None,
             cancel.clone(),
@@ -900,7 +870,8 @@ mod tests {
         let b = HalfBroken {
             writer: FailAfterWrite { budget: 100 },
         };
-        let relay_task = tokio::spawn(relay(a_server, b, HALF_CLOSE_IDLE));
+        let (ar, aw, br, bw) = split_pair(a_server, b);
+        let relay_task = tokio::spawn(relay_halves(ar, aw, br, bw, HALF_CLOSE_IDLE));
 
         // 写 4 KiB：转发先成功写出 100 字节，随后在 write 上失败
         a_client.write_all(&[5u8; 4096]).await.unwrap();
@@ -951,7 +922,8 @@ mod tests {
     #[tokio::test]
     async fn read_error_marks_op_and_direction() {
         // 两条泵都会立刻读失败，`try_join!` 先轮询 a→b
-        let failure = relay(FailRead, FailRead, HALF_CLOSE_IDLE)
+        let (ar, aw, br, bw) = split_pair(FailRead, FailRead);
+        let failure = relay_halves(ar, aw, br, bw, HALF_CLOSE_IDLE)
             .await
             .unwrap_err();
         assert_eq!(failure.direction, Direction::AtoB);

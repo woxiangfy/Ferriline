@@ -11,6 +11,7 @@
 use anyhow::Result;
 use rand::RngExt;
 
+use super::settings::keys;
 use super::{EndpointRow, Store};
 
 /// 生成一段看起来像正常业务接口的握手路径
@@ -20,7 +21,7 @@ use super::{EndpointRow, Store};
 pub fn random_path() -> String {
     let mut bytes = [0u8; 6];
     rand::rng().fill(&mut bytes);
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = frl_proto::hex::encode(&bytes);
     format!("/ws/{hex}")
 }
 
@@ -92,14 +93,14 @@ impl Store {
     /// 正常由迁移 0011 写入；万一缺失就生成并落库——**不能**每次调用现生成，
     /// 否则桥接监听与接入码会拿到两个不同路径，客户端永远连不上。
     pub async fn bridge_path(&self) -> Result<String> {
-        if let Some(path) = self.setting("bridge_path").await? {
+        if let Some(path) = self.setting(keys::BRIDGE_PATH).await? {
             let path = path.trim();
             if !path.is_empty() {
                 return Ok(path.to_string());
             }
         }
         let path = random_path();
-        self.set_setting("bridge_path", &path).await?;
+        self.set_setting(keys::BRIDGE_PATH, &path).await?;
         Ok(path)
     }
 
@@ -110,7 +111,7 @@ impl Store {
     pub async fn rotate_bridge_path(&self, actor: &str) -> Result<String> {
         let path = random_path();
         self.set_settings_recorded(
-            &[("bridge_path".to_string(), path.clone())],
+            &[(keys::BRIDGE_PATH.to_string(), path.clone())],
             actor,
             "bridge path rotate",
         )

@@ -4,17 +4,17 @@ use crate::bridge::ReloadReport;
 /// 把方式列表规范化并校验（规则在 store 层，与 `frl endpoint` 共用）
 ///
 /// 只认已知且已实现的方式；空列表直接拒绝——那样的接入点绑上了也没人能连，
-/// 留在库里只会让「保存成功但客户端连不上」变成谜。
-fn check_methods(endpoint: &str, methods: &[String]) -> Result<String, ApiError> {
-    let normalized = crate::store::validate_methods(methods, false)
-        .map_err(|err| ApiError::Unprocessable(format!("接入点 {endpoint}: {err}")))?;
+/// 留在库里只会让「保存成功但客户端连不上」变成谜。`allow_empty` 只给停用的接入点。
+fn check_methods(target: &str, methods: &[String], allow_empty: bool) -> Result<String, ApiError> {
+    let normalized = crate::store::validate_methods(methods, allow_empty)
+        .map_err(|err| ApiError::Unprocessable(format!("接入点 {target}: {err}")))?;
     serde_json::to_string(&normalized)
         .map_err(|err| ApiError::Unprocessable(format!("方式列表序列化失败: {err}")))
 }
 
-fn check_listen(endpoint: &str, listen: &str) -> Result<(), ApiError> {
+fn check_listen(target: &str, listen: &str) -> Result<(), ApiError> {
     crate::store::validate_listen(listen)
-        .map_err(|err| ApiError::Unprocessable(format!("接入点 {endpoint} 的{err}")))
+        .map_err(|err| ApiError::Unprocessable(format!("接入点 {target} 的{err}")))
 }
 
 /// 把热重载结果转成响应体
@@ -136,12 +136,15 @@ pub(super) async fn create_endpoint(
         return Err(ApiError::Unprocessable("接入点名称不能为空".to_string()));
     }
     check_listen(&name, &body.listen)?;
-    let methods = if body.methods.is_empty() {
-        serde_json::to_string(&frl_proto::carrier::default_methods())
-            .map_err(|err| ApiError::Unprocessable(format!("默认方式序列化失败: {err}")))?
+    let requested: Vec<String> = if body.methods.is_empty() {
+        frl_proto::carrier::default_methods()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     } else {
-        check_methods(&name, &body.methods)?
+        body.methods
     };
+    let methods = check_methods(&name, &requested, false)?;
     if !state
         .store
         .add_endpoint(&name, body.listen.trim(), &methods)
@@ -181,10 +184,7 @@ pub(super) async fn update_endpoints(
     for item in &items {
         check_listen(&format!("#{}", item.id), &item.listen)?;
         // 停用的接入点允许方式为空（等价于关掉），启用的必须有方式可服务
-        let normalized = crate::store::validate_methods(&item.methods, !item.enabled)
-            .map_err(|err| ApiError::Unprocessable(format!("接入点 #{}: {err}", item.id)))?;
-        let methods = serde_json::to_string(&normalized)
-            .map_err(|err| ApiError::Unprocessable(format!("方式列表序列化失败: {err}")))?;
+        let methods = check_methods(&format!("#{}", item.id), &item.methods, !item.enabled)?;
         if !state
             .store
             .update_endpoint(item.id, item.listen.trim(), &methods, item.enabled)
@@ -248,10 +248,7 @@ pub(super) async fn update_endpoint(
     check_listen(&format!("#{id}"), &listen)?;
     let enabled = body.enabled.unwrap_or(current.enabled != 0);
     let requested = body.methods.unwrap_or_else(|| current.method_list());
-    let normalized = crate::store::validate_methods(&requested, !enabled)
-        .map_err(|err| ApiError::Unprocessable(format!("接入点 #{id}: {err}")))?;
-    let methods = serde_json::to_string(&normalized)
-        .map_err(|err| ApiError::Unprocessable(format!("方式列表序列化失败: {err}")))?;
+    let methods = check_methods(&format!("#{id}"), &requested, !enabled)?;
     if !state
         .store
         .update_endpoint(id, &listen, &methods, enabled)

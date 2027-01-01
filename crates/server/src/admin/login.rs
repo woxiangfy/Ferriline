@@ -39,11 +39,11 @@ pub(super) async fn login(
 ) -> Result<Response, ApiError> {
     let expected_user = state
         .store
-        .setting("admin_username")
+        .setting(keys::ADMIN_USERNAME)
         .await?
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| state.admin_user.clone());
-    let password_hash = state.store.setting("admin_password_hash").await?;
+    let password_hash = state.store.setting(keys::ADMIN_PASSWORD_HASH).await?;
 
     match state.auth.login(
         peer.ip(),
@@ -145,7 +145,7 @@ pub(super) async fn me(
 ) -> Json<Value> {
     let must_setup = state
         .store
-        .setting("admin_password_hash")
+        .setting(keys::ADMIN_PASSWORD_HASH)
         .await
         .ok()
         .flatten()
@@ -172,7 +172,7 @@ pub(super) async fn change_password(
 ) -> Result<Json<Value>, ApiError> {
     let hash = state
         .store
-        .setting("admin_password_hash")
+        .setting(keys::ADMIN_PASSWORD_HASH)
         .await?
         .ok_or_else(|| ApiError::Forbidden("尚未设置管理员口令".to_string()))?;
     if !auth::verify_password(&hash, &body.current) {
@@ -182,7 +182,7 @@ pub(super) async fn change_password(
         .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
     state
         .store
-        .set_setting("admin_password_hash", &new_hash)
+        .set_setting(keys::ADMIN_PASSWORD_HASH, &new_hash)
         .await?;
     let revoked = state.auth.revoke_others(&session.id);
     tracing::info!(user = %session.user, revoked, "管理员口令已修改，其他会话已失效");

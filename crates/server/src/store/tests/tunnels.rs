@@ -572,7 +572,6 @@ async fn tunnel_patch_validates_everything_before_writing() {
                 name: Some("renamed"),
                 public_port: Some(20_061),
                 proxy_proto: Some("bogus"),
-                max_conns: None,
                 ..Default::default()
             },
         )

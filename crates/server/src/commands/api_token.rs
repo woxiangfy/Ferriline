@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use crate::api_token;
 use crate::cli::ApiTokenAction;
 use crate::store::{ApiTokenRow, AuditEntry, Store, now_ms};
-use crate::timefmt::format_ms;
+use crate::timefmt::format_utc_ms;
 
 pub(crate) async fn api_token_command(store: &Store, action: ApiTokenAction) -> Result<()> {
     match action {
@@ -61,7 +61,7 @@ async fn create(
     println!(
         "  有效期：{}",
         expires_at
-            .map(format_ms)
+            .map(format_utc_ms)
             .unwrap_or_else(|| "长期有效".to_string())
     );
     println!("  令牌（只显示这一次，请立即保存）：");
@@ -103,10 +103,10 @@ fn print_row(row: &ApiTokenRow, now: i64) {
         scopes.join(","),
         row.status(now),
         row.expires_at
-            .map(format_ms)
+            .map(format_utc_ms)
             .unwrap_or_else(|| "长期".to_string()),
         row.last_used_at
-            .map(format_ms)
+            .map(format_utc_ms)
             .unwrap_or_else(|| "从未".to_string()),
         row.created_by,
     );

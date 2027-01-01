@@ -103,8 +103,8 @@ impl Default for AdminConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            level: "info".to_string(),
-            format: "text".to_string(),
+            level: frl_service::DEFAULT_LOG_LEVEL.to_string(),
+            format: frl_service::DEFAULT_LOG_FORMAT.to_string(),
         }
     }
 }
@@ -175,14 +175,11 @@ impl Config {
             crate::admin_prefix::validate_prefix(&self.admin.path)
                 .map_err(|err| anyhow::anyhow!("[admin] path 非法: {err}"))?;
         }
-        match self.log.level.as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {}
-            other => bail!("[log] level 取值非法: {other}（可选 trace/debug/info/warn/error）"),
-        }
-        match self.log.format.as_str() {
-            "text" | "json" => {}
-            other => bail!("[log] format 取值非法: {other}（可选 text/json）"),
-        }
+        // 取值集合与客户端共用一份定义（frl-service），避免两个二进制对同一份 TOML 各有一套口径
+        frl_service::validate_log_level(&self.log.level)
+            .map_err(|err| anyhow::anyhow!("[log] level {err}"))?;
+        frl_service::validate_log_format(&self.log.format)
+            .map_err(|err| anyhow::anyhow!("[log] format {err}"))?;
         Ok(())
     }
 
@@ -264,6 +261,32 @@ mod tests {
         // 经典单文件页已删除，`[admin] ui` 项也随之移除；旧配置写它即报未知字段
         let err = toml::from_str::<Config>("[admin]\nui = \"sdui\"\n").unwrap_err();
         assert!(err.to_string().contains("ui"), "报错应指向未知字段：{err}");
+    }
+
+    #[test]
+    fn log_settings_use_shared_validation() {
+        // 取值集合只在 frl-service 定义：server 必须整体接受它，并拒绝集合外的值
+        for level in frl_service::LOG_LEVELS {
+            let config: Config = toml::from_str(&format!("[log]\nlevel = \"{level}\"\n")).unwrap();
+            config.validate().unwrap();
+        }
+        for format in frl_service::LOG_FORMATS {
+            let config: Config =
+                toml::from_str(&format!("[log]\nformat = \"{format}\"\n")).unwrap();
+            config.validate().unwrap();
+        }
+        let config: Config = toml::from_str("[log]\nlevel = \"verbose\"\n").unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("[log] level 取值非法: verbose"),
+            "{err:#}"
+        );
+        let config: Config = toml::from_str("[log]\nformat = \"yaml\"\n").unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("[log] format 取值非法: yaml"),
+            "{err:#}"
+        );
     }
 
     #[test]

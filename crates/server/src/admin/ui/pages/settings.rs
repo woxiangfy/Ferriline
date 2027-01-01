@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::super::ctx::UiCtx;
 use super::super::node::Node;
-use super::super::parts::{half, refresh_button};
+use super::super::parts::{half, number_field, refresh_button};
 
 pub fn schema(ctx: &UiCtx) -> Value {
     Node::new("page")
@@ -80,12 +80,18 @@ fn net_card(ctx: &UiCtx) -> Node {
                 .prop("label", "保留端口")
                 .prop("placeholder", "10022, 10443")
                 .prop("hint", "逗号分隔，自动分配时会跳过这些端口"),
-            number_field("port_range_start", "端口区间起点", "默认 10000").prop(
-                "hint",
+            number_field(
+                "port_range_start",
+                "端口区间起点",
                 "当前生效值，默认 10000；不能留空，改动只影响之后自动分配的隧道",
-            ),
-            number_field("port_range_end", "端口区间终点", "默认 20000")
-                .prop("hint", "当前生效值，默认 20000；不能留空"),
+            )
+            .prop("placeholder", "默认 10000"),
+            number_field(
+                "port_range_end",
+                "端口区间终点",
+                "当前生效值，默认 20000；不能留空",
+            )
+            .prop("placeholder", "默认 20000"),
         ],
         // 端口区间两栏显示**当前生效值**：`items` 里只有显式设过的项，
         // 没设过就为空，看不出区间实际是多少。`&` 是内核的展开键：把 items 整块并进
@@ -106,20 +112,48 @@ fn logs_card(ctx: &UiCtx) -> Node {
         "日志与 UDP",
         "连接记录的存储边界与 UDP 会话回收",
         vec![
-            number_field("log_retention_days", "连接日志保留（天）", "默认 3")
-                .prop("hint", "默认 3；体积由连接速率决定，高频部署建议 1–3 天"),
-            number_field("log_max_rows", "连接日志行数上限", "默认 2000000")
-                .prop("hint", "默认 2000000；0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积"),
-            number_field("traffic_minute_days", "分钟级流量保留（天）", "默认 3")
-                .prop("hint", "默认 3；每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量"),
-            number_field("traffic_hour_days", "小时级流量保留（天）", "默认 60")
-                .prop("hint", "默认 60"),
-            number_field("traffic_day_days", "天级流量保留（天）", "默认 400")
-                .prop("hint", "默认 400；天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉"),
-            number_field("udp_session_idle_secs", "UDP 会话空闲回收（秒）", "默认 60")
-                .prop("hint", "默认 60"),
-            number_field("max_udp_sessions_per_tunnel", "每隧道 UDP 会话上限", "默认 8192")
-                .prop("hint", "默认 8192"),
+            number_field(
+                "log_retention_days",
+                "连接日志保留（天）",
+                "默认 3；体积由连接速率决定，高频部署建议 1–3 天",
+            )
+            .prop("placeholder", "默认 3"),
+            number_field(
+                "log_max_rows",
+                "连接日志行数上限",
+                "默认 2000000；0 = 不限制；超出后按最旧优先删除，用来兜住磁盘与备份体积",
+            )
+            .prop("placeholder", "默认 2000000"),
+            number_field(
+                "traffic_minute_days",
+                "分钟级流量保留（天）",
+                "默认 3；每分钟采样的聚合桶；只影响曲线细节与磁盘，不影响总量",
+            )
+            .prop("placeholder", "默认 3"),
+            number_field(
+                "traffic_hour_days",
+                "小时级流量保留（天）",
+                "默认 60",
+            )
+            .prop("placeholder", "默认 60"),
+            number_field(
+                "traffic_day_days",
+                "天级流量保留（天）",
+                "默认 400；天级是跨月/同比口径的唯一来源；调小会让历史趋势立即被清掉",
+            )
+            .prop("placeholder", "默认 400"),
+            number_field(
+                "udp_session_idle_secs",
+                "UDP 会话空闲回收（秒）",
+                "默认 60",
+            )
+            .prop("placeholder", "默认 60"),
+            number_field(
+                "max_udp_sessions_per_tunnel",
+                "每隧道 UDP 会话上限",
+                "默认 8192",
+            )
+            .prop("placeholder", "默认 8192"),
             // 15 册 §5.3：全局开关，值是字符串（库里存文本，validate 只认 0/1）
             Node::new("select")
                 .prop("name", "log_denied_connections")
@@ -160,12 +194,9 @@ fn plane_card(ctx: &UiCtx) -> Node {
             number_field(
                 "max_sessions_per_client",
                 "每客户端每传输族会话上限",
-                "默认 CPU 核数（≤8）",
-            )
-            .prop(
-                "hint",
                 "1–16 的整数；未设置取 CPU 核数且最多 8；改完下一次握手生效，只拒新槽位不踢在线会话；吞吐叠加需选「轮转」且客户端 sessions > 1",
-            ),
+            )
+            .prop("placeholder", "默认 CPU 核数（≤8）"),
         ],
         // `items` 里只有显式设过的项：未设置时显示生效值（默认随 CPU 核数，封顶 8）
         json!({
@@ -257,23 +288,6 @@ fn card_with(ctx: &UiCtx, title: &str, subtitle: &str, fields: Vec<Node>, data_e
                 ],
             )
             .prop("onSuccess", json!([{ "type": "refreshPage" }]))])
-}
-
-/// 数值项：字符串进出，避免 `number` 组件把空值变成 0（见文件头注释）
-fn number_field(name: &str, label: &str, placeholder: &str) -> Node {
-    half(
-        Node::new("input-text")
-            .prop("name", name)
-            .prop("label", label)
-            .prop("type", "number")
-            .prop("placeholder", placeholder)
-            .prop(
-                "rules",
-                json!({
-                    "pattern": { "pattern": "^[0-9]*$", "full": true, "message": "只能填非负整数" },
-                }),
-            ),
-    )
 }
 
 /// 修改口令：与设置无关（写的是 `admin_password_hash`，不是 `SETTING_KEYS`），单独一张卡
@@ -564,5 +578,26 @@ mod tests {
             .map(|item| item["value"].as_str().unwrap())
             .collect();
         assert_eq!(values, vec!["0", "1"]);
+    }
+
+    /// 设置页字段名必须全在服务端可编辑白名单里（改键名或拼错会在这里被拦住）
+    #[test]
+    fn settings_fields_are_all_editable_keys() {
+        let schema = schema();
+        for card in [
+            "settings-net",
+            "settings-logs",
+            "settings-plane",
+            "settings-schedule",
+            "settings-admin",
+        ] {
+            let form = form_of(&schema, card);
+            for name in field_names(form) {
+                assert!(
+                    crate::store::is_editable_setting(&name),
+                    "{card} 的字段 {name} 不在 SETTING_KEYS 里"
+                );
+            }
+        }
     }
 }

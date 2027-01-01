@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    chain_button, chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm,
-    country_options, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono,
+    chip, clip, clip_mono, clip_muted, clip_muted_if, close, confirm, country_options,
+    create_button, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half, mono,
     muted_if, persistent, property, query_table, refresh_button, reload_button, row_actions,
     row_button, search_field, search_panel, stack, stack_w, status, tile_actions, tile_button,
 };
@@ -44,24 +44,84 @@ fn drop_labels() -> Value {
         "open_stream": "开流失败"
     })
 }
+/// 状态映射：表格「状态」列与管理抽屉「状态」字段共用一份文案与颜色
+fn state_status() -> Value {
+    json!({
+        "running": { "text": "运行中", "color": "success" },
+        "stopped": { "text": "已停止", "color": "secondary" },
+        "error": { "text": "错误", "color": "error" },
+        "disabled": { "text": "已禁用", "color": "warning" }
+    })
+}
 /// 丢弃汇总：按原因映射中文并用 ` · ` 拼接（`OBJECT_JOIN` 保持对象键的插入顺序）
 const DROP_SUMMARY_EXPR: &str = "${OBJECT_JOIN(record.stats?.dropped_by_reason, DROP_LABELS)}";
 const DROP_SUMMARY_OR_DASH: &str =
     "${OBJECT_JOIN(record.stats?.dropped_by_reason, DROP_LABELS) || '-'}";
-/// 来源限制列摘要：只数四类名单的条数（`SPLIT` 去空白、去空项），全空时显示「不限」
-const POLICY_BRIEF_EXPR: &str = "${CONCAT_WS(' · ', LEN(SPLIT(record.allow_cidrs, ',', true)) ? 'IP白名单 ' + LEN(SPLIT(record.allow_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_cidrs, ',', true)) ? 'IP黑名单 ' + LEN(SPLIT(record.deny_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.allow_countries, ',', true)) ? '国家白名单 ' + LEN(SPLIT(record.allow_countries, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_countries, ',', true)) ? '国家黑名单 ' + LEN(SPLIT(record.deny_countries, ',', true)) + ' 条' : '') || '不限'}";
+/// 单类名单的「标签 N 条」片段：名单非空时显示条数（`SPLIT` 去空白、去空项）。
+/// 表达式内核没有局部变量，条数在条件与文案里各写一次——两处共用同一表达式
+fn policy_count_expr(field: &str, label: &str) -> String {
+    format!(
+        "LEN(SPLIT(record.{field}, ',', true)) ? '{label} ' + LEN(SPLIT(record.{field}, ',', true)) + ' 条' : ''"
+    )
+}
+
+/// 来源限制列摘要：只数四类名单的条数，全空时显示「不限」
+fn policy_brief_expr() -> String {
+    format!(
+        "${{CONCAT_WS(' · ', {}, {}, {}, {}) || '不限'}}",
+        policy_count_expr("allow_cidrs", "IP白名单"),
+        policy_count_expr("deny_cidrs", "IP黑名单"),
+        policy_count_expr("allow_countries", "国家白名单"),
+        policy_count_expr("deny_countries", "国家黑名单"),
+    )
+}
 /// 「管理」抽屉限额摘要：限速 / 并发 / PROXY（0 或 none 不显示），全空显示 `-`
 const TUNNEL_LIMITS_EXPR: &str = "${CONCAT_WS(' · ', record.rate_kbps ? '限速 ' + record.rate_kbps + ' KB/s' : '', record.max_conns ? '并发上限 ' + record.max_conns : '', record.proxy_proto && record.proxy_proto !== 'none' ? 'PROXY ' + record.proxy_proto : '') || '-'}";
 /// 连接列：活动 / 总连接（如 `9 / 1905`）；有丢弃时追加丢弃条数
 const CONN_SUMMARY_EXPR: &str = "${(record.stats?.active_streams || 0) + ' / ' + (record.stats?.total_streams || 0) + (record.stats?.dropped ? ' · 丢弃 ' + record.stats.dropped : '')}";
+/// 定时摘要的「N 条（· 启用 M）」头部片段：定时列首行与管理抽屉摘要共用一份
+fn schedule_count_expr() -> String {
+    "record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '')"
+        .to_string()
+}
+
+/// 下次动作的中文三元链（on / off / toggle → 开 / 关 / 翻转，未知值原样兜底）：
+/// 定时列与管理抽屉摘要共用一份，新增动作枚举只改这里
+fn schedule_action_label_expr() -> String {
+    "(record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-'))"
+        .to_string()
+}
+
 /// 定时列第一行：`2 条` 或 `2 条 · 启用 1`；无规则显示 `-`
-const SCHEDULE_HEAD_EXPR: &str = "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') : '-'}";
+fn schedule_head_expr() -> String {
+    format!(
+        "${{record.schedule_count ? {} : '-'}}",
+        schedule_count_expr()
+    )
+}
+
 /// 定时列第二行：未全局暂停且有下次时间时的紧凑文案（管理抽屉用完整时间）
-const SCHEDULE_NEXT_EXPR: &str = "${!record.schedule_paused && record.schedule_count && record.schedule_next_at ? '下次 ' + DATE_FORMAT(record.schedule_next_at, 'MM-DD HH:mm') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : ''}";
+fn schedule_next_expr() -> String {
+    format!(
+        "${{!record.schedule_paused && record.schedule_count && record.schedule_next_at ? '下次 ' + DATE_FORMAT(record.schedule_next_at, 'MM-DD HH:mm') + ' ' + {} : ''}}",
+        schedule_action_label_expr()
+    )
+}
+
 /// 管理抽屉「定时」单行摘要：条数 + 启用 + 全局暂停 / 下次执行（完整时间）
-const SCHEDULE_SUMMARY_EXPR: &str = "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') + (record.schedule_paused ? ' · 全局暂停' : (record.schedule_next_at ? ' · 下次 ' + DATE_FORMAT(record.schedule_next_at, 'YYYY/MM/DD HH:mm:ss') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : '')) : '-'}";
+fn schedule_summary_expr() -> String {
+    format!(
+        "${{record.schedule_count ? {} + (record.schedule_paused ? ' · 全局暂停' : (record.schedule_next_at ? ' · 下次 ' + DATE_FORMAT(record.schedule_next_at, 'YYYY/MM/DD HH:mm:ss') + ' ' + {} : '')) : '-'}}",
+        schedule_count_expr(),
+        schedule_action_label_expr()
+    )
+}
 
 pub fn schema(ctx: &UiCtx) -> Value {
+    // 摘要表达式各绑定一次：来源限制列的 tooltip 与正文共用同一份
+    let policy_brief = policy_brief_expr();
+    let schedule_head = schedule_head_expr();
+    let schedule_next = schedule_next_expr();
     let columns = json!([
         {
             "key": "name",
@@ -107,12 +167,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "filterable": true,
             "mapping": { "running": "运行中", "stopped": "已停止", "error": "错误", "disabled": "已禁用" },
             "body": stack_w(vec![
-                status("${record.state}", json!({
-                    "running": { "text": "运行中", "color": "success" },
-                    "stopped": { "text": "已停止", "color": "secondary" },
-                    "error": { "text": "错误", "color": "error" },
-                    "disabled": { "text": "已禁用", "color": "warning" }
-                })),
+                status("${record.state}", state_status()),
                 clip_muted_if(TUNNEL_HINT_EXPR, 96, TUNNEL_HINT_EXPR),
             ], 96),
         },
@@ -134,11 +189,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "body": cell_with_edit(
                 // 规则摘要常常比列宽长：截断 + 悬停看全文
                 Node::new("tooltip")
-                    .prop("text", POLICY_BRIEF_EXPR)
+                    .prop("text", policy_brief.clone())
                     .prop("maxWidth", 360)
                     .content(
                         "body",
-                        [Node::from(clip(POLICY_BRIEF_EXPR, 140))],
+                        [Node::from(clip(&policy_brief, 140))],
                     )
                     .build(),
                 policy_action(ctx),
@@ -154,7 +209,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
             "width": 230,
             "body": cell_with_edit(
                 stack_w(vec![
-                    clip_muted(SCHEDULE_HEAD_EXPR, 172),
+                    clip_muted(&schedule_head, 172),
                     // 全局暂停优先展示：暂停期间 next_run_at 仍会被滚动到未来，只显示
                     // 「下次…」会让人误以为规则会到点执行
                     text("全局暂停")
@@ -163,7 +218,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                         .style(json!({ "maxWidth": "172px" }))
                         .visible_on("${record.schedule_paused && record.schedule_count}")
                         .build(),
-                    text(SCHEDULE_NEXT_EXPR)
+                    text(&schedule_next)
                         .prop("size", "small")
                         .prop("truncate", true)
                         .style(json!({ "maxWidth": "172px", "opacity": 0.7 }))
@@ -184,7 +239,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .body([query_table(
             columns,
             Some("还没有隧道"),
-            vec![refresh_button(), create_button(ctx)],
+            vec![
+                refresh_button(),
+                create_button("新建隧道", create_dialog(ctx), "tunnels-create"),
+            ],
         )
         .data_exp_items("${items}")
         .prop("rowKey", "id")
@@ -250,12 +308,7 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 {
                     "key": "state",
                     "label": "状态",
-                    "content": status("${record.state}", json!({
-                        "running": { "text": "运行中", "color": "success" },
-                        "stopped": { "text": "已停止", "color": "secondary" },
-                        "error": { "text": "错误", "color": "error" },
-                        "disabled": { "text": "已禁用", "color": "warning" }
-                    }))
+                    "content": status("${record.state}", state_status())
                 },
                 { "key": "public", "label": "公网地址", "content": "${record.public_addr}", "copyable": true },
                 { "key": "target", "label": "目标", "content": "${record.target}", "copyable": true },
@@ -263,9 +316,9 @@ fn manage_action(ctx: &UiCtx) -> Value {
                 { "key": "traffic", "label": "流量", "content": TRAFFIC_PAIR_EXPR },
                 { "key": "conns", "label": "连接（活动 / 总数）", "content": CONN_SUMMARY_EXPR },
                 { "key": "drops", "label": "丢弃", "content": DROP_SUMMARY_OR_DASH, "span": 2 },
-                { "key": "policy", "label": "来源限制", "content": POLICY_BRIEF_EXPR, "span": 2 },
+                { "key": "policy", "label": "来源限制", "content": policy_brief_expr(), "span": 2 },
                 { "key": "limits", "label": "限额", "content": TUNNEL_LIMITS_EXPR, "span": 2 },
-                { "key": "schedule", "label": "定时", "content": SCHEDULE_SUMMARY_EXPR, "span": 2 },
+                { "key": "schedule", "label": "定时", "content": schedule_summary_expr(), "span": 2 },
                 { "key": "error", "label": "最近错误", "content": "${record.last_error || '-'}", "span": 2 },
             ])),
             Node::new("divider"),
@@ -349,15 +402,6 @@ fn delete_chain(ctx: &UiCtx) -> Value {
         },
         dismiss(),
     ])
-}
-
-/// 新建入口：表格工具栏按钮 → 弹窗表单（所有新增动作一律弹窗）
-fn create_button(ctx: &UiCtx) -> Node {
-    chain_button("新建隧道", json!([create_dialog(ctx)]))
-        .prop("prependIcon", "mdi-plus")
-        // 工具栏里的按钮与「刷新」同高（表格工具栏的间距由内核给）
-        .prop("size", "small")
-        .test_id("tunnels-create")
 }
 
 /// 新建弹窗：表单成功后 `dismiss()` 关弹窗并刷新
@@ -752,6 +796,15 @@ fn proxy_proto_field() -> Node {
     )
 }
 
+/// 三态单选项：不启用 / 黑名单 / 白名单（来源 IP 与国家共用一份顺序与文案）
+fn mode_items() -> Value {
+    json!([
+        { "label": "不启用", "value": "none" },
+        { "label": "黑名单", "value": "deny" },
+        { "label": "白名单", "value": "allow" },
+    ])
+}
+
 /// 来源 IP / 国家限制：三态（不启用 / 白名单 / 黑名单）+ 输入框
 ///
 /// 后端只认 `allow_cidrs` / `deny_cidrs` / `allow_countries` / `deny_countries` 四列；
@@ -765,11 +818,7 @@ fn rule_fields() -> Vec<Node> {
             .prop("name", "ip_mode")
             .prop("label", "来源 IP 限制")
             .prop("inline", true)
-            .data_items(json!([
-                    { "label": "不启用", "value": "none" },
-                    { "label": "黑名单", "value": "deny" },
-                    { "label": "白名单", "value": "allow" },
-                ]))
+            .data_items(mode_items())
             .prop(
                 "hint",
                 "白名单只放行名单内的来源；黑名单拒绝名单内的来源，其余放行",
@@ -791,11 +840,7 @@ fn rule_fields() -> Vec<Node> {
             .prop("name", "country_mode")
             .prop("label", "国家 / 地区限制")
             .prop("inline", true)
-            .data_items(json!([
-                    { "label": "不启用", "value": "none" },
-                    { "label": "黑名单", "value": "deny" },
-                    { "label": "白名单", "value": "allow" },
-                ]))
+            .data_items(mode_items())
             .prop(
                 "hint",
                 "需要服务端在 data_dir/geoip/ 放好国家库；全局名单仍然生效，隧道不能放宽全局",
@@ -871,6 +916,45 @@ fn denied_fields() -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 抽出来的表达式函数必须逐字节还原原来的常量：内核按字符串求值，
+    /// 多一个空格、少一个括号都只会坏在运行期。本用例钉住产物原文。
+    #[test]
+    fn extracted_expr_fns_reproduce_the_original_constants() {
+        assert_eq!(
+            schedule_head_expr(),
+            "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') : '-'}"
+        );
+        assert_eq!(
+            schedule_next_expr(),
+            "${!record.schedule_paused && record.schedule_count && record.schedule_next_at ? '下次 ' + DATE_FORMAT(record.schedule_next_at, 'MM-DD HH:mm') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : ''}"
+        );
+        assert_eq!(
+            schedule_summary_expr(),
+            "${record.schedule_count ? record.schedule_count + ' 条' + ((record.schedule_enabled || 0) < record.schedule_count ? ' · 启用 ' + (record.schedule_enabled || 0) : '') + (record.schedule_paused ? ' · 全局暂停' : (record.schedule_next_at ? ' · 下次 ' + DATE_FORMAT(record.schedule_next_at, 'YYYY/MM/DD HH:mm:ss') + ' ' + (record.schedule_next_action === 'on' ? '开' : record.schedule_next_action === 'off' ? '关' : record.schedule_next_action === 'toggle' ? '翻转' : (record.schedule_next_action || '-')) : '')) : '-'}"
+        );
+        assert_eq!(
+            policy_brief_expr(),
+            "${CONCAT_WS(' · ', LEN(SPLIT(record.allow_cidrs, ',', true)) ? 'IP白名单 ' + LEN(SPLIT(record.allow_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_cidrs, ',', true)) ? 'IP黑名单 ' + LEN(SPLIT(record.deny_cidrs, ',', true)) + ' 条' : '', LEN(SPLIT(record.allow_countries, ',', true)) ? '国家白名单 ' + LEN(SPLIT(record.allow_countries, ',', true)) + ' 条' : '', LEN(SPLIT(record.deny_countries, ',', true)) ? '国家黑名单 ' + LEN(SPLIT(record.deny_countries, ',', true)) + ' 条' : '') || '不限'}"
+        );
+        assert_eq!(
+            state_status(),
+            json!({
+                "running": { "text": "运行中", "color": "success" },
+                "stopped": { "text": "已停止", "color": "secondary" },
+                "error": { "text": "错误", "color": "error" },
+                "disabled": { "text": "已禁用", "color": "warning" }
+            })
+        );
+        assert_eq!(
+            mode_items(),
+            json!([
+                { "label": "不启用", "value": "none" },
+                { "label": "黑名单", "value": "deny" },
+                { "label": "白名单", "value": "allow" },
+            ])
+        );
+    }
 
     fn schema() -> Value {
         super::schema(&UiCtx::new(""))

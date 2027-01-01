@@ -89,6 +89,9 @@ pub fn schema(ctx: &UiCtx) -> Value {
     let card = Node::new("card")
         .prop("title", "流量趋势")
         .prop("subtitle", TIER_STEP_SUBTITLE)
+        // 去掉整体外部边框：Budding card 默认 variant 是 outlined（细边框一圈），
+        // 这里显式换成 flat（无边框、无阴影，保留 surface 底色）
+        .prop("variant", "flat")
         .body(
             [
                 toolbar(ctx),
@@ -223,11 +226,13 @@ mod tests {
         );
         assert_eq!(schema["content"]["actions"][0]["props"]["text"], "刷新");
 
-        // 卡片：标题 + 档位副标题
+        // 卡片：标题 + 档位副标题；variant=flat 去掉整体外部边框 / 阴影
         let card = card(&schema);
         assert_eq!(card["type"], "card");
         assert_eq!(card["props"]["title"], "流量趋势");
         assert_eq!(card["props"]["subtitle"], TIER_STEP_SUBTITLE);
+        assert_eq!(card["props"]["variant"], "flat");
+        assert!(card["props"].get("flat").is_none());
         assert!(TIER_STEP_SUBTITLE.contains("ROUND(step / 60)"));
         assert!(TIER_STEP_SUBTITLE.contains("ROUND(step / 86400)"));
     }

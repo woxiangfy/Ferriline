@@ -39,8 +39,7 @@ impl UiCtx {
 pub fn schema_etag(body: &[u8]) -> String {
     let digest = Sha256::digest(body);
     // 16 字节足够做协商（不是安全边界）：只需要「同结构同值、不同结构不同值」
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("\"{hex}\"")
+    format!("\"{}\"", frl_proto::hex::encode(&digest[..16]))
 }
 
 #[cfg(test)]

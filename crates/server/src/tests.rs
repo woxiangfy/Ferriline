@@ -1,19 +1,6 @@
-//! CLI 辅助函数单测（目标解析、基准填充、时间格式化）。
+//! CLI 辅助函数单测（目标解析、基准填充）。
 
 use super::*;
-use crate::timefmt::format_ms;
-
-#[test]
-fn format_ms_renders_utc() {
-    assert_eq!(format_ms(0), "1970-01-01 00:00:00Z");
-    assert_eq!(format_ms(86_400_000), "1970-01-02 00:00:00Z");
-}
-
-#[test]
-fn format_ms_before_epoch() {
-    // 旧的手写实现因整除截断把负时间戳错报为 1970-01-01；改用 chrono 后锁住正确行为
-    assert_eq!(format_ms(-1), "1969-12-31 23:59:59Z");
-}
 
 #[test]
 fn bench_pattern_detects_offset() {

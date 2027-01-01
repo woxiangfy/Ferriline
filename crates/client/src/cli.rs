@@ -502,14 +502,10 @@ pub(crate) fn effective_log(cli: &Cli, config: &ClientConfig) -> Result<(String,
         .log_format
         .clone()
         .unwrap_or_else(|| config.log.format.clone());
-    match level.as_str() {
-        "trace" | "debug" | "info" | "warn" | "error" => {}
-        other => bail!("--log-level 取值非法: {other}（可选 trace/debug/info/warn/error）"),
-    }
-    match format.as_str() {
-        "text" | "json" => {}
-        other => bail!("--log-format 取值非法: {other}（可选 text/json）"),
-    }
+    // 与配置校验同一个取值集合（frl-service），只是错误前缀指向命令行来源
+    frl_service::validate_log_level(&level).map_err(|err| anyhow::anyhow!("--log-level {err}"))?;
+    frl_service::validate_log_format(&format)
+        .map_err(|err| anyhow::anyhow!("--log-format {err}"))?;
     Ok((level, format))
 }
 
@@ -606,6 +602,48 @@ mod tests {
             path: None,
             sessions: 1,
         }
+    }
+
+    #[test]
+    fn effective_log_overrides_and_uses_shared_validation() {
+        let cli = cli_parts(vec![], vec![]);
+        assert_eq!(
+            effective_log(&cli, &empty_config()).unwrap(),
+            ("info".to_string(), "text".to_string())
+        );
+
+        let mut cli = cli_parts(vec![], vec![]);
+        cli.log_level = Some("debug".into());
+        cli.log_format = Some("json".into());
+        assert_eq!(
+            effective_log(&cli, &empty_config()).unwrap(),
+            ("debug".to_string(), "json".to_string())
+        );
+
+        // 命令行覆盖值非法 → 报错文案指向参数来源
+        let mut cli = cli_parts(vec![], vec![]);
+        cli.log_level = Some("verbose".into());
+        let err = effective_log(&cli, &empty_config()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--log-level 取值非法: verbose"),
+            "{err:#}"
+        );
+        let mut cli = cli_parts(vec![], vec![]);
+        cli.log_format = Some("yaml".into());
+        let err = effective_log(&cli, &empty_config()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--log-format 取值非法: yaml"),
+            "{err:#}"
+        );
+
+        // 配置文件里的非法值同样被拦住（即使命令行没有覆盖）
+        let mut config = empty_config();
+        config.log.format = "yaml".into();
+        let err = effective_log(&cli_parts(vec![], vec![]), &config).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--log-format 取值非法: yaml"),
+            "{err:#}"
+        );
     }
 
     #[test]

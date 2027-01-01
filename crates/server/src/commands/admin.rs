@@ -6,6 +6,7 @@ use crate::auth;
 use crate::cli::AdminAction;
 use crate::config::Config;
 use crate::store::Store;
+use crate::store::settings::keys;
 
 pub(crate) async fn admin_command(
     config: &Config,
@@ -25,13 +26,13 @@ pub(crate) async fn admin_command(
                 }
             };
             let hash = auth::hash_password(&password)?;
-            store.set_setting("admin_password_hash", &hash).await?;
+            store.set_setting(keys::ADMIN_PASSWORD_HASH, &hash).await?;
             println!("管理员口令已设置（Argon2id）；已登录的会话仍然有效，可重启服务端强制下线");
             Ok(())
         }
         AdminAction::Path { reset, hint } => admin_path_command(config, reset, hint.as_deref()),
         AdminAction::ClearPassword => {
-            store.set_setting("admin_password_hash", "").await?;
+            store.set_setting(keys::ADMIN_PASSWORD_HASH, "").await?;
             println!("管理员口令已清除：管理面将拒绝登录（请尽快重新设置）");
             Ok(())
         }

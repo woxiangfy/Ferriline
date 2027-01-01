@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{ConnLogClass, ConnLogDropReason};
+use crate::store::settings::keys;
 use crate::store::{ConnLogEntry, STAGE_DENIED, Store, now_ms};
 
 /// 三通道容量：`denied / failed / ok`
@@ -340,7 +341,7 @@ fn count_write_failed(entries: &[ConnLogEntry]) {
 /// 保持原有语义。
 pub(crate) async fn prune_expired(store: &Store) -> bool {
     let days = match store
-        .setting_i64("log_retention_days", DEFAULT_RETENTION_DAYS)
+        .setting_i64(keys::LOG_RETENTION_DAYS, DEFAULT_RETENTION_DAYS)
         .await
     {
         Ok(days) => days,
@@ -364,7 +365,10 @@ pub(crate) async fn prune_expired(store: &Store) -> bool {
     }
 
     // 行数上限：天数管不住体积，高频部署需要在时间之外再加一道硬边界
-    let max_rows = match store.setting_i64("log_max_rows", DEFAULT_MAX_ROWS).await {
+    let max_rows = match store
+        .setting_i64(keys::LOG_MAX_ROWS, DEFAULT_MAX_ROWS)
+        .await
+    {
         Ok(rows) => rows,
         Err(err) => {
             tracing::debug!(error = %err, "读取连接日志行数上限失败，跳过削顶");
@@ -489,8 +493,8 @@ mod tests {
     /// 分类入队互不串道，且正常入队不产生任何丢弃计数
     #[tokio::test]
     async fn classification_routes_to_three_channels() {
-        let _guard = test_lock().lock().await;
         let logger = unscheduled([4, 4, 4]);
+        let _guard = test_lock().lock().await;
         let before = connlog_dropped_snapshot();
         logger.record(entry(1, STAGE_DENIED, Some("denied")));
         logger.record(entry(2, STAGE_CONN, Some("failed")));
@@ -504,8 +508,8 @@ mod tests {
     /// 头丢保留最新、淘汰最旧，并按通道类别计 queue_full
     #[tokio::test]
     async fn queue_full_drops_oldest_and_counts_by_class() {
-        let _guard = test_lock().lock().await;
         let logger = unscheduled([1, 1, 2]);
+        let _guard = test_lock().lock().await;
         let before = connlog_dropped_snapshot();
         logger.record(entry(1, STAGE_CONN, None));
         logger.record(entry(2, STAGE_CONN, None));
@@ -531,8 +535,8 @@ mod tests {
     /// 某一类洪水不挤占另外两类
     #[tokio::test]
     async fn flood_in_one_channel_does_not_evict_others() {
-        let _guard = test_lock().lock().await;
         let logger = unscheduled([2, 2, 4]);
+        let _guard = test_lock().lock().await;
         logger.record(entry(10, STAGE_DENIED, Some("d1")));
         logger.record(entry(11, STAGE_DENIED, Some("d2")));
         logger.record(entry(20, STAGE_CONN, Some("f1")));
@@ -563,9 +567,9 @@ mod tests {
     /// `for_test()` 静默丢弃，不进入队列、不污染全局指标
     #[tokio::test]
     async fn for_test_discards_without_touching_metrics() {
+        let logger = ConnLogger::for_test();
         let _guard = test_lock().lock().await;
         let before = connlog_dropped_snapshot();
-        let logger = ConnLogger::for_test();
         logger.record(entry(1, STAGE_CONN, None));
         logger.record(entry(2, STAGE_DENIED, Some("d")));
         assert_eq!(connlog_dropped_snapshot(), before);
@@ -574,7 +578,6 @@ mod tests {
     /// 关停先封口：队列内已入队条目全部落盘；关停后到达的记录计 writer_closed
     #[tokio::test]
     async fn shutdown_flushes_queued_entries_then_counts_writer_closed() {
-        let _guard = test_lock().lock().await;
         let (store, dir) = temp_store().await;
         let shared = Arc::new(Shared::new([4, 4, 4]));
         let logger = ConnLogger {
@@ -592,6 +595,7 @@ mod tests {
             .expect("写任务不 panic");
         assert_eq!(store.connection_log_count().await.unwrap(), 3);
 
+        let _guard = test_lock().lock().await;
         let before = connlog_dropped_snapshot();
         logger.record(entry(4, STAGE_CONN, None));
         let after = connlog_dropped_snapshot();
@@ -607,13 +611,13 @@ mod tests {
                 .is_empty(),
             "关停后不得再入队"
         );
+        drop(_guard);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 退出刷盘分块：>3,640 行必须全部落盘（旧实现整队单条 INSERT 超变量上限必败）
     #[tokio::test]
     async fn shutdown_chunks_more_than_sqlite_variable_limit() {
-        let _guard = test_lock().lock().await;
         let (store, dir) = temp_store().await;
         let shared = Arc::new(Shared::new([1, 1, 4000]));
         let logger = ConnLogger {
@@ -622,9 +626,11 @@ mod tests {
         for port in 0..3700u16 {
             logger.record(entry(port, STAGE_CONN, None));
         }
-        let before = connlog_dropped_snapshot();
         let cancel = CancellationToken::new();
         cancel.cancel();
+
+        let _guard = test_lock().lock().await;
+        let before = connlog_dropped_snapshot();
         let handle = tokio::spawn(writer_loop(store.clone(), Arc::clone(&shared), cancel));
         tokio::time::timeout(Duration::from_secs(10), handle)
             .await
@@ -632,13 +638,13 @@ mod tests {
             .expect("写任务不 panic");
         assert_eq!(store.connection_log_count().await.unwrap(), 3700);
         assert_eq!(connlog_dropped_snapshot(), before, "全部落盘不应计丢弃");
+        drop(_guard);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 正常刷盘失败：整批按类别计 write_failed，申请总量守恒
     #[tokio::test]
     async fn write_failure_counts_write_failed_per_class() {
-        let _guard = test_lock().lock().await;
         let (store, dir) = temp_store().await;
         store
             .exec_for_test("DROP TABLE connection_logs")
@@ -654,6 +660,8 @@ mod tests {
             Arc::clone(&shared),
             cancel.clone(),
         ));
+
+        let _guard = test_lock().lock().await;
         let before = connlog_dropped_snapshot();
         for port in 0..8u16 {
             logger.record(entry(port, STAGE_CONN, None));
@@ -692,13 +700,13 @@ mod tests {
             .await
             .expect("写任务应及时退出")
             .expect("写任务不 panic");
+        drop(_guard);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 退出时首块失败：该块与其余未写条目都按类别计 write_failed，不逐块重试
     #[tokio::test]
     async fn shutdown_first_chunk_failure_counts_remaining_and_stops() {
-        let _guard = test_lock().lock().await;
         let (store, dir) = temp_store().await;
         store
             .exec_for_test("DROP TABLE connection_logs")
@@ -715,9 +723,11 @@ mod tests {
         for port in 10..15u16 {
             logger.record(entry(port, STAGE_CONN, None));
         }
-        let before = connlog_dropped_snapshot();
         let cancel = CancellationToken::new();
         cancel.cancel();
+
+        let _guard = test_lock().lock().await;
+        let before = connlog_dropped_snapshot();
         let handle = tokio::spawn(writer_loop(store.clone(), Arc::clone(&shared), cancel));
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
@@ -731,6 +741,7 @@ mod tests {
         assert_eq!(delta(ConnLogClass::Denied), 2);
         assert_eq!(delta(ConnLogClass::Failed), 2);
         assert_eq!(delta(ConnLogClass::Ok), 5);
+        drop(_guard);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

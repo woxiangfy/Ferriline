@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::Node;
 use super::super::parts::{
-    close, confirm, country_options, dialog_w, dismiss, half, refresh_button,
+    close, confirm, country_options, dialog_w, dismiss, half, number_field, refresh_button,
 };
 
 pub fn schema(ctx: &UiCtx) -> Value {
@@ -176,23 +176,6 @@ fn clear_overrides_button(ctx: &UiCtx) -> Node {
                 { "type": "refreshPage" },
             ]),
         )
-}
-
-/// 数值字段：字符串进出，服务端归一化负责转回数字（见文件头注释）
-fn number_field(name: &str, label: &str, hint: &str) -> Node {
-    half(
-        Node::new("input-text")
-            .prop("name", name)
-            .prop("label", label)
-            .prop("type", "number")
-            .prop("hint", hint)
-            .prop(
-                "rules",
-                json!({
-                    "pattern": { "pattern": "^[0-9]*$", "full": true, "message": "只能填非负整数" },
-                }),
-            ),
-    )
 }
 
 /// 一张策略卡：初值是生效值，提交全量字段；「改回基线值 = 回到继承」由服务端归一化

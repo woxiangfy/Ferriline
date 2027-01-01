@@ -10,7 +10,7 @@ pub(super) async fn get_settings(State(state): State<AdminState>) -> Result<Json
     // 会话上限的默认与生效值单独给顶层：`items` 里只有显式设过的项，设置页要显示
     // 未设置时的实际生效值（默认随 CPU 核数，封顶 8）
     let stored_sessions = values
-        .get(crate::store::MAX_SESSIONS_KEY)
+        .get(keys::MAX_SESSIONS_PER_CLIENT)
         .and_then(Value::as_str);
     let max_sessions = json!({
         "default": crate::store::max_sessions_default(),
@@ -26,7 +26,7 @@ pub(super) async fn get_settings(State(state): State<AdminState>) -> Result<Json
         })),
         "password_set": state
             .store
-            .setting("admin_password_hash")
+            .setting(keys::ADMIN_PASSWORD_HASH)
             .await?
             .is_some_and(|hash| !hash.trim().is_empty()),
     })))
@@ -64,7 +64,7 @@ pub(super) async fn patch_settings(
     // 这里直接读设置项而不是 `PortRange::load`，否则库里已存在非法值时连修正提交都会被自己挡住。
     let touches_range = items
         .iter()
-        .any(|(key, _)| key == "port_range_start" || key == "port_range_end");
+        .any(|(key, _)| key == keys::PORT_RANGE_START || key == keys::PORT_RANGE_END);
     if touches_range {
         let pick = |name: &str| {
             items
@@ -73,29 +73,32 @@ pub(super) async fn patch_settings(
                 .map(|(_, value)| value.clone())
         };
         let fallback = |value: i64, default: u16| u16::try_from(value).unwrap_or(default);
-        let start = match pick("port_range_start") {
-            Some(text) => text
-                .parse::<u16>()
-                .map_err(|_| ApiError::Unprocessable(format!("port_range_start 非法: {text}")))?,
+        let start = match pick(keys::PORT_RANGE_START) {
+            Some(text) => text.parse::<u16>().map_err(|_| {
+                ApiError::Unprocessable(format!("{} 非法: {text}", keys::PORT_RANGE_START))
+            })?,
             None => fallback(
                 state
                     .store
                     .setting_i64(
-                        "port_range_start",
+                        keys::PORT_RANGE_START,
                         crate::allocator::DEFAULT_RANGE_START as i64,
                     )
                     .await?,
                 crate::allocator::DEFAULT_RANGE_START,
             ),
         };
-        let end = match pick("port_range_end") {
-            Some(text) => text
-                .parse::<u16>()
-                .map_err(|_| ApiError::Unprocessable(format!("port_range_end 非法: {text}")))?,
+        let end = match pick(keys::PORT_RANGE_END) {
+            Some(text) => text.parse::<u16>().map_err(|_| {
+                ApiError::Unprocessable(format!("{} 非法: {text}", keys::PORT_RANGE_END))
+            })?,
             None => fallback(
                 state
                     .store
-                    .setting_i64("port_range_end", crate::allocator::DEFAULT_RANGE_END as i64)
+                    .setting_i64(
+                        keys::PORT_RANGE_END,
+                        crate::allocator::DEFAULT_RANGE_END as i64,
+                    )
                     .await?,
                 crate::allocator::DEFAULT_RANGE_END,
             ),
@@ -128,10 +131,7 @@ pub(super) async fn patch_settings(
     )
     .await;
     // 选路策略改完立刻生效：不重启也不影响在途的流，只影响后续新建的数据流
-    if let Some((_, value)) = items
-        .iter()
-        .find(|(key, _)| key == crate::registry::Selection::KEY)
-    {
+    if let Some((_, value)) = items.iter().find(|(key, _)| key == keys::DATA_PLANE) {
         let selection = crate::registry::Selection::parse(Some(value));
         state.registry.set_selection(selection);
         tracing::info!(data_plane = selection.as_str(), "数据面选路策略已热更新");
@@ -143,7 +143,10 @@ pub(super) async fn patch_settings(
     // `broadcast`，而这个开关既不进客户端快照，也不改任何隧道的 `log_denied`。
     // 用 `notify_as` 是为了「本轮若恰好还有别的变更」时快照记对人；单独改这一个
     // 设置时 actor 会被 `take_actor()` 取走丢弃，与其它设置项的行为一致。
-    if items.iter().any(|(key, _)| key == "log_denied_connections") {
+    if items
+        .iter()
+        .any(|(key, _)| key == keys::LOG_DENIED_CONNECTIONS)
+    {
         state.tunnels.notify_as(&session.user);
     }
 
@@ -151,7 +154,7 @@ pub(super) async fn patch_settings(
     // 恢复（0→1）时调度器的暂停分支已把到期规则滚动重算过，这里不会补执行（17 册 D3）。
     if items
         .iter()
-        .any(|(key, _)| key == crate::schedule::PAUSE_SETTING_KEY)
+        .any(|(key, _)| key == keys::TUNNEL_SCHEDULE_ENABLED)
     {
         state.schedule.wake();
     }

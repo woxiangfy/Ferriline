@@ -105,6 +105,9 @@ fn protocol_for_create(kind: &str, value: Option<&str>) -> Result<&'static str> 
 ///
 /// 字段各有各的校验（端口/名称冲突、来源策略与限速、PROXY 模式等），由
 /// [`Store::patch_tunnel`] 在同一个事务内整体校验并单条 UPDATE 写入。
+///
+/// 只改少量字段的调用点（测试、专用写入口）用 `..Default::default()`；完整映射
+/// 请求的 PATCH 入口保留全字段字面量，新增字段时靠编译错误提醒接上解析与下发。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TunnelPatch<'a> {
     pub name: Option<&'a str>,

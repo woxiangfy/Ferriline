@@ -167,9 +167,9 @@ fn print_status_missing(dir: &std::path::Path, error: &str, usage: &RuleUsage) {
     );
 }
 
-/// `built_at` 是秒，`format_ms` 要毫秒
+/// `built_at` 是秒，`format_utc_ms` 要毫秒
 fn format_built_at(secs: i64) -> String {
-    crate::timefmt::format_ms(secs.saturating_mul(1000))
+    crate::timefmt::format_utc_ms(secs.saturating_mul(1000))
 }
 
 fn files(dir: &std::path::Path) -> String {

@@ -103,8 +103,8 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            level: "info".to_string(),
-            format: "text".to_string(),
+            level: frl_service::DEFAULT_LOG_LEVEL.to_string(),
+            format: frl_service::DEFAULT_LOG_FORMAT.to_string(),
         }
     }
 }
@@ -175,14 +175,11 @@ impl ClientConfig {
 
     /// 启动自检：任何一条不合法都在启动阶段报错，而不是等连不上再猜
     pub fn validate(&self) -> Result<()> {
-        match self.log.level.as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {}
-            other => bail!("[log] level 取值非法: {other}（可选 trace/debug/info/warn/error）"),
-        }
-        match self.log.format.as_str() {
-            "text" | "json" => {}
-            other => bail!("[log] format 取值非法: {other}（可选 text/json）"),
-        }
+        // 取值集合与服务端共用一份定义（frl-service）
+        frl_service::validate_log_level(&self.log.level)
+            .map_err(|err| anyhow::anyhow!("[log] level {err}"))?;
+        frl_service::validate_log_format(&self.log.format)
+            .map_err(|err| anyhow::anyhow!("[log] format {err}"))?;
         for (index, entry) in self.server.iter().enumerate() {
             entry
                 .validate(index)
@@ -364,6 +361,27 @@ addresses = ["1.2.3.4:8024"]
         assert_eq!(config.enabled().count(), 1);
         assert_eq!(config.log.level, "info");
         assert_eq!(config.log.format, "text");
+    }
+
+    #[test]
+    fn log_settings_use_shared_validation() {
+        // 取值集合只在 frl-service 定义：client 必须整体接受它，并拒绝集合外的值
+        for level in frl_service::LOG_LEVELS {
+            parse(&format!("[log]\nlevel = \"{level}\"\n")).unwrap();
+        }
+        for format in frl_service::LOG_FORMATS {
+            parse(&format!("[log]\nformat = \"{format}\"\n")).unwrap();
+        }
+        let err = parse("[log]\nlevel = \"verbose\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("[log] level 取值非法: verbose"),
+            "{err:#}"
+        );
+        let err = parse("[log]\nformat = \"yaml\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("[log] format 取值非法: yaml"),
+            "{err:#}"
+        );
     }
 
     #[test]

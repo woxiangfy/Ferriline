@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::cli::ClientAction;
 use crate::store::Store;
-use crate::timefmt::format_ms;
+use crate::timefmt::format_utc_ms;
 
 pub(crate) async fn client_command(store: &Store, action: ClientAction) -> Result<()> {
     match action {
@@ -29,11 +29,11 @@ pub(crate) async fn client_command(store: &Store, action: ClientAction) -> Resul
                     if client.online != 0 { "是" } else { "否" },
                     client
                         .enrolled_at
-                        .map(format_ms)
+                        .map(format_utc_ms)
                         .unwrap_or_else(|| "未接入".to_string()),
                     client
                         .token_expires_at
-                        .map(format_ms)
+                        .map(format_utc_ms)
                         .unwrap_or_else(|| "不限".to_string()),
                 );
             }

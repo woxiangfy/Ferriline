@@ -18,6 +18,7 @@ pub mod pages;
 pub mod parts;
 pub mod routes;
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
@@ -37,6 +38,25 @@ use node::Node;
 /// 热修了产物时（如 2026-12-17 的 1.9.6 热修），同样覆盖文件并把这里改成
 /// `<版本>-<日期>`，即可破掉浏览器 `immutable` 长缓存。
 pub const VENDOR_CACHE_KEY: &str = "1.9.18";
+
+/// 侧栏品牌图标（反白版，深色侧栏用）：编译期嵌入 `assets/brand/icon-reverse.svg` 的
+/// 副本（与 `ui/favicon.ico` 同一约定，改图标时两处同步），以 data URI 交给 Budding
+/// 的 `brandLogo` 参数——不下发新路由，CSP 的 `img-src` 已允许 `data:`。
+const BRAND_LOGO_SVG: &[u8] = include_bytes!("../../ui/icon-reverse.svg");
+
+/// 品牌图标的 data URI（运行期只编码一次）
+static BRAND_LOGO_URI: LazyLock<String> = LazyLock::new(|| {
+    use base64::Engine;
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(BRAND_LOGO_SVG)
+    )
+});
+
+/// 品牌图标的 data URI（取缓存的 [`BRAND_LOGO_URI`]）
+fn brand_logo_uri() -> &'static str {
+    BRAND_LOGO_URI.as_str()
+}
 
 /// 免鉴权 Schema：登录页（未登录时外壳用它渲染登录表单）
 pub(super) fn public_router() -> Router<AdminState> {
@@ -61,10 +81,13 @@ pub(super) fn asset_router() -> Router<AdminState> {
 /// 外壳：admin 壳 + 品牌 + 出口。菜单 / 面包屑都由路由表投影，壳里不写第二份。
 ///
 /// 外壳只有顶栏（退出）与 `outlet`；侧栏底部不放版本与入口，也不渲染页签条。
+/// 品牌区用 Budding 的专用参数直接配置：`brandLogo`（反白图标）+ `brandTitle`
+/// （产品名与版本号；admin 组件没有独立的版本参数，版本随品牌标题展示）。
 fn shell_schema_value(ctx: &UiCtx) -> Value {
     Node::new("page")
         .body([Node::new("admin")
-            .prop("brandTitle", "Ferriline")
+            .prop("brandTitle", format!("Ferriline v{}", frl_proto::VERSION))
+            .prop("brandLogo", brand_logo_uri())
             .prop("minHeight", "100vh")
             .prop("breadcrumbs", true)
             .prop("tabsMode", "single")
@@ -278,7 +301,18 @@ mod tests {
         let shell = shell_schema_value(&UiCtx::new("/p"));
         let admin = &shell["body"][0];
         assert_eq!(admin["type"], "admin");
-        assert_eq!(admin["props"]["brandTitle"], "Ferriline");
+        // 品牌区：产品名 + 版本号（admin 无独立版本参数），图标走 brandLogo 的 data URI
+        assert_eq!(
+            admin["props"]["brandTitle"],
+            format!("Ferriline v{}", frl_proto::VERSION)
+        );
+        assert!(
+            admin["props"]["brandLogo"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/svg+xml;base64,"),
+            "brandLogo 应是反白 SVG 的 data URI"
+        );
         assert_eq!(admin["content"]["body"][0]["type"], "outlet");
         // 页签条整块不渲染（侧栏已经是完整导航）
         assert_eq!(admin["props"]["tabsMode"], "single");

@@ -10,7 +10,7 @@
 - **取会话 = 选路**：`registry.session_of(client_id)` 在该客户端的多条会话里按 `settings.data_plane` 选一条——`primary_backup`（默认）取最早建立的那条，`round_robin` 轮转（同客户端同传输族可有多条会话，见 6.5.1 与 22 册）。选路只发生在新连接上，已在转发的流不会被搬走（TCP 迁移不可行）。
 - 客户端离线：直接关闭（可配置 RST 或立即 FIN），指标记 `client_offline`。
 - 每连接 span 携带 `tunnel_id / client_id / remote / stream_id / carrier`。
-- `relay` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。隧道停用 / 删除走 `relay_limited_with_cancel`：取消命中返回 `Ok(RelayReport { cancelled: true, .. })`，字节照常结算，`forward` 记一条「隧道已停用或删除，连接被强制关闭」的连接日志。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
+- `relay_halves_limited_with_cancel` 返回后写字节数（含每方向限速与半关闭静默兜底）；**失败路径同样结算**——`RelayError` 带回出错前已搬运的字节（RST / 会话中断不能把已传流量记成 0）。隧道停用 / 删除走同一入口的取消令牌：取消命中返回 `Ok(RelayReport { cancelled: true, .. })`，字节照常结算，`forward` 记一条「隧道已停用或删除，连接被强制关闭」的连接日志。字节统一走 `TunnelCounters::add_in/add_out`：同时更新逐隧道计数与进程级累计；`active`/`total` 只在会话取到且流头写成功后才计数，不再把「客户端离线、配额用尽、开流失败」算成连接。
 
 ### 6.5.1 多会话注册表口径（ADR-014）
 
@@ -27,7 +27,7 @@
 ### 6.5.2 本机归属隧道（「服务端自身」）
 
 - **建模**：`clients` 里保留一条 `kind='local'` 的内置行（名称 `server-self`，启动时幂等补齐，部分唯一索引保证只有一行）。隧道的 `client_id` 照常指向它——外键、唯一键、`tunnel_defs`、connlog 与日聚合全都不用改。
-- **数据面**：`TunnelCtx.local` 为真时 `forward` 不走 `registry`，直接 `TcpStream::connect(target)` → 可选 PROXY 前缀 → `relay_limited`；UDP 会话的上游换成本地 connected `UdpSocket`（不再向客户端开流、不分帧）。目标存在 `Arc<RwLock<(host, port)>>` 里，改目标不必重建监听，后续连接立刻走新地址。
+- **数据面**：`TunnelCtx.local` 为真时 `forward` 不走 `registry`，直接 `TcpStream::connect(target)` → 可选 PROXY 前缀 → `relay_halves_limited_with_cancel`；UDP 会话的上游换成本地 connected `UdpSocket`（不再向客户端开流、不分帧）。目标存在 `Arc<RwLock<(host, port)>>` 里，改目标不必重建监听，后续连接立刻走新地址。
 - **同口径的三件事**：健康判定（成功一次 `up`、连续 2 次网络层失败 `down`，阈值与客户端共用 `frl_proto::HEALTH_FAIL_THRESHOLD`，判据共用 `frl_proto::target`）、PROXY 前缀（复用 `StreamHead::proxy_prefix`）、计数（`active`/`total` 仍从「目标连上」开始记）。**UDP 不产生健康证据**：客户端侧对 UDP 也不判定（UDP 没有「连上」这一步，`connect` 只解析地址），本机侧若判定就会出现「本机恒 `up`、远端恒 `unknown`」的分裂，因此 UDP 隧道的健康一律 `unknown`、不做快速拒绝。
 - **不适用**：客户端侧的 `allowed_kinds` 与 `target_allowlist`——本机归属没有客户端配置可依，这类隧道只受服务端侧策略（来源 ACL / 国家名单 / 限速 / accept 速率）约束。创建页与文档必须写明这一点，避免误以为目标白名单也管本机隧道。
 - **管理面约束**：`kind='local'` 的行拒绝改名 / 启停 / 删除 / 重置接入码 / 踢下线 / 写入客户端策略（422）——最后一项尤其重要：策略里的 `target_allowlist` / `allowed_kinds` 对它一条都不生效，允许写入只会让人误以为已生效。要停就停它名下的隧道；`client_count` 与新客户端上限不计入这条行（`WHERE kind='remote'`），`config export` 也不导出它（导入端开库时会自动补一条）。

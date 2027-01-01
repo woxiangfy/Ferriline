@@ -12,7 +12,7 @@
 | B1 | `store` 调 `acl::Acl::parse` / `geo::normalize_list` 做入库校验（`client_policy → security` 为单向依赖，无代码互引） | 抽 `domain` / `policy` 纯逻辑层。**暂缓**：无跨 crate 循环，校验只有一份且被 REST / CLI 共用，收益不抵迁移成本 |
 | B3 | `server` 单二进制 crate 约 3.9 万行，承载管理面 / 控制面 / 数据面 / SDUI | 拆 `frl-core` / `frl-store` 等库 crate。**暂缓**：跨 crate 可见性放大、装配层改动大，等新功能停下再评估 |
 | B5 | `schedule::Handle::heartbeat_at` 无生产消费方，`/metrics` 不输出；看门狗最坏检出延迟约 180s（阈值 120s + 检查 60s） | ① 加指标 `frl_schedule_heartbeat_timestamp_seconds`（改指标契约，需同步 17 / 18 册）；② 删读口；③ 调阈值 / 间隔。**维持现状**，要接指标按 ① 走 |
-| B6 | SDUI 页面间同构 helper 重复：`create_button/create_dialog/create_form`、`enable_chain/disable_chain/delete_chain`、两处私有 `number_field` | 上收 `ui/parts.rs`。**仅在新页或改页时顺手收**，各页 Schema 细节略有差异，单测断言需跟着改 |
+| B6 | SDUI 页面间剩余同构 helper：`enable_chain`（tunnels / clients 两处，结构同只差接口路径）、测试工具 `table_node` / `row_buttons` / `chain` / `create_button(schema)`（约 15 处，`#[cfg(test)]`）；`row_actions_cell` 仅同名、各页业务动作不同。`create_button`（4 页）与 `number_field`（2 页）已上收 `ui/parts.rs` | 剩余仍按**仅在新页或改页时顺手收**：`enable_chain` 暂留本地（endpoints 的启停在行内用 `refreshPage`，勿硬套）；测试工具建议后续建 `pages/test_support.rs` 统一收（tunnel_schedules 的抽屉根路径与页面不同，需参数化或保留本地）；`row_actions_cell` 保持各页本地，不上收 |
 | B9 | 剩余 19 个依赖仍内联版本（`quinn` / `yamux` / `sqlx` / `axum` / `windows-*` 等） | 迁到 `[workspace.dependencies]`。**不动**：均只有一个使用方，无版本漂移，出现第二使用方再迁 |
 | B10 | 设计文档 `01-architecture.md` 保留当时的「约 40 行 shell」「锁 1.9.4」描述 | **保持原文**（不篡改设计史；AGENTS.md 与 16 册已作为现状入口） |
 | C3 | `admin/*.rs`（10 个）与 `client/session/*.rs` 子模块统一 `use super::*;`，隐式依赖父模块全部导入 | **旧文件不动**；新文件写显式导入，避免父模块 import 变动产生隐形耦合 |

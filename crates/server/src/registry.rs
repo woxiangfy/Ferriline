@@ -31,9 +31,6 @@ pub enum Selection {
 }
 
 impl Selection {
-    /// 设置项键名（`PATCH /api/settings` 可改，热生效）
-    pub const KEY: &str = "data_plane";
-
     /// 解析设置值：未知值一律退回默认主备（宁可保守，不要因为写错一个词就乱选路）
     pub fn parse(text: Option<&str>) -> Self {
         match text.map(str::trim) {

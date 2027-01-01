@@ -1,3 +1,5 @@
+// 双端副本：crates/server/build.rs 与 crates/client/build.rs 必须逐字一致（由 frl-service 单测校验）。
+// 改注入逻辑必须两处同改；出现第三个使用方或注入逻辑需实质扩展时，再抽 build-dependency crate。
 //! 把 git 短 commit 编进 `--version`：发布现场能直接对上「这个二进制来自哪次提交」。
 //!
 //! 优先读构建环境变量 `FRL_GIT_COMMIT`（源码包 / 容器构建可显式传入），否则在源码目录

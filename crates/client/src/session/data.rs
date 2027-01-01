@@ -227,7 +227,7 @@ pub(super) async fn handle_tcp_stream(
             .context("写入 PROXY 协议头失败")?;
     }
 
-    // `relay(a, b)` 返回 a→b / b→a：a=会话流、b=内网目标。
+    // `relay_halves` 返回 a→b / b→a：a=会话流、b=内网目标。
     // `a_to_b` 是「服务端 → 目标」（用户上传），与字节方向口径保持一致。
     // 它比 `copy_bidirectional` 多一层兜底：一侧半关闭后另一侧静默超时，
     // 由我们主动收尾，不让连接永久挂住。
@@ -266,7 +266,7 @@ pub(super) async fn handle_tcp_stream(
             "半关闭后对端静默超时，数据流已强制收尾"
         );
     }
-    // `relay` 已在两个方向结束时各自半关闭过两侧，这里不再重复调用：
+    // `relay_halves` 已在两个方向结束时各自半关闭过两侧，这里不再重复调用：
     // 直接 drop 未关闭的流会被 yamux 以 RST 收掉（`on_drop_stream` 的
     // `State::Open` 分支），服务端可能因此拿不到干净 EOF。
     copied.context("双向转发失败")?;

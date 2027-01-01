@@ -2,8 +2,42 @@
 
 use super::*;
 
-/// 每客户端每传输族会话上限的全局设置键（握手直读 DB，不缓存）
-pub const MAX_SESSIONS_KEY: &str = "max_sessions_per_client";
+/// `settings` 表键名的唯一真源
+///
+/// 读写、白名单与校验都引用这里的常量：字面量拼错时 `Store::setting` 只会安静地返回
+/// `None`（读侧回落默认），`validate_setting_value` 的分支则落进 `_ => {}` 静默失效。
+/// 测试与 UI 表单里的字面量仍保留原样，作为对外契约钉子，防止重命名悄悄破坏兼容。
+pub mod keys {
+    // —— 可人工修改（[`super::SETTING_KEYS`] 白名单）——
+    pub const PUBLIC_HOST: &str = "public_host";
+    pub const PORT_RANGE_START: &str = "port_range_start";
+    pub const PORT_RANGE_END: &str = "port_range_end";
+    pub const PORT_RANGE_RESERVED: &str = "port_range_reserved";
+    pub const LOG_RETENTION_DAYS: &str = "log_retention_days";
+    pub const LOG_MAX_ROWS: &str = "log_max_rows";
+    pub const LOG_DENIED_CONNECTIONS: &str = "log_denied_connections";
+    pub const TRAFFIC_MINUTE_DAYS: &str = "traffic_minute_days";
+    pub const TRAFFIC_HOUR_DAYS: &str = "traffic_hour_days";
+    pub const TRAFFIC_DAY_DAYS: &str = "traffic_day_days";
+    pub const UDP_SESSION_IDLE_SECS: &str = "udp_session_idle_secs";
+    pub const MAX_UDP_SESSIONS_PER_TUNNEL: &str = "max_udp_sessions_per_tunnel";
+    pub const ADMIN_USERNAME: &str = "admin_username";
+    pub const DATA_PLANE: &str = "data_plane";
+    /// 隧道定时开关全局暂停：`0` 暂停（默认，升级后定时不跑）/ `1` 运行（17 册拍板 D6）
+    ///
+    /// 暂停只停调度器，不改任何隧道当前状态；暂停期间每轮把到期规则的 `next_run_at`
+    /// 滚动重算到未来（**不执行**），所以恢复时库里没有任何 overdue 规则——错过的
+    /// 执行天然不补（拍板 D3），也不需要额外的「恢复」过渡逻辑。
+    pub const TUNNEL_SCHEDULE_ENABLED: &str = "tunnel_schedule_enabled";
+    /// 每客户端每传输族会话上限（1..=16；未设置取 min(CPU 核数, 8)；握手直读 DB，不缓存）
+    pub const MAX_SESSIONS_PER_CLIENT: &str = "max_sessions_per_client";
+
+    // —— 程序内部写入（不进白名单）——
+    pub const BRIDGE_PATH: &str = "bridge_path";
+    pub const CONFIG_REVISION: &str = "config_revision";
+    pub const ADMIN_PASSWORD_HASH: &str = "admin_password_hash";
+    pub const ADMIN_SESSION_TTL_HOURS: &str = "admin_session_ttl_hours";
+}
 
 /// 允许人工修改的设置项白名单（管理面与 CLI 共用同一份）
 ///
@@ -11,28 +45,28 @@ pub const MAX_SESSIONS_KEY: &str = "max_sessions_per_client";
 /// 写入，不经由设置页 / `frl setting` 修改。这份清单必须只有一处：UI 能改、CLI 不能改
 /// （或反过来）会让「页面上有的设置 CLI 说没有」变成谜。
 pub const SETTING_KEYS: [&str; 16] = [
-    "public_host",
-    "port_range_start",
-    "port_range_end",
-    "port_range_reserved",
-    "log_retention_days",
+    keys::PUBLIC_HOST,
+    keys::PORT_RANGE_START,
+    keys::PORT_RANGE_END,
+    keys::PORT_RANGE_RESERVED,
+    keys::LOG_RETENTION_DAYS,
     // 0 表示不限制；与保留期一起构成存储硬边界
-    "log_max_rows",
+    keys::LOG_MAX_ROWS,
     // 被闸门拒绝的连接是否入表（0 关 / 1 开；隧道级另有 log_denied 三态覆盖）
-    "log_denied_connections",
-    "traffic_minute_days",
-    "traffic_hour_days",
+    keys::LOG_DENIED_CONNECTIONS,
+    keys::TRAFFIC_MINUTE_DAYS,
+    keys::TRAFFIC_HOUR_DAYS,
     // 日层保留期：日层是跨月/同比口径的唯一来源，不清会无限增长（默认 400 天）
-    "traffic_day_days",
-    "udp_session_idle_secs",
-    "max_udp_sessions_per_tunnel",
-    "admin_username",
+    keys::TRAFFIC_DAY_DAYS,
+    keys::UDP_SESSION_IDLE_SECS,
+    keys::MAX_UDP_SESSIONS_PER_TUNNEL,
+    keys::ADMIN_USERNAME,
     // 数据面选路：`primary_backup`（默认）| `round_robin`
-    "data_plane",
+    keys::DATA_PLANE,
     // 隧道定时开关全局暂停（0 暂停=默认 / 1 运行；17 册拍板 D6）
-    "tunnel_schedule_enabled",
+    keys::TUNNEL_SCHEDULE_ENABLED,
     // 每客户端每传输族会话上限（1..=16；未设置取 min(CPU 核数, 8)）
-    MAX_SESSIONS_KEY,
+    keys::MAX_SESSIONS_PER_CLIENT,
 ];
 
 /// 该键是否允许人工修改
@@ -86,7 +120,7 @@ pub fn validate_setting_value(key: &str, value: &str) -> std::result::Result<(),
             .map_err(|_| format!("{key} 非法: {value}"))
     };
     match key {
-        "port_range_start" | "port_range_end" => {
+        keys::PORT_RANGE_START | keys::PORT_RANGE_END => {
             let port: u16 = value
                 .trim()
                 .parse()
@@ -95,58 +129,54 @@ pub fn validate_setting_value(key: &str, value: &str) -> std::result::Result<(),
                 return Err(format!("{key} 不能为 0"));
             }
         }
-        "log_retention_days" => {
+        keys::LOG_RETENTION_DAYS => {
             let days = int(key)?;
             if !(1..=3650).contains(&days) {
-                return Err("log_retention_days 必须在 1..=3650".to_string());
+                return Err(format!("{key} 必须在 1..=3650"));
             }
         }
-        "traffic_minute_days" | "traffic_hour_days" | "traffic_day_days" => {
+        keys::TRAFFIC_MINUTE_DAYS | keys::TRAFFIC_HOUR_DAYS | keys::TRAFFIC_DAY_DAYS => {
             let days = int(key)?;
             if !(1..=3_650).contains(&days) {
                 return Err(format!("{key} 必须在 1..=3650 天"));
             }
         }
-        "log_max_rows" => {
+        keys::LOG_MAX_ROWS => {
             let rows = int(key)?;
             if !(0..=100_000_000).contains(&rows) {
-                return Err("log_max_rows 必须在 0..=100000000（0 表示不限制）".to_string());
+                return Err(format!("{key} 必须在 0..=100000000（0 表示不限制）"));
             }
         }
-        "udp_session_idle_secs" => {
+        keys::UDP_SESSION_IDLE_SECS => {
             let secs = int(key)?;
             if !(1..=3600).contains(&secs) {
-                return Err("udp_session_idle_secs 必须在 1..=3600".to_string());
+                return Err(format!("{key} 必须在 1..=3600"));
             }
         }
-        "max_udp_sessions_per_tunnel" => {
+        keys::MAX_UDP_SESSIONS_PER_TUNNEL => {
             let limit = int(key)?;
             if !(1..=65_535).contains(&limit) {
-                return Err("max_udp_sessions_per_tunnel 必须在 1..=65535".to_string());
+                return Err(format!("{key} 必须在 1..=65535"));
             }
         }
-        "max_sessions_per_client" if parse_max_sessions(value).is_none() => {
+        keys::MAX_SESSIONS_PER_CLIENT if parse_max_sessions(value).is_none() => {
             return Err(format!(
-                "max_sessions_per_client 必须在 1..={} 的整数: {value}",
+                "{key} 必须在 1..={} 的整数: {value}",
                 frl_proto::msg::MAX_SESSIONS_PER_FAMILY
             ));
         }
-        "data_plane" if !matches!(value, "primary_backup" | "round_robin") => {
+        keys::DATA_PLANE if !matches!(value, "primary_backup" | "round_robin") => {
             return Err(format!(
-                "data_plane 取值非法: {value}（可选 primary_backup / round_robin）"
+                "{key} 取值非法: {value}（可选 primary_backup / round_robin）"
             ));
         }
         // 只认 0/1：写入其它值时数据面与 UI 都只能靠猜（隧道级 log_denied 同理）
-        "log_denied_connections" if !matches!(value, "0" | "1") => {
-            return Err(format!(
-                "log_denied_connections 取值非法: {value}（可选 0 关闭 / 1 开启）"
-            ));
+        keys::LOG_DENIED_CONNECTIONS if !matches!(value, "0" | "1") => {
+            return Err(format!("{key} 取值非法: {value}（可选 0 关闭 / 1 开启）"));
         }
         // 定时开关全局暂停：同样只认 0/1，0 = 暂停（默认）/ 1 = 运行（17 册拍板 D6）
-        "tunnel_schedule_enabled" if !matches!(value, "0" | "1") => {
-            return Err(format!(
-                "tunnel_schedule_enabled 取值非法: {value}（可选 0 暂停 / 1 运行）"
-            ));
+        keys::TUNNEL_SCHEDULE_ENABLED if !matches!(value, "0" | "1") => {
+            return Err(format!("{key} 取值非法: {value}（可选 0 暂停 / 1 运行）"));
         }
         _ => {}
     }
@@ -180,7 +210,7 @@ impl Store {
     /// 只读 DB 设置，缺省退回 loopback；空串 / 纯空白按未设置处理。
     /// 不读任何环境变量：它是普通设置项，来源只能是 DB，快照 / 回滚 / 导出才看得到真实值。
     pub async fn public_host(&self) -> Result<String> {
-        if let Some(host) = self.setting("public_host").await? {
+        if let Some(host) = self.setting(keys::PUBLIC_HOST).await? {
             let host = host.trim();
             if !host.is_empty() {
                 return Ok(host.to_string());
@@ -201,12 +231,12 @@ impl Store {
     ///
     /// 不缓存：管理面 / `frl setting set` 改完下一次握手即生效，不需要跨进程失效通知。
     pub async fn max_sessions_per_client(&self) -> Result<u8> {
-        let stored = self.setting(MAX_SESSIONS_KEY).await?;
+        let stored = self.setting(keys::MAX_SESSIONS_PER_CLIENT).await?;
         if let Some(text) = stored.as_deref()
             && parse_max_sessions(text).is_none()
         {
             tracing::warn!(
-                key = MAX_SESSIONS_KEY,
+                key = keys::MAX_SESSIONS_PER_CLIENT,
                 value = %text,
                 "设置值非法，按默认上限处理"
             );
@@ -217,7 +247,7 @@ impl Store {
     /// 当前配置版本号（未写入过按 0 处理）
     pub async fn config_revision(&self) -> Result<i64> {
         Ok(self
-            .setting("config_revision")
+            .setting(keys::CONFIG_REVISION)
             .await?
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0))
@@ -297,13 +327,11 @@ mod tests {
     /// 上限设置项：只接受 1..=16 的整数（拒绝 0 / 17 / 空串 / 非数字）
     #[test]
     fn max_sessions_setting_validation_and_defaults() {
-        use super::{
-            MAX_SESSIONS_KEY, max_sessions_default_for, max_sessions_effective, parse_max_sessions,
-        };
+        use super::{max_sessions_default_for, max_sessions_effective, parse_max_sessions};
         for ok in ["1", "3", "8", "10", "16", " 12 "] {
             assert!(parse_max_sessions(ok).is_some(), "{ok:?} 应被接受");
             assert!(
-                super::validate_setting_value(MAX_SESSIONS_KEY, ok).is_ok(),
+                super::validate_setting_value("max_sessions_per_client", ok).is_ok(),
                 "{ok:?} 应被接受"
             );
         }
@@ -319,7 +347,7 @@ mod tests {
         ] {
             assert!(parse_max_sessions(bad).is_none(), "{bad:?} 应被拒绝");
             assert!(
-                super::validate_setting_value(MAX_SESSIONS_KEY, bad).is_err(),
+                super::validate_setting_value("max_sessions_per_client", bad).is_err(),
                 "{bad:?} 应被拒绝"
             );
         }
@@ -342,7 +370,7 @@ mod tests {
             super::max_sessions_default()
         );
         assert_eq!(max_sessions_effective(None), super::max_sessions_default());
-        assert!(super::is_editable_setting(MAX_SESSIONS_KEY));
+        assert!(super::is_editable_setting("max_sessions_per_client"));
     }
 
     /// 握手直读 DB：未设置取默认、显式值生效、改值下一次读取即变、坏值回落默认
@@ -361,11 +389,20 @@ mod tests {
             store.max_sessions_per_client().await.unwrap(),
             super::max_sessions_default()
         );
-        store.set_setting(MAX_SESSIONS_KEY, "10").await.unwrap();
+        store
+            .set_setting("max_sessions_per_client", "10")
+            .await
+            .unwrap();
         assert_eq!(store.max_sessions_per_client().await.unwrap(), 10);
-        store.set_setting(MAX_SESSIONS_KEY, "3").await.unwrap();
+        store
+            .set_setting("max_sessions_per_client", "3")
+            .await
+            .unwrap();
         assert_eq!(store.max_sessions_per_client().await.unwrap(), 3);
-        store.set_setting(MAX_SESSIONS_KEY, "99").await.unwrap();
+        store
+            .set_setting("max_sessions_per_client", "99")
+            .await
+            .unwrap();
         assert_eq!(
             store.max_sessions_per_client().await.unwrap(),
             super::max_sessions_default(),
@@ -373,5 +410,71 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 各校验分支的取值边界与拒绝口径（枚举与区间由 `validate_setting_value` 单点裁决）
+    #[test]
+    fn validated_keys_enforce_range_and_enum() {
+        fn check(key: &str, ok: &[&str], bad: &[&str]) {
+            for value in ok {
+                assert!(
+                    super::validate_setting_value(key, value).is_ok(),
+                    "{key}={value:?} 应通过"
+                );
+            }
+            for value in bad {
+                assert!(
+                    super::validate_setting_value(key, value).is_err(),
+                    "{key}={value:?} 应拒绝"
+                );
+            }
+        }
+        for key in ["port_range_start", "port_range_end"] {
+            check(
+                key,
+                &["1", "10000", "65535"],
+                &["0", "65536", "", "abc", "-1"],
+            );
+        }
+        check(
+            "log_retention_days",
+            &["1", "30", "3650"],
+            &["0", "3651", "", "abc", "-1"],
+        );
+        check(
+            "log_max_rows",
+            &["0", "2000000", "100000000"],
+            &["-1", "100000001", "", "abc"],
+        );
+        for key in [
+            "traffic_minute_days",
+            "traffic_hour_days",
+            "traffic_day_days",
+        ] {
+            check(key, &["1", "60", "3650"], &["0", "3651", "", "abc", "-5"]);
+        }
+        check(
+            "udp_session_idle_secs",
+            &["1", "60", "3600"],
+            &["0", "3601", "", "abc"],
+        );
+        check(
+            "max_udp_sessions_per_tunnel",
+            &["1", "8192", "65535"],
+            &["0", "65536", "", "abc"],
+        );
+        check(
+            "data_plane",
+            &["primary_backup", "round_robin"],
+            &["", "round-robin", "roundrobin", "unknown"],
+        );
+    }
+
+    /// 受保护设置项（快照回滚不可覆盖）不得出现在可编辑白名单里
+    #[test]
+    fn protected_settings_are_not_editable() {
+        for key in crate::store::PROTECTED_SETTINGS {
+            assert!(!super::is_editable_setting(key), "{key} 不应可人工修改");
+        }
     }
 }

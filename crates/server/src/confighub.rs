@@ -14,6 +14,10 @@ use crate::security::Security;
 use crate::store::Store;
 
 /// 配置版本号 + 快照构造 + 推送
+///
+/// 本体无内存状态：版本号落库、快照每次现查现拼，clone 共享同一
+/// store / registry / security，因此多处各自 `new` 等价。
+/// 若将来引入缓存、订阅者等内态，必须改为 `main.rs` 构造单实例后注入两处。
 #[derive(Clone)]
 pub struct ConfigHub {
     store: Store,

@@ -47,6 +47,7 @@ use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::stats::StatsHub;
 use crate::store::Store;
+use crate::store::settings::keys;
 
 /// 优雅退出时等待会话收尾的上限
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -226,10 +227,7 @@ async fn run_server(
     let ready = Arc::new(AtomicBool::new(false));
     // 数据面选路策略进 DB（ADR-014 第 4 条）：默认主备，管理面改完热生效
     let registry = Registry::new().with_selection(crate::registry::Selection::parse(
-        store
-            .setting(crate::registry::Selection::KEY)
-            .await?
-            .as_deref(),
+        store.setting(keys::DATA_PLANE).await?.as_deref(),
     ));
     tracing::info!(
         data_plane = registry.selection().as_str(),
@@ -289,11 +287,11 @@ async fn run_server(
 
     // 管理面认证：会话 TTL 与登录名都以 DB 设置项为准
     let ttl_hours = store
-        .setting_i64("admin_session_ttl_hours", 12)
+        .setting_i64(keys::ADMIN_SESSION_TTL_HOURS, 12)
         .await?
         .clamp(1, 720);
     let admin_user = store
-        .setting("admin_username")
+        .setting(keys::ADMIN_USERNAME)
         .await?
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "admin".to_string());
@@ -301,7 +299,7 @@ async fn run_server(
         ttl_hours as u64 * 3600,
     )));
     let password_set = store
-        .setting("admin_password_hash")
+        .setting(keys::ADMIN_PASSWORD_HASH)
         .await?
         .is_some_and(|hash| !hash.trim().is_empty());
     if !password_set {

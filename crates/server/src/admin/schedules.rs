@@ -10,7 +10,6 @@
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
-use chrono::{DateTime, Local, SecondsFormat};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -26,8 +25,14 @@ const PREVIEW_RUNS: usize = 3;
 /// 展示的短格式（服务器本地时区，与 D2「cron 一律按服务器时区解释」同一口径）。
 pub(super) fn schedule_json(row: &crate::store::ScheduleRow, now: i64) -> Value {
     let runs = crate::store::schedule_next_runs(&row.cron, PREVIEW_RUNS);
-    let next_runs: Vec<String> = runs.iter().map(|ms| iso_local(*ms)).collect();
-    let next_runs_text: Vec<String> = runs.iter().map(|ms| short_local(*ms)).collect();
+    let next_runs: Vec<String> = runs
+        .iter()
+        .map(|ms| crate::timefmt::local_iso_ms(*ms))
+        .collect();
+    let next_runs_text: Vec<String> = runs
+        .iter()
+        .map(|ms| crate::timefmt::local_short_ms(*ms))
+        .collect();
     json!({
         "id": row.id,
         "tunnel_id": row.tunnel_id,
@@ -43,23 +48,6 @@ pub(super) fn schedule_json(row: &crate::store::ScheduleRow, now: i64) -> Value 
         "next_runs": next_runs,
         "next_runs_text": next_runs_text,
     })
-}
-
-/// UTC 毫秒 → 本地时区 ISO（带偏移）
-fn iso_local(ms: i64) -> String {
-    DateTime::from_timestamp_millis(ms)
-        .unwrap_or_else(chrono::Utc::now)
-        .with_timezone(&Local)
-        .to_rfc3339_opts(SecondsFormat::Secs, false)
-}
-
-/// UTC 毫秒 → 本地时区短格式（`MM-DD HH:MM`），抽屉里的「接下来」一列直接用
-fn short_local(ms: i64) -> String {
-    DateTime::from_timestamp_millis(ms)
-        .unwrap_or_else(chrono::Utc::now)
-        .with_timezone(&Local)
-        .format("%m-%d %H:%M")
-        .to_string()
 }
 
 #[derive(Debug, Deserialize)]

@@ -110,7 +110,7 @@ struct TunnelCtx {
 2. 策略 `primary-first`（默认）：取 `role=primary` 的在线成员；不在线则按 `weight` 降序取第一个在线 standby。
 3. 策略 `weighted`：平滑加权轮询（Nginx SWRR），跳过不可用成员。
 4. 全不可用：**立即断开**，不进队列、不重试（对用户表现为「秒失败」，符合第一梯队健康检查的语义）。
-5. 选中后：`session_of(member.client_id)` → 写 `StreamHead::new(member.tunnel_id, Tcp)` → `relay_limited`。
+5. 选中后：`session_of(member.client_id)` → 写 `StreamHead::new(member.tunnel_id, Tcp)` → `relay_halves_limited_with_cancel`。
    统计记到**组成员**上，组级指标是成员的求和（UI 折叠展示）。
 
 **回切（failback）**：默认**关闭**。开启后需要连续 `failback_secs`（默认 60s）primary 在线

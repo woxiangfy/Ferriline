@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use anyhow::{Result, bail};
 
 use crate::store::Store;
+use crate::store::settings::keys;
 
 /// 区间默认起点
 pub const DEFAULT_RANGE_START: u16 = 10_000;
@@ -39,18 +40,20 @@ impl PortRange {
     /// 从设置项读取（`port_range_start` / `port_range_end` / `port_range_reserved`）
     pub async fn load(store: &Store) -> Result<Self> {
         let start = store
-            .setting_i64("port_range_start", DEFAULT_RANGE_START as i64)
+            .setting_i64(keys::PORT_RANGE_START, DEFAULT_RANGE_START as i64)
             .await?;
         let end = store
-            .setting_i64("port_range_end", DEFAULT_RANGE_END as i64)
+            .setting_i64(keys::PORT_RANGE_END, DEFAULT_RANGE_END as i64)
             .await?;
-        let start = u16::try_from(start).map_err(|_| anyhow::anyhow!("port_range_start 非法"))?;
-        let end = u16::try_from(end).map_err(|_| anyhow::anyhow!("port_range_end 非法"))?;
+        let start =
+            u16::try_from(start).map_err(|_| anyhow::anyhow!("{} 非法", keys::PORT_RANGE_START))?;
+        let end =
+            u16::try_from(end).map_err(|_| anyhow::anyhow!("{} 非法", keys::PORT_RANGE_END))?;
         if start == 0 || start > end {
             bail!("端口区间非法: {start}-{end}（要求 0 < start <= end）");
         }
         let mut reserved = HashSet::new();
-        if let Some(text) = store.setting("port_range_reserved").await? {
+        if let Some(text) = store.setting(keys::PORT_RANGE_RESERVED).await? {
             for item in text.split(',') {
                 let item = item.trim();
                 if item.is_empty() {

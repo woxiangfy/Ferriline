@@ -118,22 +118,13 @@ pub fn parse_pin(pin: &str) -> Result<[u8; 32], InviteError> {
 
 /// 生成 `sha256:<hex>` 形式的 SPKI 指纹
 pub fn format_pin(digest: &[u8; 32]) -> String {
-    let mut text = String::with_capacity(7 + 64);
-    text.push_str("sha256:");
-    for byte in digest {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    format!("sha256:{}", crate::hex::encode(digest))
 }
 
 /// token 的十六进制 SHA-256（数据库只存该值）
 pub fn token_hash_hex(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
-    let mut text = String::with_capacity(64);
-    for byte in digest {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    crate::hex::encode(&digest[..])
 }
 
 /// 接入码错误

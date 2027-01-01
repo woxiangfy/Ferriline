@@ -191,20 +191,11 @@ pub(super) async fn set_tunnel_acl(
     // 只填来源名单四个字段：其余字段为 None，来源校验与写入复用 `patch_tunnel` 的
     // 事务内合并校验与单条 UPDATE（不会顺手改动目标、端口、启停或限速）
     let patch = TunnelPatch {
-        name: None,
-        public_port: None,
-        target_host: None,
-        target_port: None,
-        enabled: None,
         allow_cidrs: Some(&fields.allow_cidrs),
         deny_cidrs: Some(&fields.deny_cidrs),
         allow_countries: Some(&fields.allow_countries),
         deny_countries: Some(&fields.deny_countries),
-        rate_kbps: None,
-        max_conns: None,
-        log_denied: None,
-        proxy_proto: None,
-        protocol: None,
+        ..Default::default()
     };
     let updated = state.writer.update(&state.store, id, patch).await;
     // 事务内写入：Err 时整体回滚、Ok(false) 是隧道不存在，均无需唤醒对齐
@@ -245,20 +236,8 @@ async fn set_tunnel_state(
     }
     let actor = principal.actor();
     let patch = TunnelPatch {
-        name: None,
-        public_port: None,
-        target_host: None,
-        target_port: None,
         enabled: Some(enabled),
-        allow_cidrs: None,
-        deny_cidrs: None,
-        allow_countries: None,
-        deny_countries: None,
-        rate_kbps: None,
-        max_conns: None,
-        log_denied: None,
-        proxy_proto: None,
-        protocol: None,
+        ..Default::default()
     };
     let updated = state.writer.update(&state.store, id, patch).await;
     // 事务内写入：Err 时整体回滚、Ok(false) 是隧道不存在，均无需唤醒对齐

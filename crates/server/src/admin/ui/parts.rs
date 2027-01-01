@@ -285,6 +285,17 @@ pub fn chain_button(text_expr: &str, chain: Value) -> Node {
         .on("click", json!({ "actions": chain }))
 }
 
+/// 表格工具栏的「新建」按钮：图标 + 弹窗
+///
+/// 新建入口统一在表格工具栏（页头只留页面级动作），动作链里只有打开弹窗一步；
+/// 各页差异只有文案、弹窗内容与 `testId`，所以收在这里。
+pub fn create_button(text: &str, dialog: Value, test_id: &str) -> Node {
+    chain_button(text, json!([dialog]))
+        .prop("prependIcon", "mdi-plus")
+        .prop("size", "small")
+        .test_id(test_id)
+}
+
 /// 行操作按钮：小号文字按钮，一排放在表格最右列
 ///
 /// `chain` 是动作链数组，写在 `onEvent.click.actions` 里——`action` 只收单个动作对象
@@ -461,6 +472,27 @@ pub fn half(node: Node) -> Node {
     node.prop("span", 1)
 }
 
+/// 非负整数输入（表单栅格里的半宽字段）
+///
+/// 用 `input-text` + `type=number` 而不是 `number` 组件：字符串进出，避免 `number`
+/// 组件把空初值当 `0` 提交；服务端归一化是唯一裁决者。字段规则挡掉负数与非数字。
+/// 需要输入框占位文案的页面在返回值上自行 `.prop("placeholder", …)`。
+pub fn number_field(name: &str, label: &str, hint: &str) -> Node {
+    half(
+        Node::new("input-text")
+            .prop("name", name)
+            .prop("label", label)
+            .prop("type", "number")
+            .prop("hint", hint)
+            .prop(
+                "rules",
+                json!({
+                    "pattern": { "pattern": "^[0-9]*$", "full": true, "message": "只能填非负整数" },
+                }),
+            ),
+    )
+}
+
 /// 关闭当前图层的动作
 pub fn close() -> Value {
     json!({ "type": "close" })
@@ -593,6 +625,34 @@ mod tests {
         let actions = row_actions(vec![Node::new("button")]).build();
         assert_eq!(actions["props"]["noMargin"], true);
         assert!(actions.get("style").is_none());
+    }
+
+    #[test]
+    fn create_button_opens_dialog_from_on_event() {
+        let button = create_button(
+            "新建测试",
+            json!({ "type": "dialog", "props": { "title": "新建" } }),
+            "demo-create",
+        )
+        .build();
+        assert_eq!(button["props"]["text"], "新建测试");
+        assert_eq!(button["props"]["prependIcon"], "mdi-plus");
+        assert_eq!(button["props"]["size"], "small");
+        assert_eq!(button["testId"], "demo-create");
+        // 动作链走 onEvent（节点级 action 只收单个动作对象）
+        assert_eq!(button["onEvent"]["click"]["actions"][0]["type"], "dialog");
+        assert!(button["action"].is_null());
+    }
+
+    #[test]
+    fn number_field_is_half_width_nonneg_text_input() {
+        let field = number_field("max_clients", "客户端总数", "1–100000").build();
+        assert_eq!(field["type"], "input-text");
+        assert_eq!(field["props"]["type"], "number");
+        assert_eq!(field["props"]["name"], "max_clients");
+        assert_eq!(field["props"]["hint"], "1–100000");
+        assert_eq!(field["props"]["span"], 1);
+        assert_eq!(field["props"]["rules"]["pattern"]["pattern"], "^[0-9]*$");
     }
 
     #[test]

@@ -18,14 +18,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics;
+use crate::store::settings::keys;
 use crate::store::{self, FireOutcome, ScheduleAction, Store};
-
-/// 全局暂停开关（设置项）：`0` 暂停（默认，升级后定时不跑）/ `1` 运行
-///
-/// 暂停只停调度器，不改任何隧道当前状态；暂停期间每轮把到期规则的 `next_run_at`
-/// 滚动重算到未来（**不执行**），所以恢复时库里没有任何 overdue 规则——错过的
-/// 执行天然不补（拍板 D3），也不需要额外的「恢复」过渡逻辑。
-pub const PAUSE_SETTING_KEY: &str = "tunnel_schedule_enabled";
 
 /// 兜底睡眠上限：规则 CRUD 来自其它进程（CLI 改库）时最迟这个时间被发现
 const MAX_NAP_MS: i64 = 30_000;
@@ -113,7 +107,7 @@ impl Scheduler {
             );
         }
         tracing::info!(
-            pause_key = PAUSE_SETTING_KEY,
+            pause_key = keys::TUNNEL_SCHEDULE_ENABLED,
             "定时调度器已启动（全局开关默认 0 = 暂停，设置页可开启）"
         );
         // runner 的生命周期整体交给看门狗：首次启动与心跳超时后的重建走同一条路径，
@@ -178,7 +172,7 @@ async fn run(
 async fn tick(store: &Store, tunnels: &Arc<crate::tunnel::Supervisor>) -> anyhow::Result<()> {
     // 全局暂停（默认 0）：不执行任何动作；每轮把到期规则滚动重算到未来——恢复时
     // 库里没有 overdue 规则，「错过不补」（拍板 D3）不需要单独的恢复路径
-    if store.setting_i64(PAUSE_SETTING_KEY, 0).await? == 0 {
+    if store.setting_i64(keys::TUNNEL_SCHEDULE_ENABLED, 0).await? == 0 {
         let skipped = store.skip_overdue(store::now_ms()).await?;
         if skipped > 0 {
             tracing::debug!(skipped, "全局暂停：到期规则已滚动重算（不执行）");
@@ -391,7 +385,10 @@ mod tests {
             )
             .await
             .unwrap();
-        store.set_setting(PAUSE_SETTING_KEY, "1").await.unwrap();
+        store
+            .set_setting("tunnel_schedule_enabled", "1")
+            .await
+            .unwrap();
         let supervisor = test_supervisor(&store, &dir).await;
 
         // 让审计写入失败：本轮两条规则的动作都必须生效

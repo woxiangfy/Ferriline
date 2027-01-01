@@ -517,7 +517,7 @@ mod clients;
 mod endpoints;
 mod logs;
 mod schedules;
-mod settings;
+pub mod settings;
 mod snapshots;
 mod traffic;
 mod tunnels;
@@ -529,8 +529,8 @@ pub use schedules::{
     FireOutcome, ScheduleAction, SchedulePatch, ScheduleRow, ScheduleSpec, schedule_next_runs,
 };
 pub use settings::{
-    MAX_SESSIONS_KEY, SETTING_KEYS, is_editable_setting, max_sessions_default,
-    max_sessions_effective, validate_setting_value,
+    SETTING_KEYS, is_editable_setting, max_sessions_default, max_sessions_effective,
+    validate_setting_value,
 };
 pub use snapshots::{PROTECTED_SETTINGS, SNAPSHOT_KEEP, SNAPSHOT_RETENTION_DAYS};
 pub use traffic::{TrafficDelta, TrafficPoint, TrafficTier, floor_to as traffic_floor};

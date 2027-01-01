@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::store::settings::keys;
 use crate::store::{Store, TrafficDelta, TrafficTier, now_ms};
 use crate::tunnel::Supervisor;
 
@@ -142,17 +143,17 @@ impl Sampler {
 /// 清理三档过期桶；返回是否有行被删除（checkpoint 由调用方统一执行）
 pub(crate) async fn prune_expired(store: &Store) -> bool {
     let minute_days = store
-        .setting_i64("traffic_minute_days", MINUTE_RETENTION_DAYS)
+        .setting_i64(keys::TRAFFIC_MINUTE_DAYS, MINUTE_RETENTION_DAYS)
         .await
         .unwrap_or(MINUTE_RETENTION_DAYS)
         .clamp(1, 3_650);
     let hour_days = store
-        .setting_i64("traffic_hour_days", HOUR_RETENTION_DAYS)
+        .setting_i64(keys::TRAFFIC_HOUR_DAYS, HOUR_RETENTION_DAYS)
         .await
         .unwrap_or(HOUR_RETENTION_DAYS)
         .clamp(1, 3_650);
     let day_days = store
-        .setting_i64("traffic_day_days", DAY_RETENTION_DAYS)
+        .setting_i64(keys::TRAFFIC_DAY_DAYS, DAY_RETENTION_DAYS)
         .await
         .unwrap_or(DAY_RETENTION_DAYS)
         .clamp(1, 3_650);

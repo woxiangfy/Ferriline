@@ -2,8 +2,9 @@
 //!
 //! 按 DB 中的隧道定义绑定公网端口（SNI 隧道按域名共享端口，见 [`sni`]）；每条公网
 //! 连接在客户端会话上开一条独立流，先写 6 字节流头 `[tunnel_id][kind][flags]`（yamux 惰性
-//! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay()`] 双向转发并结算字节数
-//! （比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见 `relay` 模块文档）。
+//! 建流，不写就永远不发出 SYN），再 [`frl_transport::relay_halves_limited_with_cancel`]
+//! 双向转发并结算字节数（比 `copy_bidirectional` 多一层「半关闭后静默超时」兜底，见
+//! `relay` 模块文档）。
 //!
 //! supervisor 以「事件通知 + 15s 兜底轮询」对齐 DB：管理面写完库后调用
 //! [`Supervisor::notify`]，变更在毫秒级生效；轮询只是兜底（外部直接改库、漏通知），
@@ -28,6 +29,7 @@ use crate::confighub::ConfigHub;
 use crate::connlog::ConnLogger;
 use crate::registry::Registry;
 use crate::security::Security;
+use crate::store::settings::keys;
 use crate::store::{Store, TunnelRow};
 
 /// 没有操作者信息时写进快照的 actor（轮询收敛、外部直接改库都走这条）
@@ -372,7 +374,11 @@ impl Supervisor {
         // 下一次无关的系统对齐上，让快照记错人。
         let actor = self.take_actor();
         // 拒绝连接入表的全局开关：整轮只读一次，别放进 per-tunnel 循环
-        let denied_global = self.store.setting_i64("log_denied_connections", 0).await? > 0;
+        let denied_global = self
+            .store
+            .setting_i64(keys::LOG_DENIED_CONNECTIONS, 0)
+            .await?
+            > 0;
         let rows = self.store.tunnels().await?;
         let clients = self.store.clients().await?;
         let names: HashMap<i64, ClientMeta> = clients
@@ -515,12 +521,15 @@ impl Supervisor {
                     Ok(socket) => {
                         let max_sessions = self
                             .store
-                            .setting_i64("max_udp_sessions_per_tunnel", DEFAULT_UDP_MAX_SESSIONS)
+                            .setting_i64(
+                                keys::MAX_UDP_SESSIONS_PER_TUNNEL,
+                                DEFAULT_UDP_MAX_SESSIONS,
+                            )
                             .await?
                             .clamp(1, 65_535) as usize;
                         let idle_secs = self
                             .store
-                            .setting_i64("udp_session_idle_secs", DEFAULT_UDP_IDLE_SECS)
+                            .setting_i64(keys::UDP_SESSION_IDLE_SECS, DEFAULT_UDP_IDLE_SECS)
                             .await?
                             .clamp(1, 3_600) as u64;
                         let ctx = Arc::new(crate::udp::UdpCtx {

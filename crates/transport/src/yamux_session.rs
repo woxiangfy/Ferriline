@@ -45,11 +45,11 @@ const INBOUND_DEPTH_WARN: usize = 1024;
 /// 判据必须是「对端连 pong 都不回」，不能是「没有业务数据」：真·空闲连接（长连 TCP
 /// 隧道几十秒没流量很常见）在踢完之后会收到对端 pong，读侧不会静默，因此不会被误杀。
 #[derive(Debug, Clone, Copy)]
-pub struct Watchdog {
+struct Watchdog {
     /// 踢 driver 的间隔（也决定 ping 的最长间隔）
-    pub ping: Duration,
+    ping: Duration,
     /// 读侧静默超过这个时长即判定连接已死；`ZERO` 表示关闭看门狗
-    pub dead: Duration,
+    dead: Duration,
 }
 
 impl Default for Watchdog {
@@ -63,8 +63,9 @@ impl Default for Watchdog {
 }
 
 impl Watchdog {
-    /// 关闭看门狗
-    pub const fn disabled() -> Self {
+    /// 关闭看门狗（仅单测用：生产固定走 [`Watchdog::default`]）
+    #[cfg(test)]
+    const fn disabled() -> Self {
         Self {
             ping: Duration::from_secs(10),
             dead: Duration::ZERO,
@@ -153,7 +154,8 @@ struct Driver<T> {
     /// 入站流队列当前深度，仅用于观测
     depth: Arc<AtomicUsize>,
     depth_warned: bool,
-    /// driver 被轮询的次数，用于区分「驱动被卡住」与「流状态机没处理」
+    /// driver 被轮询的次数，用于区分「驱动被卡住」与「流状态机没处理」（仅测试观测）
+    #[cfg(test)]
     polls: Arc<AtomicU64>,
 }
 
@@ -164,6 +166,7 @@ impl<T: FuturesRead + FuturesWrite + Unpin> Driver<T> {
     /// （`poll_ready` → `flush` → 下一轮才 `start_send`），只轮询一次会让新流的 SYN
     /// 一直留在缓冲区里，直到别的事件把任务唤醒。
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        #[cfg(test)]
         self.polls.fetch_add(1, Ordering::Relaxed);
         let mut progressed = false;
         loop {
@@ -287,6 +290,7 @@ pub struct YamuxSession {
     commands: mpsc::Sender<Command>,
     inbound: Mutex<mpsc::UnboundedReceiver<yamux::Stream>>,
     depth: Arc<AtomicUsize>,
+    #[cfg(test)]
     polls: Arc<AtomicU64>,
     driver: JoinHandle<()>,
 }
@@ -300,8 +304,8 @@ impl YamuxSession {
         Self::new_with_watchdog(io, mode, config, Watchdog::default())
     }
 
-    /// 同上，可指定看门狗参数（`Watchdog::disabled()` 关闭）
-    pub fn new_with_watchdog<T>(io: T, mode: Mode, config: Config, watchdog: Watchdog) -> Self
+    /// 同上，可指定看门狗参数（`Watchdog::disabled()` 关闭；仅 crate 内与单测用）
+    fn new_with_watchdog<T>(io: T, mode: Mode, config: Config, watchdog: Watchdog) -> Self
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
@@ -323,8 +327,10 @@ impl YamuxSession {
         let (command_tx, command_rx) = mpsc::channel(64);
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let depth = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
         let polls = Arc::new(AtomicU64::new(0));
         let driver_depth = Arc::clone(&depth);
+        #[cfg(test)]
         let driver_polls = Arc::clone(&polls);
         let driver = tokio::spawn(async move {
             drive(
@@ -335,6 +341,7 @@ impl YamuxSession {
                     pending_open: None,
                     depth: driver_depth,
                     depth_warned: false,
+                    #[cfg(test)]
                     polls: driver_polls,
                 },
                 activity,
@@ -346,6 +353,7 @@ impl YamuxSession {
             commands: command_tx,
             inbound: Mutex::new(inbound_rx),
             depth,
+            #[cfg(test)]
             polls,
             driver,
         }
@@ -359,7 +367,7 @@ impl YamuxSession {
     ///
     /// 开流 / 收流 / 关闭三个固有方法只给 crate 内的 trait 实现与测试用：对外一律走
     /// [`crate::Session`]，免得同一条会话既有固有方法又有 trait 方法两套入口。下面的
-    /// 观测计数没有 trait 对应物，保持公开。
+    /// 观测计数只在单测里使用，随 `#[cfg(test)]` 关在测试构建内。
     pub(crate) async fn open_stream(&self) -> Result<Stream, Error> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
@@ -382,13 +390,15 @@ impl YamuxSession {
             .ok_or(Error::Closed)
     }
 
-    /// 入站队列当前深度（观测用：持续偏高说明消费端跟不上）
-    pub fn inbound_depth(&self) -> usize {
+    /// 入站队列当前深度（仅单测观测：持续偏高说明消费端跟不上）
+    #[cfg(test)]
+    fn inbound_depth(&self) -> usize {
         self.depth.load(Ordering::Relaxed)
     }
 
-    /// driver 累计被轮询次数（观测用：停滞时两次采样相同即「驱动睡死」）
-    pub fn poll_count(&self) -> u64 {
+    /// driver 累计被轮询次数（仅单测观测：停滞时两次采样相同即「驱动睡死」）
+    #[cfg(test)]
+    fn poll_count(&self) -> u64 {
         self.polls.load(Ordering::Relaxed)
     }
 
@@ -793,12 +803,16 @@ mod tests {
                                 Ordering::Relaxed,
                             );
                             if relay_mode {
-                                // 生产同款：`relay` 自带「半关闭后静默超时」兜底。
+                                // 生产同款：`relay_halves` 自带「半关闭后静默超时」兜底。
                                 // 打开 FRL_STRESS_RELAY=1 就用这条路径压，用来验证
                                 // 兜底确实把「永久挂住」变成了「超时收尾」。
-                                let report = crate::relay::relay(
-                                    stream,
-                                    upstream,
+                                let (stream_r, stream_w) = tokio::io::split(stream);
+                                let (target_r, target_w) = upstream.into_split();
+                                let report = crate::relay::relay_halves(
+                                    stream_r,
+                                    stream_w,
+                                    target_r,
+                                    target_w,
                                     crate::relay::HALF_CLOSE_IDLE,
                                 )
                                 .await;
@@ -983,9 +997,17 @@ mod tests {
                             // 返回 Ok 却没发出 FIN，对端永远收不到 EOF——relay 重试把 FIN
                             // 补回来，配合读侧自唤醒，半关闭链路不再永久挂住
                             // （见 `docs/changes/2026-12-10.md` §13）。
-                            crate::relay::relay(stream, upstream, crate::relay::HALF_CLOSE_IDLE)
-                                .await
-                                .expect("转发失败");
+                            let (stream_r, stream_w) = tokio::io::split(stream);
+                            let (target_r, target_w) = upstream.into_split();
+                            crate::relay::relay_halves(
+                                stream_r,
+                                stream_w,
+                                target_r,
+                                target_w,
+                                crate::relay::HALF_CLOSE_IDLE,
+                            )
+                            .await
+                            .expect("转发失败");
                         }));
                     }
                     for task in tasks {

@@ -13,7 +13,7 @@ crates/server/src/
 ├─ commands.rs        # 管理子命令根：只做 mod + 再导出
 │  └─ client / endpoint / setting / tunnel / config / admin / db
 ├─ tools.rs           # 内置自测：echo / bench / udp-bench（不依赖 DB）
-├─ timefmt.rs         # 时间格式化（不引入日期库）
+├─ timefmt.rs         # 时间格式化：UTC / 服务器本地时区（chrono，越界回显原始毫秒）
 ├─ config.rs          # 最小 TOML（4 组键）+ env 覆盖
 ├─ bridge.rs          # 接入面装配与热重载：接入点监听注册（同端口 TCP+UDP 双 socket）、差量启停
 │  ├─ admit.rs        # 准入（封禁/探测限流/并发上限）、承载协商、accept 循环

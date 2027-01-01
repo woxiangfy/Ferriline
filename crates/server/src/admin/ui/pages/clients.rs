@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    button, carrier_labels, chain_button, clip, clip_mono, clip_muted_if, close, code_block,
-    confirm, dialog, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half,
+    button, carrier_labels, clip, clip_mono, clip_muted_if, close, code_block, confirm,
+    create_button, dialog, dialog_w, dismiss, dismiss_layers, drawer_w, footer_cancel_save, half,
     method_list_expr, mono, muted_if, persistent, property, query_table, refresh_button,
     reload_button, row_actions, row_button, search_field, search_panel, stack_w, status,
     tile_actions, tile_button,
@@ -134,7 +134,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .body([query_table(
             columns,
             Some("还没有登记任何客户端"),
-            vec![refresh_button(), create_button(ctx)],
+            vec![
+                refresh_button(),
+                create_button("新建客户端", create_dialog(ctx), "clients-create"),
+            ],
         )
         // IP 列的表头弹窗在列定义里（`searchable`）
         .data_exp_items("${items}")
@@ -142,14 +145,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .content("rowActions", [row_actions_cell(ctx)])
         .test_id("clients-table")])
         .build()
-}
-
-/// 新建入口：表格工具栏按钮 → 弹窗表单
-fn create_button(ctx: &UiCtx) -> Node {
-    chain_button("新建客户端", json!([create_dialog(ctx)]))
-        .prop("prependIcon", "mdi-plus")
-        .prop("size", "small")
-        .test_id("clients-create")
 }
 
 /// 新建弹窗：创建成功后接入码弹窗**叠在同一层栈上**

@@ -54,7 +54,7 @@ pub(super) async fn list_tunnels(State(state): State<AdminState>) -> Result<Json
     // 不能让暂停期间仍展示一个看似正常的下次时间
     let schedule_paused = state
         .store
-        .setting_i64(crate::schedule::PAUSE_SETTING_KEY, 0)
+        .setting_i64(keys::TUNNEL_SCHEDULE_ENABLED, 0)
         .await?
         == 0;
     let mut schedule_by_tunnel: std::collections::HashMap<i64, Vec<&crate::store::ScheduleRow>> =

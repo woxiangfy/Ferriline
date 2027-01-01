@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use sqlx::SqliteConnection;
 
 use super::bundle::{export_config_on, import_config_on};
+use super::settings::keys;
 use super::*;
 
 /// 默认保留份数
@@ -25,7 +26,7 @@ pub const SNAPSHOT_RETENTION_DAYS: i64 = 90;
 /// `config_revision`：由 `record_config_on` 自己写，删了也无意义；
 /// `admin_password_hash`：删了回滚就会把管理员锁在门外——回滚是运维手段，不能反噬登录。
 /// 回滚与 UI 裁剪共用这一份：两处各写一份名单迟早会漂移。
-pub const PROTECTED_SETTINGS: [&str; 2] = ["config_revision", "admin_password_hash"];
+pub const PROTECTED_SETTINGS: [&str; 2] = [keys::CONFIG_REVISION, keys::ADMIN_PASSWORD_HASH];
 
 /// 是否是「写事务撞车」类错误
 ///
@@ -68,7 +69,7 @@ fn config_unchanged(left: &str, right: &str) -> bool {
         object.remove("exported_at");
         if let Some(settings) = object.get_mut("settings").and_then(|v| v.as_array_mut()) {
             settings.retain(|entry| {
-                entry.get("key").and_then(|key| key.as_str()) != Some("config_revision")
+                entry.get("key").and_then(|key| key.as_str()) != Some(keys::CONFIG_REVISION)
             });
         }
         Some(value)

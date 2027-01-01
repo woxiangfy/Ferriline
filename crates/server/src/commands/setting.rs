@@ -7,9 +7,9 @@ use anyhow::{Result, bail};
 
 use crate::cli::SettingAction;
 use crate::registry::Selection;
+use crate::store::settings::keys;
 use crate::store::{
-    MAX_SESSIONS_KEY, SETTING_KEYS, Store, is_editable_setting, max_sessions_default,
-    validate_setting_value,
+    SETTING_KEYS, Store, is_editable_setting, max_sessions_default, validate_setting_value,
 };
 
 pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Result<()> {
@@ -18,10 +18,10 @@ pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Res
             for key in SETTING_KEYS {
                 let shown = match (store.setting(key).await?, key) {
                     (Some(value), _) => value,
-                    (None, Selection::KEY) => {
+                    (None, keys::DATA_PLANE) => {
                         format!("{}（默认）", Selection::parse(None).as_str())
                     }
-                    (None, MAX_SESSIONS_KEY) => {
+                    (None, keys::MAX_SESSIONS_PER_CLIENT) => {
                         format!("{}（默认，CPU 核数 ≤8）", max_sessions_default())
                     }
                     (None, _) => "（未设置，使用默认值）".to_string(),
@@ -38,10 +38,10 @@ pub(crate) async fn setting_command(store: &Store, action: SettingAction) -> Res
             // 不报错的话，库里会留下永远不生效的值
             validate_setting_value(&key, &value).map_err(anyhow::Error::msg)?;
             store.set_setting(&key, &value).await?;
-            if key == Selection::KEY {
+            if key == keys::DATA_PLANE {
                 // 运行中的服务端把它缓存在内存里；CLI 只写库，热生效走管理面
                 println!("已写入 {key} = {value}（运行中的服务端请用管理面改，可热生效）");
-            } else if key == "log_denied_connections" {
+            } else if key == keys::LOG_DENIED_CONNECTIONS {
                 // CLI 是另一个进程，唤不醒服务端里的 supervisor，只能等兜底轮询重算
                 println!("已写入 {key} = {value}（运行中的服务端最迟 15s 生效；急用请走管理面）");
             } else {

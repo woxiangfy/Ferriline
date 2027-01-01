@@ -138,12 +138,7 @@ pub fn token_shape_ok(token: &str) -> bool {
 /// 令牌的 SHA-256 十六进制小写哈希（库里只存这个值）
 pub fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    frl_proto::hex::encode(&digest[..])
 }
 
 #[cfg(test)]

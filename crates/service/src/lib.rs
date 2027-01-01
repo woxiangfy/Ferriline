@@ -16,9 +16,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+mod log_config;
 mod logfile;
 mod spec;
 
+pub use log_config::{
+    DEFAULT_LOG_FORMAT, DEFAULT_LOG_LEVEL, LOG_FORMATS, LOG_LEVELS, validate_log_format,
+    validate_log_level,
+};
 pub use logfile::{DEFAULT_KEEP, DEFAULT_MAX_BYTES, RotatingWriter};
 pub use spec::{Action, ServiceSpec, StartType};
 
@@ -188,6 +193,17 @@ impl FormatTime for LocalTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 双端 build.rs 靠复制保持一致（尚无 build-dependency crate）：单边改动会让
+    /// `frl --version` 与 `frlc --version` 的 commit 注入逻辑漂移，这里直接拦住。
+    #[test]
+    fn server_and_client_build_rs_stay_identical() {
+        assert_eq!(
+            include_str!("../../server/build.rs"),
+            include_str!("../../client/build.rs"),
+            "crates/server/build.rs 与 crates/client/build.rs 必须同步修改"
+        );
+    }
 
     #[test]
     fn absolute_path_keeps_absolute_input() {

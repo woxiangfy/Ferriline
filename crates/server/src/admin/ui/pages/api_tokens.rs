@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    button, chain_button, clip, close, code_block, confirm, dialog, dialog_w, dismiss_layers, mono,
-    query_table, refresh_button, row_actions, row_button, status,
+    button, clip, close, code_block, confirm, create_button, dialog, dialog_w, dismiss_layers,
+    mono, query_table, refresh_button, row_actions, row_button, status,
 };
 
 /// 新建令牌时表单的默认有效期（天）：与后端默认值一致（20 册 D11）
@@ -74,7 +74,10 @@ pub fn schema(ctx: &UiCtx) -> Value {
         query_table(
             columns,
             Some("还没有 API 令牌"),
-            vec![refresh_button(), create_button(ctx)],
+            vec![
+                refresh_button(),
+                create_button("新建令牌", create_dialog(ctx), "api-tokens-create"),
+            ],
         )
         .data_exp_items("${items}")
         .prop("rowKey", "id")
@@ -86,13 +89,6 @@ pub fn schema(ctx: &UiCtx) -> Value {
         .source(ctx.url("/api/api-tokens"))
         .body(body)
         .build()
-}
-
-fn create_button(ctx: &UiCtx) -> Node {
-    chain_button("新建令牌", json!([create_dialog(ctx)]))
-        .prop("prependIcon", "mdi-plus")
-        .prop("size", "small")
-        .test_id("api-tokens-create")
 }
 
 fn create_dialog(ctx: &UiCtx) -> Value {

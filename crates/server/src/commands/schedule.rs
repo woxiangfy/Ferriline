@@ -5,16 +5,14 @@
 //! 看到 CLI 的改动；要立刻生效请走管理面。
 
 use anyhow::{Result, bail};
-use chrono::{Local, TimeZone};
 
 use crate::cli::ScheduleAction;
+use crate::store::settings::keys;
 use crate::store::{
     AuditEntry, ScheduleAction as RuleAction, SchedulePatch, ScheduleRow, ScheduleSpec, Store,
     now_ms,
 };
-
-/// 全局暂停开关的设置项键（与 `schedule::PAUSE_SETTING_KEY` 同一字符串）
-const PAUSE_KEY: &str = "tunnel_schedule_enabled";
+use crate::timefmt::format_local_ms;
 
 pub(crate) async fn schedule_command(store: &Store, action: ScheduleAction) -> Result<()> {
     match action {
@@ -87,14 +85,6 @@ fn next_text(row: &ScheduleRow) -> String {
         (false, _) => "（已停用）".to_string(),
         (true, Some(ms)) => format_local_ms(ms),
         (true, None) => "-".to_string(),
-    }
-}
-
-/// 下次执行按服务器本地时区展示（与 cron 的解释口径一致）
-fn format_local_ms(ms: i64) -> String {
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        None => format!("{ms}ms"),
     }
 }
 
@@ -266,13 +256,19 @@ async fn run(store: &Store, id: i64) -> Result<()> {
 
 async fn set_paused(store: &Store, running: bool) -> Result<()> {
     let value = if running { "1" } else { "0" };
-    store.set_setting(PAUSE_KEY, value).await?;
+    store
+        .set_setting(keys::TUNNEL_SCHEDULE_ENABLED, value)
+        .await?;
     if running {
-        println!("已恢复全局定时（tunnel_schedule_enabled = 1）；运行中的服务端最迟 30s 生效");
+        println!(
+            "已恢复全局定时（{} = 1）；运行中的服务端最迟 30s 生效",
+            keys::TUNNEL_SCHEDULE_ENABLED
+        );
     } else {
         println!(
-            "已暂停全局定时（tunnel_schedule_enabled = 0）；运行中的服务端最迟 30s 生效，\
-             到期规则不执行、恢复后不补"
+            "已暂停全局定时（{} = 0）；运行中的服务端最迟 30s 生效，\
+             到期规则不执行、恢复后不补",
+            keys::TUNNEL_SCHEDULE_ENABLED
         );
     }
     Ok(())
@@ -423,12 +419,20 @@ mod tests {
         let (store, dir) = temp_store().await;
         set_paused(&store, false).await.unwrap();
         assert_eq!(
-            store.setting(PAUSE_KEY).await.unwrap().as_deref(),
+            store
+                .setting("tunnel_schedule_enabled")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("0")
         );
         set_paused(&store, true).await.unwrap();
         assert_eq!(
-            store.setting(PAUSE_KEY).await.unwrap().as_deref(),
+            store
+                .setting("tunnel_schedule_enabled")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("1")
         );
         drop(store);

@@ -46,13 +46,13 @@ pub(super) async fn traffic_series(
 
     let minute_days = state
         .store
-        .setting_i64("traffic_minute_days", 3)
+        .setting_i64(keys::TRAFFIC_MINUTE_DAYS, 3)
         .await
         .unwrap_or(3)
         .clamp(1, 3_650);
     let hour_days = state
         .store
-        .setting_i64("traffic_hour_days", 60)
+        .setting_i64(keys::TRAFFIC_HOUR_DAYS, 60)
         .await
         .unwrap_or(60)
         .clamp(1, 3_650);

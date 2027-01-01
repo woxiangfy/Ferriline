@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use super::super::ctx::UiCtx;
 use super::super::node::{Node, text};
 use super::super::parts::{
-    carrier_labels, chain_button, clip_mono, clip_muted, close, confirm, dialog, dismiss, drawer,
-    footer_cancel_save, half, method_list_expr, persistent, query_table, refresh_button,
-    row_actions, row_button, search_field, search_panel, stack_w, status,
+    carrier_labels, chain_button, clip_mono, clip_muted, close, confirm, create_button, dialog,
+    dismiss, drawer, footer_cancel_save, half, method_list_expr, persistent, query_table,
+    refresh_button, row_actions, row_button, search_field, search_panel, stack_w, status,
 };
 
 /// 接入方式列：按映射转中文、多路 ` · ` 连接并标出「（N 路）」，空时显示 `-`
@@ -78,7 +78,7 @@ pub fn schema(ctx: &UiCtx) -> Value {
                 refresh_button(),
                 reload_button(ctx),
                 rotate_path_button(ctx),
-                create_button(ctx),
+                create_button("新增接入点", create_dialog(ctx), "endpoints-create"),
             ],
         )
         // 监听地址列的筛选在列定义的 `searchable` 里
@@ -164,14 +164,6 @@ fn row_actions_cell(ctx: &UiCtx) -> Node {
         )
         .prop("color", "error"),
     ])
-}
-
-/// 新建入口：表格工具栏按钮 → 弹窗表单（所有新增动作一律弹窗）
-fn create_button(ctx: &UiCtx) -> Node {
-    chain_button("新增接入点", json!([create_dialog(ctx)]))
-        .prop("prependIcon", "mdi-plus")
-        .prop("size", "small")
-        .test_id("endpoints-create")
 }
 
 /// 新建弹窗：名称 + 监听地址 + 方式；保存后立即重建监听

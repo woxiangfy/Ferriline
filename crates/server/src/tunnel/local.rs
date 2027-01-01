@@ -2,7 +2,8 @@
 //!
 //! 当隧道挂在 `clients.kind = 'local'` 这条内置记录（「服务端自身」）下时，
 //! `tcp::forward` 不再找 `registry` 要会话，而是直接 `connect(target)` 后双向转发：
-//! 字节路径与客户端侧完全相同（同样走 [`frl_transport::relay_limited`]，同样按
+//! 字节路径与客户端侧完全相同（同样走
+//! [`frl_transport::relay_halves_limited_with_cancel`]，同样按
 //! `proxy_proto` 先给目标写 PROXY 前缀），区别只是「最后一跳」由谁执行。
 //!
 //! 三件事与远端隧道保持同一口径：

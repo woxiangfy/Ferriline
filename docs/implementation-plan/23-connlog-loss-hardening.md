@@ -42,8 +42,8 @@
 
 - `metrics.rs` 定义 `ConnLogClass`（`denied / failed / ok`）与 `ConnLogDropReason`
   （`queue_full / writer_closed / write_failed`），各自 `as_str()` 返回标签文本、`usize` 作下标；
-  计数用固定 3×3 的 `[AtomicU64; 9]`（`Relaxed`，无锁、无 map）。**不再保留独立的单一总量原子量**，
-  总量由快照求和得到，避免双记账。
+  计数用按枚举轴定维的二维表 `[[AtomicU64; CONNLOG_REASONS]; CONNLOG_CLASSES]`（维度取各自 `ALL.len()`，
+  当前 3×3，`Relaxed`，无锁、无 map）。**不再保留独立的单一总量原子量**，总量由快照求和得到，避免双记账。
 - 类别在 `record` 入口按条目派生一次：`stage == STAGE_DENIED → denied`；否则 `error.is_some() → failed`；
   其余 → `ok`。通道内类别一致；`write_failed` 仍按条目逐条归类累加，不假设批内同类。
 - 原因三个固定值：
