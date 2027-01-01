@@ -590,8 +590,16 @@ test("隧道写操作：新建 → 编辑 → 停用 → 删除", async ({ page 
   const addRule = page.getByRole("dialog").last();
   await expect(addRule).toContainText("新增定时规则");
   await addRule.getByRole("button", { name: "取消", exact: true }).click();
+  // 先等「新增规则」弹窗退场只剩下面的抽屉：退场动画还没结束就按 Esc，按键会被它吃掉，
+  // 下面的「定时规则」抽屉留着不关（每日 E2E 偶发卡在这一步）
+  await expect(page.getByRole("dialog")).toHaveCount(1);
   // 关掉下面的「定时规则」抽屉，回到干净的隧道页继续后面的写操作
-  await page.keyboard.press("Escape");
+  // （与下面 4.2 同因：Esc 偶发落在开层动画期间被吞，重试按键）
+  for (let i = 0; i < 3; i++) {
+    if ((await page.getByRole("dialog").count()) === 0) break;
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(400);
+  }
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
   // 行内有「连接 / 管理」两个按钮；来源限制与定时改由各自列的修改按钮维护
