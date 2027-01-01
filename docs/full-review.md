@@ -19,7 +19,7 @@
 
 ## 2. P2 遗留与已知限制
 
-> 编号说明：本节 S5 是**审查项编号**，与 `docs/next-steps.md` §3 的排期编号 S1–S12 不是同一套（同名不同物，引用时写清归属）。
+> 编号说明：本节 S5 是**审查项编号**，与 `docs/next-steps.md` §3 的排期编号（S2 等）不是同一套（同名不同物，引用时写清归属）。
 
 | 编号 | 事项 | 说明 |
 | --- | --- | --- |
@@ -30,7 +30,7 @@
 
 | 项 | 怎么验 | 期望 |
 | --- | --- | --- |
-| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于上一次发布基线（2026-12-25：543 passed / 6 ignored，Windows） |
+| 通用门禁 | `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --all` | 全绿、0 告警，通过数不低于上一次发布基线（`0.1.25`：589 passed / 7 ignored，Windows；当前 608 / 7） |
 | F6 高并发停滞（低频观测） | `FRL_STRESS_CONNS=1200 FRL_STRESS_ROUNDS=8 cargo test -p frl-transport --release stress_soak_short_lived_real_sockets -- --ignored --nocapture` | 干净跑完；再出现先看看门狗日志与 `relay` 的 60s 兜底 `warn`（§4） |
 | 安全策略整体 | `GET /api/security` 的 `effective` 与 `baseline` 对比；单测 `strict_scope_applies_when_preset_omitted` | strict 下 `ip_allowlist_enabled` 恒为 true；省略 `preset` 只提交放宽字段返回 422 |
 | IPv6 双栈监听 | `bash tests/e2e/ipv6-e2e.sh`；单测 `bind::tests` 与 `quic::tests::quic_dial_over_ipv6_loopback` | `[::]` 双栈端口同时接受 `127.0.0.1` 与 `[::1]`，IPv4 对端归一成 v4；客户端 IPv6 接入与 IPv6 目标转发均通 |
@@ -40,6 +40,6 @@
 ## 4. 技术约束（改动相关模块前先看）
 
 - **yamux 版本**：不得低于 0.14.1（#232 拆分流后读写抢同一 waker 槽，UDP 数据面依赖）；#216（显式关连接后 `poll_read` 不返回）待 0.15.0 发布后评估；#227 open（单槽读门控可致整连接死锁，与「单流卡住、其余 1199 条照跑」的现场矛盾）；rust-libp2p#5410 单流写入 >400 KiB 可能死锁，长距离大流量需注意。**不做 vendor 补丁**。
-- **半关闭兜底**：`frl_transport::relay` 在一侧 EOF 后，另一侧静默超过 `HALF_CLOSE_IDLE`（60s）即强制收尾并 `warn`（带方向字节数）；判据是静默而非总时长，合法长响应只要仍有字节流动就不受影响。
+- **半关闭兜底**：`frl_transport::relay_halves_limited_with_cancel` 在一侧 EOF 后，另一侧静默超过 `HALF_CLOSE_IDLE`（60s）即强制收尾并 `warn`（带方向字节数）；判据是静默而非总时长，合法长响应只要仍有字节流动就不受影响。
 - **连接看门狗**：`Watchdog` 按 ping（10s，与 yamux 内部间隔对齐）踢 driver，按读侧静默（45s）判定死亡；不变量 `dead > ping 间隔`，由 ignored 用例 `watchdog_spares_a_truly_idle_connection` 钉住。
 - **握手超时**：`ws` / `httpupgrade` 读头整体 10s，且整个连接握手包在 `CONNECT_TIMEOUT`（10s）内，slowloris 不可利用。

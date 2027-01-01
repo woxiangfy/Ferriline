@@ -78,9 +78,6 @@ sudo -u frl frl --config /etc/frl/frl.toml admin path
 > `Restart=always`、`KillSignal=SIGTERM`、`WorkingDirectory` 指向 exe 所在目录），
 > 但不含 `User=frl` / `StateDirectory`：它按**当前用户**（一般用 root 执行）注册，
 > 需要专用账户时改 `/etc/systemd/system/frl.service` 后 `systemctl daemon-reload`。
->
-> 这里必须显式写 `--config`：省略时默认读**可执行文件所在目录**的 `frl.toml`
-> （即 `/usr/local/bin/frl.toml`），而配置放在 `/etc/frl/frl.toml`。
 
 然后打开管理面，在「客户端 → 新建」拿接入码（只显示一次），在「隧道 → 新建」建映射（内网 `127.0.0.1:22` → 服务端端口，公网端口留空则自动分配）。建客户端与建隧道只在管理面，
 CLI 不再提供 `client add` / `tunnel add`：策略闸门与审计都只在管理面这一条路径上。
@@ -114,15 +111,10 @@ addresses = ["203.0.113.5:8024", "203.0.113.5:8443"]   # 有序故障切换：�
 
 > `addresses` 写客户端实际可达的地址（NAT 后写公网 IP:端口），每个元素必须是完整 `host:port`（「只写端口复用 host」是命令行的简写，配置文件不支持）。需要专用账户时改用 `packaging/frlc.service` 手工装（带 `User=frlc`），`systemctl daemon-reload` 后启用。
 
-> **token 文件的属主必须是 `frlc` 本身**（`-o frlc -g frlc` + `600`）。  
-> 用 root 建一个 600 的文件，service 以 `frlc` 身份运行时读不到，日志报  
-> 「读取接入码文件失败: Permission denied」，而 unit 看起来完全正常。
-> `frlc.toml` 本身不含凭据，640 `root:frlc` 即可；只有把 token 内联进配置时才需要把
-> 配置本身也收紧到 600。
-
-> **改地址不用重装服务**：编辑 `frlc.toml` 后 `systemctl restart frlc` 即可。这正是
-> 从「`service install --token-file … --server …`」改成配置文件的原因——旧的安装方式
-> 把地址焊在 unit 里，改一个端口要改 unit 文件。
+> **token 文件属主必须是 `frlc` 本身**（`-o frlc -g frlc` + `600`）：root 建的 600 文件
+> service 读不到，日志报「读取接入码文件失败: Permission denied」而 unit 看着正常。
+> `frlc.toml` 不含凭据，640 `root:frlc` 即可。改地址编辑 `frlc.toml` 后
+> `systemctl restart frlc` 即可，不用重装服务。
 
 看到隧道从 `stopped` 变 `running`，访问 `服务器IP:10000` 就等于访问客户端的 `127.0.0.1:22`。
 
@@ -137,9 +129,8 @@ addresses = ["203.0.113.5:8024", "203.0.113.5:8443"]   # 有序故障切换：�
 | `10000–20000` | 隧道对外端口（自动分配区间）                                                                  | 按隧道定义临时绑（默认 `[::]` 双栈） | 公网，**最终用户**来连   |
 | `8080`        | 管理面 REST + UI                                                                   | `127.0.0.1` | 只本机（靠 SSH 隧道访问） |
 
-ADR-014 把端口归到接入点，ADR-015 把方式勾选也挂到接入点上。默认播种**一个**接入点  
-`default`（`0.0.0.0:8024`，默认勾 `wss` + `httpupgrade` + `quic`，裸 `tls` 与明文方式需显式勾选），由 `bridge_endpoints`  
-表持有，只在表为空时播种。所以：
+默认播种**一个**接入点 `default`（`0.0.0.0:8024`，默认勾 `wss` + `httpupgrade` + `quic`，由
+`bridge_endpoints` 表持有，只在表为空时播种），所以：
 
 - 不需要为 `wss`、`httpupgrade`、`quic` 各开一个端口——TCP 三种方式在 8024 上按握手内容区分，`quic` 用同端口号的 UDP。
 - 防火墙记得同时放行 8024 的 TCP **和** UDP；只放行 UDP 时只有 `quic` 可用，只放行 TCP 时客户端走 TCP 面。
@@ -348,7 +339,7 @@ systemctl start frl                            # 启动时自动跑未应用的�
 
 迁移**只增不改**，所以升级是单向的：新版能读旧库，旧版遇到更高的 schema 版本会直接拒绝启动；降级必须连库一起恢复到升级前的备份（见下节「回滚」）。
 
-**迁移冻结约定**（`AGENTS.md` 4.2）：`0001_init.sql` 一个字节都不能改（sqlx 校验 checksum），后续 schema 改动一律新增 `000N_*.sql`；升级由 `sqlx::migrate!` 自动跑未应用版本。
+**迁移冻结约定**：见 `AGENTS.md` 4.2（`0001_init.sql` 不可改，后续只增不改）；升级由 `sqlx::migrate!` 自动跑未应用版本。
 
 - 启动时若报「由合并前的拆分迁移创建」：该库是 0.1.0 合并迁移之前的拆分母库（`_sqlx_migrations` 里有当前二进制不认识的版本号），**不支持跨这条线升级**——复制整个 `data_dir` 留档，删掉其中 `frl.db`（连同 `-wal` / `-shm`）重新初始化。正常 `0.1.x` 库不会命中（每个已执行版本号都认识）。
 - `frl db restore` 先校验备份完整性与 schema 版本（高于本二进制则拒绝）再动现网库；回滚先停服、恢复备份，再换回旧二进制。

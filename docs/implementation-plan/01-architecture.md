@@ -71,7 +71,7 @@ sequenceDiagram
 sequenceDiagram
   participant U as 公网用户
   participant S as Ferriline 服务端
-  participant A as 客户端 
+  participant A as 客户端
   participant T as 内网服务
 
   U->>S: connect :10001
@@ -80,7 +80,7 @@ sequenceDiagram
   A->>A: 校验 tunnel_id 归属 + target_allowlist
   A->>T: connect 127.0.0.1:22
   A-->>S: 流可用（首字节回传即证明）
-  S->>U: 双向转发（splice / 用户态拷贝）
+  S->>U: 双向转发（用户态拷贝）
   U-->>S: FIN
   S->>A: 半关闭写端，等待对端 EOF
   A->>T: shutdown(Write)
@@ -91,8 +91,7 @@ sequenceDiagram
 
 - 1 个 `tokio` 多线程 runtime（默认 `worker_threads = CPU`）。
 - 每个接入点两个 accept/listen 任务（ADR-015：一个接入点一个端口号）：TCP socket 在 accept 后按首字节 + ALPN 分流接入方式（`tls` / `wss` / `httpupgrade` / `ws` / `tcp`），UDP socket 只有 `quic`；每个任务只承诺该端点勾选的方式。
-- 每个客户端可同时持有多条会话（典型 TCP 面 + UDP 面各一条）：读控制帧、心跳、下发配置、执行 `GoAway` 各一条任务；数据面选哪条会话按 DB 策略，默认主备。
-- 每个 客户端会话一个任务：读控制帧、心跳、下发配置、执行 `GoAway`。
+- 每个客户端可同时持有多条会话（典型 TCP 面 + UDP 面各一条，多会话槽位见 ADR-014 落地状态）：每条会话一个任务，读控制帧、心跳、下发配置、执行 `GoAway`；数据面选哪条会话按 DB 策略，默认主备。
 - 每条业务连接 1 个转发任务（TCP）或 1 个 UDP 会话任务。
 - 管理面独立 `axum` server，独立端口、独立中间件栈。
 - 全局 `CancellationToken` 树：进程 → 承载监听 → 会话 → 隧道监听 → 连接。
@@ -100,6 +99,8 @@ sequenceDiagram
 ---
 
 ## 4. 关键设计决策（ADR）
+
+> 注：ADR-014–016 落地时的迁移（原 0008–0012）已在发布前并入 `0001_init.sql`。
 
 **ADR-001 承载可插拔，默认 `wss` / `httpupgrade` / `quic`，连接时可选**
 （原设计默认 `tls`；ADR-016 起裸 `tls` 与明文 `ws` / `tcp` 降为调试方式，不默认勾选、不进接入码。）
@@ -125,8 +126,8 @@ TOML 只保留 `data_dir`、`[admin]`（`bind` / `tls` / `tls_cert` / `tls_key` 
 Budding 运行时（`budding.js` / `.css` / 图标 / manifest）编译期嵌入二进制、从 `/ui/vendor/*` 下发，**日常构建不联网、不需要 Node**。
 数据仍只走 REST：Schema 里只写结构、动作与绑定（`source` / `table.remote`），**不嵌数据**。
 理由：UI 结构属于服务端（权限、能力开关本就只存在于服务端），把它放在 HTTP 响应里才不会两边各写一份"哪些字段该出现"；同时页面从 3078 行手写 HTML 降为一个 shell。
-**决策轨迹**（保留，不抹掉）：2026-12-09 曾以「构建期要从内部站点拉 `budding.js/css`、环境不可达」为由降级为单文件内嵌 HTML；
-2026-12-14 该前提被推翻（站点 200 可达，且 1.9.4 提供零构建发行版与 `embed` 的 `extensions` 白名单，零 Node 也能配路由表与平台适配），因此恢复 SDUI。
+**决策轨迹**（保留）：2026-12-09 曾以「构建期要从内部站点拉 `budding.js/css`、环境不可达」为由降级为单文件内嵌 HTML；
+2026-12-14 该前提被推翻（站点 200 可达，1.9.4 提供零构建发行版与 `embed` 的 `extensions` 白名单，零 Node 也能配路由表与平台适配），恢复 SDUI。
 代价：改 Schema 要编译（无前端热更新）；「加一个字段」仍是 REST + Schema 两处（用共享列常量 + 快照测试压低）；排障多一跳。
 风险外部化：Budding 内部开发中，锁 1.9.4 + `manifest.json` sha256 + UI 冒烟。详见 [16-ui-sdui.md](16-ui-sdui.md)。
 
@@ -141,8 +142,8 @@ Budding 运行时（`budding.js` / `.css` / 图标 / manifest）编译期嵌入�
 接入码是单个字符串，内嵌 token、**服务器级握手路径与方式并集**、服务端证书 SPKI 指纹、可选显示名：
 `frl1://<base64url({"v":3,"t":"<token>","p":"/ws/abc123","m":["wss","httpupgrade","quic"],"pin":"sha256:…"})>`
 理由：客户端不需要「CA 路径、传输类型」等配置项，也不需要在自签证书时关校验。**地址不进接入码**——服务端的公网 IP 与端口映射（NAT / 反代）由客户端 `--server host:port[,port]` 显式给出，避免把错误的公网地址固化进凭据；多个地址是**有序故障切换候选**（同一时刻只用一个，故障或不稳定才切下一个，切走不主动切回）。一条码的 token/pin 只属于一台服务器，多台独立服务器各发一条码；要一个进程连多台时重复 `--token`/`--server` 按顺序配对。
-代价：客户端从「一条码」变成「码 + 地址」；所有接入点共用同一条握手路径（ADR-016），换路径会作废全部已发出的码。为调试仍支持 `--token <裸 token>` + `--pin`/`--carrier`/`--path`，此时可使用未写进接入码的 `tls` / `ws` / `tcp`；其中 `ws` / `wss` / `httpupgrade` 必须显式给 `--path`（固定路径 `/__frl/bridge` 已删除，没有兜底）。
-有效期以服务端为准（不进接入码，避免客户端可篡改或与服务端漂移）；接入码内仅保留可选 `exp` 提示，供 客户端本地提前告警。
+代价：客户端从「一条码」变成「码 + 地址」；所有接入点共用同一条握手路径（ADR-016），换路径会作废全部已发出的码。调试仍支持 `--token <裸 token>` + `--pin`/`--carrier`/`--path`，可使用未写进接入码的 `tls` / `ws` / `tcp`；`ws` / `wss` / `httpupgrade` 必须显式给 `--path`（固定路径 `/__frl/bridge` 已删除）。
+有效期以服务端为准（不进接入码，避免客户端可篡改或与服务端漂移）；接入码内仅保留可选 `exp` 提示，供客户端本地提前告警。
 
 **ADR-011 管理面默认不启用 TLS**
 默认只监听 `127.0.0.1:8080`；远程运维走 SSH 隧道或前置 Nginx（文档给出配置）。若绑定非 loopback，启动 WARN + UI 横幅。理由：管理面 TLS 需要额外证书生命周期管理，而单管理员场景用隧道/反代更简单；等有多人协作再考虑。
@@ -166,7 +167,7 @@ Budding 运行时（`budding.js` / `.css` / 图标 / manifest）编译期嵌入�
 4. **数据面选路进 DB，默认主备**：一条会话主用、其余热备；主会话断开时新连接落备用，已建立连接不迁移（TCP 无法迁移，口径同 `10-tier2-design.md` §1.6）。
 
 理由：环境放行是按**传输族**分的（TCP 端口 / UDP 端口），不是按承载分的。把承载绑死在端口上，会逼管理员为「TLS 化的一次协议变体」各开一个端口，并把接入码塞满本网络里不可达的候选。
-wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: transport、`a`: addr）」，`INVITE_VERSION` → 2；客户端保留 v1 双读（v1 走旧回退链）。**v3（2026-12-10）再进一步**：去掉 `e` 与 `a`，扁平为 `{v,t,p,m,pin,name?}`（`p` 服务器级路径、`m` 方式并集），地址由客户端 `--server` 显式给；v1/v2 明确拒绝（项目未发布，无存量）。流头、`Hello`、`PROTO_VER` 不变（`Hello.carrier` 仅作观测，服务端以自己判定为准）。
+wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: transport、`a`: addr）」，`INVITE_VERSION` → 2。**v3（2026-12-10）再进一步**：去掉 `e` 与 `a`，扁平为 `{v,t,p,m,pin,name?}`（`p` 服务器级路径、`m` 方式并集），地址由客户端 `--server` 显式给；v1/v2 明确拒绝（项目未发布，无存量）。流头、`Hello`、`PROTO_VER` 不变（`Hello.carrier` 仅作观测，服务端以自己判定为准）。
 注册表影响：`registry` 由 `HashMap<client_id, SessionSlot>` 改为按 `(client_id, session_id)` 的集合；`session_of` 改为按策略选会话；`config_revision` ack、`StatsSync`、`max_streams` 预算、`kick`、在线数与 `max_clients` 全部按「客户端」聚合；`SessionGuard` 结束只删自己的槽（现状按 `client_id` 删会串台）。
 代价：接入面是客户端第一跳，分流器出错影响全部接入；多会话使注册表、confighub、统计、踢线全部改口径。控制：每种承载组合各一条 e2e + 多会话 e2e；过渡期**不保留**「按承载多端口」并存模式，避免出现第二套入口。
 
@@ -174,11 +175,11 @@ wire 影响：接入码 `e` 元素由「承载」改为「接入点（`x`: trans
 
 - 第 1 条：`transport::endpoint::negotiate` 做判定，`bridge::serve_endpoint` 只拿「协商结果」，不再按承载名分叉。
 - 第 2 条：`bridge_endpoints` 表 + `frl endpoint list|add|remove|enable|disable|listen` + `GET|POST|PUT|DELETE /api/endpoints`；分流器里承载是否可用查该端点的 `methods`（ADR-015 后），准入仍只走 `admit()`。
-- 第 3 条：接入码 v2 用 `x` 写传输族（v1 双读）；客户端按**接入点分组**并发，组内按 `rank` 回退、组间并行。
+- 第 3 条：接入码 v2 用 `x` 写传输族（v1 双读；两者均已被 v3 取代）；客户端按**接入点分组**并发，组内按 `rank` 回退、组间并行。
 - 第 4 条：`registry` 为 `HashMap<client_id, Vec<SessionSlot>>`，`settings.data_plane`（`primary_backup` 默认 / `round_robin`）决定 `session_of` 选哪条；`config_revision` ack、`StatsSync`、`max_streams`、`kick`、配置推送按客户端聚合并覆盖全部会话；`SessionGuard` 只删自己那条。同一客户端在**同一 `(传输族, slot)`** 上只保留最新会话（新会话顶掉旧槽位会话并取消其控制面；不同槽位 / 不同族共存，见 [22 册](22-client-multi-session.md)）——否则进程被强杀后残留的 QUIC 会话会成为主会话，把新连接全吞掉。客户端可配 `sessions`（默认 1、1..=16）在同族并行开多个槽位，服务端 `max_sessions_per_client`（默认 `min(CPU 核数, 8)`、1..=16）经 `HelloAck.max_sessions` 通告并限制新握手。
 - 落地后的两处补强（2026-12-10 第二轮）：① `bridge` 变成监管器（`Bridge::reload`），改接入点/改承载开关不再需要重启——见下条「热重建」；② QUIC 显式设 `max_idle_timeout = 20s` + `keep_alive_interval = 8s`（两端同设，真空闲超时取较小者），让被强杀的客户端能在 20s 内被回收，会话数与在线数不再短时虚高。
 
-**热重建（接入点）**：`Bridge` 持有「会话上下文 + 运行中的监听集合」，`reload()` 读 DB 与运行态做差量——先停（被删/停用/改端口/改传输族）再启（新增与变更）。停掉的接入点上的在线会话会被断开，客户端自行重连到其余接入点，所以文档口径是「先加新接入点、再停旧的」。承载开关同一机制：`routing` 整块替换，**新连接**按新集合协商，在线会话不受影响。管理面 `POST /api/endpoints/reload` 提供手动重载（CLI 只写库，跑着的服务端点一次即可生效，不必重启）。
+**热重建（接入点）**：`Bridge` 持有「会话上下文 + 运行中的监听集合」，`reload()` 读 DB 与运行态做差量——先停（被删/停用/改端口/改传输族）再启（新增与变更）。停掉的接入点上的在线会话会被断开，客户端自行重连到其余接入点，所以文档口径是「先加新接入点、再停旧的」。承载开关同一机制：`routing` 整块替换，**新连接**按新集合协商，在线会话不受影响。管理面 `POST /api/endpoints/reload` 供 CLI 改库后手动重载，不必重启。
 
 **ADR-015 接入点 = 一个 `ip:port` + 该端口允许的接入方式列表**
 ADR-014 的「传输族接入点」仍然把 tcp/udp 建成两行（`default-tcp` / `default-udp`），UI 上还出现了「承载页 + 监听列」这种没人能理解的遗留。ADR-015 把概念收敛成一句话：**管理员自定义接入点 = 一个监听地址 + 一个勾选的接入方式集合**。
@@ -187,7 +188,7 @@ ADR-014 的「传输族接入点」仍然把 tcp/udp 建成两行（`default-tcp
 3. **握手路径自动生成，不暴露为配置项**：用 `random_path()` 生成 `/ws/<hex>` 随机升级路径，取代固定 `/__frl/bridge`——固定路径本身就是指纹，与伪装初衷相悖。路径只随接入码走，管理员与客户端都不需要感知它；`frl endpoint rotate-path` 提供应急换路径（会使旧接入码失效，需重发）。注：ADR-016 起路径升为**服务器级** `settings.bridge_path`（迁移 0011），所有接入点共用，`rotate-path` 轮换全局路径。
 4. **接入码 v3 字段（历史形态，已被 ADR-016 取代）**：ADR-015 当时把同一接入点按族拆成两条 `e` 元素（`x=tcp` / `x=udp`），各带 `m` 与 `p`。ADR-016 起改为扁平 `{v,t,p,m,pin,name?}`：`p` 是服务器级路径、`m` 是启用端点方式并集，`e` 与 `x` 删除，旧码明确拒绝（见下一节）。
 
-理由：管理员的心智模型是「在防火墙上开一个口子」，不是「为每种协议开一个口子」。方式集合挂在端口上之后，UI 只需要一个勾选列表，CLI 一个参数（`--methods tls,wss,quic`），没有第二层概念。
+理由：管理员的心智模型是「在防火墙上开一个口子」，不是「为每种协议开一个口子」。方式集合挂在端口上之后，UI 只要一个勾选列表，CLI 一个 `--methods` 参数，没有第二层概念。
 wire 影响：接入码 payload 多了 `m` / `p` 字段（ADR-016 后为顶层扁平 `p` / `m`）；`carriers` 相关的 REST（`/api/carriers`）与 CLI（`frl carrier *`）删除。流头、帧、`Hello` / `HelloAck` 语义不变（`HelloAck.carriers` 只承诺**本端点**勾选的方式）。
 代价：`bridge` 的协商集合按端点聚合（`EndpointPlan`），reload 的 signature = `listen|methods`（路径为服务器级设置，不触发重绑）。控制：`access-point-e2e.sh` 覆盖「同端口 TCP 三方式 + UDP quic + 未勾选方式被拒 + 热重建」。
 
@@ -239,7 +240,7 @@ wire 影响：接入码 v3 payload 变为扁平 `p` / `m`；`PROTO_VER`、帧、
 
 一条隧道绑定一个域名：首字节 `0x16` 走 TLS 取 SNI、否则按 HTTP/1.x 取 `Host`，命中则**原样转发**，未命中 / 非所选协议 / 非 HTTP(S) 一律直接断开。这是「单域名白名单 / 隐藏入口」，同一端口放多条不同域名才形成分流（副产品，不是设计目标）。仍不终结 TLS（ADR-013），只读不消费字节。
 
-1. **不新增 `kind`**：复用 `kind='sni'`，新增 `protocol`（`tls` / `http` / `both`）。`tunnels.kind` 的 CHECK 改动要重建表且 `tunnel_schedules` 有外键，风险不划算（见 4.2 迁移策略）。
+1. **不新增 `kind`**：复用 `kind='sni'`，新增 `protocol`（`tls` / `http` / `both`）。`tunnels.kind` 的 CHECK 改动要重建表且 `tunnel_schedules` 有外键，风险不划算。
 2. **默认值**：存量 `sni` 保持 `tls`（行为不变）；新建域名隧道默认 `both`。
 3. **80 / 443 不特殊处理**：一条隧道一个公网端口，需要两者就建两条，由用户决策。
 4. **未命中直接断开**：不返回 404 / 421，不写响应字节。未命中**没有隧道归属**（`connection_logs.tunnel_id` 非空），只加 `frl_sni_unmatched_total`；域名命中但协议不符才按该隧道计 `reason="protocol"`，并受拒绝入表开关控制（19 册 §2 / §6）。

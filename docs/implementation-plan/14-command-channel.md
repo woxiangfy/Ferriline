@@ -1,6 +1,6 @@
 # 第五梯队设计 · 命令通道（服务端 → 客户端执行命令）
 
-> 状态：**设计稿，未实施**（2026-12-13 初稿；2026-12-16 R8 按产品口径重写，R9 复审优化）。
+> 状态：**设计稿，未实施**（2026-12-13 初稿；2026-12-16 R8 重写、R9 复审优化）。
 > 定位：服务端向在线客户端提交命令，客户端立即回受理回执、执行完返回终态。重启客户端、重启主机、跑脚本、跑诊断都是**普通命令**：前两者是 `@` 前缀内置快捷命令，其余由 argv 直接启动进程，协议不为动作类型开分支。
 > 前置：[02-protocol.md](02-protocol.md)、[05-security.md](05-security.md)、[01-architecture.md](01-architecture.md) 的 ADR-008 / ADR-014 / ADR-018。
 
@@ -12,7 +12,7 @@
 - **最多一次**：不重发、不重放，断连/服务端重启/回执丢失均为合法终态 `lost`；同客户端仅 1 条在途，不排队、不取消、不流式；仅加密承载可下发。
 - 两端开关默认关：`settings.commands_enabled`（默认 `0`，热生效）+ 客户端 `[commands] enabled`（默认 `false`）；单机策略 `commands_disabled` 只能收紧；下发与终态记审计。`id` 统一用 `command_logs.id`（自增永不复用），REST id 即 wire id。
 - 多会话（ADR-014）：在途槽按客户端；选「在线 ∧ 实际加密 ∧ `caps` 含 `command.v1`」中最早建立的一条下发，不广播；选中会话收尾即 `lost`，不换会话补发。同客户端同族可有多槽位（[22 册](22-client-multi-session.md)），选会话仍按上述规则、不受 `data_plane` 影响。
-- 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`（迁移 `0006`），保留期并入 `connlog::prune_expired`（由 `maintenance::run_once` 调度）固定 30 天。
+- 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`，保留期并入 `connlog::prune_expired`（由 `maintenance::run_once` 调度）固定 30 天。
 
 ## 1. 现状基础（对照 0.1.13）
 
@@ -32,7 +32,7 @@
 
 ### 2.1 命令表达：argv 与 `@` 内置快捷命令
 
-- `Command.argv` 为非空字符串数组；`argv[0]` 是程序名（按 `PATH` 查找）或含路径分隔符的路径。客户端直接 exec、不经 shell；管道、重定向、通配由调用方交给 shell（`["/bin/sh","-c","df -h | tail -1"]` 或 `["cmd","/C","dir"]`）。
+- `Command.argv` 为非空字符串数组；`argv[0]` 是程序名（按 `PATH` 查找）或含路径分隔符的路径。客户端直接 exec、不经 shell；管道、重定向、通配由调用方交给 shell（如 `["/bin/sh","-c","df -h | tail -1"]`）。
 - 约束：1–64 项；每项 ≤4 KiB UTF-8；合计 UTF-8 字节 ≤16 KiB；不得含 NUL；`argv[0]` 非空（其余位置允许空串）。服务端 REST 与客户端各自校验，客户端不通过回 `rejected{invalid_args}`。
 - `argv[0]` 以 `@` 开头为**保留命名空间**，不启动进程。v1 只认精确的两条：
 
@@ -132,11 +132,11 @@ allow = []                 # 非内置命令 argv[0] 可选白名单；空 = 不
 ```
 
 - 配置：`max_timeout_ms` 越界启动失败；`allow` 每项非空、不含 NUL，按 `argv[0]` 原文或最终路径文件名精确匹配（区分大小写），只是可选收口不是沙箱；`--check-config` 打印生效值，模板同步，`ClientConfig` 已有 `deny_unknown_fields`。
-- `ready_loop` 收 `Command` 不同步执行：校验、拒绝/`CommandAccepted` 在循环内立即写出；非内置命令交独立任务，结果经内部 mpsc 交回写侧（writer 仍由 `ready_loop` 独占）。`Ping`/`Pong`、`ConfigAck`、`StatsSync` 不受影响。
+- `ready_loop` 收 `Command` 不同步执行：校验、拒绝/`CommandAccepted` 在循环内立即写出；非内置命令交独立任务，结果经内部 mpsc 交回写侧（writer 仍由 `ready_loop` 独占）。
 - 任务绑定会话：持取消令牌，`ready_loop` 退出（断连/重连/顶替）即取消 → 终止进程组 → 丢弃结果；同一时刻仅一个执行任务，其余 `rejected{busy}`。
 - 执行环境：`stdin` 接空设备（`/dev/null` / `NUL`）；工作目录为配置文件所在目录（默认即 exe 目录，非进程 cwd）；继承环境变量；`argv[0]` 含路径分隔符按相对工作目录处理，否则按 `PATH`/平台默认搜索；不经 shell。
 - 进程控制：Unix 独立进程组（`process_group(0)`），超时/断连先 `SIGTERM` 整组、2s 后 `SIGKILL` 整组，`WIFEXITED` 取 `exit_code`、`WIFSIGNALED` 取 `signal`；Windows 空 `stdin` 创建进程，超时/断连 `TerminateProcess` 杀直接子进程（不保证清扫其子进程，由 §2.4 有界排空兜底）。
-- 本地超时用单调时钟从启动起算；到点按上述终止，回 `timeout`、`duration_ms` 为实际耗时、带已捕获输出。客户端 crate `#![forbid(unsafe_code)]`：Unix `kill(-pgid, …)` 需纯 Rust 安全封装依赖（`rustix`/`nix`，无 CGO）或降级仅杀直接子进程；新增依赖按 AGENTS 4.4 实施前确认。
+- 本地超时用单调时钟从启动起算；到点按上述终止，回 `timeout`、`duration_ms` 为实际耗时、带已捕获输出。客户端 crate `#![forbid(unsafe_code)]`：Unix `kill(-pgid, …)` 需纯 Rust 安全封装依赖（`rustix`/`nix`，无 CGO）或降级仅杀直接子进程。
 - 内置命令在控制流循环内同步处理、不 spawn，仍受 `insecure`/`disabled`/`busy` 约束、不受 `allow` 约束：`@restart` 写出 `ok` 并等写侧 flush 确认（最多 1s）再重启，写不出去仍重启、由看门狗/`lost` 收尾；`@reboot` 先提交重启请求拿到同步结果（失败直接回 `failed`），受理后写出 `ok` 并尽量 flush，再让系统重启。
 
 ### 2.7 管理面接口、持久化与审计
@@ -145,7 +145,7 @@ allow = []                 # 非内置命令 argv[0] 可选白名单；空 = 不
 - **就绪字段**：`GET /api/clients` 每项新增 `command_ready: bool` 与 `command_block_reason: string|null`，原因按优先级取 `server_disabled` / `policy_disabled` / `offline` / `no_secure_session` / `no_capability` / `busy`；就绪为 `null`。
 - **下发**：`POST /api/clients/{id}/commands`，body `{"argv":["systemctl","restart","frlc"],"timeout_ms":30000}`（`timeout_ms` 可省，缺省 30000）。同步校验、占槽、落库、入通道后返 `202 {id, client_id, session_id, status}`（`sent`，或入通道失败为 `lost`）。错误：`400` body/argv 超限/`timeout_ms` 越界；`404` 客户端不存在；`409` 已有在途；`422` 全局关/策略禁用/离线（含「服务端自身」）/无加密会话/无 `command.v1`。
 - **查询**：`GET /api/commands/{id}` 返全字段（含 `stdout`/`stderr` 文本、`*_bytes`、`truncated`、`omitted_bytes`、`late`、`actor`、三时间戳），未终态输出为 `null`，不存在 `404`。`GET /api/clients/{id}/commands?limit=&offset=` 按 `id` 倒序（默认 `limit=50`、上限 `200`）返 `{items:[…]}` **元数据，不含 `stdout`/`stderr` 文本**，`argv` 还原为数组。
-- **表 `command_logs`**（新迁移 `0006_command_logs.sql`，`0001` 冻结不动）：
+- **表 `command_logs`**（新迁移 `0007_command_logs.sql`，`0001` 冻结不动；原稿写 `0006` 时该编号尚空，已被 `0006_api_tokens.sql` 占用，实施时顺延取号）：
 
 ```sql
 CREATE TABLE IF NOT EXISTS command_logs (
@@ -186,8 +186,8 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id
 
 1. **`caps` 与就绪态铺路**：`Hello`/`HelloAck` 加 `caps`（proto 常量 `CAP_COMMAND_V1` + 交集 helper）；`SessionSlot` 补 `secure`/`caps`/命令发送端（`Registry::insert` 增参）；`Registry` 增 `command_ready` 计算；`GET /api/clients` 增就绪两字段；`ClientPolicy` 增 `commands_disabled`；`settings` 增 `commands_enabled`（白名单与 `0/1` 校验）。可独立上线。单测：交集/缺省、多会话聚合、各 block reason、设置校验。
 2. **proto 消息与帧上限**：`MsgType` 加 10/11/12；三消息结构与可选字段省略规则；状态/原因校验与 argv 校验（项数、单项/合计字节、NUL、`argv[0]` 非空、`timeout_ms` 范围）；`frameio` 写侧按 `limit_for` 校验（当前仅读侧有）。单测：roundtrip 与缺省、未知字段容忍、argv 非法形态、超限结果帧写/读均拒。
-3. **服务端命令服务与存储**：新增模块建议 `command_hub.rs`（避开 CLI 子命令模块 `commands/`）：在途槽、选会话、原子受理、`session_loop` 的 `command_rx` 与 11/12 分支、会话收尾钩子（`SessionGuard::finish`）、看门狗与迟到改判、启动置 `lost`；迁移 `0006_command_logs.sql` 与 store 方法；`connlog::prune_expired` 30 天清理（由 `maintenance::run_once` 调度）；REST 与审计；可选 `frl_commands_total{status}` 指标。单测覆盖 §5。
-4. **客户端执行**：`frlc.toml` 加 `[commands]`（模板、`--check-config`、校验）；`ready_loop` 分发与结果回写通道；argv 直启、stdio/cwd/环境、进程组与终止、退出码/信号；头尾截断与 UTF-8 边界、并发排空与 500ms 收尾；超时/断连取消；内置 `@restart`/`@reboot`。Unix 进程组信号所需安全依赖按 AGENTS 4.4 实施前确认。
+3. **服务端命令服务与存储**：新增模块建议 `command_hub.rs`（避开 CLI 子命令模块 `commands/`）：在途槽、选会话、原子受理、`session_loop` 的 `command_rx` 与 11/12 分支、会话收尾钩子（`SessionGuard::finish`）、看门狗与迟到改判、启动置 `lost`；迁移 `0007_command_logs.sql` 与 store 方法；`connlog::prune_expired` 30 天清理（由 `maintenance::run_once` 调度）；REST 与审计；可选 `frl_commands_total{status}` 指标。单测覆盖 §5。
+4. **客户端执行**：`frlc.toml` 加 `[commands]`（模板、`--check-config`、校验）；`ready_loop` 分发与结果回写通道；argv 直启、stdio/cwd/环境、进程组与终止、退出码/信号；头尾截断与 UTF-8 边界、并发排空与 500ms 收尾；超时/断连取消；内置 `@restart`/`@reboot`。
 5. **管理面 UI（SDUI）**：客户端页命令入口与置灰原因、命令弹窗、快捷按钮与确认、轮询详情、历史表与 `lost` 文案；策略表单加「禁止命令下发」；设置页加 `commands_enabled` 开关；`tests/ui` 用例。
 6. **文档同步**：`02-protocol.md` 消息表与预留段、`01-architecture.md` ADR-018 摘要、`00-overview.md` 非目标句、`implementation-plan.md` 索引行、`AGENTS.md` 状态句（实施后）、`frlc.toml.example`、`tests/e2e/README.md`、本册状态句。
 
@@ -229,6 +229,5 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id
   1. 统一标识为 `command_logs.id`（`AUTOINCREMENT` 永不复用），删会话内序号与 `wire_id`。
   2. 明确 `CommandResult` 字段必填/省略条件（内置、拒绝、信号、超时边界），补 `insecure` 与固定判定顺序，`duration_ms` 对拒绝为 0。
   3. 修正内置时序：`@reboot` 先查权限并提交请求（失败回 `failed`）再回 `ok`；`@restart` 先回 `ok` 等写侧确认再重启；写不出按 `lost`。
-  4. 表名 `command_logs`、迁移 `0006_command_logs.sql`；清理并入 `connlog::prune_expired` 固定 30 天；列表接口不带输出、详情才返回；终态审计改走 `store.insert_audit`。
+  4. 表名 `command_logs`、迁移 `0007_command_logs.sql`；清理并入 `connlog::prune_expired` 固定 30 天；列表接口不带输出、详情才返回；终态审计改走 `store.insert_audit`。
   5. 补 `command_ready`/`command_block_reason`、`commands_disabled`、`settings.commands_enabled` 白名单与「先提交后回执」；补 stdout/stderr 并发排空、结束 500ms 有界排空、写侧帧上限待补与 `omitted_bytes` 原始字节公式。
-  6. 压缩重排（仍在 30KB / 500 行红线内）；协议与产品口径无待决项；Unix 进程组信号的安全封装依赖按 AGENTS 4.4 实施前确认（默认引入 `rustix`/`nix`，不写 unsafe）。

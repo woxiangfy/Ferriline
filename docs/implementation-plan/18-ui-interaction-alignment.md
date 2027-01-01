@@ -11,7 +11,8 @@
 | --- | --- |
 | [分册一：对齐轮（§0–§6）](18-ui-interaction-alignment/01-round-one.md) | §0–§6 · 口径、全局改动、逐页清单、内核行为、新增接口、验证与欠账 |
 | [分册二：第 3–5 轮（§7–§9）](18-ui-interaction-alignment/02-rounds-3-5.md) | §7–§9 · 第三轮七项交互优化、第四轮表头筛选与工具栏、第五轮国家名单回显修复 |
-| [分册三：第 6–8 轮与 Budding 升级（§10–§23）](18-ui-interaction-alignment/03-rounds-6-8-and-vendor.md) | §10–§23 · 第 6–8 轮、1.9.5–1.9.18 升级与修正、服务端错误透出、隧道页交互优化 |
+| [分册三：第 6–8 轮与 1.9.5–1.9.6 升级（§10–§19）](18-ui-interaction-alignment/03-rounds-6-8-and-vendor.md) | §10–§19 · 第 6–8 轮、1.9.5 / 1.9.6 升级与修正、服务端错误透出、隧道页交互优化 |
+| [分册四：1.9.7–1.9.18 升级（§20–§23）](18-ui-interaction-alignment/04-vendor-upgrades-1-9-7-to-1-9-18.md) | §20–§23 · 1.9.7–1.9.18 逐版升级、外壳精简与产物清单 |
 
 ## 阅读顺序
 
@@ -19,4 +20,5 @@
 
 1. [对齐轮（§0–§6）](18-ui-interaction-alignment/01-round-one.md)
 2. [第 3–5 轮（§7–§9）](18-ui-interaction-alignment/02-rounds-3-5.md)
-3. [第 6–8 轮与 Budding 升级（§10–§22）](18-ui-interaction-alignment/03-rounds-6-8-and-vendor.md)
+3. [第 6–8 轮与 1.9.5–1.9.6 升级（§10–§19）](18-ui-interaction-alignment/03-rounds-6-8-and-vendor.md)
+4. [1.9.7–1.9.18 升级（§20–§23）](18-ui-interaction-alignment/04-vendor-upgrades-1-9-7-to-1-9-18.md)

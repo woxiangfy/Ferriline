@@ -304,7 +304,7 @@ impl YamuxSession {
         Self::new_with_watchdog(io, mode, config, Watchdog::default())
     }
 
-    /// 同上，可指定看门狗参数（`Watchdog::disabled()` 关闭；仅 crate 内与单测用）
+    /// 同上，可指定看门狗参数（`Watchdog::disabled()` 关闭，仅单测）；模块私有，不对外暴露
     fn new_with_watchdog<T>(io: T, mode: Mode, config: Config, watchdog: Watchdog) -> Self
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,

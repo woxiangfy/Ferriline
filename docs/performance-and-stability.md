@@ -159,7 +159,8 @@
   Windows 本机（Win10 / i7-11700 / 4 逻辑核 / 9.3 GiB）纯写 87,691 rows/s（p99 7.091 ms）/ 混 10ms 审计
   56,779 rows/s；Linux 固定 VM（Debian 13 / 4 vCPU / 3.8 GiB）纯写 252,953 rows/s（p99 1.383 ms）/ 混审计 250,651 rows/s。
 - **验证口径**：本地只跑 `cargo fmt` / `clippy` / `test`，不在本地起常驻服务或跑压测；Linux 侧在固定
-  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 586 passed / 7 ignored，Linux 588 passed / 7 ignored（多 2 条 Unix 专属用例）。
+  VM 上跑门禁、同机 A/B 与承载 e2e。当前基线：Windows 608 passed / 7 ignored（2027-01-01；
+  `0.1.25` 发布时 589 / 7）；Linux 固定 VM 上次验收 591 passed / 7 ignored（`0.1.25`，多 2 条 Unix 专属用例）。
 
 ### 4.2 待评估 / 待决策
 

@@ -56,7 +56,7 @@ Framing      控制流：长度前缀帧（JSON）
 - 会话稳定 10 分钟后重置退避与失败计数，避免偶发抖动导致长期降级。
 - **探测端点未实现**：`GET /__frl/probe` 未落地，端点顺序完全由接入码决定。服务端只在 accept 层按 IP 限制**新建连接速率**（`probe_rate_per_min`，默认 60 次/分钟）以挡住扫描；超限计入 `frl_security_probe_limited_total`。
 - 服务端不按承载分别监听：一个接入点（`bridge_endpoints`）一个端口号，TCP socket 上按握手内容协商方式（ADR-014），UDP socket 上只有 `quic`（ADR-015：同端口双族是勾选方式的自然结果）。端点没勾的方式直接拒（不静默降级成别的方式）。
-- ws / wss / httpupgrade 的升级路径是**服务器级设置** `bridge_path`（ADR-016，迁移 0011 删除 `bridge_endpoints.path`）：所有接入点共用 `/ws/<hex>`，随接入码 `p` 下发，不做普通配置项；`frl endpoint rotate-path` 应急轮换（轮换后旧码全部失效）。
+- ws / wss / httpupgrade 的升级路径是**服务器级设置** `bridge_path`（ADR-016；原 `bridge_endpoints.path` 已删除）：所有接入点共用 `/ws/<hex>`，随接入码 `p` 下发，不做普通配置项；`frl endpoint rotate-path` 应急轮换（轮换后旧码全部失效）。
 - `Hello` 携带 `carrier`，写入审计与指标；`HelloAck.carriers` 回传该端点勾选的全部方式（含 UDP 的 `quic`，不按当前会话所在传输族裁剪），客户端据此停掉未启用的传输族。
 
 ### 5.4 控制帧格式
@@ -96,9 +96,9 @@ Framing      控制流：长度前缀帧（JSON）
    - `v1`：`PROXY TCP4/TCP6 <src> <dst> <sport> <dport>\r\n`
    - `v2`：12 字节签名 + `[0x21][0x11|0x21][len u16]` + 地址（不带 TLV）
    客户端会比对流头模式与本机 `ConfigSync` 到的 `proxy_proto`，不一致直接拒绝该流（服务端被改坏也写不进伪造来源）。
-4. `relay` 双向转发（32 KiB 缓冲，支持每方向限速）：语义同 `copy_bidirectional`，另在一侧半关闭后对静默的另一侧做 60s 兜底收尾。Linux 下对 `TcpStream` 走 splice 零拷贝路径，其余为用户态拷贝（Windows 全部走用户态）。
+4. `relay` 双向转发（每方向缓冲 4 KiB 起、连续读满 2 次倍增、上限 32 KiB；支持每方向限速）：语义同 `copy_bidirectional`，另在一侧半关闭后对静默的另一侧做 60s 兜底收尾；两端均为用户态拷贝（未用 splice）。
 5. 半关闭：一侧 EOF 后 `shutdown(Write)` 对端，反方向继续传输；若 60s 内既无新字节也无 FIN，强制结束。
-6. 任一侧错误或超过 `max_stream_lifetime`（默认 0=不限）即关闭流并结算统计。
+6. 任一侧错误即关闭流，并按已传字节结算统计（错误路径同样带回计数）。
 
 > PROXY 前缀只对连接式协议成立：`udp` 隧道禁止配置该模式（写库即拒绝），`probe` 流恒不携带。目标监听没开 `proxy_protocol` 时，前缀会被当成请求行/TLS 记录，表现为立刻 400 或握手失败——属于配置错误，且是 fail-fast。
 

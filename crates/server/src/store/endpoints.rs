@@ -90,7 +90,7 @@ impl Store {
 
     /// 服务器级握手路径（所有接入点共用）
     ///
-    /// 正常由迁移 0011 写入；万一缺失就生成并落库——**不能**每次调用现生成，
+    /// 首次读取时生成并落库（不再由迁移写入），之后固定复用——**不能**每次调用现生成，
     /// 否则桥接监听与接入码会拿到两个不同路径，客户端永远连不上。
     pub async fn bridge_path(&self) -> Result<String> {
         if let Some(path) = self.setting(keys::BRIDGE_PATH).await? {
