@@ -6,9 +6,9 @@
 
 ## 0. 状态快照（2027-01-01）
 
-- **版本**：`0.1.25`（2026-12-27 发布）。其后主干上的改动（隧道写入收敛 `patch_tunnel`、
-  时间 / hex / 日志配置原语收敛、`Metrics` 单例、UI 页面 helper 上收、UI 用例 Esc 竞态修复）
-  见 `docs/changes/2026-12-28.md`–`docs/changes/2027-01-01.md`。
+- **版本**：`0.1.26`（2027-01-01 发布）。本版内容（隧道写入收敛 `patch_tunnel`、
+  时间 / hex / 日志配置原语收敛、`Metrics` 单例、`frl-transport` 公开面收窄、UI 页面 helper 上收
+  与侧栏品牌区、UI 用例 Esc 竞态修复）见 `docs/changes/2026-12-28.md`–`docs/changes/2027-01-01.md`。
 - **门禁基线**：`cargo test --all` **608 passed / 7 ignored**（frl 406 / 1 ignored、frl-proto 71、
   frl-service 17、frl-transport 49 / 6 ignored、frlc 65）；Linux 固定 VM 上次验收为 `0.1.25`
   的 591 passed / 7 ignored。

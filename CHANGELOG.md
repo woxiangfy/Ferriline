@@ -4,6 +4,46 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [0.1.26] - 2027-01-01
+
+### 变更
+
+- **隧道写入收敛为 `patch_tunnel` 单事务单入口**：`patch_tunnel` 在 `BEGIN IMMEDIATE`
+  事务内完成「读当前行 → 合并全部字段并校验 → 一条 UPDATE 写回」，任一校验失败随事务整体
+  回滚，不再存在写阶段半更新；六个仅内部使用的细粒度写入口与 CAS 重试循环一并删除，
+  管理面写失败时不再触发 `notify_as`。不改 REST 契约与库表结构。
+- **内部原语收敛**：
+  - 时间展示统一走 `crates/server/src/timefmt.rs`（UTC / 本地 / ISO / 短格式四种），
+    越界时间戳兜底回显原始 `{ms}ms`（原静默显示当前时刻）；
+  - 小写十六进制编码统一到 `frl_proto::hex::encode`，收敛五处手写实现，输出逐字节不变；
+  - 日志级别 / 格式校验收敛到 `frl-service`，双端 `build.rs` 维持副本并加同源单测守门；
+  - 设置键名集中到 `store::settings::keys`；接入点方式校验去重；品牌图标 data URI
+    改为 `LazyLock` 缓存；`TunnelPatch` 专用写入口改用 `..Default::default()`。
+- **`frl-transport` 收窄公开面**：删除无生产调用的 `relay` / `relay_limited` /
+  `relay_limited_with_cancel` 包装，只保留生产入口 `relay_halves` 与
+  `relay_halves_limited_with_cancel`；`Watchdog` 及其字段、`new_with_watchdog`、
+  `inbound_depth` / `poll_count` 收为私有或 `#[cfg(test)]`。转发行为与字节结算不变。
+- **`metrics.rs` 计数加固**：全部全局计数合并为 `Metrics` 单例；连接日志丢弃计数由展平
+  `[AtomicU64; 9]` 改为按枚举轴定维的二维表（当前 3×3）并加编译期顺序断言；
+  握手失败测试改前后快照差值断言。`/v1/metrics` 输出文本、指标名与标签不变。
+- **管理面 UI**：侧栏品牌区补反白 logo 与版本号（`Ferriline v0.1.26`）；流量页「流量趋势」
+  卡片改 flat 去外边框；`create_button` / `number_field` 上收 `parts.rs`；
+  隧道页长表达式常量抽函数（生成的 Schema 逐字节不变）。
+- **测试**：修复 UI 用例「隧道写操作」关抽屉前未等「新增规则」弹窗退场的 Esc 竞态
+  （测试侧问题，非产品行为缺陷）。
+- **文档与注释**：`docs/next-steps.md` 重新整理只留未完成项；设计 / 部署文档按代码现状纠错；
+  `18-ui-interaction-alignment.md` §20–§23 拆为
+  `18-ui-interaction-alignment/04-vendor-upgrades-1-9-7-to-1-9-18.md`，全部 Markdown 回到
+  ≤ 30KB 且 ≤ 500 行红线内；`transport` / `store` 若干注释修正。
+
+### 兼容性
+
+- 无新增迁移、无 wire 变更、无新依赖、无配置 schema 变化；REST / CLI / UI 契约字段名不变。
+- `frl-transport` 内部 crate，公开面收窄无兼容性义务。唯一运行期可观察差异是越界时间戳
+  （实际不可达）回显 `{ms}ms`。
+- 测试基线：Windows 608 passed / 7 ignored（frl 406 / 1 ignored、frl-proto 71、frl-service 17、
+  frl-transport 49 / 6 ignored、frlc 65）。
+
 ## [0.1.25] - 2026-12-27
 
 ### 新增
