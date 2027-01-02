@@ -19,7 +19,7 @@
 | `guard-e2e.sh` | 三类防护闸门：隧道 `rate_kbps=256` 下 1 MiB 耗时 ≥ 2s 且慢于不限速隧道、`frl_bytes_*` 增量正确；fail2ban `fail_threshold=1` 时错 token 首次即封禁、封禁期内正确客户端连不上（`blocked_conns_total` 增长）、8s 后自动恢复；单客户端 `allowed_kinds=["udp"]` 后新建 tcp 隧道 422、已有 tcp 隧道数据流被客户端拒绝、udp 隧道 `udp-bench` 通过 |
 | `recovery-e2e.sh` | 灾备闭环：运行中 `db backup`（不停服）→ `db check` 备份 → 无 `--force` 恢复被拒 → 删 `frl.db` → `restore --force` → 重启后客户端 / 隧道 / 设置 / 接入点全回来、原接入码可用且 `bench` 校验一致；`config export` / `--dry-run` / `import` 按名字 upsert 且不删新增客户端；非 SQLite 文件 `db check` 必须失败 |
 | `schedule-e2e.sh` | 隧道定时开关（17 册）：秒级 `off`/`on` 规则到点改 `enabled`/`state` 且客户端隧道表随配置同步 0↔1，恢复后 `bench` 校验一致；人工停用被下一次 `on` 覆盖且审计出现 `scheduler:<id>`；全局暂停时到期规则只滚动 `next_run_at`、跨周期不执行，恢复后错过的不补、下一个到点照常触发；停机期间到期的规则重启后不执行且 `next_run_at` 重算到未来；`frl schedule` CLI 增删改查 / `run` / `pause` / `resume` 走同一份 store 校验（审计 `actor=cli`、重复规则被拒）；删除隧道规则级联清空，`config export` 不含规则（D4） |
-| `upgrade-e2e.sh` | 版本升级演练（P0-2）：建库（客户端 / 接入码 / 隧道 / 设置 / 定时规则）→ 停服把库退回 0005（模拟 0.1.14 发布库；0.1.15 起才有 0006）→ 当前二进制启动自动迁移 0006，数据 / 设置 / 规则保留、原接入码可重新接入且 `bench` 校验一致、新表可写；伪造未来迁移 9999 时打开库必须被拒绝并给出可达版本信息 |
+| `upgrade-e2e.sh` | 版本升级演练（P0-2）：建库（客户端 / 接入码 / 隧道 / 设置 / 定时规则）→ 停服把库退回 0005（模拟 0.1.14 发布库：删 `api_tokens` / `command_logs` 与迁移记录 6、7）→ 当前二进制启动自动迁移 0006 + 0007，数据 / 设置 / 规则保留、原接入码可重新接入且 `bench` 校验一致、`api_tokens` 可新建列出且 `command_logs` 可写可读；伪造未来迁移 9999 时打开库必须被拒绝并给出可达版本信息 |
 | `ipv6-e2e.sh` | IPv6 双栈监听（F3）：接入点 `[::]:PORT` 下客户端经 `[::1]` 接入（wss）；同一条 TCP 隧道在 `[::1]` 与 `127.0.0.1` 上都 `bench` 校验一致（双栈端口）；公网经 IPv4 进入、客户端转发到 `[::1]` 内网目标校验一致 |
 | `command-e2e.sh` | 命令通道（14 册）：`commands_enabled` 默认关 422 → 开启热生效与 `command_ready`；加密会话 + `command.v1` 下发 argv 直接 exec：ok（stdout/stderr/退出码/字节数）、failed 非零码、rejected（`not_allowed` / `unknown_builtin`）、空 argv 400、40 KB 输出截断 `omitted_bytes` 精确、超时 `timeout` 保留已输出；并发 `busy` 409、策略 `commands_disabled` 422、`@restart` 先 ok 后重连、`@reboot` 非 root `permission_denied`、历史列表与审计落库、会话断开在途 `lost`、客户端未开启 `rejected{disabled}`、明文 ws `no_secure_session` |
 
@@ -43,7 +43,7 @@ tests/e2e/local-e2e.sh                # 本机归属隧道（服务端自身，�
 tests/e2e/guard-e2e.sh                # 限速 / fail2ban / 客户端策略，端口 18085/18035/10035-10038/19035-19036
 tests/e2e/recovery-e2e.sh             # 备份恢复 + 配置导入导出，端口 18086/18036/10039/19039
 tests/e2e/schedule-e2e.sh             # 隧道定时开关（cron 规则 / 暂停恢复 / CLI），端口 18088/18038/10040/19040
-tests/e2e/upgrade-e2e.sh              # 版本升级演练（0005 库自动迁移 / 未来版本库拒绝），端口 18089/18039/10041/19041
+tests/e2e/upgrade-e2e.sh              # 版本升级演练（0005 库自动迁移 0006+0007 / 未来版本库拒绝），端口 18089/18039/10041/19041
 tests/e2e/ipv6-e2e.sh                 # IPv6 双栈监听（接入点/隧道端口双栈 + IPv6 目标），端口 18090/18031/10042-10043/19042-19043
 tests/e2e/command-e2e.sh              # 命令通道（开关/执行终态/截断/超时/内置/策略/会话断开/审计），端口 18092/18450
 (cd tests/ui && npx playwright test)   # 管理面 UI 冒烟（先 npm ci + 安装 Chromium），端口 18088
