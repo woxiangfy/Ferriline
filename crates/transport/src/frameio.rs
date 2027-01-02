@@ -50,12 +50,18 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     Ok((header.msg_type, header.flags, payload))
 }
 
-/// 写一个控制帧
+/// 写一个控制帧（写侧同样按消息类型校验载荷上限，超限直接报错断开）
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg_type: MsgType,
     payload: &[u8],
 ) -> Result<(), Error> {
+    let max = limit_for(msg_type.as_u8());
+    if payload.len() > max {
+        return Err(Error::Frame(frl_proto::frame::FrameError::PayloadTooLarge(
+            payload.len() as u32,
+        )));
+    }
     let header = FrameHeader::new(msg_type, 0, payload.len());
     let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
     buf.extend_from_slice(&header.encode());
@@ -141,6 +147,25 @@ mod tests {
         writer.write_all(&raw).await.unwrap();
 
         let err = read_frame_auto(&mut reader).await.unwrap_err();
+        assert!(matches!(err, Error::Frame(_)));
+    }
+
+    #[tokio::test]
+    async fn write_side_rejects_payload_above_limit() {
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let payload = vec![0u8; frl_proto::frame::MAX_PAYLOAD + 1];
+        let err = write_frame(&mut writer, MsgType::CommandResult, &payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Frame(_)));
+        // ConfigSync 仍允许 4 MiB 上限内的更大载荷（这里只验校验口径，不真的分配 4 MiB）
+        let err = write_frame(
+            &mut writer,
+            MsgType::ConfigSync,
+            &vec![0u8; frl_proto::frame::MAX_CONFIG_PAYLOAD + 1],
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, Error::Frame(_)));
     }
 }

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use frl_proto::msg::{
-    ConfigAck, ConfigSync, ErrorCode, ErrorMsg, Hello, HelloAck, MsgType, Ping, PolicyView, Pong,
-    Reason, StatsSync, TunnelDef, TunnelStats,
+    CAP_COMMAND_V1, ConfigAck, ConfigSync, ErrorCode, ErrorMsg, Hello, HelloAck, MsgType, Ping,
+    PolicyView, Pong, Reason, StatsSync, TunnelDef, TunnelStats,
 };
 use frl_proto::stream::{
     ProxyMode, STREAM_ADDR_MAX_LEN, STREAM_HEAD_LEN, StreamHead, StreamKind, UDP_FRAME_LEN,
@@ -46,6 +46,10 @@ pub struct SessionConfig {
     /// 服务端证书 SPKI pin（脱离接入码调试时可省略）
     pub pin: Option<[u8; 32]>,
     pub name: Option<String>,
+    /// 命令通道策略（`[commands]`，对本进程所有服务器生效）
+    pub commands: crate::config::CommandsConfig,
+    /// 命令执行默认工作目录（配置文件所在目录，非进程 cwd）
+    pub work_dir: std::path::PathBuf,
 }
 
 /// 一次连接尝试的结果
@@ -98,6 +102,8 @@ pub async fn connect_once(
             name: config.name.clone(),
             hostname: crate::hostname(),
             slot,
+            // 客户端二进制支持即声明（是否真正执行由 [commands] enabled 在收到命令时决定）
+            caps: vec![CAP_COMMAND_V1.to_string()],
         },
     )
     .await
@@ -124,6 +130,7 @@ pub async fn connect_once(
         max_streams = ack.max_streams,
         max_sessions = ack.max_sessions,
         carriers = ?ack.carriers,
+        caps = ?ack.caps,
         "已接入服务端"
     );
     on_ready(&ack);
@@ -137,12 +144,21 @@ pub async fn connect_once(
         stop.clone(),
     ));
 
+    let secure = matches!(
+        target.carrier.as_str(),
+        "tls" | "wss" | "httpupgrade" | "quic"
+    );
     let outcome = ready_loop(
         &mut ctrl,
         ack.heartbeat_secs,
         table,
         Instant::now(),
         health_rx,
+        CommandContext {
+            config: config.commands.clone(),
+            work_dir: config.work_dir.clone(),
+            secure,
+        },
     )
     .await;
 
@@ -290,10 +306,12 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+mod command;
 mod control;
 mod data;
 mod table;
 
+use command::*;
 use control::*;
 use data::*;
 use table::*;

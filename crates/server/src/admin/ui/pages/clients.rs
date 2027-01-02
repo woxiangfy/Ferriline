@@ -229,13 +229,55 @@ fn create_form(ctx: &UiCtx) -> Node {
         )
 }
 
-/// 行操作只剩「管理」
+/// 行操作：「命令」+「管理」
 ///
 /// 上一版把七个动作平铺在行内，「操作」列吃掉近 500px，数据列被挤成竖排（16 册 §19.1）。
 /// 现在「隧道」入口在数量列（点数量看名下隧道）、「改名」入口在名称列（点名称改名称与
-/// 备注），行内只剩「管理」一个按钮。
+/// 备注）；「命令」按 `command_ready` 置灰并用 `command_block_reason` 说明原因。
 fn row_actions_cell(ctx: &UiCtx) -> Node {
-    row_actions(vec![row_button("管理", json!([manage_action(ctx)]))])
+    // 内核不支持节点级 disabledOn：就绪与不可用拆成两个互斥可见的按钮，
+    // 不可用那个静态置灰并用 tooltip 按 command_block_reason 解释。
+    let ready_button = row_button("命令", command_chain(ctx))
+        .visible_on("${record.command_ready}")
+        .test_id("clients-command");
+    let ready_tip = Node::new("tooltip")
+        .prop("text", "向该客户端下发命令")
+        .prop("location", "top")
+        .content("body", [ready_button])
+        .build();
+    let blocked_button = Node::new("button")
+        .prop("text", "命令")
+        .prop("variant", "text")
+        .prop("size", "small")
+        .prop("density", "compact")
+        .prop("disabled", true)
+        .style(json!({ "whiteSpace": "nowrap" }))
+        .test_id("clients-command-blocked");
+    let blocked_tip = Node::new("tooltip")
+        .prop("text", command_block_expr())
+        .prop("location", "top")
+        .content("body", [blocked_button])
+        .visible_on("${!record.command_ready}")
+        .build();
+    row_actions(vec![
+        Node::from(ready_tip),
+        Node::from(blocked_tip),
+        row_button("管理", json!([manage_action(ctx)])),
+    ])
+}
+
+/// 「命令」按钮的悬停说明：就绪时提示可用，否则按优先级原因解释
+fn command_block_expr() -> String {
+    concat!(
+        "${record.command_ready ? '向该客户端下发命令' : (",
+        "record.command_block_reason === 'server_disabled' ? '服务端未开启命令通道（设置 → 命令通道）' : ",
+        "record.command_block_reason === 'policy_disabled' ? '策略已禁止该客户端接收命令' : ",
+        "record.command_block_reason === 'offline' ? '客户端不在线（或为内置「服务端自身」）' : ",
+        "record.command_block_reason === 'no_secure_session' ? '没有加密会话（命令仅允许加密承载）' : ",
+        "record.command_block_reason === 'no_capability' ? '客户端不支持 command.v1（请升级 frlc）' : ",
+        "record.command_block_reason === 'busy' ? '已有在途命令，请等待结束' : '当前不可下发')}",
+    )
+    .to_string()
 }
 
 /// 名称单元格：普通客户端是可点击的名称（弹窗改名称与备注），内置归属是纯文本
@@ -519,6 +561,7 @@ fn policy_form(ctx: &UiCtx) -> Node {
             "ip_allowlist": "${record.policy ? record.policy.ip_allowlist : []}",
             "target_allowlist": "${record.policy ? record.policy.target_allowlist : []}",
             "max_streams": "${record.policy ? record.policy.max_streams : 0}",
+            "commands_disabled": "${record.policy ? !!record.policy.commands_disabled : false}",
         }))
         .prop("submitMode", "event")
         .body([
@@ -573,6 +616,10 @@ fn policy_form(ctx: &UiCtx) -> Node {
                     .prop("max", 65_535)
                     .prop("hint", "0 = 沿用全局值"),
             ),
+            Node::new("checkbox")
+                .prop("name", "commands_disabled")
+                .prop("label", "禁止命令下发")
+                .prop("hint", "开启后管理面拒绝对该客户端下发命令；默认关闭"),
         ])
         .on(
             "submit",
@@ -587,7 +634,7 @@ fn policy_form(ctx: &UiCtx) -> Node {
                                 // 整体替换语义：必须全量上送。事件模式的 `values` 只含
                                 // 用户动过的字段，没动的回退到 dataExp 初值，否则「只点
                                 // 保存」会把所有名单与接入方式一起清空。
-                                "data": "${ {allowed_carriers: values.allowed_carriers === undefined ? allowed_carriers : values.allowed_carriers, allowed_kinds: values.allowed_kinds === undefined ? allowed_kinds : values.allowed_kinds, ip_allowlist: values.ip_allowlist === undefined ? ip_allowlist : values.ip_allowlist, target_allowlist: values.target_allowlist === undefined ? target_allowlist : values.target_allowlist, max_streams: values.max_streams === undefined ? max_streams : values.max_streams} }",
+                                "data": "${ {allowed_carriers: values.allowed_carriers === undefined ? allowed_carriers : values.allowed_carriers, allowed_kinds: values.allowed_kinds === undefined ? allowed_kinds : values.allowed_kinds, ip_allowlist: values.ip_allowlist === undefined ? ip_allowlist : values.ip_allowlist, target_allowlist: values.target_allowlist === undefined ? target_allowlist : values.target_allowlist, max_streams: values.max_streams === undefined ? max_streams : values.max_streams, commands_disabled: values.commands_disabled === undefined ? commands_disabled : values.commands_disabled} }",
                             },
                             "messages": { "success": "策略已保存" },
                         },
@@ -597,6 +644,339 @@ fn policy_form(ctx: &UiCtx) -> Node {
                 ],
             }),
         )
+}
+
+/// 「命令」入口：先取历史再打开命令弹窗（历史随弹窗作用域带入，提交后原地刷新）
+fn command_chain(ctx: &UiCtx) -> Value {
+    json!([
+        {
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "GET",
+                    "url": ctx.url("/api/clients/${record.id}/commands"),
+                },
+                "assign": "history",
+                "silent": true,
+            },
+        },
+        command_action(ctx),
+    ])
+}
+
+/// 命令弹窗：argv 输入（本地引号分词）+ 内置快捷命令 + 本次结果 + 历史
+///
+/// 提交后按 `pollSteps`（305 × 1s，覆盖服务端最长超时 300s + 看门狗宽限 5s）
+/// 轮询 `GET /api/commands/{id}` 直到终态；`command` / `issued` / `history` 都预声明在
+/// 图层数据域里，`request.assign` 写回同一作用域后界面响应式更新。
+fn command_action(ctx: &UiCtx) -> Value {
+    dialog_w(
+        "下发命令",
+        820,
+        json!({
+            "record": "${record}",
+            "history": "${history}",
+            "issued": null,
+            "command": null,
+            "pollSteps": (0..305u32).collect::<Vec<u32>>(),
+        }),
+        vec![
+            Node::new("alert")
+                .prop("type", "warning")
+                .prop("variant", "tonal")
+                .prop("density", "compact")
+                .prop(
+                    "text",
+                    "${'当前不可下发：' + (record.command_block_reason || 'unknown')}",
+                )
+                .visible_on("${!record.command_ready}"),
+            command_form(ctx),
+            Node::new("divider"),
+            Node::new("text")
+                .prop("text", "快捷操作（均需二次确认）")
+                .prop("size", "small")
+                .prop("color", "secondary"),
+            tile_actions(vec![
+                tile_button(
+                    "重启客户端",
+                    quick_command_chain(
+                        ctx,
+                        &["@restart"],
+                        "重启客户端？",
+                        "将向该客户端下发 @restart：frlc 重新执行自身并重连，期间该客户端的隧道短暂中断。",
+                        "重启客户端",
+                        "warning",
+                    ),
+                ),
+                tile_button(
+                    "重启主机",
+                    quick_command_chain(
+                        ctx,
+                        &["@reboot"],
+                        "重启主机？",
+                        "将向该客户端所在主机下发 @reboot：整机立即重启，该主机上所有服务中断；\
+                         需要 frlc 以足够权限运行，权限不足会回 failed{permission_denied}。",
+                        "重启主机",
+                        "error",
+                    ),
+                )
+                .prop("color", "error"),
+            ]),
+            command_result_panel(),
+            command_history_panel(),
+        ],
+        vec![
+            Node::new("button")
+                .prop("text", "关闭")
+                .prop("variant", "outlined")
+                .on("click", json!({ "actions": [dismiss()] })),
+        ],
+    )
+}
+
+fn command_form(ctx: &UiCtx) -> Node {
+    Node::new("form")
+        .prop("submitMode", "event")
+        .prop("actionsAlign", "end")
+        .body([
+            Node::new("textarea")
+                .prop("name", "argv_text")
+                .prop("label", "命令")
+                .prop("rows", 2)
+                .prop("placeholder", "echo hello")
+                .prop(
+                    "hint",
+                    "按空白分词，支持单/双引号与反斜杠转义；不执行 shell，直接 exec argv",
+                ),
+            half(
+                Node::new("number")
+                    .prop("name", "timeout_ms")
+                    .prop("label", "超时（毫秒）")
+                    .prop("min", 1)
+                    .prop("max", 300_000)
+                    .prop("defaultValue", 30_000)
+                    .prop("hint", "缺省 30000；合法 1..=300000，客户端可能按本地上限再收紧"),
+            ),
+        ])
+        .content(
+            "actions",
+            [Node::new("button")
+                .prop("text", "下发命令")
+                .prop("color", "primary")
+                .action(json!({ "type": "submit" }))],
+        )
+        .on(
+            "submit",
+            json!({
+                "actions": submit_and_poll(
+                    ctx,
+                    json!("${ { argv: splitArgv(values.argv_text || ''), timeout_ms: values.timeout_ms } }"),
+                ),
+            }),
+        )
+}
+
+fn submit_and_poll(ctx: &UiCtx, data: Value) -> Vec<Value> {
+    let mut actions = vec![json!({
+        "type": "request",
+        "props": {
+            "api": {
+                "method": "POST",
+                "url": ctx.url("/api/clients/${record.id}/commands"),
+                "data": data,
+            },
+            "assign": "issued",
+            "messages": { "success": "命令已下发" },
+        },
+    })];
+    actions.extend(poll_actions(ctx));
+    actions
+}
+
+/// 轮询 `GET /api/commands/{id}` 到终态，再刷新历史列表
+fn poll_actions(ctx: &UiCtx) -> Vec<Value> {
+    vec![
+        json!({
+            "type": "request",
+            "props": {
+                "api": { "method": "GET", "url": ctx.url("/api/commands/${issued.id}") },
+                "assign": "command",
+                "silent": true,
+            },
+        }),
+        json!({
+            "type": "forEach",
+            "props": {
+                "data": "${pollSteps}",
+                "actions": [{
+                    "type": "condition",
+                    "props": {
+                        "when": concat!(
+                            "${!command || (command.status !== 'ok' && command.status !== 'failed'",
+                            " && command.status !== 'rejected' && command.status !== 'timeout'",
+                            " && command.status !== 'lost')}",
+                        ),
+                        "actions": [
+                            { "type": "wait", "props": { "duration": 1000 } },
+                            {
+                                "type": "request",
+                                "props": {
+                                    "api": {
+                                        "method": "GET",
+                                        "url": ctx.url("/api/commands/${issued.id}"),
+                                    },
+                                    "assign": "command",
+                                    "silent": true,
+                                },
+                            },
+                        ],
+                    },
+                }],
+            },
+        }),
+        json!({
+            "type": "request",
+            "props": {
+                "api": {
+                    "method": "GET",
+                    "url": ctx.url("/api/clients/${record.id}/commands"),
+                },
+                "assign": "history",
+                "silent": true,
+            },
+        }),
+    ]
+}
+
+fn quick_command_chain(
+    ctx: &UiCtx,
+    argv: &[&str],
+    title: &str,
+    content: &str,
+    confirm_text: &str,
+    color: &str,
+) -> Value {
+    let mut actions = vec![confirm(title, content, confirm_text, color)];
+    actions.extend(submit_and_poll(ctx, json!({ "argv": argv })));
+    json!(actions)
+}
+
+fn command_status_mapping() -> Value {
+    json!({
+        "ok": { "text": "成功", "color": "success" },
+        "failed": { "text": "失败", "color": "error" },
+        "rejected": { "text": "已拒绝", "color": "warning" },
+        "timeout": { "text": "超时", "color": "warning" },
+        // lost 固定文案且颜色区别于 failed（error）
+        "lost": { "text": "结果未知，未重试", "color": "secondary" },
+        "sent": { "text": "已下发", "color": "info" },
+        "running": { "text": "执行中", "color": "info" }
+    })
+}
+
+fn command_status_text(expr: &str) -> String {
+    format!(
+        concat!(
+            "${{",
+            "{e}.status === 'ok' ? '成功' : ",
+            "{e}.status === 'failed' ? '失败' : ",
+            "{e}.status === 'rejected' ? '已拒绝' : ",
+            "{e}.status === 'timeout' ? '超时' : ",
+            "{e}.status === 'lost' ? '结果未知，未重试' : ",
+            "{e}.status === 'running' ? '执行中' : ",
+            "{e}.status === 'sent' ? '已下发' : ",
+            "({e}.status || '-')",
+            "}}"
+        ),
+        e = expr
+    )
+}
+
+fn command_result_panel() -> Node {
+    Node::new("card")
+        .prop("title", "本次结果")
+        .visible_on("${command}")
+        .body([
+            property(json!([
+                { "key": "status", "label": "状态", "content": command_status_text("command") },
+                { "key": "reason", "label": "原因", "content": "${command && command.reason ? command.reason : '-'}" },
+                { "key": "exit", "label": "退出码", "content": "${command && (command.exit_code !== null && command.exit_code !== undefined) ? command.exit_code : (command && command.signal ? '信号 ' + command.signal : '-')}" },
+                { "key": "duration", "label": "耗时", "content": "${command && (command.duration_ms !== null && command.duration_ms !== undefined) ? command.duration_ms + ' ms' : '-'}" },
+                { "key": "truncated", "label": "输出截断", "content": "${command && command.truncated ? '是（省略 ' + command.omitted_bytes + ' 字节）' : '否'}" },
+                { "key": "late", "label": "迟到改判", "content": "${command && command.late ? '是' : '否'}" },
+            ])),
+            Node::new("text")
+                .prop("text", "标准输出")
+                .prop("size", "small")
+                .prop("color", "secondary")
+                .visible_on("${command && command.stdout}"),
+            code_block("${command && command.stdout ? command.stdout : ''}")
+                .visible_on("${command && command.stdout}"),
+            Node::new("text")
+                .prop("text", "标准错误")
+                .prop("size", "small")
+                .prop("color", "secondary")
+                .visible_on("${command && command.stderr}"),
+            code_block("${command && command.stderr ? command.stderr : ''}")
+                .visible_on("${command && command.stderr}"),
+        ])
+}
+
+fn command_history_panel() -> Node {
+    let columns = json!([
+        {
+            "key": "id",
+            "label": "ID",
+            "width": 56,
+            "body": mono("${'#' + record.id}"),
+        },
+        {
+            "key": "argv",
+            "label": "命令",
+            "body": clip_mono("${ARRAY_JOIN(record.argv, ' ')}", 220),
+        },
+        {
+            "key": "status",
+            "label": "状态",
+            "width": 132,
+            "body": status("${record.status}", command_status_mapping()),
+        },
+        {
+            "key": "reason",
+            "label": "原因",
+            "width": 110,
+            "body": clip("${record.reason || '-'}", 100),
+        },
+        {
+            "key": "exit_code",
+            "label": "退出码",
+            "width": 76,
+            "align": "end",
+            "body": text("${record.exit_code === null || record.exit_code === undefined ? (record.signal ? '信号 ' + record.signal : '-') : record.exit_code}").build(),
+        },
+        {
+            "key": "duration_ms",
+            "label": "耗时",
+            "width": 84,
+            "align": "end",
+            "body": text("${record.duration_ms === null || record.duration_ms === undefined ? '-' : record.duration_ms + ' ms'}").build(),
+        },
+        {
+            "key": "truncated",
+            "label": "截断",
+            "width": 150,
+            "body": text("${record.truncated ? '已截断（省略 ' + record.omitted_bytes + ' 字节）' : '-'}").build(),
+        },
+    ]);
+    Node::new("card")
+        .prop("title", "历史命令")
+        .body([Node::new("table")
+            .prop("columns", columns)
+            .prop("density", "compact")
+            .prop("pagination", false)
+            .prop("emptyText", "还没有命令记录")
+            .prop("rowKey", "id")
+            .data_exp_items("${history && history.items ? history.items : []}")])
 }
 
 /// 该客户端的隧道：「隧道」列数量点击打开的抽屉，也是修改隧道名称的入口
@@ -779,7 +1159,15 @@ mod tests {
         table_node(schema)["content"]["rowActions"][0]["body"]
             .as_array()
             .expect("表格 rowActions 里有一排按钮")
-            .clone()
+            .iter()
+            .map(|node| {
+                if node["type"] == "tooltip" {
+                    node["content"]["body"][0].clone()
+                } else {
+                    node.clone()
+                }
+            })
+            .collect()
     }
 
     fn chain(button: &Value) -> Vec<Value> {
@@ -810,8 +1198,12 @@ mod tests {
 
     /// 「管理」抽屉里的操作按钮（按文案找）
     fn manage_button(schema: &Value, label: &str) -> Value {
-        // 行内只剩「管理」一个按钮
-        let manage = &chain(&row_buttons(schema)[0])[0];
+        // 行内「管理」按钮（「命令」在它前面）
+        let manage_row = row_buttons(schema)
+            .into_iter()
+            .find(|button| button["props"]["text"] == "管理")
+            .expect("行内应有「管理」按钮");
+        let manage = &chain(&manage_row)[0];
         assert_eq!(manage["type"], "drawer");
         manage["content"]["body"]
             .as_array()
@@ -953,7 +1345,7 @@ mod tests {
         );
     }
 
-    /// 行内只剩「管理」；「隧道」与「改名」入口在列里，其余动作在「管理」抽屉里
+    /// 行内只剩「命令」与「管理」；「隧道」与「改名」入口在列里，其余动作在「管理」抽屉里
     #[test]
     fn row_actions_are_two_buttons_and_the_rest_live_in_the_manage_drawer() {
         let schema = schema();
@@ -962,8 +1354,11 @@ mod tests {
             .iter()
             .map(|b| b["props"]["text"].as_str().unwrap())
             .collect();
-        assert_eq!(labels, vec!["管理"]);
+        assert_eq!(labels, vec!["命令", "命令", "管理"]);
         for button in &buttons {
+            if button["props"]["disabled"] == true {
+                continue; // 不可用态按钮静态置灰，不挂动作
+            }
             assert!(!chain(button).is_empty(), "空动作链等于没按钮");
             assert!(
                 button["props"].get("action").is_none(),
@@ -977,7 +1372,7 @@ mod tests {
             );
         }
 
-        let manage = &chain(&buttons[0])[0];
+        let manage = &chain(&buttons[2])[0];
         assert_eq!(manage["type"], "drawer");
         let text = serde_json::to_string(manage).unwrap();
         // 「编辑」已提到名称列，管理抽屉里不再有它
@@ -1168,6 +1563,7 @@ mod tests {
             "ip_allowlist",
             "target_allowlist",
             "max_streams",
+            "commands_disabled",
         ] {
             assert!(
                 exp[key]
@@ -1190,6 +1586,7 @@ mod tests {
             "ip_allowlist",
             "target_allowlist",
             "max_streams",
+            "commands_disabled",
         ] {
             assert!(
                 names.contains(&required),
@@ -1211,6 +1608,7 @@ mod tests {
             "ip_allowlist",
             "target_allowlist",
             "max_streams",
+            "commands_disabled",
         ] {
             assert!(data.contains(key), "全量上送缺 {key}：{data}");
         }
@@ -1308,5 +1706,116 @@ mod tests {
         assert_eq!(actions[0]["type"], "close");
         assert_eq!(actions[1]["type"], "close");
         assert_eq!(actions[2]["type"], "refreshPage");
+    }
+
+    /// 命令入口：按 command_ready 置灰并用 command_block_reason 说明；弹窗含 argv 分词、
+    /// 两条二次确认快捷命令、轮询到终态与历史（lost 固定文案区别于 failed）
+    #[test]
+    fn command_entry_and_dialog_cover_polling_builtins_and_history() {
+        let schema = schema();
+        let row = &table_node(&schema)["content"]["rowActions"][0]["body"];
+        let ready_tip = &row[0];
+        assert_eq!(ready_tip["type"], "tooltip");
+        let button = &ready_tip["content"]["body"][0];
+        assert_eq!(button["testId"], "clients-command");
+        assert_eq!(button["visibleOn"], "${record.command_ready}");
+
+        let blocked_tip = &row[1];
+        assert_eq!(blocked_tip["type"], "tooltip");
+        assert_eq!(blocked_tip["visibleOn"], "${!record.command_ready}");
+        let tip = blocked_tip["props"]["text"].as_str().unwrap();
+        for reason in [
+            "server_disabled",
+            "policy_disabled",
+            "offline",
+            "no_secure_session",
+            "no_capability",
+            "busy",
+        ] {
+            assert!(tip.contains(reason), "tooltip 缺原因 {reason}: {tip}");
+        }
+        let blocked = &blocked_tip["content"]["body"][0];
+        assert_eq!(blocked["testId"], "clients-command-blocked");
+        assert_eq!(blocked["props"]["disabled"], true);
+
+        let chain = chain(button);
+        assert_eq!(chain[0]["type"], "request");
+        assert_eq!(
+            chain[0]["props"]["api"]["url"],
+            "/api/clients/${record.id}/commands"
+        );
+        let dialog = &chain[1];
+        assert_eq!(dialog["type"], "dialog");
+        let data = &dialog["props"]["data"];
+        assert_eq!(data["issued"], Value::Null);
+        assert_eq!(data["command"], Value::Null);
+        assert_eq!(
+            data["pollSteps"].as_array().unwrap().len(),
+            305,
+            "轮询 305 × 1s 覆盖 300s 超时 + 5s 看门狗宽限"
+        );
+
+        let body = dialog["content"]["body"].as_array().unwrap();
+        let form = body
+            .iter()
+            .find(|node| node["type"] == "form")
+            .expect("命令弹窗有表单");
+        let submit = form["onEvent"]["submit"]["actions"].as_array().unwrap();
+        assert_eq!(submit[0]["props"]["api"]["method"], "POST");
+        assert_eq!(
+            submit[0]["props"]["api"]["url"],
+            "/api/clients/${record.id}/commands"
+        );
+        let data_expr = submit[0]["props"]["api"]["data"].as_str().unwrap();
+        assert!(
+            data_expr.contains("splitArgv"),
+            "argv 必须本地引号分词：{data_expr}"
+        );
+        // 轮询：GET /api/commands/{id} + forEach + wait + condition 判终态
+        assert_eq!(submit[1]["type"], "request");
+        assert_eq!(
+            submit[1]["props"]["api"]["url"],
+            "/api/commands/${issued.id}"
+        );
+        let poll = &submit[2];
+        assert_eq!(poll["type"], "forEach");
+        assert_eq!(poll["props"]["data"], "${pollSteps}");
+        let cond = &poll["props"]["actions"][0];
+        assert_eq!(cond["type"], "condition");
+        let when = cond["props"]["when"].as_str().unwrap();
+        for terminal in ["'ok'", "'failed'", "'rejected'", "'timeout'", "'lost'"] {
+            assert!(when.contains(terminal), "轮询终态缺 {terminal}: {when}");
+        }
+        assert_eq!(cond["props"]["actions"][0]["type"], "wait");
+        assert_eq!(cond["props"]["actions"][1]["type"], "request");
+
+        // 快捷命令：先二次确认，再 POST 字面 argv，再轮询
+        let buttons: Vec<&Value> = body
+            .iter()
+            .filter(|node| node["type"] == "flex")
+            .flat_map(|node| node["body"].as_array().unwrap())
+            .collect();
+        for (label, expected) in [("重启客户端", "@restart"), ("重启主机", "@reboot")] {
+            let node = buttons
+                .iter()
+                .find(|node| node["props"]["text"] == label)
+                .unwrap_or_else(|| panic!("缺快捷命令 {label}"));
+            let actions = node["onEvent"]["click"]["actions"].as_array().unwrap();
+            assert_eq!(actions[0]["type"], "confirm");
+            assert_eq!(actions[1]["type"], "request");
+            assert_eq!(
+                actions[1]["props"]["api"]["data"]["argv"],
+                json!([expected])
+            );
+            assert_eq!(actions[2]["type"], "request");
+        }
+
+        // 历史表：lost 固定文案且颜色区别于 failed
+        let text = serde_json::to_string(&dialog).unwrap();
+        assert!(text.contains("结果未知，未重试"));
+        assert!(text.contains("已截断"));
+        let mapping = command_status_mapping();
+        assert_eq!(mapping["lost"]["text"], "结果未知，未重试");
+        assert_ne!(mapping["lost"]["color"], mapping["failed"]["color"]);
     }
 }

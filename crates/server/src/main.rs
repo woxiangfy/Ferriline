@@ -13,6 +13,7 @@ mod bridge;
 mod cert;
 mod cli;
 mod client_policy;
+mod command_hub;
 mod commands;
 mod config;
 mod confighub;
@@ -235,6 +236,9 @@ async fn run_server(
     );
     let stats = StatsHub::new();
     let connlog = ConnLogger::start(store.clone(), cancel.clone());
+    // 命令通道服务：启动先把上次进程遗留的 sent/running 批量置 lost（不补审计）
+    let commands = command_hub::CommandHub::new(store.clone(), registry.clone());
+    commands.startup_recover().await?;
 
     // 安全策略：预设 + DB 覆盖，TOML 两个硬开关只读
     let security = Arc::new(
@@ -420,6 +424,7 @@ async fn run_server(
         store.clone(),
         registry.clone(),
         stats.clone(),
+        commands.clone(),
         Arc::clone(&security),
         config.security.allow_plaintext_token,
         &server_cert.cert_pem,
@@ -450,6 +455,7 @@ async fn run_server(
             security: Arc::clone(&security),
             bridge: Arc::clone(&bridge),
             schedule: schedule_handle,
+            commands,
             secure_cookie: config.admin.tls,
             sdui_shell: admin::render_sdui_shell(&admin_prefix),
             ui_base: admin_prefix.clone(),

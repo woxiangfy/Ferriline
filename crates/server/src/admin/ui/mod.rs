@@ -354,6 +354,7 @@ mod tests {
         assert!(html.contains(r#"url: base + "/ui/vendor/packs/echarts.mjs""#));
         // 业务侧唯一保留的展示 helper + 主题预设
         assert!(html.contains("peerIp: peerIp"));
+        assert!(html.contains("splitArgv: splitArgv"));
         assert!(html.contains("preset: \"dark\""));
         assert!(html.contains("themeMode: \"dark\""));
         for migrated in [

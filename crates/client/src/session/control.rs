@@ -2,6 +2,12 @@
 
 use tokio::io::AsyncWrite;
 
+use frl_proto::msg::{Command, CommandAccepted, CommandResult, fail_reason};
+
+use super::command::{
+    BuiltinKind, CancelOnDrop, CommandContext, Prepared, evaluate, failed_builtin, ok_result,
+    reboot_request, restart_process, run_spawn_blocking,
+};
 use super::*;
 
 /// 健康状态变化的去抖窗口：同一波变化合并成一次上报
@@ -19,6 +25,7 @@ pub(super) async fn ready_loop(
     table: TunnelTable,
     connected_at: Instant,
     mut health_rx: mpsc::Receiver<()>,
+    command_ctx: CommandContext,
 ) -> Result<Outcome> {
     let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
     let mut last_rx = Instant::now();
@@ -34,6 +41,11 @@ pub(super) async fn ready_loop(
     let mut last_stats_at = tokio::time::Instant::now();
     let mut health_due: Option<tokio::time::Instant> = None;
     let mut health_open = true;
+    // 命令执行：最多一条在途（busy）；结果由独立任务回传，本循环只负责写帧
+    let session_cancel = CancellationToken::new();
+    let _cancel_on_exit = CancelOnDrop(session_cancel.clone());
+    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<CommandResult>();
+    let mut busy = false;
 
     loop {
         let due = health_due;
@@ -73,6 +85,17 @@ pub(super) async fn ready_loop(
                 let due = (tokio::time::Instant::now() + STATS_DEBOUNCE)
                     .max(last_stats_at + STATS_MIN_GAP);
                 health_due = Some(health_due.map_or(due, |current| current.min(due)));
+            }
+            maybe = result_rx.recv(), if busy => {
+                if let Some(result) = maybe {
+                    busy = false;
+                    tracing::debug!(
+                        command_id = result.id,
+                        status = result.status.as_str(),
+                        "命令执行结束，回传终态"
+                    );
+                    frameio::write_msg(&mut writer, MsgType::CommandResult, &result).await?;
+                }
             }
             frame = frameio::read_frame_auto(&mut reader) => {
                 last_rx = Instant::now();
@@ -122,6 +145,103 @@ pub(super) async fn ready_loop(
                     Some(MsgType::Error) => {
                         let err: ErrorMsg = frameio::parse_msg(&payload)?;
                         tracing::warn!(code = ?err.code, "服务端返回错误: {}", err.message);
+                    }
+                    Some(MsgType::Command) => {
+                        let command: Command = frameio::parse_msg(&payload)?;
+                        match evaluate(&command_ctx, &command, busy) {
+                            Prepared::Reject(reason) => {
+                                let result = CommandResult::rejected(command.id, reason);
+                                tracing::info!(
+                                    command_id = command.id,
+                                    reason,
+                                    "命令被拒绝"
+                                );
+                                frameio::write_msg(&mut writer, MsgType::CommandResult, &result)
+                                    .await?;
+                            }
+                            Prepared::Builtin(kind) => {
+                                frameio::write_msg(
+                                    &mut writer,
+                                    MsgType::CommandAccepted,
+                                    &CommandAccepted { id: command.id },
+                                )
+                                .await?;
+                                let started = Instant::now();
+                                match kind {
+                                    BuiltinKind::Restart => {
+                                        let result =
+                                            ok_result(command.id, started.elapsed().as_millis() as u64);
+                                        frameio::write_msg(
+                                            &mut writer,
+                                            MsgType::CommandResult,
+                                            &result,
+                                        )
+                                        .await?;
+                                        // 等写侧确认写出（有界）后再重启
+                                        tokio::time::sleep(Duration::from_millis(100)).await;
+                                        tracing::info!(command_id = command.id, "收到 @restart，重启客户端");
+                                        if let Err(err) = restart_process() {
+                                            tracing::warn!(error = %err, "重启失败，改为断开重连");
+                                            return Ok(Outcome::Disconnected {
+                                                uptime: connected_at.elapsed(),
+                                            });
+                                        }
+                                        return Ok(Outcome::Disconnected {
+                                            uptime: connected_at.elapsed(),
+                                        });
+                                    }
+                                    BuiltinKind::Reboot => {
+                                        let outcome = reboot_request();
+                                        let result = match outcome {
+                                            Ok(()) => {
+                                                ok_result(command.id, started.elapsed().as_millis() as u64)
+                                            }
+                                            Err(reason) => failed_builtin(
+                                                command.id,
+                                                reason,
+                                                started.elapsed().as_millis() as u64,
+                                            ),
+                                        };
+                                        tracing::info!(
+                                            command_id = command.id,
+                                            ok = outcome.is_ok(),
+                                            reason = result.reason.as_deref().unwrap_or(""),
+                                            "处理 @reboot"
+                                        );
+                                        frameio::write_msg(
+                                            &mut writer,
+                                            MsgType::CommandResult,
+                                            &result,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
+                            Prepared::Spawn(request) => {
+                                busy = true;
+                                frameio::write_msg(
+                                    &mut writer,
+                                    MsgType::CommandAccepted,
+                                    &CommandAccepted { id: command.id },
+                                )
+                                .await?;
+                                let id = request.id;
+                                let tx = result_tx.clone();
+                                let cancel = session_cancel.clone();
+                                let work_dir = command_ctx.work_dir.clone();
+                                tokio::spawn(async move {
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        run_spawn_blocking(request, work_dir, cancel)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        tracing::warn!(command_id = id, error = %err, "命令任务异常");
+                                        failed_builtin(id, fail_reason::INTERNAL, 0)
+                                    });
+                                    let _ = tx.send(result);
+                                });
+                            }
+                        }
                     }
                     Some(other) => tracing::debug!(?other, "忽略未处理消息"),
                     None => tracing::debug!(msg_type, "忽略未知消息类型"),

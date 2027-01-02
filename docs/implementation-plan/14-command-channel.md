@@ -1,6 +1,6 @@
 # 第五梯队设计 · 命令通道（服务端 → 客户端执行命令）
 
-> 状态：**设计稿，未实施**（2026-12-13 初稿；2026-12-16 R8 重写、R9 复审优化）。
+> 状态：**已实施**（2026-12-13 初稿；2026-12-16 R8 重写、R9 复审优化；2027-01-02 落地，迁移 0007）。
 > 定位：服务端向在线客户端提交命令，客户端立即回受理回执、执行完返回终态。重启客户端、重启主机、跑脚本、跑诊断都是**普通命令**：前两者是 `@` 前缀内置快捷命令，其余由 argv 直接启动进程，协议不为动作类型开分支。
 > 前置：[02-protocol.md](02-protocol.md)、[05-security.md](05-security.md)、[01-architecture.md](01-architecture.md) 的 ADR-008 / ADR-014 / ADR-018。
 
@@ -14,19 +14,13 @@
 - 多会话（ADR-014）：在途槽按客户端；选「在线 ∧ 实际加密 ∧ `caps` 含 `command.v1`」中最早建立的一条下发，不广播；选中会话收尾即 `lost`，不换会话补发。同客户端同族可有多槽位（[22 册](22-client-multi-session.md)），选会话仍按上述规则、不受 `data_plane` 影响。
 - 管理面：`POST /api/clients/{id}/commands` 返 `202` → 轮询 `GET /api/commands/{id}`；历史走 `GET /api/clients/{id}/commands`；落库 `command_logs`，保留期并入 `connlog::prune_expired`（由 `maintenance::run_once` 调度）固定 30 天。
 
-## 1. 现状基础（对照 0.1.13）
+## 1. 实施落点（2027-01-02 已落地）
 
-| 项 | 现状 | 位置 | 对命令通道的意义 |
-| --- | --- | --- | --- |
-| 帧 | `[type][flags][len u32 BE][payload]`，控制面 JSON；读侧普通消息 1 MiB、`ConfigSync` 4 MiB，**写侧未校验上限** | `proto/src/frame.rs`、`transport/src/frameio.rs` | 够用；`flags` 恒 0；写侧上限随本能力补齐 |
-| 消息号 / 未知类型 | `MsgType` 1–9，未知类型 `from_u8` 返 `None`，两侧仅 debug 忽略 | `proto/src/msg.rs`、两侧 session 循环 | 10/11/12 空位；老端静默丢弃，必须 `caps` 协商 |
-| 字段兼容 | 控制消息结构无 `deny_unknown_fields` | `proto/src/msg.rs` | 新字段一律可选，旧端忽略 |
-| 写侧所有权 | 服务端 `session_loop` 的 `select!` 独占 writer；客户端 `ready_loop` 持有 split 后 writer | 同上两处 | 下发与结果回写经通道注入，不能占 writer 等进程 |
-| 请求关联 / 错误通道 | 无通用 req_id；`Error` 无关联 id 且是会话级异常 | `proto/src/msg.rs` | 命令自带 `id`；拒绝/失败走 `CommandResult` |
-| 心跳 | `HEARTBEAT_SECS` 心跳、`DEAD_AFTER_SECS` 判死；客户端单循环收帧 | `proto/src/lib.rs`、`client/src/session/control.rs` | 命令必须异步执行，否则长命令触发判死 |
-| 多会话 | `client_id → Vec<SessionSlot>`（插入序）；槽无 `secure`/`caps`/命令通道；`session_of` 受 `data_plane` 影响 | `server/src/registry.rs` | 槽需补字段；命令选会话不看 `data_plane` |
-| 客户端配置 | 顶层只有 `log` / `[[server]]`，`deny_unknown_fields` | `client/src/config.rs` | 新增顶层 `[commands]` |
-| 审计 / 清理 | `audit_op` 需管理面 `SessionInfo`+IP，异步可用 `store.insert_audit`；日志清理由 `maintenance::run_once` 调度 `connlog::prune_expired`，`stats purge` 只清流量日层 | `server/src/admin/audit.rs`、`server/src/connlog.rs` | 终态审计走仓储；清理并入 `connlog::prune_expired` |
+- **proto / transport**：`CAP_COMMAND_V1`、`negotiate_caps` / `has_cap`、type 10/11/12、`CommandStatus` 与 reason 枚举、argv/超时校验；`frameio::write_frame` 写侧按 `limit_for` 校验（`proto/src/msg.rs`、`transport/src/frameio.rs`）。
+- **服务端**：`registry.rs` 的 `SessionSlot` 补 `secure`/`caps`/`command_tx` 与会话收尾钩子、`command_session` 选会话；`command_hub.rs` 负责在途槽、原子受理、看门狗（`timeout_ms + 5s`）、30s 迟到改判、启动置 `lost` 与审计；`store/commands.rs` + 迁移 `0007_command_logs.sql`；`connlog::prune_expired` 固定 30 天分批清理；`admin/commands.rs` 三个 REST 与就绪两字段；设置项 `commands_enabled`、策略字段 `commands_disabled`。
+- **客户端**：`config.rs` 顶层 `[commands]`（`enabled` / `max_timeout_ms` / `allow`）；`session/command.rs` 校验顺序、argv 直启、头尾各 16 KiB 截断与 UTF-8 边界、超时/断连终止、内置 `@restart` / `@reboot`；`control.rs` 结果回传通道与单在途。
+- **UI / 测试**：客户端页「命令」入口（就绪态按 `command_ready` 切换可用/置灰并说明原因，内核不支持 `disabledOn`，用互斥 `visibleOn` 双按钮实现）、命令弹窗（`splitArgv` 本地引号分词、二次确认快捷按钮、305×1s 轮询 `GET /api/commands/{id}` 到终态、结果与历史表）、策略表单「禁止命令下发」、设置页「命令通道」标签页；`tests/e2e/command-e2e.sh` 与 `tests/ui/sdui.spec.ts` 用例。
+- **实施取舍**：Unix 超时终止先 `kill -TERM` 再强杀直接子进程（不引入 unsafe/libc，不做进程组终止，符合 §2.1 降级口径）；`@restart` Unix 用 `exec` 自身、Windows 启动新进程后退出当前进程；`@reboot` Unix 依次尝试 `shutdown -r now` / `systemctl reboot`、Windows `shutdown /r /t 0`，非零退出统一 `permission_denied`、命令缺失 `unsupported`。可选指标 `frl_commands_total` 未加，就绪态与 `command_logs` 已承担可观测性。
 
 ## 2. 协议设计
 
@@ -182,7 +176,7 @@ CREATE INDEX IF NOT EXISTS idx_command_logs_client ON command_logs(client_id, id
 - 新客户端 + 老服务端：`Hello.caps` 被 serde 忽略；老服务端不发 type 10；type 11/12 在老端按未知类型 debug 忽略。
 - 扩展规则：新字段一律可选并 `#[serde(default)]`；新内置命令只占 `@` 前缀（旧客户端回 `rejected{unknown_builtin}`）；新能力名经 `caps` 协商；状态/原因只发本节枚举值。
 
-## 4. 实施清单（按顺序，每步独立可交付）
+## 4. 实施清单（按顺序，每步独立可交付；2027-01-02 全部完成）
 
 1. **`caps` 与就绪态铺路**：`Hello`/`HelloAck` 加 `caps`（proto 常量 `CAP_COMMAND_V1` + 交集 helper）；`SessionSlot` 补 `secure`/`caps`/命令发送端（`Registry::insert` 增参）；`Registry` 增 `command_ready` 计算；`GET /api/clients` 增就绪两字段；`ClientPolicy` 增 `commands_disabled`；`settings` 增 `commands_enabled`（白名单与 `0/1` 校验）。可独立上线。单测：交集/缺省、多会话聚合、各 block reason、设置校验。
 2. **proto 消息与帧上限**：`MsgType` 加 10/11/12；三消息结构与可选字段省略规则；状态/原因校验与 argv 校验（项数、单项/合计字节、NUL、`argv[0]` 非空、`timeout_ms` 范围）；`frameio` 写侧按 `limit_for` 校验（当前仅读侧有）。单测：roundtrip 与缺省、未知字段容忍、argv 非法形态、超限结果帧写/读均拒。

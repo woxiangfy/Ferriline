@@ -7,7 +7,7 @@ Rust 实现的反向代理 / 端口映射系统。客户端主动出网连服务
 - **一条连接多流**：yamux 多路复用，万级并发只需一条长连接。
 - **六种接入方式**：`wss` / `httpupgrade` / `quic` 默认勾选；裸 `tls`（调试用，不进接入码）与明文 `ws` / `tcp` 需显式勾选；同一端口按握手内容协商。
 - **TCP / UDP / SNI**：普通端口映射之外，`sni` 隧道可在同一个 443 上按域名分流；只读 ClientHello，不终结 TLS（证书与密钥仍在客户端）。不做 HTTP 域名代理、SOCKS5、P2P、文件服务。
-- **能上生产的细节**：隧道级来源 ACL、每方向限速、目标健康检查、配置快照与回滚；管理面可选自签 TLS 与随机入口路径。
+- **能上生产的细节**：隧道级来源 ACL、每方向限速、目标健康检查、配置快照与回滚；管理面可选自签 TLS 与随机入口路径；命令通道（默认关，仅加密会话 + 能力协商，`@restart` / `@reboot` 快捷命令）。
 - **单二进制**：服务端 `frl` 内含管理面 UI、自签证书、echo/bench 自测工具；客户端 `frlc`。
 
 ## 快速开始
@@ -59,6 +59,11 @@ name = "home-nas"
 token_file = "/etc/frlc/home-nas.token"     # 推荐：凭据单独 0600 文件
 addresses = ["203.0.113.5:8024", "198.51.100.7:8443"]   # 有序故障切换候选
 #sessions = 1                              # 每传输族并行会话数（1..=16，默认 1；实际取服务端上限）
+
+[commands]                                  # 命令通道（默认关；服务端需同时开启 settings.commands_enabled）
+enabled = false
+max_timeout_ms = 300000
+allow = []                                  # argv[0] 白名单（空 = 不限制；内置 @restart/@reboot 不受限）
 ```
 
 ```bash
@@ -180,7 +185,8 @@ Linux 两份——`x86_64-unknown-linux-gnu`（动态链接 glibc，性能最好
 含流量统计与自适应单位）；已支持 TCP / UDP / SNI / 域名隧道、IPv6 双栈监听、定时开关、
 来源 IP 与国家黑白名单、拒绝连接日志（三通道有界队列与全路径丢弃指标）、配置快照与回滚、
 客户端策略与多方式接入点，客户端多会话（`[[server]].sessions`，配合服务端
-`data_plane = round_robin` 叠加吞吐），以及 Bearer API 令牌保护的 `/v1/*` 对外运维接口。
+`data_plane = round_robin` 叠加吞吐）、Bearer API 令牌保护的 `/v1/*` 对外运维接口，以及命令通道
+（默认关，需两端开启，仅加密会话 + `command.v1` 协商，详见 [14-command-channel.md](docs/implementation-plan/14-command-channel.md)）。
 
 后续排期见 [后续工作清单](docs/next-steps.md)，逐日改动见 [docs/changes/](docs/changes/)。
 

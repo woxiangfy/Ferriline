@@ -4,6 +4,45 @@
 逐日实现细节与验证数据见 [`docs/changes/`](docs/changes/)；发版流程、产物与校验见
 [`docs/release-checklist.md`](docs/release-checklist.md)。
 
+## [Unreleased]
+
+### 新增
+
+- **命令通道（ADR-018 / 14 册，迁移 `0007_command_logs.sql`）**：服务端管理面向在线客户端
+  提交 argv 命令并取回终态，**最多一次、同客户端单在途**。
+  - wire：`Hello` / `HelloAck` 新增可选 `caps`（v1 仅 `command.v1`，交集协商）；新增消息
+    type 10 `Command`、11 `CommandAccepted`、12 `CommandResult`（不升 `PROTO_VER`、不加流类型）；
+    `frameio` 写侧补齐按消息类型的载荷上限校验。
+  - 服务端：会话槽记录实际加密与会话能力，仅「在线 ∧ 加密 ∧ `command.v1`」最早建立的会话
+    可下发；新增 `command_hub.rs`（原子受理、看门狗 `timeout_ms+5s` 置 `timeout`、30s 内迟到
+    结果改判 `late=1`、会话收尾/入队失败/启动恢复置 `lost` 且不换会话补发）；REST
+    `POST /api/clients/{id}/commands`（202）/ `GET /api/commands/{id}` /
+    `GET /api/clients/{id}/commands`（历史不含输出文本）；`GET /api/clients` 增
+    `command_ready` 与 `command_block_reason`；设置项 `commands_enabled`（默认 `0` 热生效）、
+    客户端策略字段 `commands_disabled`（只能收紧）；`command_logs` 固定保留 30 天并入
+    `connlog::prune_expired`；下发与终态记审计。
+  - 客户端：`frlc.toml` 顶层 `[commands]`（`enabled=false` / `max_timeout_ms=300000` /
+    `allow=[]`，`--check-config` 展示）；argv 直接 exec 不经 shell；每流头尾各保留 16 KiB
+    并按 UTF-8 边界收缩、`omitted_bytes` 精确；超时终止并回 `timeout` 带已输出内容；断连取消
+    并丢结果；内置 `@restart`（先回 `ok` 再重启自身重连）与 `@reboot`（非权限回
+    `failed{permission_denied}`）；拒绝顺序固定 `insecure → disabled → busy → invalid_args /
+    unknown_builtin → not_allowed`。
+  - 管理面 UI：客户端页「命令」入口（就绪可用 / 否则置灰并说明原因）、命令弹窗（本地引号
+    分词 `splitArgv`、二次确认的「重启客户端」「重启主机」、轮询到终态展示输出与截断、历史表
+    `lost` 固定文案「结果未知，未重试」且颜色区别于 `failed`）；策略表单「禁止命令下发」；
+    设置页「命令通道」标签页。
+  - 测试：proto / 客户端 / 服务端新增单测；`tests/e2e/command-e2e.sh`（端口 18092 / 18450）
+    纳入每日 e2e；`tests/ui/sdui.spec.ts` 补设置开关、策略勾选与置灰入口用例。
+
+### 兼容性
+
+- wire 小版本演进：新字段一律可选缺省（旧端忽略 `caps` 与 type 11/12；老客户端不声明
+  `command.v1` 则永不收 type 10）。
+- 新迁移 `0007_command_logs.sql`；新设置键 `commands_enabled` 缺省关闭；策略新字段
+  `commands_disabled` 缺省 false；客户端配置新增顶层 `[commands]`（缺省关闭）。
+- 测试基线：Windows 634 passed / 7 ignored（frl 417 / 1 ignored、frl-proto 75、frl-service 17、
+  frl-transport 50 / 6 ignored、frlc 75）。
+
 ## [0.1.26] - 2027-01-01
 
 ### 变更

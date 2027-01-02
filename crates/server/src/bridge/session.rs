@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use frl_proto::msg::{
-    ConfigAck, ConfigSync, ErrorMsg, Hello, HelloAck, MsgType, Ping, PolicyView, Pong, Reason,
-    StatsSync,
+    Command, CommandAccepted, CommandResult, ConfigAck, ConfigSync, ErrorMsg, Hello, HelloAck,
+    MsgType, Ping, PolicyView, Pong, Reason, StatsSync, negotiate_caps,
 };
 use frl_proto::{DEAD_AFTER_SECS, HEARTBEAT_SECS, HELLO_TIMEOUT_SECS, VERSION};
 use frl_transport::frameio;
@@ -136,6 +136,8 @@ pub(super) async fn serve_session(
 
     let loaded = ctx.security.current();
     let max_streams = policy.effective_max_streams(loaded.settings.max_streams_per_client);
+    // 能力协商：服务端支持集 ∩ 客户端声明（旧客户端无 caps → 空，永不发 Command）
+    let caps = negotiate_caps(&hello.caps);
 
     frameio::write_msg(
         &mut ctrl,
@@ -150,6 +152,7 @@ pub(super) async fn serve_session(
             carriers: promised.to_vec(),
             // 生效上限（1..=16）；旧客户端忽略它，新客户端据此决定槽位是否拨号
             max_sessions,
+            caps: caps.clone(),
         },
     )
     .await?;
@@ -186,6 +189,7 @@ pub(super) async fn serve_session(
         .await?;
 
     let (config_tx, config_rx) = mpsc::channel(8);
+    let (command_tx, command_rx) = mpsc::channel(4);
     let (guard, kick) = ctx
         .registry
         .insert(
@@ -195,7 +199,10 @@ pub(super) async fn serve_session(
             &peer_text,
             Arc::clone(&session),
             config_tx,
+            command_tx,
             max_streams,
+            secure,
+            caps,
         )
         .await;
     tracing::info!(
@@ -213,7 +220,10 @@ pub(super) async fn serve_session(
     let session_id = guard.session_id();
     // RTT 采样槽与注册表共用：控制面写，管理面从快照读
     let rtt = guard.rtt();
-    let result = session_loop(&ctx, &client, ctrl, config_rx, kick, session_id, rtt).await;
+    let result = session_loop(
+        &ctx, &client, ctrl, config_rx, command_rx, kick, session_id, rtt,
+    )
+    .await;
 
     // 返回 false 表示该客户端还有别的会话在线（ADR-014：tcp 族 + udp 族可以并行），
     // 这时不能写回离线——但仍要清掉**本会话**的统计子项，否则重连后的零值快照
@@ -244,17 +254,20 @@ fn slot_limit_rejection(slot: u8, max_sessions: u8) -> Option<ErrorMsg> {
     })
 }
 
-/// 已接入会话的读循环：心跳应答 + 配置确认 + 配置热推送 + 踢下线
+/// 已接入会话的读循环：心跳应答 + 配置确认 + 配置热推送 + 命令下发 + 踢下线
+#[allow(clippy::too_many_arguments)]
 async fn session_loop(
     ctx: &BridgeCtx,
     client: &ClientRow,
     ctrl: frl_transport::BoxStream,
     mut config_rx: mpsc::Receiver<ConfigSync>,
+    mut command_rx: mpsc::Receiver<Command>,
     kick: CancellationToken,
     session_id: u64,
     rtt: Arc<crate::registry::RttSample>,
 ) -> Result<()> {
     let dead_after = Duration::from_secs(DEAD_AFTER_SECS);
+    let mut command_open = true;
     let mut last_touch = Instant::now();
     // 停用 / 凭据到期必须在 30s 内断开已建立的会话（设计文档 8.6）
     let mut revalidate = tokio::time::interval(REVALIDATE_INTERVAL);
@@ -405,6 +418,21 @@ async fn session_loop(
                         let err: ErrorMsg = frameio::parse_msg(&payload)?;
                         tracing::warn!(client = %client.name, code = ?err.code, "客户端报告错误: {}", err.message);
                     }
+                    Some(MsgType::CommandAccepted) => {
+                        let accepted: CommandAccepted = frameio::parse_msg(&payload)?;
+                        // 只投递事件，落库在独立任务里（不阻塞心跳与后续读帧）
+                        let hub = ctx.commands.clone();
+                        tokio::spawn(async move {
+                            hub.on_accepted(session_id, accepted.id).await;
+                        });
+                    }
+                    Some(MsgType::CommandResult) => {
+                        let result: CommandResult = frameio::parse_msg(&payload)?;
+                        let hub = ctx.commands.clone();
+                        tokio::spawn(async move {
+                            hub.on_result(session_id, result).await;
+                        });
+                    }
                     Some(other) => {
                         tracing::debug!(client = %client.name, ?other, "忽略未处理的控制消息");
                     }
@@ -429,6 +457,25 @@ async fn session_loop(
                     tunnels = sync.tunnels.len(),
                     "已推送配置快照"
                 );
+            }
+            maybe = command_rx.recv(), if command_open => {
+                match maybe {
+                    Some(command) => {
+                        if let Err(err) =
+                            frameio::write_msg(&mut writer, MsgType::Command, &command).await
+                        {
+                            tracing::debug!(client = %client.name, error = %err, "下发命令失败");
+                            return Ok(());
+                        }
+                        tracing::debug!(
+                            client = %client.name,
+                            command_id = command.id,
+                            "已下发命令"
+                        );
+                    }
+                    // 注册表槽已移除（会话正在收尾）：不再接收新命令
+                    None => command_open = false,
+                }
             }
         }
     }

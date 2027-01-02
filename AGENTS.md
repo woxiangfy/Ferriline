@@ -8,7 +8,7 @@
 - **技术栈**：Rust 2024（MSRV 见 `Cargo.toml`）+ tokio / rustls / quinn / yamux / axum / sqlx（`sqlite-bundled`，无 CGO）/ clap / tracing / rcgen / argon2；Windows 服务用 `windows-service`（仅 `crates/service` 的 Windows 目标）。
 - **交付与平台**：`frl`（服务端 `frl.toml`）与 `frlc`（客户端 `frlc.toml`）均可 `service install`（SCM / systemd）；配置定位 `--config` → 可执行文件目录默认文件（`frlc` 另认 `FRLC_CONFIG`，`frl` 支持 `FRL_*` 覆盖）；`packaging/` 含 Dockerfile、systemd unit、NSSM。开发验收在 Windows，发布 Linux（gnu / musl）+ Windows；Linux 专属行为用 WSL2 / 容器补验。
 - **管理面**：Schema 驱动 SDUI：薄 shell + `/api/ui/*`（登录页 `/api/ui/login`）+ Budding 运行时（`assets/ui-vendor/` 编译期嵌入，零 Node 构建）；旧单文件页与 `classic` 已移除，配置里也不再接受 `ui` 项。动 UI 前读 `docs/implementation-plan/16-ui-sdui.md`、`18-ui-interaction-alignment.md`。
-- **现状**：M0–M9 完成，0.1.x 迭代中；待办 `docs/next-steps.md`，设计分册 `docs/implementation-plan/`（14 命令通道仅有设计稿），逐日改动 `docs/changes/`。**本文不维护状态快照**。
+- **现状**：M0–M9 完成，0.1.x 迭代中；待办 `docs/next-steps.md`，设计分册 `docs/implementation-plan/`（14 命令通道已实施，迁移 0007），逐日改动 `docs/changes/`。**本文不维护状态快照**。
 
 ## 二、仓库结构
 

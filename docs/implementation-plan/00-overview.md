@@ -52,7 +52,7 @@
 ### 1.2 非目标（明确不做）
 
 - 七层 HTTP 反代与 ACME（域名隧道已实现按域名分流：HTTPS 按 SNI、HTTP 按 Host 原样转发，不终结 TLS，见 [19-domain-tunnel.md](19-domain-tunnel.md)）、HTTP 代理、SOCKS5、P2P 直连、内网文件服务、SNMP。
-- 客户端自升级、插件加载、远程命令下发：**后置能力，不进 MVP**。命令通道已有设计稿（未实施：能力协商 + argv 执行 + 最多一次语义 + 仅加密承载），见 [14-command-channel.md](14-command-channel.md)（ADR-018）；客户端配置文件已随 ADR-017 落地，见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
+- 客户端自升级、插件加载：**后置能力，不进 MVP**。远程命令下发已作为第五梯队落地（能力协商 + argv 直接 exec + 最多一次语义 + 仅加密承载，两端默认关），见 [14-command-channel.md](14-command-channel.md)（ADR-018，2027-01-02 已实施）；客户端配置文件已随 ADR-017 落地，见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
 - 多租户、多用户与 RBAC、计费与配额、服务端集群与集中式控制面。
 - 七层内容审计 / DPI / WAF；策略只在连接与流这一层生效。
 - 自研加密与自研混淆协议（ADR-009）。

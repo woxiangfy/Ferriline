@@ -44,6 +44,8 @@ const DEFAULT_RETENTION_DAYS: i64 = 3;
 const DEFAULT_MAX_ROWS: i64 = 2_000_000;
 /// 审计保留期（设计文档 8.8：180 天，不受连接日志保留期影响）
 const AUDIT_RETENTION_DAYS: i64 = 180;
+/// 命令记录保留期（固定 30 天，不受连接日志保留期影响）
+const COMMAND_RETENTION_DAYS: i64 = 30;
 
 /// 单通道状态：`closed` 与入队必须在同一把锁内检查/修改
 struct ChannelState {
@@ -340,6 +342,17 @@ fn count_write_failed(entries: &[ConnLogEntry]) {
 /// checkpoint 由调用方统一执行。保留期读取失败或 `<= 0` 时整体跳过（含审计与快照），
 /// 保持原有语义。
 pub(crate) async fn prune_expired(store: &Store) -> bool {
+    let mut pruned = false;
+    // 命令记录固定保留 30 天：独立于连接日志保留期（后者为 0 时也要清）
+    let commands_before = now_ms() - COMMAND_RETENTION_DAYS * 86_400 * 1000;
+    match store.prune_commands(commands_before).await {
+        Ok(0) => {}
+        Ok(removed) => {
+            pruned = true;
+            tracing::info!(removed, days = COMMAND_RETENTION_DAYS, "已清理过期命令记录");
+        }
+        Err(err) => tracing::warn!(error = %err, "清理命令记录失败"),
+    }
     let days = match store
         .setting_i64(keys::LOG_RETENTION_DAYS, DEFAULT_RETENTION_DAYS)
         .await
@@ -347,14 +360,13 @@ pub(crate) async fn prune_expired(store: &Store) -> bool {
         Ok(days) => days,
         Err(err) => {
             tracing::debug!(error = %err, "读取日志保留期失败，跳过清理");
-            return false;
+            return pruned;
         }
     };
     if days <= 0 {
-        return false;
+        return pruned;
     }
     let before = now_ms() - days * 86_400 * 1000;
-    let mut pruned = false;
     match store.prune_connection_logs(before).await {
         Ok(0) => {}
         Ok(removed) => {

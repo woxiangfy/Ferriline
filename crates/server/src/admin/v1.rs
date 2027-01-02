@@ -471,6 +471,7 @@ mod tests {
         let state = AdminState {
             store: store.clone(),
             registry: registry.clone(),
+            commands: crate::command_hub::CommandHub::new(store.clone(), registry.clone()),
             started_at: Instant::now(),
             ready: Arc::new(AtomicBool::new(true)),
             tunnels: supervisor,

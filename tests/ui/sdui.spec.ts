@@ -489,6 +489,7 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
       ip_allowlist: ["10.0.0.0/8"],
       target_allowlist: ["nas.local:22"],
       max_streams: 64,
+      commands_disabled: true,
     },
   });
   await page.reload();
@@ -499,6 +500,7 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
   await expect(policyDrawer.getByLabel("IP 白名单")).toHaveValue("10.0.0.0/8");
   await expect(policyDrawer.getByLabel("目标白名单")).toHaveValue("nas.local:22");
   await expect(policyDrawer.getByLabel("并发流上限")).toHaveValue("64");
+  await expect(policyDrawer.getByLabel("禁止命令下发")).toBeChecked();
   await policyDrawer.getByRole("button", { name: "保存策略", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   const keptPolicy = (
@@ -512,10 +514,16 @@ test("客户端写操作：新建 → 接入码 → 停用 → 改名 → 删除
     ip_allowlist: ["10.0.0.0/8"],
     target_allowlist: ["nas.local:22"],
     max_streams: 64,
+    commands_disabled: true,
   });
 
-  // 5) 删除：确认后行消失（隧道随外键级联，提示里写清楚了）
+  // 4.8) 命令入口：离线客户端按 command_ready 显示置灰态（悬停说明由 tooltip 承担）
   const renamed = () => table.locator("tbody tr", { hasText: "e2e-write-2" });
+  await expect(renamed().getByTestId("clients-command-blocked")).toBeVisible();
+  await expect(renamed().getByTestId("clients-command-blocked")).toBeDisabled();
+  await expect(renamed().getByTestId("clients-command")).toBeHidden();
+
+  // 5) 删除：确认后行消失（隧道随外键级联，提示里写清楚了）
   drawer = await manage();
   await drawer.getByRole("button", { name: "删除", exact: true }).click();
   const drop = page.getByRole("alertdialog");
@@ -838,14 +846,50 @@ test("设置页写操作：改日志保留生效；口令两次不一致被本�
   const logs = page.getByTestId("settings-logs");
   await expect(logs).toBeVisible();
 
+  // 保存后 onSuccess 会 refreshPage（重新拉页面 Schema，竖向标签页回到首项），
+  // 每次保存都要等刷新完成、再重新点目标标签，否则会点到正在卸载的旧节点。
+  const waitPageRefresh = () =>
+    page.waitForResponse(
+      (r) =>
+        r.url().includes("/api/ui/pages/settings") && r.request().method() === "GET" && r.ok(),
+    );
+
   // 1) 改一项：保存 → 接口里能读回新值（字符串进出，服务端是唯一裁决者）
   await logs.getByLabel("连接日志保留（天）").fill("5");
+  const logsRefreshed = waitPageRefresh();
   await logs.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("设置已保存").first()).toBeVisible();
+  await logsRefreshed;
   const settings = await (
     await page.request.get(`http://127.0.0.1:${PORT}/api/settings`)
   ).json();
   expect(settings.items.log_retention_days).toBe("5");
+
+  // 1.5) 命令通道开关：新标签页、默认关 → 开启保存 → 读回 → 改回关
+  const commands = page.getByTestId("settings-commands");
+  const selectCommandSwitch = async (label: string) => {
+    await page.getByRole("tab", { name: "命令通道", exact: true }).click();
+    await expect(commands).toBeVisible();
+    await commands.locator(".v-select .v-field").click();
+    await page.locator(".v-overlay-container .v-list-item", { hasText: label }).first().click();
+    const saved = page.waitForResponse(
+      (r) => r.url().endsWith("/api/settings") && r.request().method() === "PATCH",
+    );
+    const refreshed = waitPageRefresh();
+    await commands.getByRole("button", { name: "保存", exact: true }).click();
+    expect((await saved).ok()).toBe(true);
+    await refreshed;
+  };
+  await selectCommandSwitch("开启");
+  let settingsAfter = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/settings`)
+  ).json();
+  expect(settingsAfter.items.commands_enabled).toBe("1");
+  await selectCommandSwitch("关闭");
+  settingsAfter = await (
+    await page.request.get(`http://127.0.0.1:${PORT}/api/settings`)
+  ).json();
+  expect(settingsAfter.items.commands_enabled).toBe("0");
 
   // 2) 口令卡：两次输入不一致 → 字段规则在浏览器里拦住，不产生任何请求
   const posts: string[] = [];

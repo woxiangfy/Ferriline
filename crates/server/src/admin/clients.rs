@@ -17,12 +17,15 @@ pub(super) fn token_fingerprint(hash: &str) -> Option<String> {
     (hash.len() >= 8).then(|| hash[..8].to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn client_json(
     client: &ClientRow,
     tunnel_count: usize,
     online: bool,
     carriers: &[String],
     rtt_ms: Option<u32>,
+    command_ready: bool,
+    command_block_reason: Option<&str>,
 ) -> Value {
     // 「服务端自身」没有接入码、也不会有会话：它始终可用，按在线展示，
     // 前端据 `kind` 隐藏凭据/踢下线等无意义操作（见 UI 的 openClientActions）。
@@ -47,6 +50,9 @@ pub(super) fn client_json(
         "online": online || local,
         "carriers": carriers,
         "rtt_ms": rtt_ms,
+        // 命令通道就绪态：可下发为 true/null；否则给出优先级最高的阻塞原因
+        "command_ready": command_ready,
+        "command_block_reason": command_block_reason,
         "remark": client.remark,
         "client_version": client.client_version,
         "client_hostname": client.client_hostname,
@@ -106,8 +112,11 @@ pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json
                 .or_insert(rtt);
         }
     }
+    let server_enabled = commands_enabled(&state).await?;
     let mut items = Vec::with_capacity(clients.len());
     for client in &clients {
+        let (command_ready, command_block_reason) =
+            command_readiness(&state, client, server_enabled).await;
         items.push(client_json(
             client,
             tunnel_counts.get(&client.id).copied().unwrap_or(0),
@@ -117,6 +126,8 @@ pub(super) async fn list_clients(State(state): State<AdminState>) -> Result<Json
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             rtts.get(&client.id).copied(),
+            command_ready,
+            command_block_reason,
         ));
     }
     // 名称清单：SDUI 的「新建 / 改名」抽屉要在提交前判重（内核只把 HTTP 失败当
@@ -232,10 +243,21 @@ pub(super) async fn create_client(
     )
     .await;
 
+    let server_enabled = commands_enabled(&state).await?;
+    let (command_ready, command_block_reason) =
+        command_readiness(&state, &client, server_enabled).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "client": client_json(&client, 0, false, &[], None),
+            "client": client_json(
+                &client,
+                0,
+                false,
+                &[],
+                None,
+                command_ready,
+                command_block_reason,
+            ),
             "invite": invite,
             "server_hint": server_hint,
         })),
@@ -313,12 +335,17 @@ pub(super) async fn update_client(
         .filter(|session| session.client_id == client.id)
         .filter_map(|session| session.rtt_ms())
         .min();
+    let server_enabled = commands_enabled(&state).await?;
+    let (command_ready, command_block_reason) =
+        command_readiness(&state, &client, server_enabled).await;
     Ok(Json(client_json(
         &client,
         tunnels.len(),
         online,
         &carriers,
         rtt_ms,
+        command_ready,
+        command_block_reason,
     )))
 }
 

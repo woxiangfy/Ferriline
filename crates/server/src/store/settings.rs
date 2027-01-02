@@ -31,6 +31,8 @@ pub mod keys {
     pub const TUNNEL_SCHEDULE_ENABLED: &str = "tunnel_schedule_enabled";
     /// 每客户端每传输族会话上限（1..=16；未设置取 min(CPU 核数, 8)；握手直读 DB，不缓存）
     pub const MAX_SESSIONS_PER_CLIENT: &str = "max_sessions_per_client";
+    /// 命令通道总开关：`0` 关闭（默认）/ `1` 开启（热生效）
+    pub const COMMANDS_ENABLED: &str = "commands_enabled";
 
     // —— 程序内部写入（不进白名单）——
     pub const BRIDGE_PATH: &str = "bridge_path";
@@ -44,7 +46,7 @@ pub mod keys {
 /// 其余键（`bridge_path`、`config_revision`、`admin_password_hash` 等）由程序内部
 /// 写入，不经由设置页 / `frl setting` 修改。这份清单必须只有一处：UI 能改、CLI 不能改
 /// （或反过来）会让「页面上有的设置 CLI 说没有」变成谜。
-pub const SETTING_KEYS: [&str; 16] = [
+pub const SETTING_KEYS: [&str; 17] = [
     keys::PUBLIC_HOST,
     keys::PORT_RANGE_START,
     keys::PORT_RANGE_END,
@@ -67,6 +69,8 @@ pub const SETTING_KEYS: [&str; 16] = [
     keys::TUNNEL_SCHEDULE_ENABLED,
     // 每客户端每传输族会话上限（1..=16；未设置取 min(CPU 核数, 8)）
     keys::MAX_SESSIONS_PER_CLIENT,
+    // 命令通道总开关（0 关=默认 / 1 开；热生效）
+    keys::COMMANDS_ENABLED,
 ];
 
 /// 该键是否允许人工修改
@@ -177,6 +181,9 @@ pub fn validate_setting_value(key: &str, value: &str) -> std::result::Result<(),
         // 定时开关全局暂停：同样只认 0/1，0 = 暂停（默认）/ 1 = 运行（17 册拍板 D6）
         keys::TUNNEL_SCHEDULE_ENABLED if !matches!(value, "0" | "1") => {
             return Err(format!("{key} 取值非法: {value}（可选 0 暂停 / 1 运行）"));
+        }
+        keys::COMMANDS_ENABLED if !matches!(value, "0" | "1") => {
+            return Err(format!("{key} 取值非法: {value}（可选 0 关闭 / 1 开启）"));
         }
         _ => {}
     }

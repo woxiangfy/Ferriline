@@ -514,6 +514,7 @@ mod audit;
 pub mod backup;
 mod bundle;
 mod clients;
+mod commands;
 mod endpoints;
 mod logs;
 mod schedules;
@@ -523,6 +524,7 @@ mod traffic;
 mod tunnels;
 
 pub use api_tokens::{ApiTokenNameTaken, ApiTokenRow};
+pub use commands::{CommandFinish, CommandRow};
 pub use endpoints::{validate_listen, validate_methods};
 pub use logs::ConnLogFilter;
 pub use schedules::{

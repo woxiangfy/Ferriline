@@ -44,6 +44,8 @@ pub struct BridgeCtx {
     pub registry: Registry,
     /// 客户端上报的统计（StatsSync）
     pub stats: StatsHub,
+    /// 命令通道（会话循环上报受理回执与终态）
+    pub commands: crate::command_hub::CommandHub,
     /// 安全策略（热更新后新连接立即生效）
     pub security: Arc<Security>,
     /// 进程级退出信号：会话收到后回 `GoAway` 再断开，让 客户端 3s 后重连
@@ -168,6 +170,7 @@ pub async fn start(
     store: Store,
     registry: Registry,
     stats: StatsHub,
+    commands: crate::command_hub::CommandHub,
     security: Arc<Security>,
     allow_plaintext_token: bool,
     cert_pem: &str,
@@ -195,6 +198,7 @@ pub async fn start(
         store,
         registry,
         stats,
+        commands,
         security: Arc::clone(&security),
         cancel: cancel.clone(),
         tunnels,
@@ -249,10 +253,12 @@ impl Bridge {
             security.current().preset.tls_min_version(),
         )
         .expect("测试 TLS 接收器");
+        let commands = crate::command_hub::CommandHub::new(store.clone(), registry.clone());
         let ctx = Arc::new(BridgeCtx {
             store,
             registry,
             stats,
+            commands,
             security,
             cancel,
             tunnels,

@@ -23,7 +23,7 @@
 | [11-geo-ip-acl.md](implementation-plan/11-geo-ip-acl.md) | 第三梯队：**数据面**来源 IP 国家黑白名单（per-tunnel）、本地库选型、失败语义与验收；接入面 Geo 暂不做 | 排 Geo / 来源治理工作时读（已实施） |
 | [12-client-config-and-rename.md](implementation-plan/12-client-config-and-rename.md) | 客户端配置化（`frlc.toml`）+ 二进制改名（`frl-client` → `frlc`）：来源优先级、`service install` 零参数、改名影响面与实施顺序 | 动客户端启动参数 / 服务安装流程前读（已实施，ADR-017） |
 | [13-global-geo-acl.md](implementation-plan/13-global-geo-acl.md) | 第四梯队：全局 + 隧道两级的来源国家黑白名单（AND 合成、比特集与代际缓存、拒绝日志节流、交集为空的告警口径） | 动国家名单 / 数据面准入顺序 / 被拒可观测性前读（已实施） |
-| [14-command-channel.md](implementation-plan/14-command-channel.md) | 第五梯队：命令通道（服务端 → 客户端执行命令，`@restart` / `@reboot` 为内置快捷命令）的协议设计——`caps` 能力协商、`Command`/`CommandAccepted`/`CommandResult` 与关联 `id`、`argv` 执行与头尾截断输出、**最多一次**语义、仅加密承载与客户端开关 | 做「服务端要求客户端做事」的任何能力前读（**设计稿，未实施**，ADR-018） |
+| [14-command-channel.md](implementation-plan/14-command-channel.md) | 第五梯队：命令通道（服务端 → 客户端执行命令，`@restart` / `@reboot` 为内置快捷命令）——`caps` 能力协商、`Command`/`CommandAccepted`/`CommandResult` 与关联 `id`、`argv` 执行与头尾截断输出、**最多一次**语义、仅加密承载与客户端开关 | 做「服务端要求客户端做事」的任何能力前读（**已实施**，2027-01-02，迁移 0007，ADR-018） |
 | [15-denied-conn-logs.md](implementation-plan/15-denied-conn-logs.md) | 可观测性：被闸门拒绝（ACL / 国家两类）的连接写入 `connection_logs`——`stage` 列、全局 + 隧道两级三态开关（默认关）、60s 汇总节流（行内次数为上一窗口合并数，国家拒绝复用既有 `DenyLog` 窗口）、查询下推移到阶段 1、bundle v9 | 排「为什么连不上」这类排查能力时读（**已实施**：阶段 1–3 与 UI 均已落地，2026-12-14，见该册 §12） |
 | [16-ui-sdui.md](implementation-plan/16-ui-sdui.md) | 管理面改为 Schema 驱动（SDUI）：薄 shell + `/api/ui/{shell,routes,pages/*}` 每请求返回 JSON（登录页 `/api/ui/login`）、Budding 运行时（当前 1.9.18）编译期嵌入（零 Node 构建）、CSRF 双提交回退、P0–P3 分期 | 动管理面前端 / 加页面 / 加字段前必读（**P0–P2 已落地**：页面全部迁移（现十一页），写操作在浏览器完成；P3 的删旧页已完成——旧单文件页、`/legacy`、`/sdui`、`classic` 分支与占位页已删除；history 路由切换未做，仍为 hash） |
 | [17-tunnel-schedule.md](implementation-plan/17-tunnel-schedule.md) | 第六梯队：隧道定时开关（cron 规则）——`tunnel_schedules` 表、`on`/`off`/`toggle` 三动作、`next_run_at` 门闩与「错过不补」、全局暂停（默认关）、REST / CLI / SDUI（规则不进 bundle） | 做定时开停、营业时间窗口前读（**第 1–3 步 + 管理面 UI 已落地**，2026-12-14；`frl schedule` CLI 与 `schedule-e2e.sh` 已落地，2026-12-19） |
@@ -43,7 +43,7 @@
 3. `08` / `09` 是「实现修订」的历史轨迹（哪一轮改了什么、为什么）；**设计分册已于 2026-12-09 按代码实测回写**（UI 方案、心跳方向、承载重启语义、指标与 API 清单等），两者若仍有出入，以代码为准并顺手修正 `08`/`09` 之外的正文。
 4. `10` / `11` 是梯队设计：`10` 的 C/D/E 已实现、A 待做（B 已作废）；`11` 的数据面 Geo 能力已实现（本地库 + per-tunnel 国家黑白名单）。
 5. `12` 是客户端配置化与改名的实现记录：`frl-client` → `frlc`、`frlc.toml` 默认配置、`service install` 零参数（ADR-017）。
-6. `13` 是第四梯队（全局 + 隧道两级国家名单，已实施）；`14` 是第五梯队（命令通道）的协议设计，**尚未实现**——先读它是为了在实现「服务端要求客户端做事」的能力时不要重造协商与语义，落地顺序见该册 §4。
+6. `13` 是第四梯队（全局 + 隧道两级国家名单，已实施）；`14` 是第五梯队（命令通道）的实现记录（**已实施**，2027-01-02，迁移 0007）——做「服务端要求客户端做事」的能力前先读它，别重造协商与最多一次语义。
 7. `15` 是「拒绝连接入表」的设计与实现记录（**已实施**，阶段 1–3 与 UI 均已落地，2026-12-14）：该册定 `stage` 列、两级三态开关与 60s 汇总节流（国家拒绝复用既有 `DenyLog` 窗口）；`TargetDown` / `TunnelLimit` 按拍板结论不入表（见该册 §7 / §12）。
 8. `16` 是管理面 UI 的**路线改写**（2026-12-14）：ADR-006 从「单文件内嵌 HTML」改回「Schema 驱动 SDUI」——页面结构每请求由服务端返回，运行时编译期嵌入、仍不需要 Node。改 UI、加页面、加字段前先读它。**P0–P2 已落地**（vendor 入 git、页面全部迁移，现十一页）；**P3 的删旧页已完成**（2026-12-17 删除旧 `ui/index.html`、`/legacy`、`/sdui` 与 `classic` 分支，登录页改由 `/api/ui/login` 下发；设计稿里的 history 路由切换未做，仍用 hash）。拍板结果与实现记录见该册 §11、§13–18、§19。
 9. `17` 是隧道定时开关的设计与实现记录：按 cron 自动开关隧道，`on` / `off` / `toggle` 三动作、`next_run_at` 门闩与停机「错过不补」（D3）、无时区列一律进程本地时区（D2）、全局暂停默认关（D6）、规则不进 bundle（D4）、UI 只做 SDUI（D5）；D1–D7 已全部拍板（§12），第 1–3 步 + 管理面 UI 已落地（2026-12-14），`frl schedule` CLI 与 `schedule-e2e.sh` 已落地（2026-12-19）。

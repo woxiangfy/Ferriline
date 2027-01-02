@@ -15,11 +15,41 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
-use frl_proto::msg::ConfigSync;
+use frl_proto::msg::{CAP_COMMAND_V1, Command, ConfigSync, has_cap};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::{ClientRow, now_ms};
+
+/// 会话收尾钩子：参数为结束的 `session_id`
+type SessionEndHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// 命令下发被阻塞的原因（管理面 `command_block_reason` 与 422 文案共用）
+///
+/// 优先级顺序见 14-command-channel.md §2.7：`server_disabled` → `policy_disabled` →
+/// `offline` → `no_secure_session` → `no_capability` → `busy`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandBlockReason {
+    ServerDisabled,
+    PolicyDisabled,
+    Offline,
+    NoSecureSession,
+    NoCapability,
+    Busy,
+}
+
+impl CommandBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerDisabled => "server_disabled",
+            Self::PolicyDisabled => "policy_disabled",
+            Self::Offline => "offline",
+            Self::NoSecureSession => "no_secure_session",
+            Self::NoCapability => "no_capability",
+            Self::Busy => "busy",
+        }
+    }
+}
 
 /// 数据面选路策略（`settings.data_plane`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +255,8 @@ pub struct Registry {
     /// 轮转游标（只在 `round_robin` 下使用）
     cursor: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
+    /// 会话收尾钩子（命令通道用：选中会话收尾时把在途命令置 lost）
+    session_end_hook: Arc<StdMutex<Option<SessionEndHook>>>,
 }
 
 /// 已接入会话的句柄
@@ -240,6 +272,12 @@ struct SessionSlot {
     kick: CancellationToken,
     /// 该客户端生效的并发流上限（握手时合并，策略变更时由管理面更新）
     max_streams: Arc<AtomicUsize>,
+    /// 承载协商的实际加密结果（不按承载名反推）
+    secure: bool,
+    /// 协商后的能力名（HelloAck.caps）
+    caps: Vec<String>,
+    /// 命令通道发送端（`session_loop` 写控制流）
+    command_tx: mpsc::Sender<Command>,
 }
 
 /// 数据流配额槽：随转发任务结束自动归还
@@ -280,6 +318,50 @@ impl Registry {
         self
     }
 
+    /// 注册会话收尾钩子（命令通道在启动时挂上：选中会话收尾即把在途命令置 lost）
+    pub fn set_session_end_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
+        *self
+            .session_end_hook
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(hook);
+    }
+
+    /// 为命令通道挑选会话：在线 ∧ 实际加密 ∧ caps 含 `command.v1` 中最早建立的一条
+    ///
+    /// 不受 `data_plane` 影响（命令归属按建立顺序，不参与数据面轮转）。
+    pub fn command_session(
+        &self,
+        client_id: i64,
+    ) -> Result<(u64, mpsc::Sender<Command>), CommandBlockReason> {
+        let map = self.sessions.read().unwrap_or_else(|err| err.into_inner());
+        let Some(slots) = map.get(&client_id) else {
+            return Err(CommandBlockReason::Offline);
+        };
+        if slots.is_empty() {
+            return Err(CommandBlockReason::Offline);
+        }
+        let mut any_secure = false;
+        for slot in slots {
+            if !slot.secure {
+                continue;
+            }
+            any_secure = true;
+            if has_cap(&slot.caps, CAP_COMMAND_V1) {
+                return Ok((slot.info.session_id, slot.command_tx.clone()));
+            }
+        }
+        if any_secure {
+            Err(CommandBlockReason::NoCapability)
+        } else {
+            Err(CommandBlockReason::NoSecureSession)
+        }
+    }
+
+    /// 某客户端是否有可用命令会话（`None` = 就绪；不检查 server/policy/busy）
+    pub fn command_session_block(&self, client_id: i64) -> Option<CommandBlockReason> {
+        self.command_session(client_id).err()
+    }
+
     /// 热切换选路策略（管理面改设置后调用；不影响已建立的流）
     pub fn set_selection(&self, selection: Selection) {
         self.selection.store(selection.code(), Ordering::Relaxed);
@@ -307,7 +389,10 @@ impl Registry {
         peer: &str,
         session: Arc<dyn frl_transport::Session>,
         config_tx: mpsc::Sender<ConfigSync>,
+        command_tx: mpsc::Sender<Command>,
         max_streams: u32,
+        secure: bool,
+        caps: Vec<String>,
     ) -> (SessionGuard, CancellationToken) {
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let kick = CancellationToken::new();
@@ -328,6 +413,9 @@ impl Registry {
             config_tx,
             kick: kick.clone(),
             max_streams: Arc::new(AtomicUsize::new(max_streams as usize)),
+            secure,
+            caps,
+            command_tx,
         };
 
         let family = carrier_family(carrier);
@@ -364,6 +452,7 @@ impl Registry {
             SessionGuard {
                 sessions: Arc::clone(&self.sessions),
                 streams: Arc::clone(&self.streams),
+                session_end_hook: Arc::clone(&self.session_end_hook),
                 session_id,
                 client_id: client.id,
                 rtt,
@@ -626,6 +715,7 @@ fn carrier_family(carrier: &str) -> &'static str {
 fn release(
     sessions: &Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     streams: &Arc<StreamQuota>,
+    session_end_hook: &Arc<StdMutex<Option<SessionEndHook>>>,
     session_id: u64,
     client_id: i64,
 ) -> bool {
@@ -648,6 +738,14 @@ fn release(
         // 客户端已彻底离线：残留的流计数一并清掉，避免下次接入继承脏配额
         streams.forget(client_id);
     }
+    // 会话收尾通知（命令通道据此把选中会话上的在途命令置 lost，不换会话补发）
+    let hook = session_end_hook
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(session_id);
+    }
     offline
 }
 
@@ -655,6 +753,7 @@ fn release(
 pub struct SessionGuard {
     sessions: Arc<StdRwLock<HashMap<i64, Vec<SessionSlot>>>>,
     streams: Arc<StreamQuota>,
+    session_end_hook: Arc<StdMutex<Option<SessionEndHook>>>,
     session_id: u64,
     client_id: i64,
     /// 本会话的 RTT 采样槽（与控制面循环共享，会话结束随之失效）
@@ -683,6 +782,7 @@ impl SessionGuard {
         release(
             &self.sessions,
             &self.streams,
+            &self.session_end_hook,
             self.session_id,
             self.client_id,
         )
@@ -696,11 +796,18 @@ impl Drop for SessionGuard {
         }
         let sessions = Arc::clone(&self.sessions);
         let streams = Arc::clone(&self.streams);
+        let session_end_hook = Arc::clone(&self.session_end_hook);
         let session_id = self.session_id;
         let client_id = self.client_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                release(&sessions, &streams, session_id, client_id);
+                release(
+                    &sessions,
+                    &streams,
+                    &session_end_hook,
+                    session_id,
+                    client_id,
+                );
             });
         }
     }
@@ -772,6 +879,7 @@ mod tests {
     ) -> (SessionGuard, Arc<dyn frl_transport::Session>) {
         let handle: Arc<dyn frl_transport::Session> = Arc::new(FakeSession);
         let (tx, rx) = mpsc::channel(1);
+        let (command_tx, _command_rx) = mpsc::channel(1);
         let (guard, kick) = registry
             .insert(
                 &client(client_id),
@@ -780,7 +888,10 @@ mod tests {
                 "127.0.0.1:1",
                 Arc::clone(&handle),
                 tx,
+                command_tx,
                 max_streams,
+                true,
+                Vec::new(),
             )
             .await;
         // 守卫持在返回者手里，kick 通道丢掉不影响断言
@@ -957,6 +1068,8 @@ mod tests {
         let registry = Registry::new();
         let (tx_a, mut rx_a) = mpsc::channel(4);
         let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (command_tx_a, _command_rx_a) = mpsc::channel(1);
+        let (command_tx_b, _command_rx_b) = mpsc::channel(1);
         let (guard_a, kick_a) = registry
             .insert(
                 &client(13),
@@ -965,7 +1078,10 @@ mod tests {
                 "127.0.0.1:1",
                 Arc::new(FakeSession),
                 tx_a,
+                command_tx_a,
                 8,
+                true,
+                Vec::new(),
             )
             .await;
         let (_guard_b, kick_b) = registry
@@ -976,7 +1092,10 @@ mod tests {
                 "127.0.0.1:2",
                 Arc::new(FakeSession),
                 tx_b,
+                command_tx_b,
                 8,
+                true,
+                Vec::new(),
             )
             .await;
 
@@ -1103,6 +1222,7 @@ mod tests {
         let registry = Registry::new();
         let handle: Arc<dyn frl_transport::Session> = Arc::new(FakeSession);
         let (tx, rx) = mpsc::channel(1);
+        let (command_tx, _command_rx) = mpsc::channel(1);
         let (guard, kick) = registry
             .insert(
                 &client(29),
@@ -1111,7 +1231,10 @@ mod tests {
                 "127.0.0.1:1",
                 Arc::clone(&handle),
                 tx,
+                command_tx,
                 8,
+                true,
+                Vec::new(),
             )
             .await;
         drop(rx);

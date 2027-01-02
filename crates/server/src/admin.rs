@@ -243,6 +243,8 @@ pub struct AdminState {
     pub bridge: Arc<crate::bridge::Bridge>,
     /// 隧道定时开关调度器句柄（17 册）：写完规则后 `wake()` 立即重排，不必等兜底睡眠
     pub schedule: crate::schedule::Handle,
+    /// 命令通道服务（下发、在途与历史查询）
+    pub commands: crate::command_hub::CommandHub,
     /// 管理面是否走 TLS（决定会话 Cookie 要不要带 `Secure`）
     pub secure_cookie: bool,
     /// 注入过入口前缀的管理页外壳 HTML（启动时渲染一次，不每请求替换）
@@ -283,6 +285,11 @@ pub async fn serve(
         .route("/api/clients/{id}/enroll", get(reenroll_client))
         .route("/api/clients/{id}/token", post(rotate_token))
         .route("/api/clients/{id}/kick", post(kick_client))
+        .route(
+            "/api/clients/{id}/commands",
+            get(list_client_commands).post(post_command),
+        )
+        .route("/api/commands/{id}", get(get_command))
         .route("/api/tunnels", get(list_tunnels).post(create_tunnel))
         .route(
             "/api/tunnels/{id}",
@@ -675,6 +682,7 @@ async fn favicon() -> impl IntoResponse {
 mod api_tokens;
 mod audit;
 mod clients;
+mod commands;
 mod endpoints;
 mod error;
 mod health;
@@ -693,6 +701,7 @@ mod v1;
 use self::api_tokens::*;
 use self::audit::*;
 use self::clients::*;
+use self::commands::*;
 use self::endpoints::*;
 use self::error::*;
 use self::health::*;

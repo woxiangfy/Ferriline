@@ -43,6 +43,11 @@ pub fn schema(ctx: &UiCtx) -> Value {
                         "body": [plane_card(ctx).build()],
                     },
                     {
+                        "key": "commands",
+                        "label": "命令通道",
+                        "body": [commands_card(ctx).build()],
+                    },
+                    {
                         "key": "schedule",
                         "label": "定时任务",
                         "body": [schedule_card(ctx).build()],
@@ -170,6 +175,30 @@ fn logs_card(ctx: &UiCtx) -> Node {
         ],
     )
     .test_id("settings-logs")
+}
+
+/// 命令通道：管理面下发命令的总开关（热生效；默认关闭）
+fn commands_card(ctx: &UiCtx) -> Node {
+    card(
+        ctx,
+        "命令通道",
+        "管理面下发命令到客户端的全局开关（热生效）",
+        vec![
+            Node::new("select")
+                .prop("name", "commands_enabled")
+                .prop("label", "允许下发命令")
+                .prop("defaultValue", "0")
+                .data_items(json!([
+                    { "label": "关闭（默认）", "value": "0" },
+                    { "label": "开启", "value": "1" },
+                ]))
+                .prop(
+                    "hint",
+                    "默认关闭；开启后还需客户端 frlc.toml 的 [commands] enabled = true，且仅经加密承载并协商 command.v1 后可用",
+                ),
+        ],
+    )
+    .test_id("settings-commands")
 }
 
 /// 数据面：同一客户端有多个接入点时，数据流走哪一条会话
@@ -402,6 +431,7 @@ mod tests {
             "settings-net",
             "settings-logs",
             "settings-plane",
+            "settings-commands",
             "settings-schedule",
             "settings-admin",
         ] {
@@ -516,7 +546,7 @@ mod tests {
         assert_eq!(form["props"]["resetOnSuccess"], true);
     }
 
-    /// 标签页为六段竖向标签页
+    /// 标签页为七段竖向标签页
     #[test]
     fn form_order_matches_the_settings_nav() {
         let schema = schema();
@@ -527,13 +557,16 @@ mod tests {
         let keys: Vec<&str> = items.iter().filter_map(|t| t["key"].as_str()).collect();
         assert_eq!(
             keys,
-            vec!["net", "logs", "plane", "schedule", "admin", "password"]
+            vec![
+                "net", "logs", "plane", "commands", "schedule", "admin", "password"
+            ]
         );
         // 每个标签页的正文里都有那张卡（testId 保持不变，Playwright 按它定位）
         for (key, id) in items.iter().zip([
             "settings-net",
             "settings-logs",
             "settings-plane",
+            "settings-commands",
             "settings-schedule",
             "settings-admin",
             "settings-password",
@@ -580,6 +613,24 @@ mod tests {
         assert_eq!(values, vec!["0", "1"]);
     }
 
+    /// 命令通道开关：下拉只认 0/1，默认关（14 册 §2.6）
+    #[test]
+    fn commands_switch_defaults_to_off() {
+        let schema = schema();
+        let form = form_of(&schema, "settings-commands");
+        let select = &form["body"][0];
+        assert_eq!(select["type"], "select");
+        assert_eq!(select["props"]["name"], "commands_enabled");
+        assert_eq!(select["props"]["defaultValue"], "0");
+        let values: Vec<&str> = select["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["0", "1"]);
+    }
+
     /// 设置页字段名必须全在服务端可编辑白名单里（改键名或拼错会在这里被拦住）
     #[test]
     fn settings_fields_are_all_editable_keys() {
@@ -588,6 +639,7 @@ mod tests {
             "settings-net",
             "settings-logs",
             "settings-plane",
+            "settings-commands",
             "settings-schedule",
             "settings-admin",
         ] {

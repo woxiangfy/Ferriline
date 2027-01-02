@@ -77,16 +77,19 @@ Framing      控制流：长度前缀帧（JSON）
 
 | type | 方向 | 载荷 | 说明 |
 | --- | --- | --- | --- |
-| `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?, slot?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突）；`slot`（`u8`，缺省 `0`）是该传输族槽位号（身份 = `(服务端实际协商承载所属族, slot)`，不信任 `Hello.carrier`） |
-| `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...], max_sessions?}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2）；`max_sessions`（`u8`，**缺省 `0` = 旧服务端不支持槽位**，新端 `1..=16` 始终显式下发）是该客户端每传输族生效上限；`slot >= max_sessions` 在写 `HelloAck` 与任何在册副作用前回 `LimitExceeded`（6，`message` 注明上限与槽位），不建会话、不计 fail2ban，**不用 `ProtocolMismatch`** |
+| `Hello` | client→ server | `{proto_ver, client_ver, hostname?, carrier, token, name?, slot?, caps?}` | 首帧；`name` 仅接入码标签，`hostname` 单独上报（P1-8 拆开，避免语义冲突）；`slot`（`u8`，缺省 `0`）是该传输族槽位号（身份 = `(服务端实际协商承载所属族, slot)`，不信任 `Hello.carrier`）；`caps` 为客户端声明支持的能力名数组（缺省空 = 不支持，未知能力忽略） |
+| `HelloAck` | server → client| `{server_ver, heartbeat_secs, config_revision, max_streams, carriers:[...], max_sessions?, caps?}` | 鉴权通过后下发。`max_streams` 是合并后的策略值，**服务端强制执行**，客户端当前不使用（P2）；`max_sessions`（`u8`，**缺省 `0` = 旧服务端不支持槽位**，新端 `1..=16` 始终显式下发）是该客户端每传输族生效上限；`slot >= max_sessions` 在写 `HelloAck` 与任何在册副作用前回 `LimitExceeded`（6，`message` 注明上限与槽位），不建会话、不计 fail2ban，**不用 `ProtocolMismatch`**；`caps` 为服务端支持集与客户端声明的交集（v1 仅 `command.v1`，缺省空） |
 | `Ping` / `Pong` | client → server / server → client | `{ts}` | **双向**：客户端按心跳周期发 `Ping`（服务端只回 `Pong`）；服务端回完 `Pong` 后也会顺手发一个自己的 `Ping`，仅用于实测会话 RTT（客户端照常回 `Pong`，`ts` 原样回显）。两侧均以「90s 未收到任何消息」判死 |
 | `ConfigSync` | server → client| `{revision, tunnels:[{id, kind, target_host, target_port, enabled, proxy_proto}], policy}` | 全量快照 + 生效策略；`kind` 为 `tcp` / `udp` / `sni`，`proxy_proto` 为 `none` / `v1` / `v2`（缺省 `none`） |
 | `ConfigAck` | 客户端 → server | `{revision, applied, failed:[{id, code}]}` | 服务端只把 `failed` 逐条 WARN，**不据此回写 `state`** |
 | `StatsSync` | 客户端 → server | `{ts, per_tunnel:[{tunnel_id, open_streams, bytes_in, bytes_out, health}]}` | 30s 一次，供 UI 展示。`health`：`0=unknown`、`1=up`、`2=down`（旧客户端缺该字段按 `unknown`），状态变化时客户端会额外补发一次 |
 | `GoAway` | server → client| `{reason, retry_after_ms}` | 维护/踢下线 |
 | `Error` | 双向 | `{code, reason?, message, tunnel_id?}` | `reason` 供 客户端输出可操作提示，见 5.8 |
+| `Command` | server → client | `{id, argv, timeout_ms, issued_at}` | 命令通道（type 10，ADR-018）：`argv` 直接 exec 不经 shell，`argv[0]` 以 `@` 开头为内置（`@restart` / `@reboot`）；`timeout_ms` 缺省 30000、合法 `1..=300000`；`id` 即 `command_logs.id`；仅在 `caps` 协商出 `command.v1` 且会话加密时下发 |
+| `CommandAccepted` | client → server | `{id}` | 客户端校验通过、决定开始执行（type 11）；校验不通过则直接回 `CommandResult{rejected}` |
+| `CommandResult` | client → server | `{id, status, reason?, exit_code?, signal?, duration_ms, stdout?, stderr?, stdout_bytes, stderr_bytes, truncated?, omitted_bytes?}` | 命令终态（type 12）：`status` 为 `ok` / `failed` / `rejected` / `timeout`；每流头尾各 16 KiB 截断，`truncated` / `omitted_bytes` 缺省省略；**最多一次**、同客户端单在途 |
 
-**预留（未实施，type 10 / 11 / 12）**：`Command`（server → client）、`CommandAccepted`（client → server）、`CommandResult`（client → server），用于「服务端向客户端提交一条命令并取回结果」。`Command{id, argv, timeout_ms, issued_at}` 的 `argv` 为参数数组、客户端直接 exec（不经 shell），`argv[0]` 以 `@` 开头为内置快捷命令（`@restart` / `@reboot`）；`Hello` / `HelloAck` 增加 `caps` 做能力协商（`command.v1`，缺失即不支持）；`id` 为服务端全局唯一标识（即 `command_logs.id`），交互为「`Command` → 立即 `CommandAccepted`（拒绝则直接 `CommandResult{rejected}`）→ 终态 `CommandResult`」，语义为**最多一次**、同客户端单在途；仅加密承载可下发。不升 `PROTO_VER`、不加流类型。完整定义见 [14-command-channel.md](14-command-channel.md)（ADR-018）。
+**命令通道（已实施，2027-01-02）**：`Hello` / `HelloAck` 的 `caps` 协商 `command.v1`（缺失即不支持）；`Command` → 立即 `CommandAccepted`（拒绝则直接 `CommandResult{rejected}`）→ 终态 `CommandResult`；失败走 `CommandResult` 而非 `Error`。不升 `PROTO_VER`、不加流类型。完整定义见 [14-command-channel.md](14-command-channel.md)（ADR-018）。
 
 ### 5.6 TCP 数据流
 

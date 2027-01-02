@@ -21,11 +21,12 @@
 | `schedule-e2e.sh` | 隧道定时开关（17 册）：秒级 `off`/`on` 规则到点改 `enabled`/`state` 且客户端隧道表随配置同步 0↔1，恢复后 `bench` 校验一致；人工停用被下一次 `on` 覆盖且审计出现 `scheduler:<id>`；全局暂停时到期规则只滚动 `next_run_at`、跨周期不执行，恢复后错过的不补、下一个到点照常触发；停机期间到期的规则重启后不执行且 `next_run_at` 重算到未来；`frl schedule` CLI 增删改查 / `run` / `pause` / `resume` 走同一份 store 校验（审计 `actor=cli`、重复规则被拒）；删除隧道规则级联清空，`config export` 不含规则（D4） |
 | `upgrade-e2e.sh` | 版本升级演练（P0-2）：建库（客户端 / 接入码 / 隧道 / 设置 / 定时规则）→ 停服把库退回 0005（模拟 0.1.14 发布库；0.1.15 起才有 0006）→ 当前二进制启动自动迁移 0006，数据 / 设置 / 规则保留、原接入码可重新接入且 `bench` 校验一致、新表可写；伪造未来迁移 9999 时打开库必须被拒绝并给出可达版本信息 |
 | `ipv6-e2e.sh` | IPv6 双栈监听（F3）：接入点 `[::]:PORT` 下客户端经 `[::1]` 接入（wss）；同一条 TCP 隧道在 `[::1]` 与 `127.0.0.1` 上都 `bench` 校验一致（双栈端口）；公网经 IPv4 进入、客户端转发到 `[::1]` 内网目标校验一致 |
+| `command-e2e.sh` | 命令通道（14 册）：`commands_enabled` 默认关 422 → 开启热生效与 `command_ready`；加密会话 + `command.v1` 下发 argv 直接 exec：ok（stdout/stderr/退出码/字节数）、failed 非零码、rejected（`not_allowed` / `unknown_builtin`）、空 argv 400、40 KB 输出截断 `omitted_bytes` 精确、超时 `timeout` 保留已输出；并发 `busy` 409、策略 `commands_disabled` 422、`@restart` 先 ok 后重连、`@reboot` 非 root `permission_denied`、历史列表与审计落库、会话断开在途 `lost`、客户端未开启 `rejected{disabled}`、明文 ws `no_secure_session` |
 
 以上脚本全部接入 `.github/workflows/e2e.yml`，且每个脚本独占一个 job（一个失败不跳过其余）：
 
 - **PR**：`tcp-e2e.sh`（仅 `tls`）+ `sni-e2e.sh` + 管理面 UI 冒烟（`tests/ui`，Playwright）；只改文档等无关文件时由 `paths` 过滤跳过。
-- **每日 UTC 18:00**：`tcp-e2e.sh` 跑 `tls` / `wss` / `httpupgrade` / `quic` 四种承载，十二个专项脚本全跑。
+- **每日 UTC 18:00**：`tcp-e2e.sh` 跑 `tls` / `wss` / `httpupgrade` / `quic` 四种承载，十三个专项脚本全跑。
 - **手动**：可指定六种承载之一与并发数，专项脚本全跑。
 - **Windows 最小集**（`windows-latest`，三种触发都跑）：固定跑 `tcp-e2e.sh`（默认 `tls`）与 `access-point-e2e.sh`，作业内统一 `shell: bash`（Git Bash），覆盖 Windows 专属路径；不铺全量矩阵。
 
@@ -44,6 +45,7 @@ tests/e2e/recovery-e2e.sh             # 备份恢复 + 配置导入导出，端�
 tests/e2e/schedule-e2e.sh             # 隧道定时开关（cron 规则 / 暂停恢复 / CLI），端口 18088/18038/10040/19040
 tests/e2e/upgrade-e2e.sh              # 版本升级演练（0005 库自动迁移 / 未来版本库拒绝），端口 18089/18039/10041/19041
 tests/e2e/ipv6-e2e.sh                 # IPv6 双栈监听（接入点/隧道端口双栈 + IPv6 目标），端口 18090/18031/10042-10043/19042-19043
+tests/e2e/command-e2e.sh              # 命令通道（开关/执行终态/截断/超时/内置/策略/会话断开/审计），端口 18092/18450
 (cd tests/ui && npx playwright test)   # 管理面 UI 冒烟（先 npm ci + 安装 Chromium），端口 18088
 CARRIER=wss tests/e2e/tcp-e2e.sh      # 换承载：tls | tcp | ws | wss | httpupgrade | quic
 CARRIER=httpupgrade KEEP=1 tests/e2e/tcp-e2e.sh   # 保留现场（临时库与日志）
@@ -67,6 +69,7 @@ BYTES=67108864 CONNS=8 tests/e2e/tcp-e2e.sh       # 加压
 - 登录 / CSRF 链路已由 `lib/admin.sh` 覆盖（未登录 401 由 `tcp-e2e.sh` 断言）；策略闸门的组合仍在手工验收（`docs/milestone-acceptance/03-m6-m7.md`）。
 - Windows 下没有 SIGTERM 语义，优雅退出只能验 Ctrl-C 或到 Linux 上跑。
 - Git Bash（MSYS）会把传给原生 exe 的 `/...` 参数改写成 Windows 路径：`frlc` 的 `--path /ws/<hex>` 必须用 `MSYS2_ARG_CONV_EXCL="*"` **局部**禁用转换（不能全局 export，否则 `curl -o /dev/null`、`-b <路径>` 会失效）。`tcp-e2e.sh` / `access-point-e2e.sh` 已按此处理。
+- `command-e2e.sh` 可在 Git Bash（MSYS/MINGW）下直接跑：`@restart` 在 Windows 是「起新进程后旧进程退出」（Unix `exec` 保留 PID），脚本用 `--config "$RUN/..."` 让命令行带上运行目录，重启后用 PowerShell 按运行目录定位新 `frlc.exe` 并用 `taskkill` 终止，`cleanup` 也按运行目录兜底；`@reboot` 断言在 Windows 跳过（避免真重启），由 Linux CI 覆盖。
 - `access-point-e2e.sh` / `guard-e2e.sh` / `recovery-e2e.sh` 的收尾断言要等 **QUIC 空闲超时（20s）**：客户端被强杀时没有 `CONNECTION_CLOSE`，服务端只能靠「多久没收到包」判定，所以这几个脚本比 `tcp-e2e.sh` 慢 20–40s。
 - 在线判定一律用 `frl_clients_online`（按客户端去重），不要用 `frl_sessions_online`：同一客户端会并行持有 tcp 族与 udp 族两条会话（ADR-014），等「会话 = 1」会永久不满足或只撞上几毫秒的窗口。
 - 「在线」≠「配置已生效」：服务端会话注册完还会异步下发配置，客户端没落地前会把数据流关掉（`未知隧道（配置可能尚未同步）`）。任何 `bench` / `udp-bench` / 分流计数之前都要先 `wait_client_tunnels <client.log> <最少条数>`，否则偶发 `Broken pipe`。

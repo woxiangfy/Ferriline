@@ -18,6 +18,17 @@ level = "info"
 # text | json（json 便于 journald / 采集器按行解析）
 format = "text"
 
+# 命令通道（服务端管理面下发命令 → 客户端本机执行；默认关闭）
+# 仅经加密会话（tls / wss / httpupgrade / quic）且服务端与客户端都支持 command.v1 时才可用。
+[commands]
+# 总开关：false 时对任何 Command 回 rejected{disabled}；未开启时仍声明能力，开启热生效需重启 frlc
+enabled = false
+# 允许的最大超时毫秒（1..=3600000，缺省 300000）；实际超时取 min(服务端请求, 本值)
+max_timeout_ms = 300000
+# 允许直接执行的 argv[0] 白名单（空 = 不限制）；按原文或最终路径文件名精确匹配、区分大小写。
+# 内置命令 @restart / @reboot 不受此表约束。
+allow = []
+
 # 一台服务器一个 [[server]]：顺序即启动顺序，彼此独立、互不影响。
 [[server]]
 # 日志标识（可选）；省略时用接入码里的客户端名称

@@ -30,6 +30,8 @@ pub struct ClientPolicy {
     pub max_streams: u32,
     /// 目标白名单（客户端侧强制执行；空 = 不限制）
     pub target_allowlist: Vec<String>,
+    /// 禁止向该客户端下发命令（默认 false；只能收紧，true 时管理面拒绝下发）
+    pub commands_disabled: bool,
 }
 
 impl ClientPolicy {
@@ -272,5 +274,17 @@ mod tests {
         let back = ClientPolicy::parse(&policy.to_json()).unwrap();
         assert_eq!(back.allowed_kinds, vec!["tcp".to_string()]);
         assert_eq!(back.target_allowlist, vec!["10.0.0.0/8".to_string()]);
+        assert!(!back.commands_disabled);
+    }
+
+    #[test]
+    fn commands_disabled_only_tightens() {
+        let policy = ClientPolicy::parse(r#"{"commands_disabled":true}"#).unwrap();
+        assert!(policy.commands_disabled);
+        assert!(policy.validate().is_ok());
+        let settings = Preset::Strict.baseline();
+        assert!(policy.check_tighten(Preset::Strict, &settings).is_ok());
+        let back = ClientPolicy::parse(&policy.to_json()).unwrap();
+        assert!(back.commands_disabled);
     }
 }

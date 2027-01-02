@@ -213,6 +213,7 @@ mod tests {
             name: None,
             hostname: None,
             slot: 0,
+            caps: Vec::new(),
         }
     }
 

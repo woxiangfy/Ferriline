@@ -226,7 +226,7 @@ wire 影响：接入码 v3 payload 变为扁平 `p` / `m`；`PROTO_VER`、帧、
 
 落地状态（2026-12-13）：`crates/client/src/config.rs`、`--config` / `--check-config`、`FRLC_CONFIG`、`frlc.toml.example`、`service install` 只写 `--config`、改名（Cargo / 服务名 / unit / Dockerfile / NSSM 脚本 / 7 个 e2e / 当前行为文档）全部完成；门禁 287 passed / 6 ignored（客户端 25 → 45 条），`tcp-e2e.sh` 通过。详见 [12-client-config-and-rename.md](12-client-config-and-rename.md)。
 
-**ADR-018 命令通道：能力协商先行，消息语义最多一次**（设计稿，未实施）
+**ADR-018 命令通道：能力协商先行，消息语义最多一次**（已实施，2027-01-02，迁移 0007）
 
 `00-overview.md` 1.2 曾把「远程命令下发 / 脚本执行」列为非目标；真要做时，协议层不是难点——难点是三条容易被忽略的语义：
 

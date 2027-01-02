@@ -34,6 +34,19 @@ pub fn default_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE))
 }
 
+/// 配置文件所在目录（命令执行的默认工作目录：按配置文件位置，不按进程 cwd）
+pub fn config_dir(config_path: &Path) -> PathBuf {
+    std::path::absolute(config_path)
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// 配置文件内容
 ///
 /// `deny_unknown_fields`：拼错键立刻启动失败。模板 `frlc.toml.example` 与这里的
@@ -42,8 +55,66 @@ pub fn default_config_path() -> PathBuf {
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
     pub log: LogConfig,
+    /// 命令通道（ADR-018）：缺省关闭；开启后才执行服务端下发的 argv
+    pub commands: CommandsConfig,
     /// 一台服务器一个条目：顺序即启动顺序，彼此独立、互不影响
     pub server: Vec<ServerEntry>,
+}
+
+/// `[commands]`：命令执行策略（对本进程连接的所有服务器生效）
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandsConfig {
+    /// 总开关，缺省 false（关闭时对任何 Command 回 rejected{disabled}）
+    pub enabled: bool,
+    /// 允许的最大超时（毫秒）；合法 1..=3600000，缺省 300000
+    pub max_timeout_ms: u32,
+    /// 允许直接执行的 argv[0] 白名单（空 = 不限制，但仍受内置与安全约束）
+    pub allow: Vec<String>,
+}
+
+impl Default for CommandsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_timeout_ms: frl_proto::msg::MAX_COMMAND_TIMEOUT_MS,
+            allow: Vec::new(),
+        }
+    }
+}
+
+impl CommandsConfig {
+    fn validate(&self) -> Result<()> {
+        if !(1..=3_600_000).contains(&self.max_timeout_ms) {
+            bail!(
+                "[commands] max_timeout_ms 必须在 1..=3600000（当前 {}）",
+                self.max_timeout_ms
+            );
+        }
+        for item in &self.allow {
+            if item.is_empty() {
+                bail!("[commands] allow 里不能有空字符串");
+            }
+            if item.contains('\0') {
+                bail!("[commands] allow 里不能包含 NUL");
+            }
+        }
+        Ok(())
+    }
+
+    /// 某条 `argv[0]` 是否在白名单内：原文精确匹配，或路径的最终文件名精确匹配
+    /// （区分大小写；空名单 = 不限制）
+    pub fn allows(&self, program: &str) -> bool {
+        if self.allow.is_empty() {
+            return true;
+        }
+        let file_name = Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str());
+        self.allow
+            .iter()
+            .any(|allowed| allowed == program || file_name == Some(allowed.as_str()))
+    }
 }
 
 /// 一条服务器配置
@@ -180,6 +251,7 @@ impl ClientConfig {
             .map_err(|err| anyhow::anyhow!("[log] level {err}"))?;
         frl_service::validate_log_format(&self.log.format)
             .map_err(|err| anyhow::anyhow!("[log] format {err}"))?;
+        self.commands.validate()?;
         for (index, entry) in self.server.iter().enumerate() {
             entry
                 .validate(index)
@@ -219,8 +291,14 @@ impl ClientConfig {
             ));
         }
         out.push_str(&format!(
-            "[log] level={} format={}",
+            "[log] level={} format={}\n",
             self.log.level, self.log.format
+        ));
+        out.push_str(&format!(
+            "[commands] enabled={} max_timeout_ms={} allow=[{}]",
+            self.commands.enabled,
+            self.commands.max_timeout_ms,
+            self.commands.allow.join(", ")
         ));
         out
     }
@@ -613,5 +691,49 @@ sessions = 4
         .unwrap();
         let text = config.describe();
         assert!(text.contains("sessions=4"), "{text}");
+    }
+
+    #[test]
+    fn commands_defaults_to_disabled_and_parses_policy() {
+        let config = parse("").unwrap();
+        assert!(!config.commands.enabled);
+        assert_eq!(
+            config.commands.max_timeout_ms,
+            frl_proto::msg::MAX_COMMAND_TIMEOUT_MS
+        );
+        assert!(config.commands.allow.is_empty());
+        assert!(config.describe().contains("[commands] enabled=false"));
+
+        let config = parse(
+            r#"
+[commands]
+enabled = true
+max_timeout_ms = 1500
+allow = ["/usr/bin/echo", "printf"]
+"#,
+        )
+        .unwrap();
+        assert!(config.commands.enabled);
+        assert_eq!(config.commands.max_timeout_ms, 1500);
+        assert!(config.commands.allows("/usr/bin/echo"));
+        assert!(!config.commands.allows("/bin/echo"));
+        assert!(config.commands.allows("printf"));
+        assert!(config.commands.allows("/bin/printf"));
+        assert!(!config.commands.allows("/bin/ECHO"));
+        assert!(!config.commands.allows("/bin/cat"));
+        assert!(config.describe().contains("[commands] enabled=true"));
+    }
+
+    #[test]
+    fn commands_bounds_are_validated() {
+        assert!(parse("[commands]\nmax_timeout_ms = 0\n").is_err());
+        assert!(parse("[commands]\nmax_timeout_ms = 3600001\n").is_err());
+        assert!(parse("[commands]\nmax_timeout_ms = 3600000\n").is_ok());
+        assert!(parse("[commands]\nmax_timeout_ms = 1\n").is_ok());
+        assert!(parse("[commands]\nallow = [\"\"]\n").is_err());
+        assert!(parse("[commands]\nunknown = 1\n").is_err());
+        // 空白名单 = 不限制
+        let open = parse("[commands]\nallow = []\n").unwrap();
+        assert!(open.commands.allows("anything"));
     }
 }

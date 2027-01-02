@@ -167,6 +167,10 @@ pub(crate) struct ServerSpec {
     pub(crate) path: Option<String>,
     /// 每传输族并行会话数（1..=16）；命令行 / 环境变量来源恒 1，配置文件来源透传
     pub(crate) sessions: u32,
+    /// `[commands]` 策略（顶层配置，对所有服务器生效）
+    pub(crate) commands: config::CommandsConfig,
+    /// 命令执行默认工作目录（配置文件所在目录）
+    pub(crate) work_dir: PathBuf,
 }
 
 impl ServerSpec {
@@ -236,7 +240,7 @@ pub(crate) fn plan_specs(cli: &Cli, config: &ClientConfig) -> Result<(Origin, Ve
                 origin.label()
             );
         }
-        return Ok((origin, pair(tokens, cli)?));
+        return Ok((origin, pair(tokens, cli, config)?));
     }
     // 接入码不在命令行 / 环境变量里：此时只给 --server 没有任何东西可以配对
     if !cli.server.is_empty() {
@@ -263,6 +267,8 @@ pub(crate) fn plan_specs(cli: &Cli, config: &ClientConfig) -> Result<(Origin, Ve
             carrier: entry.carrier.clone().unwrap_or_else(|| "tls".to_string()),
             path: entry.path.clone(),
             sessions: entry.sessions,
+            commands: config.commands.clone(),
+            work_dir: config::config_dir(&path),
         })
         .collect();
     if specs.is_empty() {
@@ -304,7 +310,7 @@ fn cli_tokens(cli: &Cli) -> (Origin, Vec<TokenSource>) {
 }
 
 /// 把接入码与 `--server` 一一配对：一条码一台服务器，同一参数里的逗号是候选地址
-fn pair(tokens: Vec<TokenSource>, cli: &Cli) -> Result<Vec<ServerSpec>> {
+fn pair(tokens: Vec<TokenSource>, cli: &Cli, config: &ClientConfig) -> Result<Vec<ServerSpec>> {
     let groups: Vec<Vec<String>> = if tokens.len() == 1 {
         // 单条码：所有 --server（含逗号展平）都属于同一台服务器
         vec![parse_servers(&cli.server)?]
@@ -334,6 +340,8 @@ fn pair(tokens: Vec<TokenSource>, cli: &Cli) -> Result<Vec<ServerSpec>> {
             path: cli.path.clone(),
             // 命令行 / 环境变量来源不提供会话数开关：恒 1（要 N 条写 frlc.toml）
             sessions: 1,
+            commands: config.commands.clone(),
+            work_dir: config::config_dir(&cli.config_path()),
         })
         .collect())
 }
@@ -422,6 +430,8 @@ fn build_plan(spec: &ServerSpec) -> Result<ServerPlan> {
                 token: invite.token.clone(),
                 pin: Some(pin),
                 name: invite.name.clone(),
+                commands: spec.commands.clone(),
+                work_dir: spec.work_dir.clone(),
             },
             addresses,
             label,
@@ -460,6 +470,8 @@ fn build_plan(spec: &ServerSpec) -> Result<ServerPlan> {
             token,
             pin,
             name: None,
+            commands: spec.commands.clone(),
+            work_dir: spec.work_dir.clone(),
         },
         addresses,
         label: spec
@@ -551,6 +563,12 @@ pub(crate) fn check_config(cli: &Cli, loaded: &config::Loaded) -> Result<()> {
     }
     let (level, format) = effective_log(cli, &loaded.config)?;
     println!("[log] level={level} format={format}");
+    println!(
+        "[commands] enabled={} max_timeout_ms={} allow=[{}]",
+        loaded.config.commands.enabled,
+        loaded.config.commands.max_timeout_ms,
+        loaded.config.commands.allow.join(", ")
+    );
     println!("配置检查通过");
     Ok(())
 }
@@ -601,6 +619,8 @@ mod tests {
             carrier: "tls".into(),
             path: None,
             sessions: 1,
+            commands: config::CommandsConfig::default(),
+            work_dir: std::env::temp_dir(),
         }
     }
 
